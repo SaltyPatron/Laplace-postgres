@@ -156,6 +156,81 @@ void lp_pg_realize_labels_map(const lp_id *ids, size_t count, int32 max_text,
     PG_END_TRY();
 }
 
+static void read_levels_text_safe(lp_idmap *t, MemoryContext keep)
+{
+    TextFrontier front = { .nodes = t, .inspect = NULL, .keep = keep, .labels = false };
+    size_t begin = 0, end = lp_idmap_count(t), window = frontier_window_ids();
+    while (begin < end) {
+        for (size_t at = begin; at < end;) {
+            size_t stop = at + Min(window, end - at), nwant = 0;
+            lp_id *want = palloc((stop - at) * sizeof(lp_id));
+            for (; at < stop; at++)
+                if (!((TNode *)lp_idmap_at(t, at))->have) want[nwant++] = *lp_idmap_key(t, at);
+            if (!nwant) { pfree(want); continue; }
+            front.found = 0;
+            lp_pg_lookup_paths(want, nwant, false, text_frontier_row, &front);
+            if (front.found != nwant) {
+                for (size_t i = 0; i < nwant; i++) {
+                    TNode *me = lp_idmap_at(t, (size_t)lp_idmap_find(t, want + i));
+                    if (!me->have) { me->have = true; me->opaque = true; }
+                }
+            }
+            pfree(want);
+        }
+        begin = end;
+        end = lp_idmap_count(t);
+    }
+}
+
+void lp_pg_realize_text_map(const lp_id *ids, size_t count, int32 max_text,
+                            MemoryContext ctx, lp_idmap *out_map)
+{
+    if (!count || !out_map) return;
+    MemoryContext keep = AllocSetContextCreate(CurrentMemoryContext, "lp_pg_realize_text_map", ALLOCSET_DEFAULT_SIZES);
+    lp_idmap *t = lp_idmap_sized(sizeof(TNode));
+    lp_realizer *walk = lp_realizer_new();
+    PG_TRY();
+    {
+        for (size_t i = 0; i < count; i++) {
+            if (lp_idmap_find(out_map, &ids[i]) < 0) tnode(t, &ids[i]);
+        }
+        if (lp_idmap_count(t) > 0) {
+            read_levels_text_safe(t, keep);
+            for (size_t i = 0; i < count; i++) {
+                bool fresh = false;
+                PgLabelEntry *ent = lp_idmap_get(out_map, &ids[i], &fresh);
+                if (!fresh) continue;
+                int64 at = lp_idmap_find(t, &ids[i]);
+                TNode *node = at >= 0 ? (TNode *)lp_idmap_at(t, (size_t)at) : NULL;
+                if (node && node->opaque && node->nkid == 0 && lp_tier0_codepoint(lp_pg_tier0(), &ids[i]) < 0) {
+                    ent->text = NULL;
+                    ent->len = 0;
+                    ent->is_hex = true;
+                    continue;
+                }
+                StringInfoData out;
+                initStringInfo(&out);
+                render(walk, t, &ids[i], &out);
+                int cut = utf8_truncate_bytes(out.data, out.len, max_text);
+                char *copy = MemoryContextAlloc(ctx, (Size)cut + 1);
+                if (cut > 0) memcpy(copy, out.data, (size_t)cut);
+                copy[cut] = '\0';
+                ent->text = copy;
+                ent->len = cut;
+                ent->is_hex = false;
+                pfree(out.data);
+            }
+        }
+    }
+    PG_FINALLY();
+    {
+        lp_idmap_free(t);
+        lp_realizer_free(walk);
+        MemoryContextDelete(keep);
+    }
+    PG_END_TRY();
+}
+
 PG_FUNCTION_INFO_V1(laplace_text);
 Datum laplace_text(PG_FUNCTION_ARGS){
     StringInfoData out; initStringInfo(&out); MemoryContext keep = CurrentMemoryContext;

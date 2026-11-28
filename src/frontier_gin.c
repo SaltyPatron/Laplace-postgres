@@ -145,9 +145,16 @@ static void scan_container_rows(Relation parent,const char *column,lp_idmap *wan
     for(int bit=0;bit<64;bit++)if(bits&(UINT64_C(1)<<bit))mask_values[nbits++]=Int16GetDatum((int16)bit);
     ArrayType *mask_keys=nbits?construct_array(mask_values,nbits,INT2OID,2,true,TYPALIGN_SHORT):NULL;
     uint64 h_kinds=nom_cap>>60;nom_cap&=(UINT64_C(1)<<60)-1;
-    ArrayType *single_keys=(unique<=budget && !indexed_opposite && !nom_cap)?id_array_of(element,lp_idmap_keys(wanted),(int)unique):NULL;
+    bool chunked_or=(!nom_cap && !indexed_opposite && !required_keys && (endpoint!=0 || strategy==3) && unique>64);
+    lp_id *sorted_wanted=NULL;
+    if(chunked_or){
+        sorted_wanted=palloc_extended(sizeof(lp_id)*unique,MCXT_ALLOC_HUGE);
+        memcpy(sorted_wanted,lp_idmap_keys(wanted),sizeof(lp_id)*unique);
+        lp_sort(sorted_wanted,unique,sizeof(lp_id),lp_id_cmp);
+    }
+    ArrayType *single_keys=(!chunked_or && unique<=budget && !indexed_opposite && !nom_cap)?id_array_of(element,lp_idmap_keys(wanted),(int)unique):NULL;
     lp_id *nom_buf=(nom_cap && (endpoint || h_kinds))?palloc(sizeof(lp_id)*(1+2*Min(budget,unique))):NULL;
-    Size bm_mem=Min((Size)work_mem*1024,(Size)4*1024*1024);
+    Size bm_mem=Min((Size)work_mem*1024,(Size)32*1024*1024);
     TIDBitmap *bitmap=tbm_create(bm_mem,NULL);
     AttrNumber parent_path=get_attnum(RelationGetRelid(parent),"path");
     List *parent_predicate=NIL;
@@ -159,7 +166,7 @@ static void scan_container_rows(Relation parent,const char *column,lp_idmap *wan
         Oid relation_id=partdesc?partdesc->oids[p_idx]:RelationGetRelid(parent);
         if(prune_tier && canon_parts[p_idx]==relation_id && max_t[p_idx]<=min_floor)continue;
         CHECK_FOR_INTERRUPTS();Relation table=table_open(relation_id,AccessShareLock);
-        if(table->rd_rel->relkind==RELKIND_PARTITIONED_TABLE){table_close(table,NoLock);continue;}
+        if(table->rd_rel->relkind==RELKIND_PARTITIONED_TABLE || RelationGetNumberOfBlocks(table)==0){table_close(table,NoLock);continue;}
         if(!table->rd_tableam || !table->rd_tableam->scan_bitmap_next_tuple)
             ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("Native containment requires bitmap table access")));
         AttrNumber path=get_attnum(relation_id,"path");
@@ -184,7 +191,12 @@ static void scan_container_rows(Relation parent,const char *column,lp_idmap *wan
         }
         Relation index=container_index(table,path,operand,nomination,predicate,&index_column,&operation,slot_id,slot_col);
         size_t window=budget;
-        if(!endpoint && strategy==3 && unique>=LP_PG_GIN_RANGE_IDS){
+        if(chunked_or){
+            /* PostgreSQL GIN keyGetItem() scans O(nentries) per TID; chunking sorted OR keys
+             * to 64 keeps GIN work linear in hits while preserving a single heap bitmap scan. */
+            window=64;
+            if(!endpoint && strategy==3)nomination=LP_PG_GIN_EXACT_OVERLAPS;
+        }else if(!endpoint && strategy==3 && unique>=LP_PG_GIN_RANGE_IDS){
             GinStatsData stats;ginGetStats(index,&stats);
             BlockNumber entry_pages=stats.nEntryPages>1?stats.nEntryPages:RelationGetNumberOfBlocks(index);
             if(entry_pages>0 && unique<=entry_pages/4)nomination=LP_PG_GIN_EXACT_OVERLAPS;
@@ -201,7 +213,8 @@ static void scan_container_rows(Relation parent,const char *column,lp_idmap *wan
             ScanKeyEntryInitialize(key+1,0,index_column,selection,array_type,index->rd_indcollation[index_column-1],get_opcode(operation),PointerGetDatum(required_keys));
         }
         int opposite_key=indexed_opposite?nkeys++:-1;
-        if(mask_keys){
+        bool skip_tuple_mask_key=(chunked_or && bits==(UINT64_C(1)<<LP_KIND_TUPLE));
+        if(mask_keys && !skip_tuple_mask_key){
             AttrNumber mask=get_attnum(relation_id,"mask");
             for(int i=0;i<index->rd_index->indnkeyatts;i++)if(index->rd_index->indkey.values[i]==mask){
                 Oid op=get_opfamily_member(index->rd_opfamily[i],get_atttype(relation_id,mask),INT2ARRAYOID,2);
@@ -211,7 +224,9 @@ static void scan_container_rows(Relation parent,const char *column,lp_idmap *wan
         IndexScanDesc scan=index_beginscan_bitmap(index,snapshot,NULL,nkeys);
         StrategyNumber end_strat=endpoint==1?LP_PG_GIN_FIRST_ANY:endpoint==2?LP_PG_GIN_LAST_ANY:LP_PG_GIN_BOTH_ANY;
         StrategyNumber opp_strat=endpoint==1?LP_PG_GIN_LAST_ANY:endpoint==2?LP_PG_GIN_FIRST_ANY:LP_PG_GIN_BOTH_ANY;
+        const lp_id *scan_ids=sorted_wanted?sorted_wanted:lp_idmap_keys(wanted);
         for(size_t begin=0;begin<unique;begin+=window){
+            CHECK_FOR_INTERRUPTS();
             size_t amount=Min(window,unique-begin);
             ArrayType *keys=NULL;
             if(nom_buf){
@@ -229,7 +244,7 @@ static void scan_container_rows(Relation parent,const char *column,lp_idmap *wan
                     if(!nk)continue;
                     keys=id_array_of(element,nom_buf,nk);
                 }
-            }else keys=(single_keys && begin==0 && amount==unique)?single_keys:id_array_of(element,lp_idmap_keys(wanted)+begin,(int)amount);
+            }else keys=(single_keys && begin==0 && amount==unique)?single_keys:id_array_of(element,scan_ids+begin,(int)amount);
             size_t opposite_count=indexed_opposite?lp_idmap_count(opposite):1;
             for(size_t other=0;other<opposite_count;other+=window){
                 ArrayType *other_keys=NULL;
@@ -280,7 +295,7 @@ static void scan_container_rows(Relation parent,const char *column,lp_idmap *wan
         if(predicate && predicate!=parent_predicate)list_free_deep(predicate);
         if(!proceed)break;
     }
-    tbm_free(bitmap);if(single_keys)pfree(single_keys);if(nom_buf)pfree(nom_buf);
+    tbm_free(bitmap);if(sorted_wanted)pfree(sorted_wanted);if(single_keys)pfree(single_keys);if(nom_buf)pfree(nom_buf);
     if(parent_predicate)list_free_deep(parent_predicate);
     if(required_keys)pfree(required_keys);if(mask_keys)pfree(mask_keys);MemoryContextDelete(scratch);
 }

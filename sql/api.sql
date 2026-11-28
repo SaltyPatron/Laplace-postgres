@@ -471,3 +471,12 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_taxonomy_tree(
     OUT matches bigint) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_taxonomy_tree';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_chess_player(
+    name_ids bytea[],
+    fide_node bytea DEFAULT NULL,
+    lim integer DEFAULT 25,
+    off integer DEFAULT 0,
+    opp_lim integer DEFAULT 25) RETURNS text
+    LANGUAGE c STABLE PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_chess_player';

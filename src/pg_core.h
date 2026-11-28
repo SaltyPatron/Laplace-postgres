@@ -265,6 +265,8 @@ typedef struct {
 } PgLabelEntry;
 void lp_pg_realize_labels_map(const lp_id *ids, size_t count, int32 max_text,
                               bool exact_text, MemoryContext ctx, lp_idmap *out_map);
+void lp_pg_realize_text_map(const lp_id *ids, size_t count, int32 max_text,
+                            MemoryContext ctx, lp_idmap *out_map);
 
 typedef struct {
     int16 tier;

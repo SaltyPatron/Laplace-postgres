@@ -296,7 +296,151 @@ BEGIN
     PERFORM * FROM public.laplace_taxonomy_tree(blake3_send(w_tax_root), ARRAY['hypernym'], ARRAY['hyponym'], 2, 0, 160);
     RAISE EXCEPTION 'laplace_taxonomy_tree failed to reject max_nodes=0';
   EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+
+  -- 6. laplace_chess_player: 2-vertex + 3-vertex FIDE seats, RLE date '2026.11.11', replayable + unreplayable records, validation
+  DECLARE
+    t_mask bigint := laplace_mask_slot('kind', 'tuple');
+    m_tuple double precision := 3221225473.0; -- (LP_SAID_TUPLE << 30) | 1
+    cp_dash blake3 := laplace_cp_id(45);      -- '-'
+    cp_one  blake3 := laplace_cp_id(49);      -- '1'
+    cp_eq   blake3 := laplace_cp_id(61);      -- '='
+    w_fide_tag blake3 := pg_temp.put_text('FIDE');
+    w_fide_num blake3 := pg_temp.put_text('9988776');
+    w_fide_node blake3 := pg_temp.put_node(ARRAY[w_fide_tag, w_fide_num], t_mask);
+    w_alice blake3 := pg_temp.put_text(tag || 'alice');
+    w_alice_alias blake3 := pg_temp.put_text(tag || 'alicefide');
+    w_bob blake3 := pg_temp.put_text(tag || 'bob');
+    w_elo1 blake3 := pg_temp.put_text('2850');
+    w_elo2 blake3 := pg_temp.put_text('2790');
+    w_elo3 blake3 := pg_temp.put_text('2910');
+    w_ev blake3 := pg_temp.put_text(tag || 'championship');
+    w_eco1 blake3 := pg_temp.put_text('C65');
+    w_eco2 blake3 := pg_temp.put_text('B10');
+    w_y26 blake3 := pg_temp.put_text('2026');
+    w_m11 blake3 := pg_temp.put_text('11', t_mask); -- also marked tuple to test exact-text realization over [1 x 2]
+    w_d28 blake3 := pg_temp.put_text('28');
+    w_date1 blake3 := pg_temp.put_node(ARRAY[w_y26, w_m11, w_m11], t_mask);
+    w_date2 blake3 := pg_temp.put_node(ARRAY[w_y26, w_m11, w_d28], t_mask);
+    w_seat_a blake3 := pg_temp.put_node(ARRAY[w_alice, w_elo1], t_mask);
+    w_seat_b blake3 := pg_temp.put_node(ARRAY[w_bob, w_elo2], t_mask);
+    w_seat_af blake3;
+    w_pair1 blake3;
+    w_pair2 blake3;
+    w_meta1 blake3;
+    w_meta2 blake3;
+    w_line1 blake3 := pg_temp.put_text(tag || 'line1');
+    w_raw2 blake3 := pg_temp.put_text(tag || 'raw2');
+    w_rec1 blake3;
+    w_rec2 blake3;
+    p_geom geometry;
+    res_j jsonb;
+  BEGIN
+    -- 3-vertex FIDE seat [fide_node(TUPLE), alice_alias, 2910]
+    w_seat_af := laplace_compose(ARRAY[w_fide_node, w_alice_alias, w_elo3]);
+    p_geom := laplace_path(ARRAY[w_fide_node, w_alice_alias, w_elo3]);
+    p_geom := ST_SetPoint(p_geom, 0, ST_MakePoint(ST_X(ST_PointN(p_geom, 1)), ST_Y(ST_PointN(p_geom, 1)), ST_Z(ST_PointN(p_geom, 1)), m_tuple));
+    INSERT INTO entity (id, tier, coord, hilbert, mask)
+      SELECT w_seat_af, 3, coord, hilbert, t_mask FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
+    INSERT INTO physicality (entity, tier, path, mask) VALUES (w_seat_af, 3, p_geom, t_mask) ON CONFLICT DO NOTHING;
+
+    -- Seat pair 1: [seat_a(TUPLE), seat_b(TUPLE)]
+    w_pair1 := laplace_compose(ARRAY[w_seat_a, w_seat_b]);
+    p_geom := laplace_path(ARRAY[w_seat_a, w_seat_b]);
+    p_geom := ST_SetPoint(p_geom, 0, ST_MakePoint(ST_X(ST_PointN(p_geom, 1)), ST_Y(ST_PointN(p_geom, 1)), ST_Z(ST_PointN(p_geom, 1)), m_tuple));
+    p_geom := ST_SetPoint(p_geom, 1, ST_MakePoint(ST_X(ST_PointN(p_geom, 2)), ST_Y(ST_PointN(p_geom, 2)), ST_Z(ST_PointN(p_geom, 2)), m_tuple));
+    INSERT INTO entity (id, tier, coord, hilbert, mask)
+      SELECT w_pair1, 4, coord, hilbert, t_mask FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
+    INSERT INTO physicality (entity, tier, path, mask) VALUES (w_pair1, 4, p_geom, t_mask) ON CONFLICT DO NOTHING;
+
+    -- Seat pair 2: [seat_b(TUPLE), seat_af(TUPLE)]
+    w_pair2 := laplace_compose(ARRAY[w_seat_b, w_seat_af]);
+    p_geom := laplace_path(ARRAY[w_seat_b, w_seat_af]);
+    p_geom := ST_SetPoint(p_geom, 0, ST_MakePoint(ST_X(ST_PointN(p_geom, 1)), ST_Y(ST_PointN(p_geom, 1)), ST_Z(ST_PointN(p_geom, 1)), m_tuple));
+    p_geom := ST_SetPoint(p_geom, 1, ST_MakePoint(ST_X(ST_PointN(p_geom, 2)), ST_Y(ST_PointN(p_geom, 2)), ST_Z(ST_PointN(p_geom, 2)), m_tuple));
+    INSERT INTO entity (id, tier, coord, hilbert, mask)
+      SELECT w_pair2, 4, coord, hilbert, t_mask FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
+    INSERT INTO physicality (entity, tier, path, mask) VALUES (w_pair2, 4, p_geom, t_mask) ON CONFLICT DO NOTHING;
+
+    -- Meta 1 (White wins, date 2026.11.11)
+    w_meta1 := laplace_compose(ARRAY[w_pair1, cp_one, w_date1, w_ev, cp_dash, cp_dash, w_eco1, cp_dash, cp_dash, cp_dash]);
+    p_geom := laplace_path(ARRAY[w_pair1, cp_one, w_date1, w_ev, cp_dash, cp_dash, w_eco1, cp_dash, cp_dash, cp_dash]);
+    p_geom := ST_SetPoint(p_geom, 0, ST_MakePoint(ST_X(ST_PointN(p_geom, 1)), ST_Y(ST_PointN(p_geom, 1)), ST_Z(ST_PointN(p_geom, 1)), m_tuple));
+    INSERT INTO entity (id, tier, coord, hilbert, mask)
+      SELECT w_meta1, 5, coord, hilbert, t_mask FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
+    INSERT INTO physicality (entity, tier, path, mask) VALUES (w_meta1, 5, p_geom, t_mask) ON CONFLICT DO NOTHING;
+
+    -- Meta 2 (Draw, date 2026.11.28)
+    w_meta2 := laplace_compose(ARRAY[w_pair2, cp_eq, w_date2, w_ev, cp_dash, cp_dash, w_eco2, cp_dash, cp_dash, cp_dash]);
+    p_geom := laplace_path(ARRAY[w_pair2, cp_eq, w_date2, w_ev, cp_dash, cp_dash, w_eco2, cp_dash, cp_dash, cp_dash]);
+    p_geom := ST_SetPoint(p_geom, 0, ST_MakePoint(ST_X(ST_PointN(p_geom, 1)), ST_Y(ST_PointN(p_geom, 1)), ST_Z(ST_PointN(p_geom, 1)), m_tuple));
+    INSERT INTO entity (id, tier, coord, hilbert, mask)
+      SELECT w_meta2, 5, coord, hilbert, t_mask FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
+    INSERT INTO physicality (entity, tier, path, mask) VALUES (w_meta2, 5, p_geom, t_mask) ON CONFLICT DO NOTHING;
+
+    -- Game rec 1: [line1, meta1(TUPLE)] (replays = true)
+    w_rec1 := laplace_compose(ARRAY[w_line1, w_meta1]);
+    p_geom := laplace_path(ARRAY[w_line1, w_meta1]);
+    p_geom := ST_SetPoint(p_geom, 1, ST_MakePoint(ST_X(ST_PointN(p_geom, 2)), ST_Y(ST_PointN(p_geom, 2)), ST_Z(ST_PointN(p_geom, 2)), m_tuple));
+    INSERT INTO entity (id, tier, coord, hilbert, mask)
+      SELECT w_rec1, 6, coord, hilbert, 0 FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
+    INSERT INTO physicality (entity, tier, path, mask) VALUES (w_rec1, 6, p_geom, 0) ON CONFLICT DO NOTHING;
+
+    -- Game rec 2: [meta2(TUPLE), raw2] (replays = false)
+    w_rec2 := laplace_compose(ARRAY[w_meta2, w_raw2]);
+    p_geom := laplace_path(ARRAY[w_meta2, w_raw2]);
+    p_geom := ST_SetPoint(p_geom, 0, ST_MakePoint(ST_X(ST_PointN(p_geom, 1)), ST_Y(ST_PointN(p_geom, 1)), ST_Z(ST_PointN(p_geom, 1)), m_tuple));
+    INSERT INTO entity (id, tier, coord, hilbert, mask)
+      SELECT w_rec2, 6, coord, hilbert, 0 FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
+    INSERT INTO physicality (entity, tier, path, mask) VALUES (w_rec2, 6, p_geom, 0) ON CONFLICT DO NOTHING;
+
+    res_j := public.laplace_chess_player(
+      ARRAY[blake3_send(w_alice), blake3_send(w_alice_alias)],
+      blake3_send(w_fide_node), 25, 0, 25)::jsonb;
+
+    IF (res_j->>'games_complete')::boolean IS NOT TRUE
+       OR (res_j->'overall'->>'games')::int <> 2
+       OR (res_j->'overall'->>'wins')::int <> 1
+       OR (res_j->'overall'->>'draws')::int <> 1
+       OR (res_j->'overall'->>'losses')::int <> 0
+       OR (res_j->'as_white'->>'wins')::int <> 1
+       OR (res_j->'as_black'->>'draws')::int <> 1
+       OR (res_j->>'peak_rating')::int <> 2910
+       OR (res_j->>'opponents_total')::int <> 1
+       OR (res_j->'opponents'->0->>'name') <> (tag || 'bob')
+       OR jsonb_array_length(res_j->'games') <> 2
+       OR (res_j->'games'->0->>'date') <> '2026.11.28'
+       OR (res_j->'games'->0->>'replays')::boolean IS NOT FALSE
+       OR (res_j->'games'->0->>'line') IS NOT NULL
+       OR (res_j->'games'->0->>'outcome')::int <> 1
+       OR (res_j->'games'->1->>'date') <> '2026.11.11'
+       OR (res_j->'games'->1->>'replays')::boolean IS NOT TRUE
+       OR (res_j->'games'->1->>'outcome')::int <> 2
+       OR (res_j->'games'->1->>'eco') <> 'C65'
+       OR jsonb_array_length(res_j->'alias_counts') <> 2 THEN
+      RAISE EXCEPTION 'laplace_chess_player mismatch: %', res_j::text;
+    END IF;
+
+    BEGIN
+      PERFORM public.laplace_chess_player(ARRAY[]::bytea[], NULL, 25, 0, 25);
+      RAISE EXCEPTION 'laplace_chess_player failed to reject empty name_ids';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+
+    BEGIN
+      PERFORM public.laplace_chess_player(ARRAY[E'\\x0102'::bytea], NULL, 25, 0, 25);
+      RAISE EXCEPTION 'laplace_chess_player failed to reject short name_id';
+    EXCEPTION WHEN invalid_binary_representation THEN NULL; END;
+
+    BEGIN
+      PERFORM public.laplace_chess_player(ARRAY[blake3_send(w_alice)], NULL, 0, 0, 25);
+      RAISE EXCEPTION 'laplace_chess_player failed to reject lim=0';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+
+    BEGIN
+      PERFORM public.laplace_chess_player(ARRAY[blake3_send(w_alice)], NULL, 25, -1, 25);
+      RAISE EXCEPTION 'laplace_chess_player failed to reject negative off';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+  END;
 END $$;
 
 ROLLBACK;
-SELECT 'read_ops: laplace_response_field, laplace_leaderboard, laplace_browse_entities, laplace_lexical_resolve, and laplace_taxonomy_tree verified';
+SELECT 'read_ops: laplace_response_field, laplace_leaderboard, laplace_browse_entities, laplace_lexical_resolve, laplace_taxonomy_tree, and laplace_chess_player verified';

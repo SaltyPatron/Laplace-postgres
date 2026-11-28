@@ -39,6 +39,7 @@ laplace_chains	false
 laplace_chess_at	false
 laplace_chess_fingerprint	false
 laplace_chess_next	false
+laplace_chess_player	false
 laplace_chess_records_ewkb	false
 laplace_claim_preview	false
 laplace_claims	false
