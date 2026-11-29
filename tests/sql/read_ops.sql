@@ -156,6 +156,141 @@ BEGIN
     RAISE EXCEPTION 'laplace_response_field expected 2 distinct witnesses for cl_hyp, got %', wits_found;
   END IF;
 
+  -- 1b. laplace_response_field 6-arg preferred_lang: ISO-639 expansion (en-US / English -> en/eng),
+  --     3-vertex sense filtering, 2-vertex language-tagged value filtering, descriptive word probe, and hub suppression
+  DECLARE
+    t_mask_l bigint := laplace_mask_slot('kind', 'tuple');
+    w_eng blake3 := pg_temp.put_text('eng');
+    w_fra blake3 := pg_temp.put_text('fra');
+    w_iso1 blake3 := pg_temp.put_node(ARRAY[pg_temp.put_text('iso'), laplace_cp_id(32), pg_temp.put_text('639'), laplace_cp_id(45), pg_temp.put_text('1')]);
+    w_name_rel blake3 := pg_temp.put_text('name');
+    w_english blake3 := pg_temp.put_text('English');
+    w_lang_rel blake3 := pg_temp.put_text('language');
+    w_ls_rel blake3 := pg_temp.put_node(ARRAY[pg_temp.put_text('lexical'), laplace_cp_id(32), pg_temp.put_text('sense')]);
+    w_topic blake3 := pg_temp.put_text(tag || 'waffle');
+    w_syn blake3 := pg_temp.put_text('i999991');
+    w_sense_en blake3 := pg_temp.put_node(ARRAY[w_topic, w_eng, w_syn], t_mask_l);
+    w_sense_fr blake3 := pg_temp.put_node(ARRAY[w_topic, w_fra, w_syn], t_mask_l);
+    w_kw1 blake3 := pg_temp.put_text(tag || 'crispy');
+    w_kw2 blake3 := pg_temp.put_text(tag || 'griddle');
+    w_kw_fr1 blake3 := pg_temp.put_text(tag || 'gaufre');
+    w_kw_fr2 blake3 := pg_temp.put_text(tag || 'chaude');
+    w_def_en blake3 := pg_temp.put_node(ARRAY[w_kw1, laplace_cp_id(32), w_kw2]);
+    w_def_fr blake3 := pg_temp.put_node(ARRAY[w_kw_fr1, laplace_cp_id(32), w_kw_fr2]);
+    w_tag_en blake3 := pg_temp.put_node(ARRAY[w_def_en, w_eng], t_mask_l);
+    w_tag_fr blake3 := pg_temp.put_node(ARRAY[w_def_fr, w_fra], t_mask_l);
+    w_112 blake3 := pg_temp.put_text('112', t_mask_l);
+    w_ex_rel blake3 := pg_temp.put_text('example');
+    w_words_in_syn blake3 := pg_temp.put_node(ARRAY[pg_temp.put_text('words'), laplace_cp_id(32), pg_temp.put_text('in'), laplace_cp_id(32), pg_temp.put_text('the'), laplace_cp_id(32), pg_temp.put_text('synset')]);
+    cl_112 blake3;
+    cl_tmp blake3;
+    n_en_senses integer;
+    n_fr_senses integer;
+    n_en_defs integer;
+    n_fr_defs integer;
+    n_noun_r2 integer;
+    noun_df bigint;
+    lb_lbl text;
+    lb_pj text;
+    lb_wits bigint;
+    lb_matches bigint;
+  BEGIN
+    IF w_words_in_syn IS DISTINCT FROM laplace_text_id('words in the synset') THEN
+      RAISE EXCEPTION 'test setup mismatch for words in the synset ID';
+    END IF;
+    -- ISO-639 links: [eng, iso 639-1, en], [eng, name, English]
+    cl_tmp := pg_temp.put_node(ARRAY[w_eng, w_iso1, w_en], c_mask);
+    INSERT INTO consensus(claim, rating, deviation, volatility, matches) VALUES (cl_tmp, 1900.0, 40.0, 0.06, 2) ON CONFLICT DO NOTHING;
+    cl_tmp := pg_temp.put_node(ARRAY[w_eng, w_name_rel, w_english], c_mask);
+    INSERT INTO consensus(claim, rating, deviation, volatility, matches) VALUES (cl_tmp, 1900.0, 40.0, 0.06, 2) ON CONFLICT DO NOTHING;
+
+    -- Attest English content words in [word, eng, syn] so word-probe detects English definitions
+    PERFORM pg_temp.put_node(ARRAY[w_kw1, w_eng, w_syn], t_mask_l);
+    PERFORM pg_temp.put_node(ARRAY[w_kw2, w_eng, w_syn], t_mask_l);
+    PERFORM pg_temp.put_node(ARRAY[w_kw_fr1, w_fra, w_syn], t_mask_l);
+    PERFORM pg_temp.put_node(ARRAY[w_kw_fr2, w_fra, w_syn], t_mask_l);
+
+    -- Senses and definitions on topic & synset i999991
+    cl_tmp := pg_temp.put_node(ARRAY[w_topic, w_ls_rel, w_sense_en], c_mask);
+    INSERT INTO consensus(claim, rating, deviation, volatility, matches) VALUES (cl_tmp, 1950.0, 40.0, 0.06, 2) ON CONFLICT DO NOTHING;
+    cl_tmp := pg_temp.put_node(ARRAY[w_topic, w_ls_rel, w_sense_fr], c_mask);
+    INSERT INTO consensus(claim, rating, deviation, volatility, matches) VALUES (cl_tmp, 1960.0, 40.0, 0.06, 2) ON CONFLICT DO NOTHING;
+    cl_tmp := pg_temp.put_node(ARRAY[w_topic, w_hyp, w_syn], c_mask);
+    INSERT INTO consensus(claim, rating, deviation, volatility, matches) VALUES (cl_tmp, 1940.0, 40.0, 0.06, 2) ON CONFLICT DO NOTHING;
+    cl_tmp := pg_temp.put_node(ARRAY[w_syn, w_words_in_syn, w_sense_en], c_mask);
+    INSERT INTO consensus(claim, rating, deviation, volatility, matches) VALUES (cl_tmp, 1940.0, 40.0, 0.06, 2) ON CONFLICT DO NOTHING;
+    cl_tmp := pg_temp.put_node(ARRAY[w_syn, w_words_in_syn, w_sense_fr], c_mask);
+    INSERT INTO consensus(claim, rating, deviation, volatility, matches) VALUES (cl_tmp, 1945.0, 40.0, 0.06, 2) ON CONFLICT DO NOTHING;
+    cl_tmp := pg_temp.put_node(ARRAY[w_syn, w_def, w_def_en], c_mask);
+    INSERT INTO consensus(claim, rating, deviation, volatility, matches) VALUES (cl_tmp, 1920.0, 40.0, 0.06, 2) ON CONFLICT DO NOTHING;
+    cl_tmp := pg_temp.put_node(ARRAY[w_syn, w_def, w_def_fr], c_mask);
+    INSERT INTO consensus(claim, rating, deviation, volatility, matches) VALUES (cl_tmp, 1930.0, 40.0, 0.06, 2) ON CONFLICT DO NOTHING;
+    cl_tmp := pg_temp.put_node(ARRAY[w_topic, w_def, w_tag_en], c_mask);
+    INSERT INTO consensus(claim, rating, deviation, volatility, matches) VALUES (cl_tmp, 1910.0, 40.0, 0.06, 2) ON CONFLICT DO NOTHING;
+    cl_tmp := pg_temp.put_node(ARRAY[w_topic, w_def, w_tag_fr], c_mask);
+    INSERT INTO consensus(claim, rating, deviation, volatility, matches) VALUES (cl_tmp, 1915.0, 40.0, 0.06, 2) ON CONFLICT DO NOTHING;
+
+    -- Verify 'en-US' resolves via compound primary subtag 'en' -> ISO-639 'eng', keeping English & excluding French
+    SELECT count(*) FILTER (WHERE target = blake3_send(w_sense_en)),
+           count(*) FILTER (WHERE target = blake3_send(w_sense_fr)),
+           count(*) FILTER (WHERE target IN (blake3_send(w_def_en), blake3_send(w_tag_en))),
+           count(*) FILTER (WHERE target IN (blake3_send(w_def_fr), blake3_send(w_tag_fr)))
+      INTO n_en_senses, n_fr_senses, n_en_defs, n_fr_defs
+      FROM public.laplace_response_field(ARRAY[blake3_send(w_topic)], 16, 2, 0, 160, 'en-US')
+     WHERE route = 0;
+    IF n_en_senses < 1 OR n_fr_senses <> 0 OR n_en_defs < 2 OR n_fr_defs <> 0 THEN
+      RAISE EXCEPTION 'laplace_response_field preferred_lang=en-US failed (en_s=%, fr_s=%, en_d=%, fr_d=%)',
+        n_en_senses, n_fr_senses, n_en_defs, n_fr_defs;
+    END IF;
+
+    -- Verify 'English' resolves via [eng, name, English]
+    SELECT count(*) FILTER (WHERE target = blake3_send(w_sense_en)),
+           count(*) FILTER (WHERE target = blake3_send(w_sense_fr))
+      INTO n_en_senses, n_fr_senses
+      FROM public.laplace_response_field(ARRAY[blake3_send(w_topic)], 16, 1, 0, 160, 'English')
+     WHERE route = 0;
+    IF n_en_senses < 1 OR n_fr_senses <> 0 THEN
+      RAISE EXCEPTION 'laplace_response_field preferred_lang=English failed (en_s=%, fr_s=%)', n_en_senses, n_fr_senses;
+    END IF;
+
+    -- Hub suppression check on populated substrate (when NOUN has df > 8192)
+    SELECT df INTO noun_df FROM public.laplace_salience(ARRAY[laplace_text_id('NOUN')]) LIMIT 1;
+    IF coalesce(noun_df, 0) > 8192 THEN
+      cl_tmp := pg_temp.put_node(ARRAY[w_topic, laplace_text_id('NOUN')], c_mask);
+      INSERT INTO consensus(claim, rating, deviation, volatility, matches) VALUES (cl_tmp, 2200.0, 20.0, 0.06, 5) ON CONFLICT DO NOTHING;
+      SELECT count(*) INTO n_noun_r2
+        FROM public.laplace_response_field(ARRAY[blake3_send(w_topic)], 16, 2, 0, 160, 'en-US')
+       WHERE round = 2 AND source = blake3_send(laplace_text_id('NOUN'));
+      IF n_noun_r2 <> 0 THEN
+        RAISE EXCEPTION 'laplace_response_field expanded mega-hub NOUN in Round 2 (rows=%)', n_noun_r2;
+      END IF;
+    END IF;
+
+    -- Verify laplace_leaderboard 6-arg: exact-text '112' (never [1 x 2 . 2]), true distinct witnesses, & CILI ILI resolution
+    cl_112 := pg_temp.put_node(ARRAY[w_syn, w_ex_rel, w_112], c_mask);
+    INSERT INTO consensus(claim, rating, deviation, volatility, matches)
+      VALUES (cl_112, 2400.0, 20.0, 0.06, 9) ON CONFLICT DO NOTHING;
+    INSERT INTO attestation(claim, witness, lineage, games, tokens, score, "position", trust)
+      VALUES (cl_112, w_w1, NULL, 4, 4, 1.0, 1, NULL),
+             (cl_112, w_w2, NULL, 5, 5, 1.0, 1, NULL)
+      ON CONFLICT DO NOTHING;
+
+    SELECT label, parts_json, matches, witnesses
+      INTO lb_lbl, lb_pj, lb_matches, lb_wits
+      FROM public.laplace_leaderboard(ARRAY[1], 10, 0, 1, 160, 'en-US')
+     WHERE id = blake3_send(cl_112) LIMIT 1;
+
+    IF lb_lbl IS NULL OR lb_lbl LIKE '%×%' OR lb_pj LIKE '%×%' OR lb_pj NOT LIKE '%"112"%' THEN
+      RAISE EXCEPTION 'laplace_leaderboard RLE garbled 112 (lbl=%, pj=%)', lb_lbl, lb_pj;
+    END IF;
+    IF lb_matches <> 9 OR lb_wits <> 2 THEN
+      RAISE EXCEPTION 'laplace_leaderboard witnesses mismatch (matches=%, witnesses=%)', lb_matches, lb_wits;
+    END IF;
+    IF lb_pj NOT LIKE ('%' || tag || 'waffle%' || tag || 'crispy%') THEN
+      RAISE EXCEPTION 'laplace_leaderboard did not resolve CILI ILI i999991 to lemma+gloss in parts_json (pj=%)', lb_pj;
+    END IF;
+  END;
+
   -- 2. laplace_leaderboard: governed bands 1 & 2 honored honestly + global mode + invalid band fails loud
   SELECT count(*) FILTER (WHERE band = 1 AND band_name = 'definition'),
          count(*) FILTER (WHERE band = 2 AND band_name = 'taxonomy')

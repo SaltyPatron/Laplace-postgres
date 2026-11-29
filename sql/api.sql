@@ -388,6 +388,37 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_response_field(
     LANGUAGE c STABLE ROWS 256 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_response_field';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_response_field(
+    seeds bytea[],
+    keep integer,
+    max_rounds integer,
+    nearest integer,
+    max_text integer,
+    preferred_lang text,
+    OUT round integer,
+    OUT occ integer,
+    OUT source bytea,
+    OUT source_label text,
+    OUT target bytea,
+    OUT target_label text,
+    OUT route smallint,
+    OUT claim bytea,
+    OUT relation bytea,
+    OUT relation_label text,
+    OUT rating double precision,
+    OUT deviation double precision,
+    OUT volatility double precision,
+    OUT matches bigint,
+    OUT witnesses bigint,
+    OUT tier smallint,
+    OUT distance double precision,
+    OUT outbound boolean,
+    OUT origins integer[],
+    OUT targets integer[],
+    OUT binding_claims bytea[]) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 256 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_response_field';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_leaderboard(
     bands integer[] DEFAULT NULL,
     lim integer DEFAULT 50,
@@ -405,6 +436,28 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_leaderboard(
     OUT band_name text,
     OUT confidence double precision,
     OUT parts_json text) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 50 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_leaderboard';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_leaderboard(
+    bands integer[],
+    lim integer,
+    off integer,
+    min_matches bigint,
+    max_text integer,
+    preferred_lang text,
+    OUT id bytea,
+    OUT tier smallint,
+    OUT mask bigint,
+    OUT rating double precision,
+    OUT deviation double precision,
+    OUT matches bigint,
+    OUT label text,
+    OUT band integer,
+    OUT band_name text,
+    OUT confidence double precision,
+    OUT parts_json text,
+    OUT witnesses bigint) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 50 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_leaderboard';
 

@@ -478,6 +478,7 @@ typedef struct {
     double confidence;
     int64 matches;
     bool outbound;
+    int16 lang_tier; /* 2 = preferred lang, 1 = neutral, 0 = foreign lang */
 } RfRawStrand;
 
 typedef struct {
@@ -508,16 +509,545 @@ static void rf_strand_hit(const PgClaimHit *hit, void *context)
     s->confidence = standing_confidence(hit->rating, hit->deviation);
     s->matches = hit->matches;
     s->outbound = lp_id_eq(&part[0], &c->anchors[idx]);
+    s->lang_tier = 1;
 }
 
 static int cmp_rf_raw_strand(const void *a, const void *b)
 {
     const RfRawStrand *x = a, *y = b;
+    if (x->lang_tier != y->lang_tier) return x->lang_tier > y->lang_tier ? -1 : 1;
     if (x->confidence != y->confidence) return x->confidence > y->confidence ? -1 : 1;
     if (x->matches != y->matches) return x->matches > y->matches ? -1 : 1;
     int c = memcmp(x->claim.b, y->claim.b, sizeof(lp_id));
     if (c) return c;
     return memcmp(x->target.b, y->target.b, sizeof(lp_id));
+}
+
+/* ---------------------------------------------------------------- substrate-native language helpers */
+
+static int rf_utf8_trunc(const char *s, int len, int32 max_bytes)
+{
+    if (max_bytes <= 0 || len <= max_bytes) return len;
+    int cut = (int)max_bytes;
+    while (cut > 0 && (((unsigned char)s[cut] & 0xC0u) == 0x80u)) cut--;
+    return cut;
+}
+
+static bool rf_is_iso_lang_code(const char *s, int len)
+{
+    if (!s || (len != 2 && len != 3)) return false;
+    for (int i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 'a' || c > 'z') return false;
+    }
+    return true;
+}
+
+static bool rf_is_cili_ili_code(const char *s, int len)
+{
+    if (!s || len < 2 || s[0] != 'i') return false;
+    for (int i = 1; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < '0' || c > '9') return false;
+    }
+    return true;
+}
+
+static bool rf_is_ascii_digits(const char *s, int len)
+{
+    if (!s || len <= 0) return false;
+    for (int i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < '0' || c > '9') return false;
+    }
+    return true;
+}
+
+static bool rf_is_pure_ascii(const char *s, int len)
+{
+    for (int i = 0; i < len; i++)
+        if (((unsigned char)s[i]) >= 0x80u) return false;
+    return true;
+}
+
+typedef struct {
+    bool active;
+    lp_idmap *lang_set;     /* preferred lang ID + ISO-639 equivalents */
+    lp_vec(lp_id) code_ids; /* 2..3-char ISO-639 codes for holder probes */
+} RfPrefLang;
+
+typedef struct {
+    const lp_id *seeds;
+    int nseeds;
+    const lp_idmap *allowed_rels;
+    lp_idmap *out_cands;
+} RfIsoCollect;
+
+static void rf_iso_claim_hit(const PgClaimHit *hit, void *context)
+{
+    RfIsoCollect *c = context;
+    int idx = (int)hit->i - 1;
+    if (idx < 0 || idx >= c->nseeds || !hit->path) return;
+    Geo g = geo_of(hit->path);
+    lp_id part[8];
+    size_t np = lp_path_expand(g.p, part, 8);
+    if (np == 2) {
+        int other = lp_tuple_other(part, 2, &c->seeds[idx]);
+        if (other >= 0) lp_idmap_put(c->out_cands, &part[other], NULL);
+    } else if (np == 3) {
+        if (c->allowed_rels && lp_idmap_find(c->allowed_rels, &part[1]) < 0) return;
+        int other = lp_tuple_other(part, 3, &c->seeds[idx]);
+        if (other >= 0) lp_idmap_put(c->out_cands, &part[other], NULL);
+    }
+}
+
+static void rf_add_text_id_list(lp_idmap *dst, const char *const *names, int n)
+{
+    lp_text *tx = lp_pg_text_context();
+    for (int i = 0; i < n; i++) {
+        lp_id id;
+        if (lp_text_id(tx, names[i], strlen(names[i]), &id))
+            lp_idmap_put(dst, &id, NULL);
+    }
+}
+
+static void rf_pref_lang_init(RfPrefLang *pl, const char *raw_tag, int raw_len, MemoryContext ctx)
+{
+    memset(pl, 0, sizeof(*pl));
+    if (!raw_tag || raw_len <= 0) return;
+
+    /* Trim leading/trailing ASCII whitespace. */
+    int start = 0, end = raw_len;
+    while (start < end && isspace((unsigned char)raw_tag[start])) start++;
+    while (end > start && isspace((unsigned char)raw_tag[end - 1])) end--;
+    int len = end - start;
+    if (len <= 0) return;
+    const char *tag = raw_tag + start;
+
+    pl->lang_set = lp_idmap_new();
+    lp_text *tx = lp_pg_text_context();
+    lp_mask claim_mask = lp_pg_kind_mask("claim");
+
+    static const char *const hop1_rel_names[] = {
+        "iso 639-1", "iso 639-2", "iso 639-2b", "iso 639-2t", "iso 639-3",
+        "Part1", "Part2b", "Part2t", "The code(s) to replace it",
+        "name", "inverted name", "description"
+    };
+    static const char *const hop2_rel_names[] = {
+        "iso 639-1", "iso 639-2", "iso 639-2b", "iso 639-2t", "iso 639-3",
+        "Part1", "Part2b", "Part2t", "The code(s) to replace it"
+    };
+
+    lp_vec(lp_id) seeds = { 0 };
+    lp_vec(lp_id) cand_codes = { 0 };
+
+    /* 1. Verbatim tag ID */
+    lp_id full_id;
+    if (lp_text_id(tx, tag, (size_t)len, &full_id)) {
+        lp_idmap_put(pl->lang_set, &full_id, NULL);
+        lp_push(&seeds, full_id);
+        if (rf_is_iso_lang_code(tag, len))
+            lp_push(&cand_codes, full_id);
+    }
+
+    /* 2. Compound tag primary subtag before '-' or '_' (e.g. en-US -> en, ja-JP -> ja, fr-CA -> fr) */
+    int sep = -1;
+    for (int i = 0; i < len; i++) {
+        if (tag[i] == '-' || tag[i] == '_') { sep = i; break; }
+    }
+    if (sep > 0 && sep <= 16) {
+        char sub[17];
+        for (int i = 0; i < sep; i++) sub[i] = (char)tolower((unsigned char)tag[i]);
+        sub[sep] = '\0';
+        lp_id sub_id;
+        if (lp_text_id(tx, sub, (size_t)sep, &sub_id)) {
+            bool fresh = false;
+            lp_idmap_put(pl->lang_set, &sub_id, &fresh);
+            if (fresh) lp_push(&seeds, sub_id);
+            if (rf_is_iso_lang_code(sub, sep))
+                lp_push(&cand_codes, sub_id);
+        }
+    } else if (len >= 2 && len <= 32 && rf_is_pure_ascii(tag, len)) {
+        /* Also seed lowercase (for 2..3-char codes like "EN") or Titlecase (for names like "japanese"). */
+        char vbuf[33];
+        if (len <= 3) {
+            for (int i = 0; i < len; i++) vbuf[i] = (char)tolower((unsigned char)tag[i]);
+            vbuf[len] = '\0';
+            lp_id lid;
+            if (lp_text_id(tx, vbuf, (size_t)len, &lid)) {
+                bool fresh = false;
+                lp_idmap_put(pl->lang_set, &lid, &fresh);
+                if (fresh) lp_push(&seeds, lid);
+                if (rf_is_iso_lang_code(vbuf, len)) lp_push(&cand_codes, lid);
+            }
+        } else {
+            for (int i = 0; i < len; i++)
+                vbuf[i] = (char)(i == 0 ? toupper((unsigned char)tag[i]) : tolower((unsigned char)tag[i]));
+            vbuf[len] = '\0';
+            lp_id tid;
+            if (lp_text_id(tx, vbuf, (size_t)len, &tid)) {
+                bool fresh = false;
+                lp_idmap_put(pl->lang_set, &tid, &fresh);
+                if (fresh) lp_push(&seeds, tid);
+            }
+        }
+    }
+
+    /* Activate directly if any candidate 2..3-char ISO code is actually present in entity. */
+    if (cand_codes.n > 0) {
+        size_t nc = lp_ids_unique(cand_codes.v, cand_codes.n);
+        bool *present = palloc0(sizeof(bool) * nc);
+        lp_pg_present(cand_codes.v, nc, present);
+        for (size_t i = 0; i < nc; i++) {
+            if (present[i]) {
+                pl->active = true;
+                lp_push(&pl->code_ids, cand_codes.v[i]);
+            }
+        }
+        pfree(present);
+    }
+    lp_vec_free(&cand_codes);
+
+    /* 3. Hop 1 & Hop 2 ISO-639 substrate thesaurus expansion. */
+    lp_idmap *hop1_rels = lp_idmap_new();
+    lp_idmap *hop2_rels = lp_idmap_new();
+    rf_add_text_id_list(hop1_rels, hop1_rel_names, (int)lengthof(hop1_rel_names));
+    rf_add_text_id_list(hop2_rels, hop2_rel_names, (int)lengthof(hop2_rel_names));
+
+    lp_vec(lp_id) hop2_seeds = { 0 };
+    for (int hop = 1; hop <= 2; hop++) {
+        const lp_id *cur = (hop == 1) ? seeds.v : hop2_seeds.v;
+        int ncur = (int)((hop == 1) ? seeds.n : hop2_seeds.n);
+        if (ncur <= 0) break;
+
+        lp_idmap *cands = lp_idmap_new();
+        RfIsoCollect ic = {
+            .seeds = cur,
+            .nseeds = ncur,
+            .allowed_rels = (hop == 1) ? hop1_rels : hop2_rels,
+            .out_cands = cands
+        };
+        lp_pg_claims_each_direct(cur, ncur, 64, claim_mask,
+                                 NULL, 0, 0, NULL, 0, 0, NULL, 0,
+                                 rf_iso_claim_hit, &ic);
+
+        size_t nc = lp_idmap_count(cands);
+        if (nc > 0) {
+            lp_idmap *ctxt = lp_idmap_sized(sizeof(PgLabelEntry));
+            lp_pg_realize_text_map(lp_idmap_keys(cands), nc, 16, ctx, ctxt);
+            for (size_t i = 0; i < nc; i++) {
+                const lp_id *cid = lp_idmap_key(cands, i);
+                const PgLabelEntry *ce = lp_idmap_lookup(ctxt, cid);
+                if (!ce || ce->is_hex || !ce->text || !rf_is_iso_lang_code(ce->text, ce->len))
+                    continue;
+                bool fresh = false;
+                lp_idmap_put(pl->lang_set, cid, &fresh);
+                pl->active = true;
+                bool dup_code = false;
+                for (size_t k = 0; k < pl->code_ids.n; k++)
+                    if (lp_id_eq(&pl->code_ids.v[k], cid)) { dup_code = true; break; }
+                if (!dup_code) lp_push(&pl->code_ids, *cid);
+                if (hop == 1 && fresh) lp_push(&hop2_seeds, *cid);
+            }
+            lp_idmap_free(ctxt);
+        }
+        lp_idmap_free(cands);
+    }
+
+    lp_vec_free(&hop2_seeds);
+    lp_vec_free(&seeds);
+    lp_idmap_free(hop2_rels);
+    lp_idmap_free(hop1_rels);
+}
+
+static void rf_pref_lang_free(RfPrefLang *pl)
+{
+    if (pl->lang_set) { lp_idmap_free(pl->lang_set); pl->lang_set = NULL; }
+    lp_vec_free(&pl->code_ids);
+    pl->active = false;
+}
+
+static void rf_build_desc_rels(lp_idmap *dst)
+{
+    static const char *const names[] = {
+        "definition", "example", "example usage", "synset gloss",
+        "skos:definition", "definition of the synset",
+        "English definition", "standard definition of the synset in the ILI"
+    };
+    rf_add_text_id_list(dst, names, (int)lengthof(names));
+}
+
+static void rf_build_lex_rels(lp_idmap *dst)
+{
+    static const char *const names[] = {
+        "lexical sense", "words in the synset", "sense", "synset containing lemma",
+        "antonym", "synonym", "similar", "derivation", "pertainym", "also"
+    };
+    rf_add_text_id_list(dst, names, (int)lengthof(names));
+}
+
+typedef struct {
+    lp_id *v;
+    int nv;
+    lp_mask mask;
+} RfTargetPath;
+
+typedef struct {
+    lp_idmap *map; /* lp_id -> RfTargetPath */
+    MemoryContext ctx;
+} RfTargetPathCollect;
+
+static void rf_target_path_visit(const lp_id *id, Datum path, Datum mask, void *context)
+{
+    RfTargetPathCollect *c = context;
+    bool fresh = false;
+    RfTargetPath *tp = lp_idmap_get(c->map, id, &fresh);
+    if (!fresh) return;
+    tp->mask = lp_pg_mask_native(mask);
+    tp->v = NULL;
+    tp->nv = 0;
+    if (!path) return;
+    Geo g = geo_of(path);
+    size_t n = lp_path_len(g.p);
+    if (n == 0) return;
+    if (n > 64) n = 64;
+    tp->v = MemoryContextAlloc(c->ctx, sizeof(lp_id) * n);
+    tp->nv = (int)lp_path_expand(g.p, tp->v, n);
+}
+
+typedef struct {
+    const lp_id *targets;
+    int ntargets;
+    const lp_idmap *pref_langs;
+    lp_idmap *explicit_tier; /* lp_id -> int16 (0 or 2) */
+} RfExplicitLangCollect;
+
+static void rf_explicit_lang_hit(const PgClaimHit *hit, void *context)
+{
+    RfExplicitLangCollect *c = context;
+    int idx = (int)hit->i - 1;
+    if (idx < 0 || idx >= c->ntargets || !hit->path) return;
+    Geo g = geo_of(hit->path);
+    lp_id part[4];
+    if (lp_path_len(g.p) != 3 || lp_path_expand(g.p, part, 4) != 3) return;
+    bool is_pref = (lp_idmap_find(c->pref_langs, &part[2]) >= 0);
+    bool fresh = false;
+    int16 *slot = lp_idmap_get(c->explicit_tier, &c->targets[idx], &fresh);
+    if (fresh) *slot = is_pref ? 2 : 0;
+    else if (is_pref) *slot = 2;
+}
+
+typedef struct {
+    bool *matched;
+    int nwords;
+} RfWordLangProbe;
+
+static void rf_word_lang_hit(const PgHolderHit *hit, void *context)
+{
+    /* Any hit (including cap=1 hub overflow) proves the word is attested with the language code. */
+    RfWordLangProbe *p = context;
+    int64 idx = hit->ordinal - 1;
+    if (idx >= 0 && idx < p->nwords)
+        p->matched[idx] = true;
+}
+
+static void rf_score_strand_langs(RfRawStrand *hits, size_t nhits,
+                                  const RfPrefLang *pl,
+                                  const lp_idmap *desc_rels,
+                                  const lp_idmap *lex_rels,
+                                  const lp_id *id_language,
+                                  bool has_id_language,
+                                  MemoryContext ctx)
+{
+    for (size_t i = 0; i < nhits; i++) hits[i].lang_tier = 1;
+    if (!pl || !pl->active || nhits == 0) return;
+
+    lp_mask claim_mask = lp_pg_kind_mask("claim");
+    lp_mask tuple_mask = lp_pg_kind_mask("tuple");
+    const lp_tier0_record *t0 = lp_pg_tier0();
+
+    /* Step A: Batch-lookup physicality(path, mask) for all candidate targets. */
+    lp_idmap *tgt_set = lp_idmap_new();
+    for (size_t i = 0; i < nhits; i++) lp_idmap_put(tgt_set, &hits[i].target, NULL);
+
+    lp_idmap *tgt_paths = lp_idmap_sized(sizeof(RfTargetPath));
+    RfTargetPathCollect tpc = { .map = tgt_paths, .ctx = ctx };
+    lp_pg_lookup_paths(lp_idmap_keys(tgt_set), lp_idmap_count(tgt_set), true, rf_target_path_visit, &tpc);
+    lp_idmap_free(tgt_set);
+
+    /* Step B: Inspect 3-vertex lexical senses [lemma, lang, concept] and 2-vertex [text, lang] values. */
+    lp_idmap *check_lang_ids = lp_idmap_new();
+    for (size_t i = 0; i < nhits; i++) {
+        const RfTargetPath *tp = lp_idmap_lookup(tgt_paths, &hits[i].target);
+        if (!tp) continue;
+        if ((tp->mask & claim_mask) != 0 && (tp->mask & tuple_mask) == 0) continue;
+        if (tp->nv == 3) {
+            if (lp_idmap_find(pl->lang_set, &tp->v[1]) >= 0) {
+                hits[i].lang_tier = 2;
+            } else {
+                lp_idmap_put(check_lang_ids, &tp->v[1], NULL);
+            }
+        } else if (tp->nv == 2) {
+            bool is_lang_rel = (lp_idmap_find(desc_rels, &hits[i].relation) >= 0 ||
+                                lp_idmap_find(lex_rels, &hits[i].relation) >= 0);
+            if (lp_idmap_find(pl->lang_set, &tp->v[1]) >= 0) {
+                hits[i].lang_tier = 2;
+            } else if (((tp->mask & tuple_mask) != 0 || is_lang_rel)) {
+                lp_idmap_put(check_lang_ids, &tp->v[1], NULL);
+            }
+        }
+    }
+
+    if (lp_idmap_count(check_lang_ids) > 0) {
+        lp_idmap *lang_txt = lp_idmap_sized(sizeof(PgLabelEntry));
+        lp_pg_realize_text_map(lp_idmap_keys(check_lang_ids), lp_idmap_count(check_lang_ids), 16, ctx, lang_txt);
+        for (size_t i = 0; i < nhits; i++) {
+            if (hits[i].lang_tier != 1) continue;
+            const RfTargetPath *tp = lp_idmap_lookup(tgt_paths, &hits[i].target);
+            if (!tp) continue;
+            if ((tp->mask & claim_mask) != 0 && (tp->mask & tuple_mask) == 0) continue;
+            bool check = (tp->nv == 3) ||
+                         (tp->nv == 2 && ((tp->mask & tuple_mask) != 0 ||
+                                          lp_idmap_find(desc_rels, &hits[i].relation) >= 0 ||
+                                          lp_idmap_find(lex_rels, &hits[i].relation) >= 0));
+            if (!check) continue;
+            const PgLabelEntry *le = lp_idmap_lookup(lang_txt, &tp->v[1]);
+            if (le && !le->is_hex && le->text && rf_is_iso_lang_code(le->text, le->len))
+                hits[i].lang_tier = 0;
+        }
+        lp_idmap_free(lang_txt);
+    }
+    lp_idmap_free(check_lang_ids);
+
+    /* Step C: Score remaining undecided descriptive targets (definition / example / gloss). */
+    lp_idmap *desc_tgts = lp_idmap_new();
+    for (size_t i = 0; i < nhits; i++) {
+        if (hits[i].lang_tier == 1 && lp_idmap_find(desc_rels, &hits[i].relation) >= 0)
+            lp_idmap_put(desc_tgts, &hits[i].target, NULL);
+    }
+
+    size_t ndesc = lp_idmap_count(desc_tgts);
+    if (ndesc > 0) {
+        lp_idmap *desc_tier = lp_idmap_sized(sizeof(int16));
+
+        /* C1: Explicit [target, "language", lang_id] claims. */
+        if (has_id_language) {
+            RfExplicitLangCollect elc = {
+                .targets = lp_idmap_keys(desc_tgts),
+                .ntargets = (int)ndesc,
+                .pref_langs = pl->lang_set,
+                .explicit_tier = desc_tier
+            };
+            lp_pg_claims_each_direct(lp_idmap_keys(desc_tgts), (int)ndesc, 8, claim_mask,
+                                     NULL, 0, 1, id_language, 1, 3, NULL, 0,
+                                     rf_explicit_lang_hit, &elc);
+        }
+
+        /* C2: Constituent-word probe against preferred language codes for targets without explicit language claims. */
+        if (pl->code_ids.n > 0) {
+            typedef struct {
+                lp_id target;
+                lp_id raw_words[12];
+                int nraw;
+                lp_id words[6];
+                int nwords;
+            } DescSample;
+            lp_vec(DescSample) samples = { 0 };
+            lp_idmap *raw_word_set = lp_idmap_new();
+
+            for (size_t i = 0; i < ndesc; i++) {
+                const lp_id *tid = lp_idmap_key(desc_tgts, i);
+                if (lp_idmap_find(desc_tier, tid) >= 0) continue;
+                const RfTargetPath *tp = lp_idmap_lookup(tgt_paths, tid);
+                if (!tp || tp->nv <= 0) continue;
+
+                DescSample ds = { .target = *tid, .nraw = 0, .nwords = 0 };
+                bool all_tier0 = true;
+                for (int k = 0; k < tp->nv && ds.nraw < 12; k++) {
+                    if (lp_tier0_codepoint(t0, &tp->v[k]) >= 0) continue;
+                    all_tier0 = false;
+                    bool dup = false;
+                    for (int j = 0; j < ds.nraw; j++)
+                        if (lp_id_eq(&ds.raw_words[j], &tp->v[k])) { dup = true; break; }
+                    if (!dup) {
+                        ds.raw_words[ds.nraw++] = tp->v[k];
+                        lp_idmap_put(raw_word_set, &tp->v[k], NULL);
+                    }
+                }
+                if (all_tier0 && ds.nraw == 0) {
+                    /* Single-word definition/example (e.g. tier-1 token): probe the target itself. */
+                    ds.raw_words[ds.nraw++] = *tid;
+                    lp_idmap_put(raw_word_set, tid, NULL);
+                }
+                if (ds.nraw > 0) lp_push(&samples, ds);
+            }
+
+            if (samples.n > 0 && lp_idmap_count(raw_word_set) > 0) {
+                lp_idmap *wtxt = lp_idmap_sized(sizeof(PgLabelEntry));
+                lp_pg_realize_text_map(lp_idmap_keys(raw_word_set), lp_idmap_count(raw_word_set), 64, ctx, wtxt);
+
+                lp_idmap *probe_set = lp_idmap_sized(sizeof(int));
+                lp_vec(lp_id) probe_words = { 0 };
+
+                for (size_t i = 0; i < samples.n; i++) {
+                    DescSample *ds = &samples.v[i];
+                    for (int k = 0; k < ds->nraw && ds->nwords < 6; k++) {
+                        const PgLabelEntry *we = lp_idmap_lookup(wtxt, &ds->raw_words[k]);
+                        if (!we || we->is_hex || !we->text || we->len <= 0) continue;
+                        if (rf_is_ascii_digits(we->text, we->len)) continue;
+                        if (rf_is_pure_ascii(we->text, we->len) && we->len < 3) continue;
+                        ds->words[ds->nwords++] = ds->raw_words[k];
+                        bool fresh = false;
+                        int *widx = lp_idmap_get(probe_set, &ds->raw_words[k], &fresh);
+                        if (fresh) {
+                            *widx = (int)probe_words.n;
+                            lp_push(&probe_words, ds->raw_words[k]);
+                        }
+                    }
+                }
+                lp_idmap_free(wtxt);
+
+                if (probe_words.n > 0) {
+                    bool *wmatched = palloc0(sizeof(bool) * probe_words.n);
+                    RfWordLangProbe wp = { .matched = wmatched, .nwords = (int)probe_words.n };
+                    for (size_t ci = 0; ci < pl->code_ids.n; ci++) {
+                        lp_pg_holders_direct(probe_words.v, (int)probe_words.n,
+                                             &pl->code_ids.v[ci], 1,
+                                             true, -1, 1, 3, 0, 0,
+                                             rf_word_lang_hit, &wp);
+                    }
+                    for (size_t i = 0; i < samples.n; i++) {
+                        const DescSample *ds = &samples.v[i];
+                        if (ds->nwords == 0) continue;
+                        int matched = 0;
+                        for (int k = 0; k < ds->nwords; k++) {
+                            const int *widx = lp_idmap_lookup(probe_set, &ds->words[k]);
+                            if (widx && *widx >= 0 && (size_t)*widx < probe_words.n && wmatched[*widx])
+                                matched++;
+                        }
+                        bool pass = (ds->nwords <= 2) ? (matched >= 1) : (matched * 2 >= ds->nwords);
+                        *(int16 *)lp_idmap_get(desc_tier, &ds->target, NULL) = pass ? 2 : 0;
+                    }
+                    pfree(wmatched);
+                }
+                lp_vec_free(&probe_words);
+                lp_idmap_free(probe_set);
+            }
+            lp_idmap_free(raw_word_set);
+            lp_vec_free(&samples);
+        }
+
+        for (size_t i = 0; i < nhits; i++) {
+            if (hits[i].lang_tier != 1) continue;
+            if (lp_idmap_find(desc_rels, &hits[i].relation) < 0) continue;
+            const int16 *dt = lp_idmap_lookup(desc_tier, &hits[i].target);
+            if (dt) hits[i].lang_tier = *dt;
+        }
+        lp_idmap_free(desc_tier);
+    }
+
+    lp_idmap_free(desc_tgts);
+    lp_idmap_free(tgt_paths);
 }
 
 typedef struct {
@@ -560,11 +1090,22 @@ typedef struct {
     lp_id id;
     double best_conf;
     int64 best_matches;
+    double salience;
+    double weighted;
 } RfSeedCand;
+
+static inline bool rf_is_mega_hub(const PgSalience *sal)
+{
+    if (!sal) return false;
+    if (sal->df > 8192) return true;
+    if (sal->total > 4096 && sal->df > 32 && sal->info_bits < 10.0) return true;
+    return false;
+}
 
 static int cmp_rf_seed_cand(const void *a, const void *b)
 {
     const RfSeedCand *x = a, *y = b;
+    if (x->weighted != y->weighted) return x->weighted > y->weighted ? -1 : 1;
     if (x->best_conf != y->best_conf) return x->best_conf > y->best_conf ? -1 : 1;
     if (x->best_matches != y->best_matches) return x->best_matches > y->best_matches ? -1 : 1;
     return memcmp(x->id.b, y->id.b, sizeof(lp_id));
@@ -600,28 +1141,51 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
     int32 max_rounds = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 2;
     int32 nearest = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_INT32(3) : 0;
     int32 max_text = (PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? PG_GETARG_INT32(4) : 160;
+    char *pref_lang_str = NULL;
+    int pref_lang_len = 0;
+    if (PG_NARGS() > 5 && !PG_ARGISNULL(5)) {
+        text *pt = PG_GETARG_TEXT_PP(5);
+        pref_lang_len = VARSIZE_ANY_EXHDR(pt);
+        if (pref_lang_len > 0)
+            pref_lang_str = pnstrdup(VARDATA_ANY(pt), (Size)pref_lang_len);
+    }
 
-    if (keep < 1)
+    if (keep < 1) {
+        if (pref_lang_str) pfree(pref_lang_str);
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_response_field: keep must be >= 1 (got %d)", keep)));
-    if (max_rounds < 1 || max_rounds > 4)
+    }
+    if (max_rounds < 1 || max_rounds > 4) {
+        if (pref_lang_str) pfree(pref_lang_str);
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_response_field: max_rounds must be between 1 and 4 (got %d)", max_rounds)));
-    if (nearest < 0)
+    }
+    if (nearest < 0) {
+        if (pref_lang_str) pfree(pref_lang_str);
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_response_field: nearest must be >= 0 (got %d)", nearest)));
-    if (max_text < 0)
+    }
+    if (max_text < 0) {
+        if (pref_lang_str) pfree(pref_lang_str);
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_response_field: max_text must be >= 0 (got %d)", max_text)));
+    }
 
     int nocc = 0;
     lp_id *seeds = bytea_array_to_ids(PG_GETARG_ARRAYTYPE_P(0), "laplace_response_field", &nocc);
-    if (nocc <= 0) { pfree(seeds); PG_RETURN_NULL(); }
+    if (nocc <= 0) {
+        pfree(seeds);
+        if (pref_lang_str) pfree(pref_lang_str);
+        PG_RETURN_NULL();
+    }
 
     MemoryContext caller = CurrentMemoryContext;
     MemoryContext rfctx = AllocSetContextCreate(caller, "laplace_response_field", ALLOCSET_DEFAULT_SIZES);
     RfRows rows = { 0 };
     RfCurves cv = { 0 };
+    RfPrefLang pref_lang = { 0 };
+    lp_idmap *desc_rels = lp_idmap_new();
+    lp_idmap *lex_rels = lp_idmap_new();
     lp_idmap *seen_curves = lp_idmap_new();
     lp_idmap *expanded_anchors = lp_idmap_new();
     lp_idmap *entity_origins = lp_idmap_sized(sizeof(RfOrigins));
@@ -630,19 +1194,33 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
 
     PG_TRY();
     {
+        lp_id id_language = { { 0 } };
+        bool has_id_language = lp_text_id(lp_pg_text_context(), "language", 8, &id_language);
+        if (pref_lang_str) {
+            rf_pref_lang_init(&pref_lang, pref_lang_str, pref_lang_len, rfctx);
+            if (pref_lang.active) {
+                rf_build_desc_rels(desc_rels);
+                rf_build_lex_rels(lex_rels);
+            }
+        }
+
         for (int i = 0; i < nocc; i++)
             lp_idmap_put(expanded_anchors, &seeds[i], NULL);
 
         /* ---- Round 1: strands (route 0) ---- */
-        int64 r1_fan = Max((int64)keep * 2, (int64)64);
+        int64 r1_fan = Max((int64)keep * 4, (int64)128);
         RfStrandCollect sc1 = { .anchors = seeds, .nanchors = nocc };
         lp_pg_claims_each_direct(seeds, nocc, r1_fan, UINT64_C(1),
                                  NULL, 0, 0, NULL, 0, 0, NULL, 0,
                                  rf_strand_hit, &sc1);
         if (sc1.hits.n > 0) {
+            if (pref_lang.active)
+                rf_score_strand_langs(sc1.hits.v, sc1.hits.n, &pref_lang, desc_rels, lex_rels,
+                                      &id_language, has_id_language, rfctx);
             typedef lp_vec(RfRawStrand) StrandBucket;
             StrandBucket *buckets = palloc0(sizeof(StrandBucket) * (Size)nocc);
             for (size_t i = 0; i < sc1.hits.n; i++) {
+                if (pref_lang.active && sc1.hits.v[i].lang_tier == 0) continue;
                 int idx = sc1.hits.v[i].seed_idx;
                 if (idx >= 0 && idx < nocc) lp_push(&buckets[idx], sc1.hits.v[i]);
             }
@@ -853,16 +1431,48 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                 }
             }
 
-            /* Balanced selection: each occurrence o picks up to per_occ_seed_cap seeds. */
+            /* Compute substrate salience for all unique Round-(rnd-1) candidates to suppress mega-hubs
+             * (e.g. NOUN, VERB, ADJ, Concept, eng) and prioritize specific concepts over generic tags. */
+            lp_idmap *cand_sal_map = lp_idmap_sized(sizeof(PgSalience));
+            {
+                lp_idmap *all_cand_set = lp_idmap_new();
+                for (int o = 0; o < nocc; o++) {
+                    size_t nc = lp_idmap_count(occ_cands[o]);
+                    for (size_t k = 0; k < nc; k++)
+                        lp_idmap_put(all_cand_set, lp_idmap_key(occ_cands[o], k), NULL);
+                }
+                size_t n_all = lp_idmap_count(all_cand_set);
+                if (n_all > 0) {
+                    const lp_id *all_ids = lp_idmap_keys(all_cand_set);
+                    PgSalience *sal_arr = palloc0(sizeof(PgSalience) * n_all);
+                    lp_pg_salience(all_ids, (int)n_all, NULL, 0, sal_arr);
+                    for (size_t i = 0; i < n_all; i++)
+                        *(PgSalience *)lp_idmap_get(cand_sal_map, &all_ids[i], NULL) = sal_arr[i];
+                    pfree(sal_arr);
+                }
+                lp_idmap_free(all_cand_set);
+            }
+
+            /* Balanced selection: each occurrence o picks up to per_occ_seed_cap non-hub seeds,
+             * ordered by salience-weighted standing. */
             lp_vec(RfRoundSeed) rseeds = { 0 };
             lp_idmap *rseed_idx = lp_idmap_sized(sizeof(size_t));
             for (int o = 0; o < nocc; o++) {
                 size_t nc = lp_idmap_count(occ_cands[o]);
                 if (nc == 0) continue;
                 RfSeedCand *arr = palloc(sizeof(RfSeedCand) * nc);
-                for (size_t k = 0; k < nc; k++) arr[k] = *(RfSeedCand *)lp_idmap_at(occ_cands[o], k);
-                if (nc > 1) lp_sort(arr, nc, sizeof(RfSeedCand), cmp_rf_seed_cand);
-                size_t take = Min(nc, (size_t)per_occ_seed_cap);
+                size_t nkeep_cands = 0;
+                for (size_t k = 0; k < nc; k++) {
+                    RfSeedCand sc = *(RfSeedCand *)lp_idmap_at(occ_cands[o], k);
+                    const PgSalience *sal = lp_idmap_lookup(cand_sal_map, &sc.id);
+                    if (rf_is_mega_hub(sal)) continue;
+                    double sal_w = (sal && isfinite(sal->salience) && sal->salience > 0.0) ? sal->salience : 1e-6;
+                    sc.salience = sal_w;
+                    sc.weighted = Max(sc.best_conf, 1.0) * sal_w;
+                    arr[nkeep_cands++] = sc;
+                }
+                if (nkeep_cands > 1) lp_sort(arr, nkeep_cands, sizeof(RfSeedCand), cmp_rf_seed_cand);
+                size_t take = Min(nkeep_cands, (size_t)per_occ_seed_cap);
                 for (size_t k = 0; k < take; k++) {
                     bool fresh = false;
                     size_t *slot = lp_idmap_get(rseed_idx, &arr[k].id, &fresh);
@@ -883,6 +1493,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                 }
                 pfree(arr);
             }
+            lp_idmap_free(cand_sal_map);
 
             for (int o = 0; o < nocc; o++) lp_idmap_free(occ_cands[o]);
             pfree(occ_cands);
@@ -900,16 +1511,20 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
             lp_id *rseed_ids = palloc(sizeof(lp_id) * rseeds.n);
             for (size_t i = 0; i < rseeds.n; i++) rseed_ids[i] = rseeds.v[i].id;
 
-            int64 r_fan = Max((int64)keep, (int64)12);
+            int64 r_fan = Max((int64)keep * 6, (int64)192);
             RfStrandCollect scr = { .anchors = rseed_ids, .nanchors = (int)rseeds.n };
             lp_pg_claims_each_direct(rseed_ids, (int)rseeds.n, r_fan, UINT64_C(1),
                                      NULL, 0, 0, NULL, 0, 0, NULL, 0,
                                      rf_strand_hit, &scr);
 
             if (scr.hits.n > 0) {
+                if (pref_lang.active)
+                    rf_score_strand_langs(scr.hits.v, scr.hits.n, &pref_lang, desc_rels, lex_rels,
+                                          &id_language, has_id_language, rfctx);
                 typedef lp_vec(RfRawStrand) StrandBucket;
                 StrandBucket *occ_hits = palloc0(sizeof(StrandBucket) * (Size)nocc);
                 for (size_t i = 0; i < scr.hits.n; i++) {
+                    if (pref_lang.active && scr.hits.v[i].lang_tier == 0) continue;
                     int sidx = scr.hits.v[i].seed_idx;
                     if (sidx < 0 || (size_t)sidx >= rseeds.n) continue;
                     int po = rseeds.v[sidx].primary_occ - 1;
@@ -1124,6 +1739,9 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
     }
     PG_FINALLY();
     {
+        rf_pref_lang_free(&pref_lang);
+        lp_idmap_free(lex_rels);
+        lp_idmap_free(desc_rels);
         lp_idmap_free(label_map);
         lp_idmap_free(witness_counts);
         lp_idmap_free(entity_origins);
@@ -1133,6 +1751,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
         lp_vec_free(&rows);
         MemoryContextDelete(rfctx);
         pfree(seeds);
+        if (pref_lang_str) pfree(pref_lang_str);
     }
     PG_END_TRY();
     PG_RETURN_NULL();
@@ -1276,6 +1895,197 @@ typedef struct {
     StandingRow st;
 } LbFinalRow;
 
+typedef struct {
+    bool has_lemma;
+    lp_id lemma_id;
+    int16 lemma_tier;
+    double lemma_conf;
+    int64 lemma_matches;
+    bool has_gloss;
+    lp_id gloss_id;
+    int16 gloss_tier;
+    double gloss_conf;
+    int64 gloss_matches;
+} LbIliBest;
+
+static void lb_resolve_ili_labels(const lp_id *ili_ids, size_t n_ili,
+                                  lp_idmap *part_text_map,
+                                  const RfPrefLang *caller_pl,
+                                  int32 max_text,
+                                  MemoryContext ctx,
+                                  lp_idmap *out_ili_labels)
+{
+    if (!ili_ids || n_ili == 0) return;
+
+    lp_text *tx = lp_pg_text_context();
+    lp_mask claim_mask = lp_pg_kind_mask("claim");
+
+    RfPrefLang fallback_pl = { 0 };
+    const RfPrefLang *pl = caller_pl;
+    if (!pl || !pl->active) {
+        rf_pref_lang_init(&fallback_pl, "eng", 3, ctx);
+        pl = &fallback_pl;
+    }
+
+    static const char *const ili_rel_names[] = {
+        "words in the synset", "synset containing lemma",
+        "definition", "English definition",
+        "standard definition of the synset in the ILI",
+        "skos:definition", "definition of the synset"
+    };
+    lp_id ili_rels[7];
+    int n_ili_rels = 0;
+    for (int i = 0; i < (int)lengthof(ili_rel_names); i++) {
+        if (lp_text_id(tx, ili_rel_names[i], strlen(ili_rel_names[i]), &ili_rels[n_ili_rels]))
+            n_ili_rels++;
+    }
+
+    lp_id id_words_in_syn = { { 0 } }, id_syn_lemma = { { 0 } }, id_language = { { 0 } };
+    bool has_words_in_syn = lp_text_id(tx, "words in the synset", 19, &id_words_in_syn);
+    bool has_syn_lemma = lp_text_id(tx, "synset containing lemma", 23, &id_syn_lemma);
+    bool has_id_language = lp_text_id(tx, "language", 8, &id_language);
+
+    lp_idmap *desc_rels = lp_idmap_new();
+    lp_idmap *lex_rels = lp_idmap_new();
+    rf_build_desc_rels(desc_rels);
+    rf_build_lex_rels(lex_rels);
+
+    if (n_ili_rels > 0) {
+        lp_mask tuple_mask = lp_pg_kind_mask("tuple");
+        RfStrandCollect sc = { .anchors = ili_ids, .nanchors = (int)n_ili };
+        lp_pg_claims_each_direct(ili_ids, (int)n_ili, 48, claim_mask,
+                                 NULL, 0, 0, ili_rels, n_ili_rels, 3, NULL, 0,
+                                 rf_strand_hit, &sc);
+        if (sc.hits.n > 0) {
+            if (pl->active)
+                rf_score_strand_langs(sc.hits.v, sc.hits.n, pl, desc_rels, lex_rels,
+                                      &id_language, has_id_language, ctx);
+
+            /* Batch-fetch physicality of targets so we can unpack [lemma, lang, ili] and [gloss, lang]. */
+            lp_idmap *tset = lp_idmap_new();
+            for (size_t i = 0; i < sc.hits.n; i++) lp_idmap_put(tset, &sc.hits.v[i].target, NULL);
+            lp_idmap *tpaths = lp_idmap_sized(sizeof(RfTargetPath));
+            RfTargetPathCollect tpc = { .map = tpaths, .ctx = ctx };
+            lp_pg_lookup_paths(lp_idmap_keys(tset), lp_idmap_count(tset), true, rf_target_path_visit, &tpc);
+            lp_idmap_free(tset);
+
+            lp_idmap *best_map = lp_idmap_sized(sizeof(LbIliBest));
+            for (size_t i = 0; i < sc.hits.n; i++) {
+                const RfRawStrand *s = &sc.hits.v[i];
+                if (s->seed_idx < 0 || (size_t)s->seed_idx >= n_ili) continue;
+                const lp_id *ili = &ili_ids[s->seed_idx];
+                bool fresh = false;
+                LbIliBest *b = lp_idmap_get(best_map, ili, &fresh);
+                if (fresh) memset(b, 0, sizeof(*b));
+
+                bool is_lemma_rel = (has_words_in_syn && lp_id_eq(&s->relation, &id_words_in_syn)) ||
+                                    (has_syn_lemma && lp_id_eq(&s->relation, &id_syn_lemma));
+                if (is_lemma_rel) {
+                    lp_id lem_id = s->target;
+                    const RfTargetPath *tp = lp_idmap_lookup(tpaths, &s->target);
+                    if (tp && tp->nv == 3 &&
+                        (lp_id_eq(&tp->v[2], ili) || ((tp->mask & tuple_mask) != 0) || !(tp->mask & claim_mask)))
+                        lem_id = tp->v[0];
+                    /* Prefer higher lang_tier, then higher confidence, then higher matches. */
+                    if (!b->has_lemma ||
+                        s->lang_tier > b->lemma_tier ||
+                        (s->lang_tier == b->lemma_tier && s->confidence > b->lemma_conf) ||
+                        (s->lang_tier == b->lemma_tier && s->confidence == b->lemma_conf && s->matches > b->lemma_matches)) {
+                        b->has_lemma = true;
+                        b->lemma_id = lem_id;
+                        b->lemma_tier = s->lang_tier;
+                        b->lemma_conf = s->confidence;
+                        b->lemma_matches = s->matches;
+                    }
+                } else if (lp_idmap_find(desc_rels, &s->relation) >= 0) {
+                    lp_id gloss_id = s->target;
+                    const RfTargetPath *tp = lp_idmap_lookup(tpaths, &s->target);
+                    if (tp && tp->nv == 2 && (((tp->mask & tuple_mask) != 0) || !(tp->mask & claim_mask)))
+                        gloss_id = tp->v[0];
+                    if (!b->has_gloss ||
+                        s->lang_tier > b->gloss_tier ||
+                        (s->lang_tier == b->gloss_tier && s->confidence > b->gloss_conf) ||
+                        (s->lang_tier == b->gloss_tier && s->confidence == b->gloss_conf && s->matches > b->gloss_matches)) {
+                        b->has_gloss = true;
+                        b->gloss_id = gloss_id;
+                        b->gloss_tier = s->lang_tier;
+                        b->gloss_conf = s->confidence;
+                        b->gloss_matches = s->matches;
+                    }
+                }
+            }
+            lp_idmap_free(tpaths);
+
+            /* Realize winning lemma & gloss texts in one batch. */
+            lp_idmap *real_set = lp_idmap_new();
+            for (size_t i = 0; i < lp_idmap_count(best_map); i++) {
+                const LbIliBest *b = lp_idmap_at(best_map, i);
+                if (b->has_lemma) lp_idmap_put(real_set, &b->lemma_id, NULL);
+                if (b->has_gloss) lp_idmap_put(real_set, &b->gloss_id, NULL);
+            }
+            if (lp_idmap_count(real_set) > 0) {
+                lp_idmap *rtxt = lp_idmap_sized(sizeof(PgLabelEntry));
+                lp_pg_realize_text_map(lp_idmap_keys(real_set), lp_idmap_count(real_set), 160, ctx, rtxt);
+
+                for (size_t i = 0; i < lp_idmap_count(best_map); i++) {
+                    const lp_id *ili = lp_idmap_key(best_map, i);
+                    const LbIliBest *b = lp_idmap_at(best_map, i);
+                    const PgLabelEntry *lem = b->has_lemma ? lp_idmap_lookup(rtxt, &b->lemma_id) : NULL;
+                    const PgLabelEntry *glo = b->has_gloss ? lp_idmap_lookup(rtxt, &b->gloss_id) : NULL;
+                    const PgLabelEntry *raw_code = lp_idmap_lookup(part_text_map, ili);
+                    bool have_lem = (lem && !lem->is_hex && lem->text && lem->len > 0);
+                    bool have_glo = (glo && !glo->is_hex && glo->text && glo->len > 0);
+                    if (!have_lem && !have_glo) continue;
+
+                    StringInfoData sb;
+                    initStringInfo(&sb);
+                    if (have_lem && have_glo) {
+                        appendBinaryStringInfo(&sb, lem->text, lem->len);
+                        appendStringInfoString(&sb, " \xE2\x80\x94 "); /* em-dash */
+                        int glen = rf_utf8_trunc(glo->text, glo->len, 64);
+                        appendBinaryStringInfo(&sb, glo->text, glen);
+                        if (glen < glo->len) appendStringInfoString(&sb, "...");
+                    } else if (have_lem) {
+                        appendBinaryStringInfo(&sb, lem->text, lem->len);
+                        if (raw_code && !raw_code->is_hex && raw_code->text && raw_code->len > 0) {
+                            appendStringInfoString(&sb, " (");
+                            appendBinaryStringInfo(&sb, raw_code->text, raw_code->len);
+                            appendStringInfoChar(&sb, ')');
+                        }
+                    } else {
+                        int glen = rf_utf8_trunc(glo->text, glo->len, 64);
+                        appendBinaryStringInfo(&sb, glo->text, glen);
+                        if (glen < glo->len) appendStringInfoString(&sb, "...");
+                        if (raw_code && !raw_code->is_hex && raw_code->text && raw_code->len > 0) {
+                            appendStringInfoString(&sb, " (");
+                            appendBinaryStringInfo(&sb, raw_code->text, raw_code->len);
+                            appendStringInfoChar(&sb, ')');
+                        }
+                    }
+
+                    int cut = rf_utf8_trunc(sb.data, sb.len, max_text);
+                    char *copy = MemoryContextAlloc(ctx, (Size)cut + 1);
+                    if (cut > 0) memcpy(copy, sb.data, (size_t)cut);
+                    copy[cut] = '\0';
+                    PgLabelEntry *dst = lp_idmap_get(out_ili_labels, ili, NULL);
+                    dst->text = copy;
+                    dst->len = cut;
+                    dst->is_hex = false;
+                    pfree(sb.data);
+                }
+                lp_idmap_free(rtxt);
+            }
+            lp_idmap_free(real_set);
+            lp_idmap_free(best_map);
+        }
+        lp_vec_free(&sc.hits);
+    }
+
+    lp_idmap_free(lex_rels);
+    lp_idmap_free(desc_rels);
+    rf_pref_lang_free(&fallback_pl);
+}
+
 PG_FUNCTION_INFO_V1(laplace_leaderboard);
 Datum laplace_leaderboard(PG_FUNCTION_ARGS)
 {
@@ -1286,40 +2096,60 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
     int32 off = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 0;
     int64 min_matches = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_INT64(3) : 1;
     int32 max_text = (PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? PG_GETARG_INT32(4) : 160;
+    char *pref_lang_str = NULL;
+    int pref_lang_len = 0;
+    if (PG_NARGS() > 5 && !PG_ARGISNULL(5)) {
+        text *pt = PG_GETARG_TEXT_PP(5);
+        pref_lang_len = VARSIZE_ANY_EXHDR(pt);
+        if (pref_lang_len > 0)
+            pref_lang_str = pnstrdup(VARDATA_ANY(pt), (Size)pref_lang_len);
+    }
 
-    if (lim < 0)
+    if (lim < 0) {
+        if (pref_lang_str) pfree(pref_lang_str);
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_leaderboard: lim must be >= 0 (got %d)", lim)));
-    if (off < 0)
+    }
+    if (off < 0) {
+        if (pref_lang_str) pfree(pref_lang_str);
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_leaderboard: off must be >= 0 (got %d)", off)));
-    if (min_matches < 0)
+    }
+    if (min_matches < 0) {
+        if (pref_lang_str) pfree(pref_lang_str);
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_leaderboard: min_matches must be >= 0 (got " INT64_FORMAT ")", min_matches)));
-    if (max_text < 0)
+    }
+    if (max_text < 0) {
+        if (pref_lang_str) pfree(pref_lang_str);
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_leaderboard: max_text must be >= 0 (got %d)", max_text)));
+    }
 
     int want_bands[5];
     int n_bands = 0;
     bool has_band_filter = false;
     if (!PG_ARGISNULL(0)) {
         ArrayType *ba = PG_GETARG_ARRAYTYPE_P(0);
-        if (ARR_NDIM(ba) > 1)
+        if (ARR_NDIM(ba) > 1) {
+            if (pref_lang_str) pfree(pref_lang_str);
             ereport(ERROR, (errcode(ERRCODE_ARRAY_SUBSCRIPT_ERROR),
                             errmsg("laplace_leaderboard: bands must be 1-D int4[]")));
+        }
         Datum *elems = NULL; bool *nulls = NULL; int nb = 0;
         deconstruct_array(ba, INT4OID, sizeof(int32), true, TYPALIGN_INT, &elems, &nulls, &nb);
         bool seen_b[6] = { false };
         for (int i = 0; i < nb; i++) {
             if (nulls[i]) {
                 pfree(elems); pfree(nulls);
+                if (pref_lang_str) pfree(pref_lang_str);
                 ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
                                 errmsg("laplace_leaderboard: bands array cannot contain NULL")));
             }
             int32 b = DatumGetInt32(elems[i]);
             if (b < 1 || b > 5) {
                 pfree(elems); pfree(nulls);
+                if (pref_lang_str) pfree(pref_lang_str);
                 ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                                 errmsg("laplace_leaderboard: unknown relation band %d (valid bands are 1..5)", b)));
             }
@@ -1341,17 +2171,27 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
         }
     }
 
-    if (lim == 0) PG_RETURN_NULL();
+    if (lim == 0) {
+        if (pref_lang_str) pfree(pref_lang_str);
+        PG_RETURN_NULL();
+    }
 
     MemoryContext lbctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_leaderboard", ALLOCSET_DEFAULT_SIZES);
     StandingMerge merge = { 0 };
     lp_vec(LbFinalRow) final_rows = { 0 };
+    RfPrefLang pref_lang = { 0 };
     lp_idmap *paths_map = lp_idmap_sized(sizeof(LbPartsEntry));
     lp_idmap *meta_map = lp_idmap_sized(sizeof(PgEntityMeta));
     lp_idmap *label_map = lp_idmap_sized(sizeof(PgLabelEntry));
+    lp_idmap *part_text_map = lp_idmap_sized(sizeof(PgLabelEntry));
+    lp_idmap *ili_label_map = lp_idmap_sized(sizeof(PgLabelEntry));
+    lp_idmap *witness_counts = lp_idmap_sized(sizeof(int64));
 
     PG_TRY();
     {
+        if (pref_lang_str)
+            rf_pref_lang_init(&pref_lang, pref_lang_str, pref_lang_len, lbctx);
+
         standing_merge_open(&merge, min_matches);
         size_t need = (size_t)off + (size_t)lim;
 
@@ -1472,11 +2312,17 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
         }
 
         if (final_rows.n > 0) {
-            /* Batch-fetch entity(tier, mask), missing physicality paths, and all labels. */
+            lp_mask claim_mask = lp_pg_kind_mask("claim");
+            lp_mask tuple_mask = lp_pg_kind_mask("tuple");
+            const lp_tier0_record *t0 = lp_pg_tier0();
+
+            /* Batch-fetch entity(tier, mask), missing physicality paths, and distinct witness counts. */
             lp_id *ids = palloc(sizeof(lp_id) * final_rows.n);
             lp_vec(lp_id) missing_paths = { 0 };
+            lp_idmap *claim_set = lp_idmap_new();
             for (size_t i = 0; i < final_rows.n; i++) {
                 ids[i] = final_rows.v[i].st.claim;
+                lp_idmap_put(claim_set, &ids[i], NULL);
                 if (lp_idmap_find(paths_map, &ids[i]) < 0) lp_push(&missing_paths, ids[i]);
             }
             lp_pg_lookup_entity_meta(ids, final_rows.n, meta_map);
@@ -1487,22 +2333,105 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
             lp_vec_free(&missing_paths);
             pfree(ids);
 
-            lp_idmap *all_lbl_ids = lp_idmap_new();
+            /* Compute true distinct witness counts (COUNT(DISTINCT trunk)) from attestation PK. */
+            size_t nc_w = lp_idmap_count(claim_set);
+            if (nc_w > 0) {
+                PgAttrRows att = { 0 };
+                lp_pg_read_attestation_pk(lp_idmap_keys(claim_set), (int)nc_w, NULL, &att, NULL);
+                if (att.n > 0) {
+                    RfAttPair *pairs = palloc(sizeof(RfAttPair) * att.n);
+                    for (size_t i = 0; i < att.n; i++)
+                        pairs[i] = (RfAttPair){ att.v[i].claim, att.v[i].trunk };
+                    if (att.n > 1) lp_sort(pairs, att.n, sizeof(RfAttPair), cmp_rf_att_pair);
+                    size_t i = 0;
+                    while (i < att.n) {
+                        int64 wcnt = 1;
+                        size_t j = i + 1;
+                        while (j < att.n && lp_id_eq(&pairs[j].claim, &pairs[i].claim)) {
+                            if (!lp_id_eq(&pairs[j].trunk, &pairs[j - 1].trunk)) wcnt++;
+                            j++;
+                        }
+                        *(int64 *)lp_idmap_get(witness_counts, &pairs[i].claim, NULL) = wcnt;
+                        i = j;
+                    }
+                    pfree(pairs);
+                }
+                lp_vec_free(&att);
+            }
+            lp_idmap_free(claim_set);
+
+            /* Collect all constituent part IDs and classify structured claims/tuples vs plain text/numeric entities
+             * so numeric/scalar entities like "112" render as exact text ("112"), never RLE "[1 × 2 · 2]". */
+            lp_idmap *all_part_ids = lp_idmap_new();
             for (size_t i = 0; i < final_rows.n; i++) {
-                lp_idmap_put(all_lbl_ids, &final_rows.v[i].st.claim, NULL);
                 const LbPartsEntry *pe = lp_idmap_lookup(paths_map, &final_rows.v[i].st.claim);
                 if (pe) {
                     for (int k = 0; k < pe->nparts; k++)
-                        lp_idmap_put(all_lbl_ids, &pe->parts[k].id, NULL);
+                        lp_idmap_put(all_part_ids, &pe->parts[k].id, NULL);
                 }
             }
-            if (lp_idmap_count(all_lbl_ids) > 0) {
-                lp_pg_realize_labels_map(lp_idmap_keys(all_lbl_ids), lp_idmap_count(all_lbl_ids),
+
+            lp_idmap *part_paths = lp_idmap_sized(sizeof(RfTargetPath));
+            if (lp_idmap_count(all_part_ids) > 0) {
+                RfTargetPathCollect tpc = { .map = part_paths, .ctx = lbctx };
+                lp_pg_lookup_paths(lp_idmap_keys(all_part_ids), lp_idmap_count(all_part_ids), true,
+                                   rf_target_path_visit, &tpc);
+            }
+
+            lp_idmap *structured_lbl_ids = lp_idmap_new();
+            lp_idmap *plain_text_ids = lp_idmap_new();
+            for (size_t i = 0; i < final_rows.n; i++)
+                lp_idmap_put(structured_lbl_ids, &final_rows.v[i].st.claim, NULL);
+
+            for (size_t i = 0; i < lp_idmap_count(all_part_ids); i++) {
+                const lp_id *pid = lp_idmap_key(all_part_ids, i);
+                const RfTargetPath *tp = lp_idmap_lookup(part_paths, pid);
+                bool is_structured = false;
+                if (tp) {
+                    if ((tp->mask & claim_mask) != 0) {
+                        is_structured = true;
+                    } else if ((tp->mask & tuple_mask) != 0 && tp->nv > 0) {
+                        for (int k = 0; k < tp->nv; k++) {
+                            if (lp_tier0_codepoint(t0, &tp->v[k]) < 0) {
+                                is_structured = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (is_structured) lp_idmap_put(structured_lbl_ids, pid, NULL);
+                else lp_idmap_put(plain_text_ids, pid, NULL);
+            }
+            lp_idmap_free(part_paths);
+            lp_idmap_free(all_part_ids);
+
+            if (lp_idmap_count(plain_text_ids) > 0) {
+                lp_pg_realize_text_map(lp_idmap_keys(plain_text_ids), lp_idmap_count(plain_text_ids),
+                                       max_text, lbctx, part_text_map);
+            }
+            if (lp_idmap_count(structured_lbl_ids) > 0) {
+                lp_pg_realize_labels_map(lp_idmap_keys(structured_lbl_ids), lp_idmap_count(structured_lbl_ids),
                                          max_text, false, lbctx, label_map);
             }
-            lp_idmap_free(all_lbl_ids);
+
+            /* Resolve bare CILI ILI IDs (i\d+) in parts_json to human-readable "lemma — short gloss". */
+            lp_vec(lp_id) ili_ids = { 0 };
+            for (size_t i = 0; i < lp_idmap_count(plain_text_ids); i++) {
+                const lp_id *pid = lp_idmap_key(plain_text_ids, i);
+                const PgLabelEntry *pe = lp_idmap_lookup(part_text_map, pid);
+                if (pe && !pe->is_hex && pe->text && rf_is_cili_ili_code(pe->text, pe->len))
+                    lp_push(&ili_ids, *pid);
+            }
+            if (ili_ids.n > 0) {
+                lb_resolve_ili_labels(ili_ids.v, ili_ids.n, part_text_map, &pref_lang,
+                                      max_text, lbctx, ili_label_map);
+            }
+            lp_vec_free(&ili_ids);
+            lp_idmap_free(plain_text_ids);
+            lp_idmap_free(structured_lbl_ids);
 
             /* Emit final rows. */
+            bool emit_witnesses = (td->natts >= 12);
             for (size_t i = 0; i < final_rows.n; i++) {
                 CHECK_FOR_INTERRUPTS();
                 const LbFinalRow *fr = &final_rows.v[i];
@@ -1510,37 +2439,75 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
                 int16 tier = (meta && meta->present) ? meta->tier : 0;
                 int64 mask = (meta && meta->present) ? meta->mask : 0;
 
-                const PgLabelEntry *lbl = lp_idmap_lookup(label_map, &fr->st.claim);
-                char hex[33];
-                text *t_lbl = NULL;
-                if (lbl) {
-                    t_lbl = cstring_to_text_with_len(lbl->text, lbl->len);
-                } else {
-                    lp_id_hex(&fr->st.claim, hex);
-                    t_lbl = cstring_to_text_with_len(hex, 32);
-                }
+                int64 wits = fr->st.matches;
+                const int64 *wc = lp_idmap_lookup(witness_counts, &fr->st.claim);
+                if (wc && *wc > 0) wits = *wc;
 
+                const LbPartsEntry *pe = lp_idmap_lookup(paths_map, &fr->st.claim);
+                char hex[33];
+
+                /* Build parts_json (exact text for plain/numeric parts, resolved CILI ILI labels,
+                 * structured labels for nested claims/tuples) and clean claim label. */
                 StringInfoData pj;
                 initStringInfo(&pj);
                 appendStringInfoChar(&pj, '[');
-                const LbPartsEntry *pe = lp_idmap_lookup(paths_map, &fr->st.claim);
+
+                StringInfoData clean_lbl;
+                initStringInfo(&clean_lbl);
+                bool build_clean_lbl = (pe && pe->nparts > 0 &&
+                                        ((((lp_mask)mask) & (claim_mask | tuple_mask)) != 0 || fr->band > 0));
+                if (build_clean_lbl) appendStringInfoChar(&clean_lbl, '[');
+
                 if (pe) {
                     for (int k = 0; k < pe->nparts; k++) {
                         if (k > 0) appendStringInfoChar(&pj, ',');
                         lp_id_hex(&pe->parts[k].id, hex);
+                        const PgLabelEntry *ili_l = lp_idmap_lookup(ili_label_map, &pe->parts[k].id);
+                        const PgLabelEntry *pt = lp_idmap_lookup(part_text_map, &pe->parts[k].id);
                         const PgLabelEntry *pl = lp_idmap_lookup(label_map, &pe->parts[k].id);
+
+                        /* Raw part text (exact text for scalar/numeric, label for structured) for claim label */
+                        const PgLabelEntry *base_l = (pt && !pt->is_hex && pt->text) ? pt
+                                                   : ((pl && !pl->is_hex && pl->text) ? pl : NULL);
+                        /* Display label for parts_json (prefers CILI ILI resolution) */
+                        const PgLabelEntry *disp_l = (ili_l && !ili_l->is_hex && ili_l->text) ? ili_l : base_l;
+
                         appendStringInfo(&pj, "{\"id\":\"%s\",\"label\":", hex);
-                        if (pl && !pl->is_hex) json_append_escaped(&pj, pl->text, pl->len);
+                        if (disp_l) json_append_escaped(&pj, disp_l->text, disp_l->len);
                         else json_append_escaped(&pj, hex, 32);
                         appendStringInfo(&pj, ",\"run\":%u}", pe->parts[k].run ? pe->parts[k].run : 1u);
+
+                        if (build_clean_lbl) {
+                            if (k > 0) appendStringInfoString(&clean_lbl, " \xC2\xB7 ");
+                            if (base_l) appendBinaryStringInfo(&clean_lbl, base_l->text, base_l->len);
+                            else appendBinaryStringInfo(&clean_lbl, hex, 32);
+                            if (pe->parts[k].run > 1)
+                                appendStringInfo(&clean_lbl, " \xC3\x97 %u", pe->parts[k].run);
+                        }
                     }
                 }
                 appendStringInfoChar(&pj, ']');
+                if (build_clean_lbl) appendStringInfoChar(&clean_lbl, ']');
+
+                text *t_lbl = NULL;
+                if (build_clean_lbl && clean_lbl.len > 2) {
+                    int cut = rf_utf8_trunc(clean_lbl.data, clean_lbl.len, max_text);
+                    t_lbl = cstring_to_text_with_len(clean_lbl.data, cut);
+                } else {
+                    const PgLabelEntry *lbl = lp_idmap_lookup(label_map, &fr->st.claim);
+                    if (lbl) {
+                        t_lbl = cstring_to_text_with_len(lbl->text, lbl->len);
+                    } else {
+                        lp_id_hex(&fr->st.claim, hex);
+                        t_lbl = cstring_to_text_with_len(hex, 32);
+                    }
+                }
+                pfree(clean_lbl.data);
 
                 text *t_band_name = cstring_to_text(fr->band_name);
                 text *t_parts = cstring_to_text_with_len(pj.data, pj.len);
 
-                Datum v[11] = {
+                Datum v[12] = {
                     lp_id_bytea_datum(&fr->st.claim),
                     Int16GetDatum(tier),
                     Int64GetDatum(mask),
@@ -1551,9 +2518,10 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
                     Int32GetDatum(fr->band),
                     PointerGetDatum(t_band_name),
                     Float8GetDatum(fr->st.confidence),
-                    PointerGetDatum(t_parts)
+                    PointerGetDatum(t_parts),
+                    emit_witnesses ? Int64GetDatum(wits) : (Datum)0
                 };
-                bool nl[11] = { false };
+                bool nl[12] = { false };
                 set_put(fcinfo, ts, td, v, nl);
 
                 pfree(DatumGetPointer(v[0]));
@@ -1567,11 +2535,16 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
     PG_FINALLY();
     {
         standing_merge_close(&merge);
+        rf_pref_lang_free(&pref_lang);
+        lp_idmap_free(witness_counts);
+        lp_idmap_free(ili_label_map);
+        lp_idmap_free(part_text_map);
         lp_idmap_free(label_map);
         lp_idmap_free(meta_map);
         lp_idmap_free(paths_map);
         lp_vec_free(&final_rows);
         MemoryContextDelete(lbctx);
+        if (pref_lang_str) pfree(pref_lang_str);
     }
     PG_END_TRY();
     PG_RETURN_NULL();
