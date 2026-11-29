@@ -11,7 +11,8 @@ SET LOCAL work_mem = '64kB';
 SELECT laplace_ensure_stage();
 CREATE TEMP TABLE routing_words AS
 SELECT 'lpcheckstageenrich' || chr(97+i%26) || chr(97+(i/26)%26) || chr(97+(i/676)%26) AS content,
-       laplace_id('lpcheckstageenrich' || chr(97+i%26) || chr(97+(i/26)%26) || chr(97+(i/676)%26)) AS id
+       laplace_id('lpcheckstageenrich' || chr(97+i%26) || chr(97+(i/26)%26) || chr(97+(i/676)%26)) AS id,
+       laplace_tier('lpcheckstageenrich' || chr(97+i%26) || chr(97+(i/26)%26) || chr(97+(i/676)%26)) AS tier
 FROM generate_series(0,2048) i;
 ANALYZE routing_words;
 CREATE UNLOGGED TABLE stage.check_routing_entities (LIKE stage.entity INCLUDING DEFAULTS);
@@ -47,9 +48,10 @@ DO $$ BEGIN
   PERFORM laplace_clean_partitions(laplace_stage_partitions('stage.check_routing_paths'));
 END $$;
 RESET SESSION AUTHORIZATION;
+RESET work_mem;
 DO $$ BEGIN
-  IF EXISTS (SELECT FROM routing_words w JOIN public.entity e ON e.id=w.id
-             JOIN public.physicality p ON p.entity=w.id
+  IF EXISTS (SELECT FROM routing_words w JOIN public.entity e ON e.id=w.id AND e.tier=w.tier
+             JOIN public.physicality p ON p.entity=w.id AND p.tier=w.tier
              WHERE NOT laplace_mask_has_value(e.mask,'kind','record')
                 OR NOT laplace_mask_has_value(p.mask,'kind','tuple')
                 OR ST_AsEWKB(p.path)<>ST_AsEWKB(laplace_path(ARRAY(
@@ -57,6 +59,7 @@ DO $$ BEGIN
     RAISE EXCEPTION 'routed enrichment lost role flags or changed canonical geometry';
   END IF;
 END $$;
+SET LOCAL work_mem = '64kB';
 -- Column UPDATE/SELECT grants on the parent remain sufficient as well.
 REVOKE SELECT,UPDATE ON public.entity FROM :"writer";
 GRANT SELECT(id,tier,mask),UPDATE(tier,mask) ON public.entity TO :"writer";
