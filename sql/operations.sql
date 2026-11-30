@@ -220,13 +220,35 @@ BEGIN
     DROP INDEX @extschema@.entity_mask;
   END IF;
   CREATE INDEX IF NOT EXISTS entity_mask ON @extschema@.entity USING gin (mask @extschema@.laplace_mask_ops) WITH (gin_pending_list_limit = 32768);
-  -- 32 MB a partition: a search scans the pending list, so it spills around a batch instead of holding a source.
-  -- 4 MB spilled every few thousand paths (full-page images). 256 MB held the list until the source ended.
-  CREATE INDEX IF NOT EXISTS physicality_paths ON @extschema@.physicality USING gin (path @extschema@.laplace_path_ops, mask @extschema@.laplace_mask_ops) WITH (gin_pending_list_limit = 32768);
+  -- 256 MB per partition: cuts random full-tree GIN flushes and exclusive
+  -- pending-list page-lock stalls by 8x during live-index bulk ingest, while
+  -- flush_touched_partitions() cleans every touched partition to 0 pending
+  -- bytes at source end using maintenance_work_mem.
+  CREATE INDEX IF NOT EXISTS physicality_paths ON @extschema@.physicality USING gin (path @extschema@.laplace_path_ops, mask @extschema@.laplace_mask_ops) WITH (gin_pending_list_limit = 262144);
   -- Assertion lookup has a different population from ordinary content lookup.
   -- PostgreSQL owns this canonical index's visibility, updates, WAL and rebuild.
   CREATE INDEX IF NOT EXISTS physicality_assertions ON @extschema@.physicality USING gin (path @extschema@.laplace_path_ops)
-    WITH (gin_pending_list_limit = 32768) WHERE @extschema@.laplace_path_has_roles(path,6::smallint);
+    WITH (gin_pending_list_limit = 262144) WHERE @extschema@.laplace_path_has_roles(path,6::smallint);
+  -- Converge gin_pending_list_limit on existing leaf partition GIN indexes in
+  -- place (ALTER INDEX SET is supported on leaf indexes relkind='i', not
+  -- partitioned parent indexes relkind='I'). Skip when already set.
+  DECLARE
+    leaf_idx record;
+  BEGIN
+    FOR leaf_idx IN
+      SELECT c.oid::regclass AS idx_name
+      FROM pg_catalog.pg_inherits i
+      JOIN pg_catalog.pg_class p ON p.oid = i.inhparent
+      JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace
+      JOIN pg_catalog.pg_class c ON c.oid = i.inhrelid
+      WHERE pn.nspname = '@extschema@'
+        AND p.relname IN ('physicality_paths', 'physicality_assertions')
+        AND c.relkind = 'i'
+        AND NOT COALESCE('gin_pending_list_limit=262144' = ANY(c.reloptions), false)
+    LOOP
+      EXECUTE pg_catalog.format('ALTER INDEX %s SET (gin_pending_list_limit = 262144)', leaf_idx.idx_name);
+    END LOOP;
+  END;
   -- Witness metadata (declared trust and optional lineage) lives on one canonical
   -- self-registration row per witness (claim = witness, games = 0). This partial
   -- unique index indexes only those registration rows (~16 KB) instead of every

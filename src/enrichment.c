@@ -1088,6 +1088,7 @@ Datum laplace_stage_retire(PG_FUNCTION_ARGS)
 typedef struct {
     lp_id id;
     Oid partition;
+    ItemPointerData tid;
     int16 tier;
     lp_mask mask;
     int64 hilbert;
@@ -1102,13 +1103,27 @@ typedef struct {
     int e_idx, p_idx;
 } MergePair;
 
-static int merge_insert_cmp(const void *a, const void *b)
+static int merge_insert_hilbert_cmp(const void *a, const void *b)
 {
     const MergeRow *x = a, *y = b;
     int c = lp_oid_cmp(&x->partition, &y->partition);
     if (c) return c;
     c = (x->hilbert > y->hilbert) - (x->hilbert < y->hilbert);
     return c ? c : memcmp(x->id.b, y->id.b, sizeof(lp_id));
+}
+
+static int merge_insert_id_cmp(const void *a, const void *b)
+{
+    const MergeRow *x = a, *y = b;
+    int c = lp_oid_cmp(&x->partition, &y->partition);
+    return c ? c : memcmp(x->id.b, y->id.b, sizeof(lp_id));
+}
+
+static int merge_row_ptr_id_cmp(const void *a, const void *b)
+{
+    const MergeRow *x = *(const MergeRow *const *)a;
+    const MergeRow *y = *(const MergeRow *const *)b;
+    return memcmp(x->id.b, y->id.b, sizeof(lp_id));
 }
 
 static bool stage_load_and_validate(Relation stage_e, Relation stage_p, Oid ent_oid, Oid path_oid,
@@ -1250,7 +1265,11 @@ static uint64 merge_insert_table(Relation parent, const char *relname, bool is_p
         }
     }
     if (!ins.n) return 0;
-    lp_sort(ins.v, ins.n, sizeof(MergeRow), merge_insert_cmp);
+    /* physicality has no Hilbert/GiST index: order by (partition, id) for
+     * sequential physicality_pkey insertion. entity orders by (partition,
+     * hilbert, id) so heap, entity_tier_hilbert, and 4D GiST entity_coord
+     * share spatial locality, while entity_pkey inserts in its own sorted pass. */
+    lp_sort(ins.v, ins.n, sizeof(MergeRow), is_paths ? merge_insert_id_cmp : merge_insert_hilbert_cmp);
 
     uint64 inserted = 0;
     CommandId cid = GetCurrentCommandId(true);
@@ -1277,11 +1296,19 @@ static uint64 merge_insert_table(Relation parent, const char *relname, bool is_p
 
         if (fast_multi) {
             int natts = RelationGetDescr(part)->natts;
-            int nslots = (int)Min((size_t)MERGE_MULTI_BATCH, end - begin);
+            size_t npart = end - begin;
+            int nslots = (int)Min((size_t)MERGE_MULTI_BATCH, npart);
             TupleTableSlot **slots = palloc(sizeof(TupleTableSlot *) * (size_t)nslots);
             for (int k = 0; k < nslots; k++) slots[k] = table_slot_create(part, NULL);
 
+            bool per_index_ok = (rri->ri_NumIndices > 0);
+            for (int idx_i = 0; idx_i < rri->ri_NumIndices && per_index_ok; idx_i++) {
+                IndexInfo *ii = rri->ri_IndexRelationInfo[idx_i];
+                if (ii->ii_ExclusionOps != NULL) per_index_ok = false;
+            }
+
             PG_TRY(); {
+                /* Phase 1: bulk-insert heap tuples and record assigned TIDs. */
                 for (size_t off = begin; off < end;) {
                     CHECK_FOR_INTERRUPTS();
                     int nbatch = (int)Min((size_t)nslots, end - off);
@@ -1299,8 +1326,11 @@ static uint64 merge_insert_table(Relation parent, const char *relname, bool is_p
                     }
                     table_multi_insert(part, slots, nbatch, cid, 0, bistate);
                     for (int k = 0; k < nbatch; k++) {
-                        List *recheck = ExecInsertIndexTuples(rri, slots[k], estate, false, false, NULL, NIL, false);
-                        list_free(recheck);
+                        ins.v[off + (size_t)k].tid = slots[k]->tts_tid;
+                        if (!per_index_ok) {
+                            List *recheck = ExecInsertIndexTuples(rri, slots[k], estate, false, false, NULL, NIL, false);
+                            list_free(recheck);
+                        }
                         ExecClearTuple(slots[k]);
                     }
                     inserted += (uint64)nbatch;
@@ -1308,6 +1338,74 @@ static uint64 merge_insert_table(Relation parent, const char *relname, bool is_p
                     off += (size_t)nbatch;
                 }
                 if (part_inserted) table_finish_bulk_insert(part, 0);
+
+                /* Phase 2: populate each live index one at a time in its own
+                 * optimal key order (ascending id for PKs, ascending Hilbert
+                 * for entity_tier_hilbert and 4D GiST entity_coord) so sibling
+                 * 2+ GB indexes never evict each other from shared_buffers. */
+                if (per_index_ok && npart > 0) {
+                    const MergeRow **ord = palloc(sizeof(const MergeRow *) * npart);
+                    const MergeRow **id_ord = NULL;
+                    ExprContext *econtext = GetPerTupleExprContext(estate);
+                    TupleTableSlot *s = slots[0];
+                    for (size_t k = 0; k < npart; k++) ord[k] = &ins.v[begin + k];
+
+                    for (int idx_i = 0; idx_i < rri->ri_NumIndices; idx_i++) {
+                        Relation indexRel = rri->ri_IndexRelationDescs[idx_i];
+                        IndexInfo *indexInfo = rri->ri_IndexRelationInfo[idx_i];
+                        if (!indexInfo->ii_ReadyForInserts) continue;
+
+                        const MergeRow **pass = ord;
+                        if (!is_paths && indexRel->rd_rel->relam == BTREE_AM_OID &&
+                            indexInfo->ii_NumIndexKeyAttrs >= 1 &&
+                            indexInfo->ii_IndexAttrNumbers[0] == a_id && npart > 1) {
+                            if (!id_ord) {
+                                id_ord = palloc(sizeof(const MergeRow *) * npart);
+                                memcpy(id_ord, ord, sizeof(const MergeRow *) * npart);
+                                lp_sort(id_ord, npart, sizeof(const MergeRow *), merge_row_ptr_id_cmp);
+                            }
+                            pass = id_ord;
+                        }
+
+                        bool is_entity_mask_gin = (!is_paths && indexRel->rd_rel->relam == GIN_AM_OID &&
+                                                   indexInfo->ii_NumIndexKeyAttrs == 1 &&
+                                                   indexInfo->ii_IndexAttrNumbers[0] == a_mask);
+                        if (indexInfo->ii_Predicate != NIL && indexInfo->ii_PredicateState == NULL)
+                            indexInfo->ii_PredicateState = ExecPrepareQual(indexInfo->ii_Predicate, estate);
+                        IndexUniqueCheck checkUnique = indexInfo->ii_Unique
+                            ? (indexRel->rd_index->indimmediate ? UNIQUE_CHECK_YES : UNIQUE_CHECK_PARTIAL)
+                            : UNIQUE_CHECK_NO;
+
+                        for (size_t k = 0; k < npart; k++) {
+                            CHECK_FOR_INTERRUPTS();
+                            const MergeRow *r = pass[k];
+                            if (is_entity_mask_gin && r->mask == 0) continue;
+                            ExecClearTuple(s);
+                            memset(s->tts_isnull, 0, (size_t)natts * sizeof(bool));
+                            s->tts_values[a_id - 1] = PointerGetDatum(&r->id);
+                            s->tts_values[a_tier - 1] = Int16GetDatum(r->tier);
+                            s->tts_values[a_carrier - 1] = r->carrier;
+                            if (!is_paths) s->tts_values[a_hilb - 1] = Int64GetDatum(r->hilbert);
+                            s->tts_values[a_mask - 1] = lp_pg_mask_sql(r->mask);
+                            s->tts_tid = r->tid;
+                            ExecStoreVirtualTuple(s);
+                            ResetExprContext(econtext);
+                            econtext->ecxt_scantuple = s;
+                            if (indexInfo->ii_Predicate != NIL && !ExecQual(indexInfo->ii_PredicateState, econtext)) {
+                                ExecClearTuple(s);
+                                continue;
+                            }
+                            Datum values[INDEX_MAX_KEYS];
+                            bool isnull[INDEX_MAX_KEYS];
+                            FormIndexDatum(indexInfo, s, estate, values, isnull);
+                            ItemPointerData tid_copy = r->tid;
+                            index_insert(indexRel, values, isnull, &tid_copy, part, checkUnique, false, indexInfo);
+                            ExecClearTuple(s);
+                        }
+                    }
+                    if (id_ord) pfree(id_ord);
+                    pfree(ord);
+                }
             } PG_FINALLY(); {
                 for (int k = 0; k < nslots; k++) ExecDropSingleTupleTableSlot(slots[k]);
                 pfree(slots);
