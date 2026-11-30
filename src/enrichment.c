@@ -1193,6 +1193,15 @@ static bool stage_load_and_validate(Relation stage_e, Relation stage_p, Oid ent_
         ExecDropSingleTupleTableSlot(slot);
         table_endscan(es);
 
+        /* Align prows strictly by pair->e_idx so erows[i] and prows[i] always refer to
+         * the exact same entity regardless of heap page placement (FSM reuse / TOAST /
+         * synchronized seqscans) between stage_e and stage_p. */
+        if (!invalid && erows->n > 0) {
+            lp_vec_reserve(prows, erows->n);
+            memset(prows->v, 0, erows->n * sizeof(MergeRow));
+        }
+        size_t p_seen = 0;
+
         TableScanDesc ps = table_beginscan(stage_p, snap, 0, NULL);
         TupleTableSlot *pslot = table_slot_create(stage_p, NULL);
         while (!invalid && table_scan_getnextslot(ps, ForwardScanDirection, pslot)) {
@@ -1228,16 +1237,20 @@ static bool stage_load_and_validate(Relation stage_e, Relation stage_p, Oid ent_
             int64 found = lp_idmap_find(pairs, &row.id);
             if (found < 0) { invalid = true; ExecClearTuple(pslot); break; }
             MergePair *pair = lp_idmap_at(pairs, (size_t)found);
-            if (pair->p_idx >= 0) { invalid = true; ExecClearTuple(pslot); break; }
+            if (pair->p_idx >= 0 || erows->v[pair->e_idx].tier != row.tier || erows->v[pair->e_idx].present != row.present) {
+                invalid = true; ExecClearTuple(pslot); break;
+            }
             row.hilbert = erows->v[pair->e_idx].hilbert;
-            pair->p_idx = (int)prows->n;
-            lp_push(prows, row);
+            pair->p_idx = pair->e_idx;
+            prows->v[pair->e_idx] = row;
+            p_seen++;
             ExecClearTuple(pslot);
         }
         ExecDropSingleTupleTableSlot(pslot);
         table_endscan(ps);
 
-        if (!invalid && erows->n != prows->n) invalid = true;
+        prows->n = p_seen;
+        if (!invalid && erows->n != p_seen) invalid = true;
     } PG_FINALLY(); {
         lp_idmap_free(pairs);
     } PG_END_TRY();
@@ -1639,6 +1652,10 @@ Datum laplace_merge_stage(PG_FUNCTION_ARGS)
 
     uint64 entity_rows = merge_insert_table(ent_parent, "entity", false, e_idtype, neparts, eparts, epks, erows.v, erows.n, &e_conc, NULL, exclusive_buckets);
     uint64 physicality_rows = merge_insert_table(path_parent, "physicality", true, p_idtype, npparts, pparts, ppks, prows.v, prows.n, &p_conc, touched_parts, exclusive_buckets);
+    if (entity_rows != physicality_rows)
+        ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
+                        errmsg("laplace_merge_stage: unpaired entity/physicality insert count (%llu != %llu)",
+                               (unsigned long long)entity_rows, (unsigned long long)physicality_rows)));
 
     if (e_conc.n > 0 || p_conc.n > 0) {
         Snapshot latest = RegisterSnapshot(GetLatestSnapshot());

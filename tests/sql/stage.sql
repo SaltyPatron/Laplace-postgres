@@ -210,6 +210,29 @@ DO $$ DECLARE result record; BEGIN
     RAISE EXCEPTION 'metadata-only update changed content or lost its new role';
   END IF;
 END $$;
+-- Reversed/reordered heap scan order between stage_e and stage_p (e.g. FSM
+-- page reuse of small present=true path=NULL rows) must align pairs by ID so
+-- novel entities never lose their physicality rows.
+DO $$ DECLARE result record; BEGIN
+  TRUNCATE stage.check_merge_entities,stage.check_merge_paths;
+  INSERT INTO stage.check_merge_entities(id,tier,coord,hilbert,mask,present)
+    SELECT laplace_id('lpcheckstagedog'),laplace_tier('lpcheckstagedog'),NULL,NULL,0,true
+    UNION ALL
+    SELECT laplace_id('lpcheckstagealign'),laplace_tier('lpcheckstagealign'),
+           laplace_coord('lpcheckstagealign'),laplace_hilbert('lpcheckstagealign'),0,false;
+  INSERT INTO stage.check_merge_paths(entity,tier,path,mask,present)
+    SELECT laplace_id('lpcheckstagealign'),laplace_tier('lpcheckstagealign'),
+           laplace_path(ARRAY(SELECT laplace_cp_id(ascii(c)) FROM regexp_split_to_table('lpcheckstagealign','') c)),0,false
+    UNION ALL
+    SELECT laplace_id('lpcheckstagedog'),laplace_tier('lpcheckstagedog'),NULL,laplace_mask_slot('kind','record'),true;
+  SELECT * INTO result FROM laplace_merge_stage('stage.check_merge_entities','stage.check_merge_paths');
+  IF result.entity_rows<>1 OR result.physicality_rows<>1
+     OR NOT EXISTS(SELECT 1 FROM public.entity WHERE id=laplace_id('lpcheckstagealign'))
+     OR NOT EXISTS(SELECT 1 FROM public.physicality WHERE entity=laplace_id('lpcheckstagealign'))
+     OR laplace_text(laplace_id('lpcheckstagealign'))<>'lpcheckstagealign' THEN
+    RAISE EXCEPTION 'reordered stage_e/stage_p dropped physicality or broke alignment';
+  END IF;
+END $$;
 -- The bulk publisher owns its FK plan policy, never the caller's session.
 -- PostgreSQL must restore even an explicitly selected caller policy after
 -- successful publication and after a rejected identity payload.
