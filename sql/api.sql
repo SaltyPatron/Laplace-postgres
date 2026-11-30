@@ -240,6 +240,11 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_stage_publish_attestations(pendin
     LANGUAGE c VOLATILE
     AS 'MODULE_PATHNAME', 'laplace_stage_publish_attestations';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_present_ids_tier(ids @extschema@.blake3[], target_tier smallint,
+    OUT id @extschema@.blake3, OUT ordinal bigint) RETURNS SETOF record
+    LANGUAGE c STABLE STRICT SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_present_ids_tier';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_present_mask(ids @extschema@.blake3[]) RETURNS boolean[]
     LANGUAGE c STABLE STRICT PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_present_mask';

@@ -698,6 +698,84 @@ void lp_pg_lookup_witnesses(const lp_id *ids,size_t count,bool lineage,lp_pg_wit
     pfree(keys);
 }
 
+static int partition_presence_order(const void *a,const void *b)
+{
+    const PresenceKey *x=a,*y=b;
+    if(x->partition!=y->partition)return x->partition<y->partition?-1:1;
+    int compare=memcmp(x->id.b,y->id.b,sizeof(lp_id));
+    return compare?compare:(x->ordinal>y->ordinal)-(x->ordinal<y->ordinal);
+}
+
+static void scan_one_partition_sorted_keys(Relation parent,const char *column,Oid part_oid,Oid pk_oid,Oid native_id,
+                                           PresenceKey *keys,size_t count,NativeKeyVisit visit,void *context)
+{
+    if(!count)return;
+    typedef struct { size_t begin,end; } UniqueSpan;
+    UniqueSpan *spans=palloc_extended(count*sizeof(*spans),MCXT_ALLOC_HUGE);
+    lp_id *unique_ids=palloc_extended(count*sizeof(lp_id),MCXT_ALLOC_HUGE);
+    size_t nu=0;
+    for(size_t i=0;i<count;){
+        size_t j=i+1;
+        while(j<count && lp_id_eq(&keys[j].id,&keys[i].id))j++;
+        spans[nu]=(UniqueSpan){i,j};
+        unique_ids[nu]=keys[i].id;
+        nu++;
+        i=j;
+    }
+    size_t array_ids=(MaxAllocSize-ARR_OVERHEAD_NONULLS(1))/sizeof(lp_id);
+    Relation table=table_open(part_oid,AccessShareLock);
+    AttrNumber stored_attribute=get_attnum(part_oid,column);
+    TupleConversionMap *conversion=lp_pg_tuple_conversion(RelationGetDescr(table),RelationGetDescr(parent));
+    TupleTableSlot *projected=conversion?MakeSingleTupleTableSlot(RelationGetDescr(parent),&TTSOpsVirtual):NULL;
+    Oid primary=pk_oid;
+    if(!OidIsValid(primary))primary=find_unique_col_btree(table,stored_attribute);
+    if(!OidIsValid(primary))primary=RelationGetPrimaryKeyIndex(table,false);
+    if(!OidIsValid(primary))ereport(ERROR,(errmsg("Native ID reader: relation partition has no unique ID index")));
+    Relation index=index_open(primary,AccessShareLock);
+    Oid equality=get_opfamily_member(index->rd_opfamily[0],native_id,native_id,BTEqualStrategyNumber);
+    TupleTableSlot *slot=table_slot_create(table,NULL);
+
+    PG_TRY();{
+        for(size_t c0=0;c0<nu;){
+            CHECK_FOR_INTERRUPTS();
+            size_t c1=Min(nu,c0+array_ids);
+            Datum *values=palloc((Size)(c1-c0)*sizeof(Datum));
+            for(size_t i=c0;i<c1;i++)values[i-c0]=PointerGetDatum(&unique_ids[i]);
+            ArrayType *wanted=construct_array(values,(int)(c1-c0),native_id,sizeof(lp_id),false,TYPALIGN_CHAR);
+            pfree(values);
+            ScanKeyData scan_key;
+            ScanKeyEntryInitialize(&scan_key,SK_SEARCHARRAY,1,BTEqualStrategyNumber,native_id,
+                index->rd_indcollation[0],get_opcode(equality),PointerGetDatum(wanted));
+            IndexScanDesc scan=index_beginscan(table,index,GetActiveSnapshot(),NULL,1,0);
+            index_rescan(scan,&scan_key,1,NULL,0);
+            size_t at=c0;
+            while(index_getnext_slot(scan,ForwardScanDirection,slot)){
+                CHECK_FOR_INTERRUPTS();bool missing;
+                Datum found=slot_getattr(slot,stored_attribute,&missing);
+                if(missing)ereport(ERROR,(errmsg("Native ID reader: null primary ID")));
+                const lp_id *id=(const lp_id *)DatumGetPointer(found);
+                TupleTableSlot *row=conversion?execute_attr_map_slot(conversion->attrMap,slot,projected):slot;
+                while(at<c1 && memcmp(unique_ids[at].b,id->b,sizeof(lp_id))<0)at++;
+                if(at<c1 && lp_id_eq(&unique_ids[at],id)){
+                    for(size_t k=spans[at].begin;k<spans[at].end;k++)
+                        visit(row,&keys[k],context);
+                }
+                if(projected)ExecClearTuple(projected);
+                ExecClearTuple(slot);
+            }
+            index_endscan(scan);
+            pfree(wanted);
+            c0=c1;
+        }
+    }PG_FINALLY();{
+        ExecDropSingleTupleTableSlot(slot);
+        if(projected){ExecDropSingleTupleTableSlot(projected);free_conversion_map(conversion);}
+        index_close(index,NoLock);
+        table_close(table,NoLock);
+        pfree(spans);pfree(unique_ids);
+    }PG_END_TRY();
+}
+
 static void present_bitmap_row(TupleTableSlot *slot,const PresenceKey *key,void *context)
 {
     ((bool *)context)[key->ordinal-1]=true;
@@ -717,6 +795,59 @@ void lp_pg_present(const lp_id *ids,size_t count,bool *present)
     lp_pg_indexed_keys(parent,column,keys,wanted,present_bitmap_row,present);
     pfree(keys);table_close(parent,NoLock);
 }
+void lp_pg_present_tiers(const lp_id *ids,const int16 *tiers,size_t count,bool *present)
+{
+    if(!count)return;
+    if(!tiers){lp_pg_present(ids,count,present);return;}
+    size_t wanted=0;
+    for(size_t i=0;i<count;i++)wanted+=!present[i];
+    if(!wanted)return;
+    if(wanted>MaxAllocHugeSize/sizeof(PresenceKey))
+        ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("Native presence frontier exceeds addressable memory")));
+    const char *column;Oid target=lp_pg_relation("entity");
+    Relation parent=lp_pg_presence_parent(target,&column,1);
+    AttrNumber tier_att=get_attnum(target,"tier");
+    PartitionKey pkey=RelationGetPartitionKey(parent);
+    bool by_tier=(pkey && pkey->strategy==PARTITION_STRATEGY_RANGE && pkey->partnatts==1 &&
+                  tier_att!=InvalidAttrNumber && pkey->partattrs[0]==tier_att);
+    if(!by_tier){
+        PresenceKey *keys=palloc_extended(sizeof(*keys)*wanted,MCXT_ALLOC_HUGE);
+        size_t at=0;
+        for(size_t i=0;i<count;i++)if(!present[i])keys[at++]=(PresenceKey){.id=ids[i],.ordinal=(int64)i+1};
+        lp_pg_indexed_keys(parent,column,keys,wanted,present_bitmap_row,present);
+        pfree(keys);table_close(parent,NoLock);
+        return;
+    }
+    const Oid *parts=NULL,*pks=NULL;
+    const int16 *min_t=NULL,*max_t=NULL;
+    int nparts=lp_pg_canonical_partitions("entity",&parts,&pks,NULL,NULL);
+    (void)lp_pg_canonical_tier_bounds("entity",&min_t,&max_t);
+    Oid native_id=get_atttype(target,get_attnum(target,column));
+    PresenceKey *keys=palloc_extended(sizeof(*keys)*wanted,MCXT_ALLOC_HUGE);
+    size_t at=0;
+    for(size_t i=0;i<count;i++){
+        if(present[i])continue;
+        int16 t=tiers[i];
+        Oid part_oid=InvalidOid;
+        for(int p=0;p<nparts;p++){
+            if(t>=min_t[p] && t<=max_t[p]){part_oid=parts[p];break;}
+        }
+        if(OidIsValid(part_oid))
+            keys[at++]=(PresenceKey){.partition=part_oid,.id=ids[i],.ordinal=(int64)i+1};
+    }
+    if(at>0){
+        lp_sort(keys,at,sizeof(*keys),partition_presence_order);
+        for(size_t begin=0;begin<at;){
+            size_t end=begin+1;
+            while(end<at && keys[end].partition==keys[begin].partition)end++;
+            Oid part_oid=keys[begin].partition,pk_oid=InvalidOid;
+            for(int p=0;p<nparts;p++)if(parts[p]==part_oid){pk_oid=pks[p];break;}
+            scan_one_partition_sorted_keys(parent,column,part_oid,pk_oid,native_id,keys+begin,end-begin,present_bitmap_row,present);
+            begin=end;
+        }
+    }
+    pfree(keys);table_close(parent,NoLock);
+}
 PG_FUNCTION_INFO_V1(laplace_present_ids);
 Datum laplace_present_ids(PG_FUNCTION_ARGS)
 {
@@ -728,6 +859,39 @@ Datum laplace_present_ids(PG_FUNCTION_ARGS)
     PresenceKey *keys=palloc_extended((Size)count*sizeof(*keys),MCXT_ALLOC_HUGE);
     for(int i=0;i<count;i++)keys[i]=(PresenceKey){.id=ids[i],.ordinal=i+1};
     lp_pg_presence_keys(fcinfo,output,descriptor,parent,column,keys,count);
+    pfree(keys);pfree(ids);table_close(parent,NoLock);PG_RETURN_NULL();
+}
+PG_FUNCTION_INFO_V1(laplace_present_ids_tier);
+Datum laplace_present_ids_tier(PG_FUNCTION_ARGS)
+{
+    TupleDesc descriptor;Tuplestorestate *output=set_begin(fcinfo,"laplace_present_ids_tier",&descriptor);
+    int count;lp_id *ids=ids_of(PG_GETARG_ARRAYTYPE_P(0),&count);
+    int16 target_tier=PG_GETARG_INT16(1);
+    if(!count){pfree(ids);PG_RETURN_NULL();}
+    const char *column;Oid target=lp_pg_relation("entity");
+    Relation parent=lp_pg_presence_parent(target,&column,1);
+    PresenceKey *keys=palloc_extended((Size)count*sizeof(*keys),MCXT_ALLOC_HUGE);
+    for(int i=0;i<count;i++)keys[i]=(PresenceKey){.id=ids[i],.ordinal=i+1};
+    AttrNumber tier_att=get_attnum(target,"tier");
+    PartitionKey pkey=RelationGetPartitionKey(parent);
+    bool by_tier=(pkey && pkey->strategy==PARTITION_STRATEGY_RANGE && pkey->partnatts==1 &&
+                  tier_att!=InvalidAttrNumber && pkey->partattrs[0]==tier_att);
+    if(!by_tier){
+        lp_pg_presence_keys(fcinfo,output,descriptor,parent,column,keys,count);
+    }else{
+        const Oid *parts=NULL,*pks=NULL;
+        const int16 *min_t=NULL,*max_t=NULL;
+        int nparts=lp_pg_canonical_partitions("entity",&parts,&pks,NULL,NULL);
+        (void)lp_pg_canonical_tier_bounds("entity",&min_t,&max_t);
+        int match=-1;
+        for(int p=0;p<nparts;p++)if(target_tier>=min_t[p] && target_tier<=max_t[p]){match=p;break;}
+        if(match>=0){
+            Oid native_id=get_atttype(target,get_attnum(target,column));
+            lp_sort(keys,(size_t)count,sizeof(*keys),presence_order);
+            PresenceOutput out={fcinfo,output,descriptor};
+            scan_one_partition_sorted_keys(parent,column,parts[match],pks[match],native_id,keys,(size_t)count,presence_visit,&out);
+        }
+    }
     pfree(keys);pfree(ids);table_close(parent,NoLock);PG_RETURN_NULL();
 }
 

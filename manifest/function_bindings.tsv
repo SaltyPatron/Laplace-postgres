@@ -171,6 +171,7 @@ laplace_point4d_gist_sortsupport	false
 laplace_point4d_gist_union	false
 laplace_precedes	false
 laplace_present_ids	false
+laplace_present_ids_tier	false
 laplace_present_mask	false
 laplace_present_stage	false
 laplace_present_trunks	false

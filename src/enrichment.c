@@ -1507,23 +1507,25 @@ Datum laplace_merge_stage(PG_FUNCTION_ARGS)
             }
         }
         lp_id *probe_ids = palloc(n * sizeof(lp_id));
+        int16 *probe_tiers = palloc(n * sizeof(int16));
         size_t *probe_idx = palloc(n * sizeof(size_t));
         bool *probe_res = palloc0(n * sizeof(bool));
         size_t np = 0;
         for (size_t i = 0; i < n; i++)
             if (!erows.v[i].present || !prows.v[i].present) {
                 probe_ids[np] = erows.v[i].id;
+                probe_tiers[np] = erows.v[i].tier;
                 probe_idx[np++] = i;
             }
         if (np > 0) {
-            lp_pg_present(probe_ids, np, probe_res);
+            lp_pg_present_tiers(probe_ids, probe_tiers, np, probe_res);
             for (size_t k = 0; k < np; k++)
                 if (probe_res[k]) {
                     erows.v[probe_idx[k]].present = true;
                     prows.v[probe_idx[k]].present = true;
                 }
         }
-        pfree(probe_ids); pfree(probe_idx); pfree(probe_res);
+        pfree(probe_ids); pfree(probe_tiers); pfree(probe_idx); pfree(probe_res);
     }
 
     for (size_t i = 0; i < erows.n; i++) if (erows.v[i].present) lp_push(&e_exist, erows.v[i]);

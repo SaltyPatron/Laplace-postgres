@@ -1264,6 +1264,30 @@ static void write_acc_update(TupleTableSlot *old_s, TupleTableSlot *new_s, void 
     ExecStoreVirtualTuple(new_s);
 }
 
+static int acc_update_tid_cmp(const void *a, const void *b)
+{
+    const AccDeltaRow *x = *(const AccDeltaRow *const *)a;
+    const AccDeltaRow *y = *(const AccDeltaRow *const *)b;
+    BlockNumber bx = ItemPointerGetBlockNumber(&x->tid);
+    BlockNumber by = ItemPointerGetBlockNumber(&y->tid);
+    if (bx != by) return bx < by ? -1 : 1;
+    OffsetNumber ox = ItemPointerGetOffsetNumber(&x->tid);
+    OffsetNumber oy = ItemPointerGetOffsetNumber(&y->tid);
+    return (ox > oy) - (ox < oy);
+}
+
+static int acc_insert_key_cmp(const void *a, const void *b)
+{
+    const AccDeltaRow *x = *(const AccDeltaRow *const *)a;
+    const AccDeltaRow *y = *(const AccDeltaRow *const *)b;
+    int c = memcmp(x->claim.b, y->claim.b, 16);
+    if (c) return c;
+    c = memcmp(x->witness.b, y->witness.b, 16);
+    if (c) return c;
+    if (x->has_lin != y->has_lin) return x->has_lin ? -1 : 1;
+    return x->has_lin ? memcmp(x->lineage.b, y->lineage.b, 16) : 0;
+}
+
 static int64 accumulate_series_core(Oid pending_oid, Oid delta_oid, Oid affected_oid, const char *caller_name)
 {
     if (!OidIsValid(pending_oid) || !OidIsValid(delta_oid) || pending_oid == delta_oid ||
@@ -1425,33 +1449,46 @@ static int64 accumulate_series_core(Oid pending_oid, Oid delta_oid, Oid affected
         .t_games = INT8OID, .t_tok = INT8OID, .t_score = FLOAT8OID, .t_pos = INT4OID,
         .t_trust = FLOAT8OID, .t_wins = FLOAT8OID
     };
+    /* Partition incoming rows into heap-ordered updates (sequential page sweep,
+     * HOT-friendly) and key-ordered inserts (sequential B-tree leaf insertion). */
+    AccDeltaRow **updates = palloc(sizeof(AccDeltaRow *) * incoming.n);
+    AccDeltaRow **inserts = palloc(sizeof(AccDeltaRow *) * incoming.n);
+    size_t nupd = 0, nins = 0;
     for (size_t i = 0; i < incoming.n; i++) {
-        CHECK_FOR_INTERRUPTS();
-        const AccDeltaRow *d = &incoming.v[i];
-        if (d->found) {
-            ctx.row = d;
-            if (pg_writer_update_tid(&w, &incoming.v[i].tid, write_acc_update, &ctx, true))
-                affected++;
-        } else {
-            TupleTableSlot *ins_slot = pg_writer_acquire_insert_slot(&w);
-            ExecClearTuple(ins_slot);
-            pg_writer_fill_unset_slot(&w, ins_slot, assigned);
-            ins_slot->tts_values[ac - 1] = PointerGetDatum(&d->claim); ins_slot->tts_isnull[ac - 1] = false;
-            ins_slot->tts_values[aw - 1] = PointerGetDatum(&d->witness); ins_slot->tts_isnull[aw - 1] = false;
-            ins_slot->tts_values[al - 1] = d->has_lin ? PointerGetDatum(&d->lineage) : (Datum)0;
-            ins_slot->tts_isnull[al - 1] = !d->has_lin;
-            ins_slot->tts_values[ag - 1] = Int64GetDatum(d->games); ins_slot->tts_isnull[ag - 1] = false;
-            ins_slot->tts_values[atok - 1] = Int64GetDatum(d->tokens); ins_slot->tts_isnull[atok - 1] = false;
-            ins_slot->tts_values[awins - 1] = Float8GetDatum(d->wins); ins_slot->tts_isnull[awins - 1] = false;
-            ins_slot->tts_values[ascore - 1] = Float8GetDatum(d->wins / (double)d->games); ins_slot->tts_isnull[ascore - 1] = false;
-            ins_slot->tts_values[apos - 1] = d->has_pos ? Int32GetDatum(d->pos) : (Datum)0;
-            ins_slot->tts_isnull[apos - 1] = !d->has_pos;
-            ins_slot->tts_values[atrust - 1] = Float8GetDatum(d->trust); ins_slot->tts_isnull[atrust - 1] = false;
-            ExecStoreVirtualTuple(ins_slot);
-            pg_writer_commit_insert_slot(&w);
-            affected++;
-        }
+        if (incoming.v[i].found) updates[nupd++] = &incoming.v[i];
+        else inserts[nins++] = &incoming.v[i];
     }
+    if (nupd > 1) lp_sort(updates, nupd, sizeof(AccDeltaRow *), acc_update_tid_cmp);
+    if (nins > 1) lp_sort(inserts, nins, sizeof(AccDeltaRow *), acc_insert_key_cmp);
+    for (size_t i = 0; i < nupd; i++) {
+        CHECK_FOR_INTERRUPTS();
+        ctx.row = updates[i];
+        if (pg_writer_update_tid(&w, &updates[i]->tid, write_acc_update, &ctx, true))
+            affected++;
+    }
+    for (size_t i = 0; i < nins; i++) {
+        CHECK_FOR_INTERRUPTS();
+        const AccDeltaRow *d = inserts[i];
+        TupleTableSlot *ins_slot = pg_writer_acquire_insert_slot(&w);
+        ExecClearTuple(ins_slot);
+        pg_writer_fill_unset_slot(&w, ins_slot, assigned);
+        ins_slot->tts_values[ac - 1] = PointerGetDatum(&d->claim); ins_slot->tts_isnull[ac - 1] = false;
+        ins_slot->tts_values[aw - 1] = PointerGetDatum(&d->witness); ins_slot->tts_isnull[aw - 1] = false;
+        ins_slot->tts_values[al - 1] = d->has_lin ? PointerGetDatum(&d->lineage) : (Datum)0;
+        ins_slot->tts_isnull[al - 1] = !d->has_lin;
+        ins_slot->tts_values[ag - 1] = Int64GetDatum(d->games); ins_slot->tts_isnull[ag - 1] = false;
+        ins_slot->tts_values[atok - 1] = Int64GetDatum(d->tokens); ins_slot->tts_isnull[atok - 1] = false;
+        ins_slot->tts_values[awins - 1] = Float8GetDatum(d->wins); ins_slot->tts_isnull[awins - 1] = false;
+        ins_slot->tts_values[ascore - 1] = Float8GetDatum(d->wins / (double)d->games); ins_slot->tts_isnull[ascore - 1] = false;
+        ins_slot->tts_values[apos - 1] = d->has_pos ? Int32GetDatum(d->pos) : (Datum)0;
+        ins_slot->tts_isnull[apos - 1] = !d->has_pos;
+        ins_slot->tts_values[atrust - 1] = Float8GetDatum(d->trust); ins_slot->tts_isnull[atrust - 1] = false;
+        ExecStoreVirtualTuple(ins_slot);
+        pg_writer_commit_insert_slot(&w);
+        affected++;
+    }
+    pfree(updates);
+    pfree(inserts);
     pg_writer_flush_inserts(&w);
     pfree(assigned);
     pg_writer_close(&w);
@@ -1461,6 +1498,12 @@ static int64 accumulate_series_core(Oid pending_oid, Oid delta_oid, Oid affected
         for (size_t i = 0; i < incoming.n; i++)
             lp_idmap_put(uniq_claims, &incoming.v[i].claim, NULL);
         size_t nu = lp_idmap_count(uniq_claims);
+        lp_id *sorted_u = palloc(sizeof(lp_id) * (nu ? nu : 1));
+        if (nu) {
+            memcpy(sorted_u, lp_idmap_keys(uniq_claims), sizeof(lp_id) * nu);
+            lp_sort(sorted_u, nu, sizeof(lp_id), lp_id_cmp);
+        }
+        lp_idmap_free(uniq_claims);
         bool *present_aff = palloc0(nu ? nu : 1);
 
         PgRelWriter aw_rel;
@@ -1473,24 +1516,23 @@ static int64 accumulate_series_core(Oid pending_oid, Oid delta_oid, Oid affected
             RegProcedure eq_proc = get_opcode(eq_op);
             IndexScanDesc ascan = index_beginscan(aw_rel.rel, aidx, aw_rel.snap, NULL, 1, 0);
             size_t array_ids = (MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id);
-            const lp_id *ukeys = lp_idmap_keys(uniq_claims);
             for (size_t off = 0; off < nu; off += array_ids) {
                 CHECK_FOR_INTERRUPTS();
                 size_t chunk = Min(array_ids, nu - off);
-                Datum *vals = palloc(sizeof(Datum) * chunk);
-                for (size_t k = 0; k < chunk; k++) vals[k] = PointerGetDatum(&ukeys[off + k]);
-                ArrayType *wanted = construct_array(vals, (int)chunk, native_id, sizeof(lp_id), false, TYPALIGN_CHAR);
-                pfree(vals);
+                ArrayType *wanted = id_array_of(native_id, sorted_u + off, (int)chunk);
                 ScanKeyData sk;
                 ScanKeyEntryInitialize(&sk, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
                                        aidx->rd_indcollation[0], eq_proc, PointerGetDatum(wanted));
                 index_rescan(ascan, &sk, 1, NULL, 0);
+                size_t at = 0;
                 while (index_getnext_slot(ascan, ForwardScanDirection, aw_rel.old_slot)) {
                     bool nul = false;
                     Datum vc = slot_getattr(aw_rel.old_slot, ac_aff, &nul);
                     if (!nul) {
-                        int64 pos = lp_idmap_find(uniq_claims, (const lp_id *)DatumGetPointer(vc));
-                        if (pos >= 0) present_aff[pos] = true;
+                        const lp_id *cid = (const lp_id *)DatumGetPointer(vc);
+                        while (at < chunk && memcmp(sorted_u[off + at].b, cid->b, 16) < 0) at++;
+                        if (at < chunk && lp_id_eq(&sorted_u[off + at], cid))
+                            present_aff[off + at] = true;
                     }
                     ExecClearTuple(aw_rel.old_slot);
                 }
@@ -1499,18 +1541,24 @@ static int64 accumulate_series_core(Oid pending_oid, Oid delta_oid, Oid affected
             index_endscan(ascan);
             index_close(aidx, NoLock);
         } else {
+            lp_idmap *uindex = lp_idmap_sized(sizeof(size_t));
+            for (size_t i = 0; i < nu; i++) {
+                size_t *p = lp_idmap_get(uindex, &sorted_u[i], NULL);
+                *p = i;
+            }
             TableScanDesc s = table_beginscan(aw_rel.rel, aw_rel.snap, 0, NULL);
             while (table_scan_getnextslot(s, ForwardScanDirection, aw_rel.old_slot)) {
                 CHECK_FOR_INTERRUPTS();
                 bool nul = false;
                 Datum vc = slot_getattr(aw_rel.old_slot, ac_aff, &nul);
                 if (!nul) {
-                    int64 pos = lp_idmap_find(uniq_claims, (const lp_id *)DatumGetPointer(vc));
-                    if (pos >= 0) present_aff[pos] = true;
+                    size_t *pos = lp_idmap_lookup(uindex, (const lp_id *)DatumGetPointer(vc));
+                    if (pos) present_aff[*pos] = true;
                 }
                 ExecClearTuple(aw_rel.old_slot);
             }
             table_endscan(s);
+            lp_idmap_free(uindex);
         }
 
         bool *aff_assigned = palloc0(sizeof(bool) * (size_t)aw_rel.td->natts);
@@ -1518,11 +1566,10 @@ static int64 accumulate_series_core(Oid pending_oid, Oid delta_oid, Oid affected
         for (size_t i = 0; i < nu; i++) {
             if (present_aff[i]) continue;
             CHECK_FOR_INTERRUPTS();
-            const lp_id *cid = lp_idmap_key(uniq_claims, i);
             TupleTableSlot *ins_slot = pg_writer_acquire_insert_slot(&aw_rel);
             ExecClearTuple(ins_slot);
             pg_writer_fill_unset_slot(&aw_rel, ins_slot, aff_assigned);
-            ins_slot->tts_values[ac_aff - 1] = PointerGetDatum(cid);
+            ins_slot->tts_values[ac_aff - 1] = PointerGetDatum(&sorted_u[i]);
             ins_slot->tts_isnull[ac_aff - 1] = false;
             ExecStoreVirtualTuple(ins_slot);
             pg_writer_commit_insert_slot(&aw_rel);
@@ -1531,7 +1578,7 @@ static int64 accumulate_series_core(Oid pending_oid, Oid delta_oid, Oid affected
         pfree(aff_assigned);
         pg_writer_close(&aw_rel);
         pfree(present_aff);
-        lp_idmap_free(uniq_claims);
+        pfree(sorted_u);
 
         CommandCounterIncrement();
         lp_pg_truncate_rel(delta_oid, InvalidOid);

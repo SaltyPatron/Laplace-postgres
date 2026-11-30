@@ -68,6 +68,7 @@ void lp_pg_walk_witnesses(ArrayType *roots,lp_pg_stored_path_visit visit,void *c
 /* Positive classifications (for example mapped Tier-0 IDs) are retained.
  * Only false entries are probed; missing stored IDs stay false. */
 void lp_pg_present(const lp_id *ids,size_t count,bool *present);
+void lp_pg_present_tiers(const lp_id *ids,const int16 *tiers,size_t count,bool *present);
 
 typedef struct { Oid partition; lp_id id; int64 ordinal; } PresenceKey;
 typedef struct { Oid partition; ItemPointerData tuple; } CarrierLocation;
