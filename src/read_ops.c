@@ -13,6 +13,7 @@
 #include "access/stratnum.h"
 #include "access/table.h"
 #include "access/tableam.h"
+#include "access/xact.h"
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_index.h"
 #include "catalog/pg_type.h"
@@ -624,6 +625,36 @@ static void rf_pref_lang_init(RfPrefLang *pl, const char *raw_tag, int raw_len, 
     if (len <= 0) return;
     const char *tag = raw_tag + start;
 
+    /* Per-backend read-only cache for resolved ISO-639 language sets (invalidated on binding gen). */
+    enum { RF_LANG_CACHE_SLOTS = 8, RF_LANG_CACHE_MAX_IDS = 32 };
+    typedef struct {
+        bool used;
+        uint64 gen;
+        char tag[33];
+        int tag_len;
+        int nlang;
+        lp_id lang_ids[RF_LANG_CACHE_MAX_IDS];
+        int ncodes;
+        lp_id code_ids[RF_LANG_CACHE_MAX_IDS];
+    } RfLangCacheEntry;
+    static RfLangCacheEntry lang_cache[RF_LANG_CACHE_SLOTS];
+    static int lang_cache_next = 0;
+
+    bool cacheable = (len <= 32 && GetCurrentTransactionIdIfAny() == InvalidTransactionId);
+    uint64 cur_gen = lp_pg_binding_generation();
+    if (cacheable) {
+        for (int i = 0; i < RF_LANG_CACHE_SLOTS; i++) {
+            const RfLangCacheEntry *e = &lang_cache[i];
+            if (e->used && e->gen == cur_gen && e->tag_len == len && memcmp(e->tag, tag, (size_t)len) == 0) {
+                pl->lang_set = lp_idmap_new();
+                pl->active = true;
+                for (int k = 0; k < e->nlang; k++) lp_idmap_put(pl->lang_set, &e->lang_ids[k], NULL);
+                for (int k = 0; k < e->ncodes; k++) lp_push(&pl->code_ids, e->code_ids[k]);
+                return;
+            }
+        }
+    }
+
     pl->lang_set = lp_idmap_new();
     lp_text *tx = lp_pg_text_context();
     lp_mask claim_mask = lp_pg_kind_mask("claim");
@@ -760,6 +791,22 @@ static void rf_pref_lang_init(RfPrefLang *pl, const char *raw_tag, int raw_len, 
     lp_vec_free(&seeds);
     lp_idmap_free(hop2_rels);
     lp_idmap_free(hop1_rels);
+
+    if (cacheable && pl->active && pl->code_ids.n >= 2 &&
+        lp_idmap_count(pl->lang_set) <= RF_LANG_CACHE_MAX_IDS &&
+        pl->code_ids.n <= RF_LANG_CACHE_MAX_IDS) {
+        RfLangCacheEntry *e = &lang_cache[lang_cache_next % RF_LANG_CACHE_SLOTS];
+        lang_cache_next = (lang_cache_next + 1) % RF_LANG_CACHE_SLOTS;
+        e->used = true;
+        e->gen = cur_gen;
+        memcpy(e->tag, tag, (size_t)len);
+        e->tag[len] = '\0';
+        e->tag_len = len;
+        e->nlang = (int)lp_idmap_count(pl->lang_set);
+        memcpy(e->lang_ids, lp_idmap_keys(pl->lang_set), sizeof(lp_id) * (size_t)e->nlang);
+        e->ncodes = (int)pl->code_ids.n;
+        memcpy(e->code_ids, pl->code_ids.v, sizeof(lp_id) * (size_t)e->ncodes);
+    }
 }
 
 static void rf_pref_lang_free(RfPrefLang *pl)
@@ -994,7 +1041,7 @@ static void rf_score_strand_langs(RfRawStrand *hits, size_t nhits,
 
                 for (size_t i = 0; i < samples.n; i++) {
                     DescSample *ds = &samples.v[i];
-                    for (int k = 0; k < ds->nraw && ds->nwords < 6; k++) {
+                    for (int k = 0; k < ds->nraw && ds->nwords < 3; k++) {
                         const PgLabelEntry *we = lp_idmap_lookup(wtxt, &ds->raw_words[k]);
                         if (!we || we->is_hex || !we->text || we->len <= 0) continue;
                         if (rf_is_ascii_digits(we->text, we->len)) continue;
@@ -1011,27 +1058,55 @@ static void rf_score_strand_langs(RfRawStrand *hits, size_t nhits,
                 lp_idmap_free(wtxt);
 
                 if (probe_words.n > 0) {
+                    int16 *word_tiers = palloc(sizeof(int16) * probe_words.n);
+                    lp_pg_lookup_entity_tiers(probe_words.v, probe_words.n, word_tiers);
                     bool *wmatched = palloc0(sizeof(bool) * probe_words.n);
                     lp_id *rem_words = palloc(sizeof(lp_id) * probe_words.n);
                     int *rem_orig = palloc(sizeof(int) * probe_words.n);
+                    /* Group words by target lexical-holder tier: tier <= 1 words live in physicality_t2
+                     * (floor=0, ceil=2), avoiding 24 GB physicality_t3 / 14 GB t5 scans for real words;
+                     * higher-tier words probe only their exact holder tier (floor=t, ceil=t+1). */
                     for (size_t ci = 0; ci < pl->code_ids.n; ci++) {
-                        int nrem = 0;
+                        int nrem_lo = 0;
+                        int16 max_hi_tier = -1;
                         for (size_t wi = 0; wi < probe_words.n; wi++) {
-                            if (!wmatched[wi]) {
-                                rem_words[nrem] = probe_words.v[wi];
-                                rem_orig[nrem] = (int)wi;
-                                nrem++;
+                            if (wmatched[wi]) continue;
+                            if (word_tiers[wi] <= 1) {
+                                rem_words[nrem_lo] = probe_words.v[wi];
+                                rem_orig[nrem_lo] = (int)wi;
+                                nrem_lo++;
+                            } else if (word_tiers[wi] > max_hi_tier) {
+                                max_hi_tier = word_tiers[wi];
                             }
                         }
-                        if (nrem == 0) break;
-                        RfWordLangProbe wp = { .matched = wmatched, .orig_idx = rem_orig, .nwords = nrem };
-                        lp_pg_holders_bounded_direct(rem_words, nrem,
-                                                     &pl->code_ids.v[ci], 1,
-                                                     true, 0, 2, 1, 3, 0, 0,
-                                                     rf_word_lang_hit, &wp);
+                        if (nrem_lo > 0) {
+                            RfWordLangProbe wp = { .matched = wmatched, .orig_idx = rem_orig, .nwords = nrem_lo };
+                            lp_pg_holders_bounded_direct(rem_words, nrem_lo,
+                                                         &pl->code_ids.v[ci], 1,
+                                                         true, 0, 2, 1, 3, 0, 0,
+                                                         rf_word_lang_hit, &wp);
+                        }
+                        for (int16 wt = 2; wt <= max_hi_tier; wt++) {
+                            int nrem_hi = 0;
+                            for (size_t wi = 0; wi < probe_words.n; wi++) {
+                                if (!wmatched[wi] && word_tiers[wi] == wt) {
+                                    rem_words[nrem_hi] = probe_words.v[wi];
+                                    rem_orig[nrem_hi] = (int)wi;
+                                    nrem_hi++;
+                                }
+                            }
+                            if (nrem_hi > 0) {
+                                RfWordLangProbe wp = { .matched = wmatched, .orig_idx = rem_orig, .nwords = nrem_hi };
+                                lp_pg_holders_bounded_direct(rem_words, nrem_hi,
+                                                             &pl->code_ids.v[ci], 1,
+                                                             true, wt, (int16)(wt + 1), 1, 3, 0, 0,
+                                                             rf_word_lang_hit, &wp);
+                            }
+                        }
                     }
                     pfree(rem_orig);
                     pfree(rem_words);
+                    pfree(word_tiers);
                     for (size_t i = 0; i < samples.n; i++) {
                         const DescSample *ds = &samples.v[i];
                         if (ds->nwords == 0) continue;
@@ -1400,9 +1475,9 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
         }
 
         /* ---- Rounds 2..max_rounds: strictly balanced per occurrence ---- */
-        int per_occ_seed_cap = Max(4, Min((keep + nocc - 1) / nocc, 24));
+        int per_occ_seed_cap = Max(4, Min((keep + nocc - 1) / nocc, 12));
         if (per_occ_seed_cap > keep) per_occ_seed_cap = keep;
-        int per_occ_row_cap = Min(Max(keep * 2, 64), 512);
+        int per_occ_row_cap = Min(Max(keep, 64), 256);
 
         for (int32 rnd = 2; rnd <= max_rounds; rnd++) {
             CHECK_FOR_INTERRUPTS();
@@ -1531,7 +1606,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
             lp_id *rseed_ids = palloc(sizeof(lp_id) * rseeds.n);
             for (size_t i = 0; i < rseeds.n; i++) rseed_ids[i] = rseeds.v[i].id;
 
-            int64 r_fan = Min(Max((int64)keep, (int64)64), (int64)192);
+            int64 r_fan = Min(Max((int64)keep, (int64)48), (int64)96);
             RfStrandCollect scr = { .anchors = rseed_ids, .nanchors = (int)rseeds.n };
             lp_pg_claims_each_direct(rseed_ids, (int)rseeds.n, r_fan, UINT64_C(1),
                                      NULL, 0, 0, NULL, 0, 0, NULL, 0,
