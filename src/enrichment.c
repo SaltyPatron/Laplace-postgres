@@ -947,8 +947,10 @@ Datum laplace_stage_own(PG_FUNCTION_ARGS)
                             errmsg("laplace_stage_own requires unclaimed private load tables owned by the caller")));
         Oid oid = DatumGetObjectId(elems[i]);
         Relation rel = try_relation_open(oid, AccessShareLock);
+        bool kind_persist_ok = (rel && ((rel->rd_rel->relkind == RELKIND_RELATION && rel->rd_rel->relpersistence == RELPERSISTENCE_UNLOGGED) ||
+                                        rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE));
         if (!rel || !OidIsValid(stage_ns) || RelationGetNamespace(rel) != stage_ns ||
-            rel->rd_rel->relkind != RELKIND_RELATION || rel->rd_rel->relpersistence != RELPERSISTENCE_UNLOGGED ||
+            !kind_persist_ok ||
             !has_privs_of_role(uid, rel->rd_rel->relowner) ||
             !stage_name_matches_token(RelationGetRelationName(rel), load_token)) {
             if (rel) table_close(rel, NoLock);
@@ -1031,8 +1033,9 @@ Datum laplace_stage_retire(PG_FUNCTION_ARGS)
         HeapTuple ctup = SearchSysCache1(RELOID, ObjectIdGetDatum(objoid));
         if (!HeapTupleIsValid(ctup)) { pfree(desc); ExecClearTuple(slot); continue; }
         Form_pg_class cls = (Form_pg_class)GETSTRUCT(ctup);
-        bool keep = (cls->relnamespace == stage_ns && cls->relkind == RELKIND_RELATION &&
-                     cls->relpersistence == RELPERSISTENCE_UNLOGGED &&
+        bool keep = (cls->relnamespace == stage_ns &&
+                     ((cls->relkind == RELKIND_RELATION && cls->relpersistence == RELPERSISTENCE_UNLOGGED) ||
+                      cls->relkind == RELKIND_PARTITIONED_TABLE) &&
                      has_privs_of_role(uid, cls->relowner) &&
                      stage_name_matches_token(NameStr(cls->relname), tok));
         ReleaseSysCache(ctup);

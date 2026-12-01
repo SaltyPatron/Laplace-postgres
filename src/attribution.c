@@ -108,16 +108,25 @@ static Oid pg_series_stage(Oid id, const char *column, Oid native_id, bool local
     return id;
 }
 
-static void require_stage_kind(Oid id, bool allow_temp, const char *err_msg)
+static void require_stage_kind_ex(Oid id, bool allow_temp, bool allow_partitioned, const char *err_msg)
 {
     Relation rel = table_open(id, AccessShareLock);
     Oid ns = RelationGetNamespace(rel);
-    bool stage_ok = (ns == get_namespace_oid("stage", true) && rel->rd_rel->relpersistence == RELPERSISTENCE_UNLOGGED);
-    bool temp_ok = (allow_temp && isTempNamespace(ns) && rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP);
-    bool ok = (rel->rd_rel->relkind == RELKIND_RELATION) && (stage_ok || temp_ok);
+    Oid stage_ns = get_namespace_oid("stage", true);
+    bool rel_stage_ok = (rel->rd_rel->relkind == RELKIND_RELATION && ns == stage_ns &&
+                         rel->rd_rel->relpersistence == RELPERSISTENCE_UNLOGGED);
+    bool rel_temp_ok = (allow_temp && rel->rd_rel->relkind == RELKIND_RELATION && isTempNamespace(ns) &&
+                        rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP);
+    bool part_stage_ok = (allow_partitioned && rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE && ns == stage_ns);
+    bool ok = rel_stage_ok || rel_temp_ok || part_stage_ok;
     table_close(rel, NoLock);
     if (!ok)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("%s", err_msg)));
+}
+
+static void require_stage_kind(Oid id, bool allow_temp, const char *err_msg)
+{
+    require_stage_kind_ex(id, allow_temp, false, err_msg);
 }
 
 static void require_rel_priv(Oid relid, AclMode mode)
@@ -1832,13 +1841,14 @@ static void capture_witness_meta(const lp_id *id, const lp_id *lineage, double t
 typedef struct {
     lp_id claim, witness, lineage;
     int64 games, tokens;
-    double score, trust;
+    double score, trust, wins;
     int32 pos;
-    bool has_lin, has_pos, has_trust;
+    bool has_lin, has_pos, has_trust, has_wins;
     Oid partition;
     ItemPointerData tid;
     bool found;
 } MeasureAttestItem;
+typedef lp_vec(MeasureAttestItem) MeasureAttestItemVec;
 
 static int measure_attest_cmp(const void *a, const void *b)
 {
@@ -2071,7 +2081,7 @@ Datum laplace_measure_witness(PG_FUNCTION_ARGS)
     PartitionKey pkey = RelationGetPartitionKey(parent);
     PartitionDesc pdesc = pkey ? RelationGetPartitionDesc(parent, true) : NULL;
 
-    lp_vec(MeasureAttestItem) items = {0};
+    MeasureAttestItemVec items = {0};
     for (size_t i = 0; i < series.n; i++) {
         const PgContainedSeriesRow *s = &series.v[i];
         if (!isfinite(s->games) || s->games <= 0 || s->games > 9007199254740992.0) continue;
@@ -3202,7 +3212,14 @@ typedef struct {
     double wins, dep_trust, wit_trust;
     int32 pos;
     bool has_lin, has_pos, has_dep_trust;
+    Oid partition;
 } RestoreGroup;
+
+static int restore_group_part_cmp(const void *a, const void *b)
+{
+    const RestoreGroup *x = a, *y = b;
+    return (x->partition > y->partition) - (x->partition < y->partition);
+}
 
 PG_FUNCTION_INFO_V1(laplace_stage_restore_pruned);
 Datum laplace_stage_restore_pruned(PG_FUNCTION_ARGS)
@@ -3225,7 +3242,7 @@ Datum laplace_stage_restore_pruned(PG_FUNCTION_ARGS)
                         errmsg("laplace_stage_restore_pruned requires distinct UNLOGGED stage tables")));
     }
     require_stage_kind(wit_oid, true, "laplace_stage_restore_pruned requires UNLOGGED stage tables");
-    require_stage_kind(delta_oid, false, "laplace_stage_restore_pruned requires UNLOGGED stage tables");
+    require_stage_kind_ex(delta_oid, false, true, "laplace_stage_restore_pruned requires UNLOGGED stage tables");
     require_rel_priv(wit_oid, ACL_SELECT);
     require_rel_priv(delta_oid, ACL_SELECT | ACL_INSERT);
 
@@ -3361,49 +3378,70 @@ Datum laplace_stage_restore_pruned(PG_FUNCTION_ARGS)
 
     int64 inserted = 0;
     if (groups.n > 0) {
-        PgRelWriter dw;
-        pg_writer_open(&dw, delta_oid, true);
-        AttrNumber ac = require_attnum(delta_oid, "claim", native_id, NULL);
-        AttrNumber aw = require_attnum(delta_oid, "witness", native_id, NULL);
-        AttrNumber al = require_attnum(delta_oid, "lineage", native_id, NULL);
-        AttrNumber ag = require_attnum(delta_oid, "games", INT8OID, NULL);
-        AttrNumber atok = require_attnum(delta_oid, "tokens", INT8OID, NULL);
-        AttrNumber ascore = require_attnum(delta_oid, "score", FLOAT8OID, NULL);
-        AttrNumber apos = require_attnum(delta_oid, "position", INT4OID, NULL);
-        AttrNumber atrust = require_attnum(delta_oid, "trust", FLOAT8OID, NULL);
-        AttrNumber awins = require_attnum(delta_oid, "wins", FLOAT8OID, NULL);
-
-        bool *assigned = palloc0(sizeof(bool) * (size_t)dw.td->natts);
-        assigned[ac - 1] = assigned[aw - 1] = assigned[al - 1] = assigned[ag - 1] = true;
-        assigned[atok - 1] = assigned[ascore - 1] = assigned[apos - 1] = assigned[atrust - 1] = assigned[awins - 1] = true;
-
-        for (size_t i = 0; i < groups.n; i++) {
-            CHECK_FOR_INTERRUPTS();
-            const RestoreGroup *g = &groups.v[i];
-            if (g->games <= 0) continue;
-            int64 tokens = Max(g->tokens, g->games);
-            double score = fmin(1.0, fmax(0.0, g->wins / (double)g->games));
-            double trust = g->has_dep_trust ? g->dep_trust : g->wit_trust;
-
-            ExecClearTuple(dw.new_slot);
-            pg_writer_fill_unset(&dw, assigned);
-            dw.new_slot->tts_values[ac - 1] = PointerGetDatum(&g->claim); dw.new_slot->tts_isnull[ac - 1] = false;
-            dw.new_slot->tts_values[aw - 1] = PointerGetDatum(&g->witness); dw.new_slot->tts_isnull[aw - 1] = false;
-            dw.new_slot->tts_values[al - 1] = g->has_lin ? PointerGetDatum(&g->lineage) : (Datum)0;
-            dw.new_slot->tts_isnull[al - 1] = !g->has_lin;
-            dw.new_slot->tts_values[ag - 1] = Int64GetDatum(g->games); dw.new_slot->tts_isnull[ag - 1] = false;
-            dw.new_slot->tts_values[atok - 1] = Int64GetDatum(tokens); dw.new_slot->tts_isnull[atok - 1] = false;
-            dw.new_slot->tts_values[ascore - 1] = Float8GetDatum(score); dw.new_slot->tts_isnull[ascore - 1] = false;
-            dw.new_slot->tts_values[apos - 1] = g->has_pos ? Int32GetDatum(g->pos) : (Datum)0;
-            dw.new_slot->tts_isnull[apos - 1] = !g->has_pos;
-            dw.new_slot->tts_values[atrust - 1] = Float8GetDatum(trust); dw.new_slot->tts_isnull[atrust - 1] = false;
-            dw.new_slot->tts_values[awins - 1] = Float8GetDatum(g->wins); dw.new_slot->tts_isnull[awins - 1] = false;
-            ExecStoreVirtualTuple(dw.new_slot);
-            pg_writer_insert_new_slot(&dw);
-            inserted++;
+        Relation target_rel = table_open(delta_oid, AccessShareLock);
+        bool is_part = (target_rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE);
+        if (is_part) {
+            PartitionKey pkey = RelationGetPartitionKey(target_rel);
+            PartitionDesc pdesc = pkey ? RelationGetPartitionDesc(target_rel, true) : NULL;
+            for (size_t i = 0; i < groups.n; i++)
+                groups.v[i].partition = lp_pg_enrichment_partition(delta_oid, pkey, pdesc, PointerGetDatum(&groups.v[i].claim));
+            lp_sort(groups.v, groups.n, sizeof(*groups.v), restore_group_part_cmp);
+        } else {
+            for (size_t i = 0; i < groups.n; i++) groups.v[i].partition = delta_oid;
         }
-        pfree(assigned);
-        pg_writer_close(&dw);
+        table_close(target_rel, NoLock);
+
+        for (size_t begin = 0; begin < groups.n;) {
+            size_t end = begin + 1;
+            while (end < groups.n && groups.v[end].partition == groups.v[begin].partition) end++;
+            Oid part_oid = groups.v[begin].partition;
+            PgRelWriter dw;
+            pg_writer_open(&dw, part_oid, true);
+            AttrNumber ac = require_attnum(part_oid, "claim", native_id, NULL);
+            AttrNumber aw = require_attnum(part_oid, "witness", native_id, NULL);
+            AttrNumber al = require_attnum(part_oid, "lineage", native_id, NULL);
+            AttrNumber ag = require_attnum(part_oid, "games", INT8OID, NULL);
+            AttrNumber atok = require_attnum(part_oid, "tokens", INT8OID, NULL);
+            AttrNumber ascore = require_attnum(part_oid, "score", FLOAT8OID, NULL);
+            AttrNumber apos = require_attnum(part_oid, "position", INT4OID, NULL);
+            AttrNumber atrust = require_attnum(part_oid, "trust", FLOAT8OID, NULL);
+            AttrNumber awins = require_attnum(part_oid, "wins", FLOAT8OID, NULL);
+
+            bool *assigned = palloc0(sizeof(bool) * (size_t)dw.td->natts);
+            assigned[ac - 1] = assigned[aw - 1] = assigned[al - 1] = assigned[ag - 1] = true;
+            assigned[atok - 1] = assigned[ascore - 1] = assigned[apos - 1] = assigned[atrust - 1] = assigned[awins - 1] = true;
+
+            for (size_t i = begin; i < end; i++) {
+                CHECK_FOR_INTERRUPTS();
+                const RestoreGroup *g = &groups.v[i];
+                if (g->games <= 0) continue;
+                int64 tokens = Max(g->tokens, g->games);
+                double score = fmin(1.0, fmax(0.0, g->wins / (double)g->games));
+                double trust = g->has_dep_trust ? g->dep_trust : g->wit_trust;
+
+                TupleTableSlot *ins_slot = pg_writer_acquire_insert_slot(&dw);
+                ExecClearTuple(ins_slot);
+                pg_writer_fill_unset_slot(&dw, ins_slot, assigned);
+                ins_slot->tts_values[ac - 1] = PointerGetDatum(&g->claim); ins_slot->tts_isnull[ac - 1] = false;
+                ins_slot->tts_values[aw - 1] = PointerGetDatum(&g->witness); ins_slot->tts_isnull[aw - 1] = false;
+                ins_slot->tts_values[al - 1] = g->has_lin ? PointerGetDatum(&g->lineage) : (Datum)0;
+                ins_slot->tts_isnull[al - 1] = !g->has_lin;
+                ins_slot->tts_values[ag - 1] = Int64GetDatum(g->games); ins_slot->tts_isnull[ag - 1] = false;
+                ins_slot->tts_values[atok - 1] = Int64GetDatum(tokens); ins_slot->tts_isnull[atok - 1] = false;
+                ins_slot->tts_values[ascore - 1] = Float8GetDatum(score); ins_slot->tts_isnull[ascore - 1] = false;
+                ins_slot->tts_values[apos - 1] = g->has_pos ? Int32GetDatum(g->pos) : (Datum)0;
+                ins_slot->tts_isnull[apos - 1] = !g->has_pos;
+                ins_slot->tts_values[atrust - 1] = Float8GetDatum(trust); ins_slot->tts_isnull[atrust - 1] = false;
+                ins_slot->tts_values[awins - 1] = Float8GetDatum(g->wins); ins_slot->tts_isnull[awins - 1] = false;
+                ExecStoreVirtualTuple(ins_slot);
+                pg_writer_commit_insert_slot(&dw);
+                inserted++;
+            }
+            pg_writer_flush_inserts(&dw);
+            pfree(assigned);
+            pg_writer_close(&dw);
+            begin = end;
+        }
     }
     lp_vec_free(&groups);
     if (inserted > 0) CommandCounterIncrement();
@@ -3423,6 +3461,78 @@ static int publish_attest_cmp(const void *a, const void *b)
     return x->has_lin ? lp_id_cmp(&x->lineage, &y->lineage) : 0;
 }
 
+static void scan_pending_leaf(Oid scan_oid, Oid native_id, Oid att_oid, PartitionKey att_pkey, PartitionDesc att_pdesc,
+                              Snapshot snap, uint16_t bucket_mask, bool has_wit_override, const lp_id *wit_override,
+                              MeasureAttestItemVec *items)
+{
+    Relation rel = table_open(scan_oid, AccessShareLock);
+    if (rel->rd_rel->relkind != RELKIND_RELATION || rel->rd_rel->relpersistence != RELPERSISTENCE_UNLOGGED) {
+        table_close(rel, NoLock);
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("laplace_stage_publish_attestations requires UNLOGGED pending leaf partitions")));
+    }
+    AttrNumber pc = require_attnum(scan_oid, "claim", native_id, NULL);
+    AttrNumber pw = require_attnum(scan_oid, "witness", native_id, NULL);
+    AttrNumber pl = require_attnum(scan_oid, "lineage", native_id, NULL);
+    AttrNumber pg_col = require_attnum(scan_oid, "games", InvalidOid, NULL);
+    AttrNumber ptok = require_attnum(scan_oid, "tokens", InvalidOid, NULL);
+    AttrNumber pscore = require_attnum(scan_oid, "score", InvalidOid, NULL);
+    AttrNumber ppos = require_attnum(scan_oid, "position", INT4OID, NULL);
+    AttrNumber ptrust = require_attnum(scan_oid, "trust", InvalidOid, NULL);
+    AttrNumber pwins = get_attnum(scan_oid, "wins");
+    Oid tg = get_atttype(scan_oid, pg_col);
+    Oid ttok = get_atttype(scan_oid, ptok);
+    Oid tscore = get_atttype(scan_oid, pscore);
+    Oid ttrust = get_atttype(scan_oid, ptrust);
+    Oid twins = (pwins != InvalidAttrNumber) ? get_atttype(scan_oid, pwins) : InvalidOid;
+
+    TableScanDesc pscan = table_beginscan(rel, snap, 0, NULL);
+    TupleTableSlot *pslot = table_slot_create(rel, NULL);
+    while (table_scan_getnextslot(pscan, ForwardScanDirection, pslot)) {
+        CHECK_FOR_INTERRUPTS();
+        bool nc = false, nw = false, nl = false, ng = false, nt = false, ns = false, np = false, ntr = false;
+        MeasureAttestItem m = {0};
+        Datum v = slot_getattr(pslot, pc, &nc);
+        if (nc) pg_series_invalid();
+        memcpy(m.claim.b, DatumGetPointer(v), sizeof(lp_id));
+        if (!((bucket_mask >> (m.claim.b[0] >> 4)) & 1u)) { ExecClearTuple(pslot); continue; }
+        if (has_wit_override) {
+            m.witness = *wit_override;
+        } else {
+            v = slot_getattr(pslot, pw, &nw);
+            if (nw) pg_series_invalid();
+            memcpy(m.witness.b, DatumGetPointer(v), sizeof(lp_id));
+        }
+        v = slot_getattr(pslot, pl, &nl);
+        m.has_lin = !nl;
+        if (!nl) memcpy(m.lineage.b, DatumGetPointer(v), sizeof(lp_id));
+        m.games = read_int64_slot(pslot, pg_col, tg, &ng);
+        if (ng || m.games <= 0) pg_series_invalid();
+        m.tokens = read_int64_slot(pslot, ptok, ttok, &nt);
+        if (nt) pg_series_invalid();
+        m.tokens = Max(m.tokens, m.games);
+        m.score = read_float8_slot(pslot, pscore, tscore, &ns);
+        if (ns) pg_series_invalid();
+        if (pwins != InvalidAttrNumber) {
+            bool nwi = false;
+            double wv = read_float8_slot(pslot, pwins, twins, &nwi);
+            if (!nwi) { m.wins = wv; m.has_wins = true; }
+        }
+        v = slot_getattr(pslot, ppos, &np);
+        m.has_pos = !np;
+        if (!np) m.pos = DatumGetInt32(v);
+        m.trust = read_float8_slot(pslot, ptrust, ttrust, &ntr);
+        if (ntr) pg_series_invalid();
+        m.has_trust = true;
+        m.partition = lp_pg_enrichment_partition(att_oid, att_pkey, att_pdesc, PointerGetDatum(&m.claim));
+        lp_push(items, m);
+        ExecClearTuple(pslot);
+    }
+    ExecDropSingleTupleTableSlot(pslot);
+    table_endscan(pscan);
+    table_close(rel, NoLock);
+}
+
 PG_FUNCTION_INFO_V1(laplace_stage_publish_attestations);
 Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
 {
@@ -3430,35 +3540,26 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_stage_publish_attestations requires an UNLOGGED pending stage table")));
     Oid pending_oid = PG_GETARG_OID(0);
-    require_stage_kind(pending_oid, false, "laplace_stage_publish_attestations requires an UNLOGGED pending stage table");
+    require_stage_kind_ex(pending_oid, false, true, "laplace_stage_publish_attestations requires an UNLOGGED pending stage table");
     require_rel_priv(pending_oid, ACL_SELECT);
 
     Oid affected_oid = (PG_NARGS() > 1 && !PG_ARGISNULL(1)) ? PG_GETARG_OID(1) : InvalidOid;
-    if (OidIsValid(affected_oid)) {
-        if (affected_oid == pending_oid)
-            ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                            errmsg("laplace_stage_publish_attestations requires distinct pending and affected tables")));
+    bool derive_affected = (OidIsValid(affected_oid) && affected_oid == pending_oid);
+    if (OidIsValid(affected_oid) && !derive_affected) {
         require_stage_kind(affected_oid, true, "laplace_stage_publish_attestations requires an UNLOGGED affected stage table");
         require_rel_priv(affected_oid, ACL_SELECT);
     }
+
+    bool has_wit_override = (PG_NARGS() > 4 && !PG_ARGISNULL(4));
+    lp_id wit_override = {0};
+    if (has_wit_override) memcpy(wit_override.b, DatumGetPointer(PG_GETARG_DATUM(4)), sizeof(lp_id));
 
     Oid att_oid = lp_pg_relation("attestation");
     require_rel_priv(att_oid, ACL_SELECT | ACL_INSERT | ACL_UPDATE);
     Oid native_id = get_atttype(att_oid, get_attnum(att_oid, "claim"));
 
     Relation pending_rel = table_open(pending_oid, AccessShareLock);
-    AttrNumber pc = require_attnum(pending_oid, "claim", native_id, NULL);
-    AttrNumber pw = require_attnum(pending_oid, "witness", native_id, NULL);
-    AttrNumber pl = require_attnum(pending_oid, "lineage", native_id, NULL);
-    AttrNumber pg_col = require_attnum(pending_oid, "games", InvalidOid, NULL);
-    AttrNumber ptok = require_attnum(pending_oid, "tokens", InvalidOid, NULL);
-    AttrNumber pscore = require_attnum(pending_oid, "score", InvalidOid, NULL);
-    AttrNumber ppos = require_attnum(pending_oid, "position", INT4OID, NULL);
-    AttrNumber ptrust = require_attnum(pending_oid, "trust", InvalidOid, NULL);
-    Oid tg = get_atttype(pending_oid, pg_col);
-    Oid ttok = get_atttype(pending_oid, ptok);
-    Oid tscore = get_atttype(pending_oid, pscore);
-    Oid ttrust = get_atttype(pending_oid, ptrust);
+    bool pending_partitioned = (pending_rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE);
 
     Relation att_parent = table_open(att_oid, AccessShareLock);
     PartitionKey pkey = RelationGetPartitionKey(att_parent);
@@ -3473,44 +3574,33 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
         bucket_mask = (uint16_t)raw_mask;
     }
 
-    lp_vec(MeasureAttestItem) items = {0};
+    MeasureAttestItemVec items = {0};
     Snapshot snap = GetActiveSnapshot();
     if (bucket_mask != 0) {
-        TableScanDesc pscan = table_beginscan(pending_rel, snap, 0, NULL);
-        TupleTableSlot *pslot = table_slot_create(pending_rel, NULL);
-        while (table_scan_getnextslot(pscan, ForwardScanDirection, pslot)) {
-            CHECK_FOR_INTERRUPTS();
-            bool nc = false, nw = false, nl = false, ng = false, nt = false, ns = false, np = false, ntr = false;
-            MeasureAttestItem m = {0};
-            Datum v = slot_getattr(pslot, pc, &nc);
-            if (nc) pg_series_invalid();
-            memcpy(m.claim.b, DatumGetPointer(v), sizeof(lp_id));
-            if (!((bucket_mask >> (m.claim.b[0] >> 4)) & 1u)) { ExecClearTuple(pslot); continue; }
-            v = slot_getattr(pslot, pw, &nw);
-            if (nw) pg_series_invalid();
-            memcpy(m.witness.b, DatumGetPointer(v), sizeof(lp_id));
-            v = slot_getattr(pslot, pl, &nl);
-            m.has_lin = !nl;
-            if (!nl) memcpy(m.lineage.b, DatumGetPointer(v), sizeof(lp_id));
-            m.games = read_int64_slot(pslot, pg_col, tg, &ng);
-            if (ng || m.games <= 0) pg_series_invalid();
-            m.tokens = read_int64_slot(pslot, ptok, ttok, &nt);
-            if (nt) pg_series_invalid();
-            m.tokens = Max(m.tokens, m.games);
-            m.score = read_float8_slot(pslot, pscore, tscore, &ns);
-            if (ns) pg_series_invalid();
-            v = slot_getattr(pslot, ppos, &np);
-            m.has_pos = !np;
-            if (!np) m.pos = DatumGetInt32(v);
-            m.trust = read_float8_slot(pslot, ptrust, ttrust, &ntr);
-            if (ntr) pg_series_invalid();
-            m.has_trust = true;
-            m.partition = lp_pg_enrichment_partition(att_oid, pkey, pdesc, PointerGetDatum(&m.claim));
-            lp_push(&items, m);
-            ExecClearTuple(pslot);
+        if (pending_partitioned) {
+            PartitionKey ppkey = RelationGetPartitionKey(pending_rel);
+            PartitionDesc ppdesc = ppkey ? RelationGetPartitionDesc(pending_rel, true) : NULL;
+            Oid targets[16];
+            int nt = 0;
+            if (ppdesc && ppdesc->nparts > 0) {
+                for (int b = 0; b < 16; b++) {
+                    if (!((bucket_mask >> b) & 1u)) continue;
+                    lp_id probe = {{0}};
+                    probe.b[0] = (uint8_t)(b << 4);
+                    Oid part = lp_pg_enrichment_partition(pending_oid, ppkey, ppdesc, PointerGetDatum(&probe));
+                    if (!OidIsValid(part)) continue;
+                    bool dup = false;
+                    for (int k = 0; k < nt; k++) if (targets[k] == part) { dup = true; break; }
+                    if (!dup && nt < 16) targets[nt++] = part;
+                }
+            }
+            for (int k = 0; k < nt; k++)
+                scan_pending_leaf(targets[k], native_id, att_oid, pkey, pdesc, snap,
+                                  bucket_mask, has_wit_override, &wit_override, &items);
+        } else {
+            scan_pending_leaf(pending_oid, native_id, att_oid, pkey, pdesc, snap,
+                              bucket_mask, has_wit_override, &wit_override, &items);
         }
-        ExecDropSingleTupleTableSlot(pslot);
-        table_endscan(pscan);
     }
     table_close(pending_rel, NoLock);
     table_close(att_parent, NoLock);
@@ -3593,9 +3683,13 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
                 MeasureAttestItem *dst = &items.v[keep - 1];
                 const MeasureAttestItem *src = &items.v[i];
                 int64 total_games = dst->games + src->games;
-                double total_wins = dst->score * (double)dst->games + src->score * (double)src->games;
+                double dst_wins = dst->has_wins ? dst->wins : dst->score * (double)dst->games;
+                double src_wins = src->has_wins ? src->wins : src->score * (double)src->games;
+                double total_wins = dst_wins + src_wins;
                 dst->games = total_games;
                 dst->tokens += src->tokens;
+                dst->wins = total_wins;
+                dst->has_wins = (dst->has_wins && src->has_wins);
                 dst->score = total_games > 0 ? fmin(1.0, fmax(0.0, total_wins / (double)total_games)) : 0.0;
                 if (src->has_pos && (!dst->has_pos || src->pos < dst->pos)) { dst->pos = src->pos; dst->has_pos = true; }
                 if (src->has_trust) {
@@ -3708,11 +3802,27 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
         }
         CommandCounterIncrement();
     }
+
+    lp_idmap *derived_claims = NULL;
+    uint16_t derived_buckets = 0;
+    if (derive_affected && bucket_mask != 0 && items.n > 0) {
+        derived_claims = lp_idmap_new();
+        for (size_t i = 0; i < items.n; i++) {
+            if (i == 0 || !lp_id_eq(&items.v[i - 1].claim, &items.v[i].claim)) {
+                lp_idmap_put(derived_claims, &items.v[i].claim, NULL);
+                derived_buckets |= (uint16_t)(1u << (items.v[i].claim.b[0] >> 4));
+            }
+        }
+    }
     lp_vec_free(&items);
     if (new_wmap) lp_idmap_free(new_wmap);
 
     int64 consensus_rows = 0;
-    if (OidIsValid(affected_oid) && bucket_mask != 0) {
+    if (derive_affected) {
+        if (derived_claims && lp_idmap_count(derived_claims) > 0)
+            consensus_rows = attest_stage_core(InvalidOid, native_id, derived_claims, derived_buckets);
+        if (derived_claims) lp_idmap_free(derived_claims);
+    } else if (OidIsValid(affected_oid) && bucket_mask != 0) {
         lp_idmap *claims = lp_idmap_new();
         uint16_t buckets = 0;
         collect_stage_claims_masked(affected_oid, native_id, bucket_mask, claims, &buckets);

@@ -240,6 +240,11 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_stage_publish_attestations(pendin
     LANGUAGE c VOLATILE
     AS 'MODULE_PATHNAME', 'laplace_stage_publish_attestations';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_stage_publish_attestations(pending regclass, affected regclass, witness_ids @extschema@.blake3[], bucket_mask integer, witness_override @extschema@.blake3,
+    OUT admitted bigint, OUT consensus_rows bigint) RETURNS record
+    LANGUAGE c VOLATILE
+    AS 'MODULE_PATHNAME', 'laplace_stage_publish_attestations';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_present_ids_tier(ids @extschema@.blake3[], target_tier smallint,
     OUT id @extschema@.blake3, OUT ordinal bigint) RETURNS SETOF record
     LANGUAGE c STABLE STRICT SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE

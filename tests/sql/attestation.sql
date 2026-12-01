@@ -317,6 +317,49 @@ BEGIN
   EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
 END $$;
 ROLLBACK TO private_observation_windows;
+SAVEPOINT direct_partitioned_pending;
+DO $$
+DECLARE c_part blake3 := pg_temp.series_node(ARRAY[laplace_id('lpcheckxdog'), laplace_id('lpcheckxthree')], 'claim');
+        w_part blake3 := pg_temp.series_node(ARRAY[laplace_id('lpcheckxsource'), laplace_id('lpcheckxthree')]);
+        prov blake3 := laplace_id('lpcheckxtwo');
+        b_idx int := get_byte(decode(c_part::text, 'hex'), 0) >> 4;
+        b_mask int := 1 << b_idx;
+        i int; hx text; lo text; hi text;
+        pub record; expected record; got record;
+BEGIN
+  PERFORM laplace_ensure_stage();
+  CREATE TABLE stage.lp_pending_9999991 (
+    LIKE stage.attestation INCLUDING DEFAULTS,
+    wins double precision NOT NULL,
+    CHECK(games>0 AND games<=9007199254740992 AND wins>=0 AND wins<=games)
+  ) PARTITION BY RANGE (claim);
+  FOR i IN 0..15 LOOP
+    hx := to_hex(i);
+    lo := CASE WHEN i=0 THEN 'MINVALUE' ELSE quote_literal(hx||repeat('0',31)) END;
+    hi := CASE WHEN i=15 THEN 'MAXVALUE' ELSE quote_literal(to_hex(i+1)||repeat('0',31)) END;
+    EXECUTE format('CREATE UNLOGGED TABLE stage.lp_pending_9999991_%s PARTITION OF stage.lp_pending_9999991 FOR VALUES FROM (%s) TO (%s) WITH (autovacuum_enabled=false)', hx, lo, hi);
+  END LOOP;
+  PERFORM laplace_stage_own(9999991::bigint, ARRAY['stage.lp_pending_9999991'::regclass]);
+  INSERT INTO attestation(claim,witness,lineage,games,tokens,score,"position",trust)
+    VALUES (w_part, w_part, NULL, 0, 0, 0, NULL, 0.85);
+  INSERT INTO stage.lp_pending_9999991(claim,witness,lineage,games,tokens,score,trust,wins)
+    VALUES (c_part, prov, NULL, 3, 3, 0.5, 0.85, 1.5),
+           (c_part, prov, NULL, 4, 4, 0.5, 0.85, 2.0);
+  SELECT * INTO pub FROM laplace_stage_publish_attestations('stage.lp_pending_9999991','stage.lp_pending_9999991',ARRAY[w_part],b_mask,w_part);
+  IF pub.admitted <> 1 OR pub.consensus_rows <> 1 THEN
+    RAISE EXCEPTION 'partitioned direct pending publish mismatch: admitted=%, consensus=%', pub.admitted, pub.consensus_rows;
+  END IF;
+  IF NOT EXISTS (SELECT FROM attestation WHERE claim = c_part AND witness = w_part AND lineage IS NULL AND games = 7 AND tokens = 7 AND score = 0.5) THEN
+    RAISE EXCEPTION 'partitioned direct pending did not fold duplicate rows or apply witness override';
+  END IF;
+  SELECT rating, deviation, volatility, matches INTO got FROM consensus WHERE claim = c_part;
+  SELECT rating, deviation, volatility, matches INTO expected FROM laplace_series(ARRAY[w_part], ARRAY[7::bigint], ARRAY[0.5::float8], ARRAY[0.85::float8]);
+  IF (got.rating, got.deviation, got.volatility, got.matches) IS DISTINCT FROM
+     (expected.rating, expected.deviation, expected.volatility, expected.matches) THEN
+    RAISE EXCEPTION 'partitioned direct pending consensus differs from Native standing';
+  END IF;
+END $$;
+ROLLBACK TO direct_partitioned_pending;
 DO $$
 DECLARE a blake3 := (SELECT id FROM series_claims WHERE name = 'a');
         b blake3 := (SELECT id FROM series_claims WHERE name = 'b');
