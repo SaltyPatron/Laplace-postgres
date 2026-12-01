@@ -224,6 +224,9 @@ typedef void (*lp_pg_holder_visit)(const PgHolderHit *hit, void *context);
 void lp_pg_holders_direct(const lp_id *ids, int count, const lp_id *required, int nrequired,
                           bool per_part, int16 floor, int64 cap, int16 kinds,
                           lp_mask bits, int16 endpoint, lp_pg_holder_visit visit, void *context);
+void lp_pg_holders_bounded_direct(const lp_id *ids, int count, const lp_id *required, int nrequired,
+                                  bool per_part, int16 floor, int16 ceil, int64 cap, int16 kinds,
+                                  lp_mask bits, int16 endpoint, lp_pg_holder_visit visit, void *context);
 
 typedef struct {
     int64 i; lp_id entity; Datum path;
@@ -258,6 +261,7 @@ typedef struct PgSalience {
 } PgSalience;
 
 void lp_pg_salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope, PgSalience *out);
+void lp_pg_salience_df(const lp_id *ids, int count, PgSalience *out);
 
 typedef struct {
     char *text;

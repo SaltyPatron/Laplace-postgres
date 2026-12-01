@@ -694,6 +694,7 @@ static void rf_pref_lang_init(RfPrefLang *pl, const char *raw_tag, int raw_len, 
     }
 
     /* Activate directly if any candidate 2..3-char ISO code is actually present in entity. */
+    bool has_iso_code = (cand_codes.n > 0);
     if (cand_codes.n > 0) {
         size_t nc = lp_ids_unique(cand_codes.v, cand_codes.n);
         bool *present = palloc0(sizeof(bool) * nc);
@@ -720,16 +721,17 @@ static void rf_pref_lang_init(RfPrefLang *pl, const char *raw_tag, int raw_len, 
         int ncur = (int)((hop == 1) ? seeds.n : hop2_seeds.n);
         if (ncur <= 0) break;
 
+        const lp_idmap *allowed = (hop == 1 && !has_iso_code) ? hop1_rels : hop2_rels;
         lp_idmap *cands = lp_idmap_new();
         RfIsoCollect ic = {
             .seeds = cur,
             .nseeds = ncur,
-            .allowed_rels = (hop == 1) ? hop1_rels : hop2_rels,
+            .allowed_rels = allowed,
             .out_cands = cands
         };
         lp_pg_claims_each_direct(cur, ncur, 64, claim_mask,
-                                 NULL, 0, 0, NULL, 0, 0, NULL, 0,
-                                 rf_iso_claim_hit, &ic);
+                                 NULL, 0, 3, lp_idmap_keys(allowed), (int)lp_idmap_count(allowed), 3,
+                                 NULL, 0, rf_iso_claim_hit, &ic);
 
         size_t nc = lp_idmap_count(cands);
         if (nc > 0) {
@@ -839,6 +841,7 @@ static void rf_explicit_lang_hit(const PgClaimHit *hit, void *context)
 
 typedef struct {
     bool *matched;
+    const int *orig_idx;
     int nwords;
 } RfWordLangProbe;
 
@@ -848,7 +851,7 @@ static void rf_word_lang_hit(const PgHolderHit *hit, void *context)
     RfWordLangProbe *p = context;
     int64 idx = hit->ordinal - 1;
     if (idx >= 0 && idx < p->nwords)
-        p->matched[idx] = true;
+        p->matched[p->orig_idx[idx]] = true;
 }
 
 static void rf_score_strand_langs(RfRawStrand *hits, size_t nhits,
@@ -1009,13 +1012,26 @@ static void rf_score_strand_langs(RfRawStrand *hits, size_t nhits,
 
                 if (probe_words.n > 0) {
                     bool *wmatched = palloc0(sizeof(bool) * probe_words.n);
-                    RfWordLangProbe wp = { .matched = wmatched, .nwords = (int)probe_words.n };
+                    lp_id *rem_words = palloc(sizeof(lp_id) * probe_words.n);
+                    int *rem_orig = palloc(sizeof(int) * probe_words.n);
                     for (size_t ci = 0; ci < pl->code_ids.n; ci++) {
-                        lp_pg_holders_direct(probe_words.v, (int)probe_words.n,
-                                             &pl->code_ids.v[ci], 1,
-                                             true, -1, 1, 3, 0, 0,
-                                             rf_word_lang_hit, &wp);
+                        int nrem = 0;
+                        for (size_t wi = 0; wi < probe_words.n; wi++) {
+                            if (!wmatched[wi]) {
+                                rem_words[nrem] = probe_words.v[wi];
+                                rem_orig[nrem] = (int)wi;
+                                nrem++;
+                            }
+                        }
+                        if (nrem == 0) break;
+                        RfWordLangProbe wp = { .matched = wmatched, .orig_idx = rem_orig, .nwords = nrem };
+                        lp_pg_holders_bounded_direct(rem_words, nrem,
+                                                     &pl->code_ids.v[ci], 1,
+                                                     true, 0, 2, 1, 3, 0, 0,
+                                                     rf_word_lang_hit, &wp);
                     }
+                    pfree(rem_orig);
+                    pfree(rem_words);
                     for (size_t i = 0; i < samples.n; i++) {
                         const DescSample *ds = &samples.v[i];
                         if (ds->nwords == 0) continue;
@@ -1208,7 +1224,9 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
             lp_idmap_put(expanded_anchors, &seeds[i], NULL);
 
         /* ---- Round 1: strands (route 0) ---- */
-        int64 r1_fan = Max((int64)keep * 4, (int64)128);
+        int64 r1_fan = pref_lang.active
+            ? Min(Max((int64)keep * 2, (int64)128), (int64)1024)
+            : Min(Max((int64)keep * 2, (int64)128), (int64)512);
         RfStrandCollect sc1 = { .anchors = seeds, .nanchors = nocc };
         lp_pg_claims_each_direct(seeds, nocc, r1_fan, UINT64_C(1),
                                  NULL, 0, 0, NULL, 0, 0, NULL, 0,
@@ -1325,7 +1343,9 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                     for (int i = 0; i < npa; i++)
                         for (int k = 0; k < 4; k++) cen[k] += pa[4 * i + k] / (double)npa;
                 }
-                int knn_k = Max(keep, nearest);
+                int knn_k = Max(nearest * 4, 32);
+                if (knn_k > 128) knn_k = 128;
+                if (knn_k < nearest) knn_k = nearest;
                 PgKnnHit *khits = palloc(sizeof(PgKnnHit) * (Size)knn_k);
                 int nk = lp_pg_knn4d(cen, knn_k, false, 3, false, 0, NULL, khits, CurrentMemoryContext);
                 if (nk > 0) {
@@ -1380,9 +1400,9 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
         }
 
         /* ---- Rounds 2..max_rounds: strictly balanced per occurrence ---- */
-        int per_occ_seed_cap = Max(4, (keep + nocc - 1) / nocc);
+        int per_occ_seed_cap = Max(4, Min((keep + nocc - 1) / nocc, 24));
         if (per_occ_seed_cap > keep) per_occ_seed_cap = keep;
-        int per_occ_row_cap = Max(keep * 4, 64);
+        int per_occ_row_cap = Min(Max(keep * 2, 64), 512);
 
         for (int32 rnd = 2; rnd <= max_rounds; rnd++) {
             CHECK_FOR_INTERRUPTS();
@@ -1445,7 +1465,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                 if (n_all > 0) {
                     const lp_id *all_ids = lp_idmap_keys(all_cand_set);
                     PgSalience *sal_arr = palloc0(sizeof(PgSalience) * n_all);
-                    lp_pg_salience(all_ids, (int)n_all, NULL, 0, sal_arr);
+                    lp_pg_salience_df(all_ids, (int)n_all, sal_arr);
                     for (size_t i = 0; i < n_all; i++)
                         *(PgSalience *)lp_idmap_get(cand_sal_map, &all_ids[i], NULL) = sal_arr[i];
                     pfree(sal_arr);
@@ -1511,7 +1531,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
             lp_id *rseed_ids = palloc(sizeof(lp_id) * rseeds.n);
             for (size_t i = 0; i < rseeds.n; i++) rseed_ids[i] = rseeds.v[i].id;
 
-            int64 r_fan = Max((int64)keep * 6, (int64)192);
+            int64 r_fan = Min(Max((int64)keep, (int64)64), (int64)192);
             RfStrandCollect scr = { .anchors = rseed_ids, .nanchors = (int)rseeds.n };
             lp_pg_claims_each_direct(rseed_ids, (int)rseeds.n, r_fan, UINT64_C(1),
                                      NULL, 0, 0, NULL, 0, 0, NULL, 0,

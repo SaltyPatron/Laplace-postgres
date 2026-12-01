@@ -109,7 +109,7 @@ static bool key_active(lp_idmap *wanted,size_t at,uint64 h_kinds,uint64 nom_cap,
 }
 typedef bool (*ContainerVisit)(TupleTableSlot *slot,void *context);
 static void scan_container_rows(Relation parent,const char *column,lp_idmap *wanted,StrategyNumber strategy,
-                                 lp_idmap *required,bool required_any,int endpoint,lp_idmap *opposite,lp_mask bits,bool assertions,uint64 nom_cap,int16 min_floor,ContainerVisit visit,void *context)
+                                 lp_idmap *required,bool required_any,int endpoint,lp_idmap *opposite,lp_mask bits,bool assertions,uint64 nom_cap,int16 min_floor,int16 max_ceil,ContainerVisit visit,void *context)
 {
     if(GinFuzzySearchLimit)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("Native containment requires exact GIN search (gin_fuzzy_search_limit=0)")));
@@ -122,7 +122,7 @@ static void scan_container_rows(Relation parent,const char *column,lp_idmap *wan
     }
     PartitionDesc partdesc=parent->rd_rel->relkind==RELKIND_PARTITIONED_TABLE?RelationGetPartitionDesc(parent,true):NULL;
     int nparts=partdesc?partdesc->nparts:1;
-    bool prune_tier=(min_floor>=0 && partdesc!=NULL && RelationGetNamespace(parent)==lp_pg_schema() &&
+    bool prune_tier=((min_floor>=0 || max_ceil>0) && partdesc!=NULL && RelationGetNamespace(parent)==lp_pg_schema() &&
                      strcmp(RelationGetRelationName(parent),"physicality")==0);
     const Oid *canon_parts=NULL;const int16 *min_t=NULL,*max_t=NULL;int n_canon=0;
     if(prune_tier){
@@ -164,7 +164,8 @@ static void scan_container_rows(Relation parent,const char *column,lp_idmap *wan
     if(cached_parent[a_slot]!=RelationGetRelid(parent)){memset(cached_idx[a_slot],0,sizeof(cached_idx[a_slot]));cached_parent[a_slot]=RelationGetRelid(parent);}
     for(int p_idx=0;p_idx<nparts;p_idx++){
         Oid relation_id=partdesc?partdesc->oids[p_idx]:RelationGetRelid(parent);
-        if(prune_tier && canon_parts[p_idx]==relation_id && max_t[p_idx]<=min_floor)continue;
+        if(prune_tier && canon_parts[p_idx]==relation_id &&
+           ((min_floor>=0 && max_t[p_idx]<=min_floor) || (max_ceil>0 && min_t[p_idx]>max_ceil)))continue;
         CHECK_FOR_INTERRUPTS();Relation table=table_open(relation_id,AccessShareLock);
         if(table->rd_rel->relkind==RELKIND_PARTITIONED_TABLE || RelationGetNumberOfBlocks(table)==0){table_close(table,NoLock);continue;}
         if(!table->rd_tableam || !table->rd_tableam->scan_bitmap_next_tuple)
@@ -308,7 +309,7 @@ static bool container_parent(TupleTableSlot *slot,void *context)
 static void scan_containers(Relation parent,const char *column,lp_idmap *wanted,lp_idmap *parents,StrategyNumber strategy,lp_mask bits,bool assertions,int16 min_floor)
 {
     ContainerParents out={get_attnum(RelationGetRelid(parent),"entity"),parents};
-    scan_container_rows(parent,column,wanted,strategy,NULL,false,0,NULL,bits,assertions,0,min_floor,container_parent,&out);
+    scan_container_rows(parent,column,wanted,strategy,NULL,false,0,NULL,bits,assertions,0,min_floor,-1,container_parent,&out);
 }
 typedef struct {AttrNumber id,path,mask;lp_idmap *parents;lp_pg_path_visit visit;void *context;} DirectContainers;
 static bool direct_container_visit(TupleTableSlot *slot,void *context)
@@ -335,7 +336,7 @@ void lp_pg_lookup_containers(const lp_id *ids,size_t count,bool masks,bool asser
             get_attnum(RelationGetRelid(parent),"path"),
             masks?get_attnum(RelationGetRelid(parent),"mask"):InvalidAttrNumber,
             parents,visit,context};
-        scan_container_rows(parent,column,wanted,3,NULL,false,0,NULL,0,assertions,0,-1,direct_container_visit,&out);
+        scan_container_rows(parent,column,wanted,3,NULL,false,0,NULL,0,assertions,0,-1,-1,direct_container_visit,&out);
         table_close(parent,NoLock);
     }PG_FINALLY();{lp_idmap_free(wanted);lp_idmap_free(parents);}PG_END_TRY();
 }
@@ -416,7 +417,7 @@ Datum laplace_containers(PG_FUNCTION_ARGS)
  * one hub marker and none of whichever rows the heap happened to return. */
 typedef struct {
     PresenceOutput output;lp_idmap *wanted,*active_wanted,*required,*seen;int *links;
-    AttrNumber id,path,tier,mask;int floor,kinds,active_kinds,endpoint;bool per_part,count_only;int64 cap;lp_mask bits;
+    AttrNumber id,path,tier,mask;int floor,ceil,kinds,active_kinds,endpoint;bool per_part,count_only;int64 cap;lp_mask bits;
     uint64 epoch,required_epoch,saturated;Tuplestorestate *pending;MemoryContext owner;
     void (*emit_hit)(const PgHolderHit *hit,Datum mask,void *ctx);
     void *emit_ctx;
@@ -533,7 +534,8 @@ static bool holder_row(TupleTableSlot *slot,void *context)
     int eff_kinds=read->active_kinds?read->active_kinds:read->kinds;
     Datum tier=slot_getattr(slot,read->tier,&missing);
     if(missing)ereport(ERROR,(errmsg("Native holder tier is null")));
-    if(DatumGetInt16(tier)<=read->floor)return true;
+    int16 tval=DatumGetInt16(tier);
+    if(tval<=read->floor || (read->ceil>0 && tval>read->ceil))return true;
     Datum mask=slot_getattr(slot,read->mask,&missing);
     if(missing)ereport(ERROR,(errmsg("Native holder mask is null")));
     lp_mask native_mask=lp_pg_mask_native(mask);
@@ -630,7 +632,7 @@ static void run_holders_query(HolderRead *read,const lp_id *ids,int count,const 
             if(lp_idmap_count(sel_wanted)>0){
                 uint64 h_cap=((uint64)read->kinds<<60)|((uint64)read->cap+1);
                 read->active_wanted=sel_wanted;read->active_kinds=read->kinds;read->saturated=0;
-                scan_container_rows(parent,column,sel_wanted,3,read->required,false,0,NULL,read->bits,false,h_cap,(int16)read->floor,holder_row,read);
+                scan_container_rows(parent,column,sel_wanted,3,read->required,false,0,NULL,read->bits,false,h_cap,(int16)read->floor,(int16)read->ceil,holder_row,read);
                 lp_idmap_free(read->seen);read->seen=lp_idmap_new();
             }
             lp_idmap_free(sel_wanted);
@@ -643,7 +645,7 @@ static void run_holders_query(HolderRead *read,const lp_id *ids,int count,const 
                     HolderKey *ok=lp_idmap_at(one,oat);memset(ok,0,sizeof(*ok));ok->head=-1;
                     uint64 h_cap=(UINT64_C(1)<<60)|((uint64)read->cap+1);
                     read->active_wanted=one;read->active_kinds=1;read->saturated=0;
-                    scan_container_rows(parent,column,one,3,read->required,false,0,NULL,read->bits|UINT64_C(1),false,h_cap,(int16)read->floor,holder_row,read);
+                    scan_container_rows(parent,column,one,3,read->required,false,0,NULL,read->bits|UINT64_C(1),false,h_cap,(int16)read->floor,(int16)read->ceil,holder_row,read);
                     lp_idmap_free(read->seen);read->seen=lp_idmap_new();
                     lp_idmap_free(one);
                 }
@@ -653,7 +655,7 @@ static void run_holders_query(HolderRead *read,const lp_id *ids,int count,const 
                     HolderKey *ok=lp_idmap_at(one,oat);memset(ok,0,sizeof(*ok));ok->head=-1;
                     uint64 h_cap=(UINT64_C(2)<<60)|((uint64)read->cap+1);
                     read->active_wanted=one;read->active_kinds=2;read->saturated=0;
-                    scan_container_rows(parent,column,one,3,read->required,false,0,NULL,read->bits,false,h_cap,(int16)read->floor,holder_row,read);
+                    scan_container_rows(parent,column,one,3,read->required,false,0,NULL,read->bits,false,h_cap,(int16)read->floor,(int16)read->ceil,holder_row,read);
                     lp_idmap_free(read->seen);read->seen=lp_idmap_new();
                     lp_idmap_free(one);
                 }
@@ -663,7 +665,7 @@ static void run_holders_query(HolderRead *read,const lp_id *ids,int count,const 
         }else{
             uint64 h_cap=(!read->count_only && read->cap>=0)?(((uint64)read->kinds<<60)|((uint64)read->cap+1)):0;
             read->active_wanted=NULL;read->active_kinds=read->kinds;
-            scan_container_rows(parent,column,read->wanted,3,read->required,false,read->endpoint,NULL,read->bits,false,h_cap,(int16)read->floor,holder_row,read);
+            scan_container_rows(parent,column,read->wanted,3,read->required,false,read->endpoint,NULL,read->bits,false,h_cap,(int16)read->floor,(int16)read->ceil,holder_row,read);
         }
         if(read->count_only && !read->emit_hit){
             for(int i=0;i<count;i++){
@@ -706,9 +708,9 @@ static void direct_holder_visit(const PgHolderHit *hit,Datum mask,void *ctx)
     DirectHolderCtx *d=ctx; (void)mask;
     d->visit(hit,d->context);
 }
-void lp_pg_holders_direct(const lp_id *ids,int count,const lp_id *required,int nrequired,
-                          bool per_part,int16 floor,int64 cap,int16 kinds,
-                          lp_mask bits,int16 endpoint,lp_pg_holder_visit visit,void *context)
+void lp_pg_holders_bounded_direct(const lp_id *ids,int count,const lp_id *required,int nrequired,
+                                  bool per_part,int16 floor,int16 ceil,int64 cap,int16 kinds,
+                                  lp_mask bits,int16 endpoint,lp_pg_holder_visit visit,void *context)
 {
     if(count<=0||!visit)return;
     if(endpoint<0||endpoint>3)
@@ -717,9 +719,15 @@ void lp_pg_holders_direct(const lp_id *ids,int count,const lp_id *required,int n
     if(cap<-1||(!per_part&&cap>=0)||kinds<1||kinds>3)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("lp_pg_holders_direct: invalid cap or kinds")));
     struct { lp_pg_holder_visit visit; void *context; } cb={visit,context};
-    HolderRead read={.owner=CurrentMemoryContext,.per_part=per_part,.floor=floor,.cap=cap,
+    HolderRead read={.owner=CurrentMemoryContext,.per_part=per_part,.floor=floor,.ceil=ceil,.cap=cap,
         .kinds=kinds,.bits=bits,.endpoint=endpoint,.emit_hit=direct_holder_visit,.emit_ctx=&cb};
     run_holders_query(&read,ids,count,required,nrequired);
+}
+void lp_pg_holders_direct(const lp_id *ids,int count,const lp_id *required,int nrequired,
+                          bool per_part,int16 floor,int64 cap,int16 kinds,
+                          lp_mask bits,int16 endpoint,lp_pg_holder_visit visit,void *context)
+{
+    lp_pg_holders_bounded_direct(ids,count,required,nrequired,per_part,floor,-1,cap,kinds,bits,endpoint,visit,context);
 }
 PG_FUNCTION_INFO_V1(laplace_holders);
 Datum laplace_holders(PG_FUNCTION_ARGS)
@@ -1095,7 +1103,7 @@ static void run_claims_query(ClaimRead *read,const lp_id *ids,int count,const lp
         Relation paths=lp_pg_read_parent(target,&column,path_columns,lengthof(path_columns));
         read->id=get_attnum(target,"entity");read->path=get_attnum(target,"path");read->tier=get_attnum(target,"tier");read->mask=get_attnum(target,"mask");
         uint64 nom_cap=(read->each && read->limit<UINT64_MAX)?(read->has_scope?Max(read->limit*UINT64_C(32),UINT64_C(4096)):Max(read->limit,UINT64_C(64))):0;
-        scan_container_rows(paths,column,read->wanted,read->each?3:7,read->required,true,read->endpoint,read->opposite,read->bits,false,nom_cap,gin_min_floor,claim_nominate,read);
+        scan_container_rows(paths,column,read->wanted,read->each?3:7,read->required,true,read->endpoint,read->opposite,read->bits,false,nom_cap,gin_min_floor,-1,claim_nominate,read);
         table_close(paths,NoLock);
         n=lp_idmap_count(read->parents);keys=palloc_extended((n?n:1)*sizeof(*keys),MCXT_ALLOC_HUGE);
         for(size_t i=0;i<n;i++)keys[i]=(PresenceKey){.id=*lp_idmap_key(read->parents,i),.ordinal=(int64)i+1};
@@ -1520,7 +1528,7 @@ Datum laplace_held_files(PG_FUNCTION_ARGS)
             Relation parent=lp_pg_read_parent(target,&column,selected,lengthof(selected));
             walk.id=get_attnum(target,"entity");walk.path=get_attnum(target,"path");walk.mask=get_attnum(target,"mask");
             uint64 h_cap=cap>=0?((UINT64_C(3)<<60)|((uint64)cap+1)):0;
-            scan_container_rows(parent,column,walk.keys,3,NULL,false,0,NULL,0,false,h_cap,-1,held_first,&walk);
+            scan_container_rows(parent,column,walk.keys,3,NULL,false,0,NULL,0,false,h_cap,-1,-1,held_first,&walk);
             table_close(parent,NoLock);
             for(int i=0;i<count && i<64;i++){
                 HeldKey *key=lp_idmap_lookup(walk.keys,ids+i);
@@ -2585,11 +2593,11 @@ void lp_pg_salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope, 
             if (lp_idmap_count(wanted_c) > 0) {
                 uint64 nom_cap = (UINT64_C(2) << 60) | 64;
                 SalLossCollect lc = { wanted_c, holders, UINT64_C(1), id_att, p_att, m_att, hctx };
-                scan_container_rows(loss_parent, path_col, wanted_c, 3, NULL, false, 0, NULL, UINT64_C(1), false, nom_cap, min_active_tier, sal_loss_visit, &lc);
+                scan_container_rows(loss_parent, path_col, wanted_c, 3, NULL, false, 0, NULL, UINT64_C(1), false, nom_cap, min_active_tier, -1, sal_loss_visit, &lc);
 
                 lc.wanted = wanted_a;
                 lc.bits = 0;
-                scan_container_rows(loss_parent, path_col, wanted_a, 3, NULL, false, 0, NULL, 0, true, nom_cap, min_active_tier, sal_loss_visit, &lc);
+                scan_container_rows(loss_parent, path_col, wanted_a, 3, NULL, false, 0, NULL, 0, true, nom_cap, min_active_tier, -1, sal_loss_visit, &lc);
             }
 
             size_t nh = lp_idmap_count(holders);
@@ -2838,6 +2846,218 @@ void lp_pg_salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope, 
     pfree(u_glue); pfree(u_tiers);
     lp_idmap_free(umap);
     pfree(occ_to_u); pfree(is_glue); pfree(occ_tiers);
+}
+
+/* Fast GIN entry-tree DF/IDF salience for unordered candidate sets (hub suppression & seed ranking).
+ * Reads only GIN entry-tree posting counts (plus tiny pending lists if present), with zero heap
+ * tuple fetches, zero TIDBitmaps, and zero attestation lookups. */
+void lp_pg_salience_df(const lp_id *ids, int count, PgSalience *out)
+{
+    if (count <= 0 || !out) return;
+    memset(out, 0, sizeof(PgSalience) * (size_t)count);
+
+    const lp_tier0_record *t0 = lp_pg_tier0();
+    int16 *tiers = palloc(sizeof(int16) * (size_t)count);
+    lp_pg_lookup_entity_tiers(ids, (size_t)count, tiers);
+
+    int *id_to_u = palloc(sizeof(int) * (size_t)count);
+    lp_idmap *umap = lp_idmap_sized(sizeof(int));
+    int nu = 0;
+    int16 min_tier = INT16_MAX;
+    for (int i = 0; i < count; i++) {
+        if (tiers[i] < 0 && lp_tier0_codepoint(t0, &ids[i]) >= 0) tiers[i] = 0;
+        out[i].tier = tiers[i];
+        if (tiers[i] >= 0 && tiers[i] < min_tier) min_tier = tiers[i];
+        bool fresh = false;
+        size_t at = lp_idmap_put(umap, &ids[i], &fresh);
+        int *slot = lp_idmap_at(umap, at);
+        if (fresh) *slot = nu++;
+        id_to_u[i] = *slot;
+    }
+    if (min_tier == INT16_MAX) min_tier = -1;
+
+    const lp_id *u_ids = lp_idmap_keys(umap);
+    int16 *u_tiers = palloc(sizeof(int16) * (size_t)nu);
+    for (int i = 0; i < count; i++) u_tiers[id_to_u[i]] = tiers[i];
+
+    int64 *df = palloc0(sizeof(int64) * (size_t)nu);
+    int64 total = 0;
+
+    Oid phys_oid = lp_pg_relation("physicality");
+    Relation phys_parent = table_open(phys_oid, AccessShareLock);
+    Oid element = get_atttype(phys_oid, get_attnum(phys_oid, "entity"));
+    Oid array_type = get_array_type(element);
+
+    const Oid *canon_parts = NULL, *canon_pks = NULL;
+    const int16 *min_t = NULL, *max_t = NULL;
+    int n_canon = lp_pg_canonical_partitions("physicality", &canon_parts, &canon_pks, NULL, NULL);
+    (void)lp_pg_canonical_tier_bounds("physicality", &min_t, &max_t);
+    int nparts = n_canon > 0 ? n_canon : 1;
+
+    static Oid cached_df_parent = InvalidOid, cached_df_idx[256];
+    static int cached_df_col[256];
+    static uint64 cached_df_gen = 0;
+    if (cached_df_gen != lp_pg_binding_generation()) {
+        memset(cached_df_idx, 0, sizeof(cached_df_idx));
+        memset(cached_df_col, 0, sizeof(cached_df_col));
+        cached_df_parent = InvalidOid;
+        cached_df_gen = lp_pg_binding_generation();
+    }
+    if (cached_df_parent != phys_oid) {
+        memset(cached_df_idx, 0, sizeof(cached_df_idx));
+        memset(cached_df_col, 0, sizeof(cached_df_col));
+        cached_df_parent = phys_oid;
+    }
+
+    Snapshot snap = GetActiveSnapshot();
+    for (int p = 0; p < nparts; p++) {
+        CHECK_FOR_INTERRUPTS();
+        Oid part_oid = n_canon > 0 ? canon_parts[p] : phys_oid;
+        Oid pk_oid = (n_canon > 0 && canon_pks) ? canon_pks[p] : InvalidOid;
+        if (n_canon > 0 && min_t && max_t && min_tier >= 0 && max_t[p] <= min_tier)
+            continue;
+
+        Relation table = table_open(part_oid, AccessShareLock);
+        if (table->rd_rel->relkind == RELKIND_PARTITIONED_TABLE || RelationGetNumberOfBlocks(table) == 0) {
+            table_close(table, NoLock);
+            continue;
+        }
+        AttrNumber path_att = get_attnum(part_oid, "path");
+        int index_col = 0;
+        Oid operation = InvalidOid;
+        Oid *slot_id = (p < 256) ? &cached_df_idx[p] : NULL;
+        int *slot_col = (p < 256) ? &cached_df_col[p] : NULL;
+        Relation index = container_index(table, path_att, array_type, 7, NIL, &index_col, &operation, slot_id, slot_col);
+
+        bool has_pending = false;
+        int64 pending_tups = 0;
+        if (RelationGetNumberOfBlocks(index) > GIN_METAPAGE_BLKNO) {
+            Buffer mbuf = ReadBuffer(index, GIN_METAPAGE_BLKNO);
+            LockBuffer(mbuf, GIN_SHARE);
+            GinMetaPageData *meta = GinPageGetMeta(BufferGetPage(mbuf));
+            has_pending = (meta->head != InvalidBlockNumber);
+            if (meta->nPendingHeapTuples > 0) pending_tups = meta->nPendingHeapTuples;
+            UnlockReleaseBuffer(mbuf);
+        }
+
+        total += sal_part_rows(table, part_oid, pk_oid, pending_tups, snap);
+
+        GinState ginstate;
+        initGinState(&ginstate, index);
+
+        for (int u = 0; u < nu; u++) {
+            if (n_canon > 0 && max_t && u_tiers[u] >= 0 && max_t[p] <= u_tiers[u]) continue;
+            Datum kdatum = sal_path_member_key(&u_ids[u]);
+            GinBtreeData btreeEntry;
+            ginPrepareEntryScan(&btreeEntry, (OffsetNumber)index_col, kdatum, GIN_CAT_NORM_KEY, &ginstate);
+            GinBtreeStack *stackEntry = ginFindLeafPage(&btreeEntry, true, false);
+            Page page = BufferGetPage(stackEntry->buffer);
+            bool needUnlock = true;
+            if (btreeEntry.findItem(&btreeEntry, stackEntry)) {
+                IndexTuple itup = (IndexTuple)PageGetItem(page, PageGetItemId(page, stackEntry->off));
+                if (GinIsPostingTree(itup)) {
+                    BlockNumber rootBlk = GinGetPostingTree(itup);
+                    LockBuffer(stackEntry->buffer, GIN_UNLOCK);
+                    needUnlock = false;
+                    GinBtreeData btreeData;
+                    GinBtreeStack *stack = ginScanBeginPostingTree(&btreeData, index, rootBlk);
+                    uint32 pred_pages = stack->predictNumber > 0 ? stack->predictNumber : 1;
+                    Page lpage = BufferGetPage(stack->buffer);
+                    ItemPointerData minItem;
+                    ItemPointerSetMin(&minItem);
+                    int nfirst = 0;
+                    ItemPointer firstItems = NULL;
+                    if (!GinPageIsDeleted(lpage))
+                        firstItems = GinDataLeafPageGetItems(lpage, &nfirst, minItem);
+                    df[u] += (int64)pred_pages * (int64)(nfirst > 0 ? nfirst : 512);
+                    if (firstItems) pfree(firstItems);
+                    LockBuffer(stack->buffer, GIN_UNLOCK);
+                    freeGinBtreeStack(stack);
+                } else if (GinGetNPosting(itup) > 0) {
+                    df[u] += GinGetNPosting(itup);
+                }
+            }
+            if (needUnlock) LockBuffer(stackEntry->buffer, GIN_UNLOCK);
+            freeGinBtreeStack(stackEntry);
+            pfree(DatumGetPointer(kdatum));
+        }
+
+        if (has_pending) {
+            Buffer mbuf = ReadBuffer(index, GIN_METAPAGE_BLKNO);
+            LockBuffer(mbuf, GIN_SHARE);
+            BlockNumber pblk = GinPageGetMeta(BufferGetPage(mbuf))->head;
+            if (pblk == InvalidBlockNumber) {
+                UnlockReleaseBuffer(mbuf);
+            } else {
+                Buffer pbuf = ReadBuffer(index, pblk);
+                LockBuffer(pbuf, GIN_SHARE);
+                UnlockReleaseBuffer(mbuf);
+                for (;;) {
+                    CHECK_FOR_INTERRUPTS();
+                    Page ppage = BufferGetPage(pbuf);
+                    if (!GinPageIsDeleted(ppage)) {
+                        OffsetNumber maxoff = PageGetMaxOffsetNumber(ppage);
+                        for (OffsetNumber off = FirstOffsetNumber; off <= maxoff; off++) {
+                            IndexTuple itup = (IndexTuple)PageGetItem(ppage, PageGetItemId(ppage, off));
+                            if (gintuple_get_attrnum(&ginstate, itup) != (OffsetNumber)index_col) continue;
+                            GinNullCategory cat = GIN_CAT_NORM_KEY;
+                            Datum kd = gintuple_get_key(&ginstate, itup, &cat);
+                            if (cat != GIN_CAT_NORM_KEY || VARSIZE_ANY_EXHDR(kd) != 17) continue;
+                            const uint8 *kb = (const uint8 *)VARDATA_ANY(kd);
+                            if (kb[0] != 0) continue;
+                            int64 u_at = lp_idmap_find(umap, (const lp_id *)(kb + 1));
+                            if (u_at < 0) continue;
+                            int u = *(int *)lp_idmap_at(umap, (size_t)u_at);
+                            if (n_canon > 0 && max_t && u_tiers[u] >= 0 && max_t[p] <= u_tiers[u]) continue;
+                            df[u]++;
+                        }
+                    }
+                    BlockNumber next_blk = GinPageGetOpaque(ppage)->rightlink;
+                    if (next_blk == InvalidBlockNumber) {
+                        UnlockReleaseBuffer(pbuf);
+                        break;
+                    }
+                    Buffer nbuf = ReadBuffer(index, next_blk);
+                    LockBuffer(nbuf, GIN_SHARE);
+                    UnlockReleaseBuffer(pbuf);
+                    pbuf = nbuf;
+                }
+            }
+        }
+
+        index_close(index, NoLock);
+        table_close(table, NoLock);
+    }
+    table_close(phys_parent, NoLock);
+
+    for (int u = 0; u < nu; u++) {
+        if (total < df[u]) total = df[u];
+    }
+
+    double *raw = palloc0(sizeof(double) * (size_t)count);
+    double raw_sum = 0.0;
+    for (int i = 0; i < count; i++) {
+        int u = id_to_u[i];
+        out[i].df = df[u];
+        out[i].total = total;
+        out[i].info_bits = -log2((double)(df[u] + 1) / (double)(total + 1));
+        out[i].span_lift = 0.0;
+        out[i].loss_contrast = 0.0;
+        double inv_df = 1.0 / sqrt((double)(df[u] + 1));
+        if (u_tiers[u] < 0 && df[u] == 0) inv_df *= 0.25;
+        raw[i] = inv_df;
+        raw_sum += inv_df;
+    }
+    if (raw_sum > 0.0) {
+        for (int i = 0; i < count; i++) out[i].salience = raw[i] / raw_sum;
+    }
+
+    pfree(raw);
+    pfree(df);
+    pfree(u_tiers);
+    lp_idmap_free(umap);
+    pfree(id_to_u);
+    pfree(tiers);
 }
 
 PG_FUNCTION_INFO_V1(laplace_salience);
