@@ -1058,55 +1058,48 @@ static void rf_score_strand_langs(RfRawStrand *hits, size_t nhits,
                 lp_idmap_free(wtxt);
 
                 if (probe_words.n > 0) {
-                    int16 *word_tiers = palloc(sizeof(int16) * probe_words.n);
-                    lp_pg_lookup_entity_tiers(probe_words.v, probe_words.n, word_tiers);
                     bool *wmatched = palloc0(sizeof(bool) * probe_words.n);
                     lp_id *rem_words = palloc(sizeof(lp_id) * probe_words.n);
                     int *rem_orig = palloc(sizeof(int) * probe_words.n);
-                    /* Group words by target lexical-holder tier: tier <= 1 words live in physicality_t2
-                     * (floor=0, ceil=2), avoiding 24 GB physicality_t3 / 14 GB t5 scans for real words;
-                     * higher-tier words probe only their exact holder tier (floor=t, ceil=t+1). */
+                    /* Pass 1: probe physicality_t1..t2 via fast GIN intersection with code_id
+                     * (covers standard Tier-1 lexical entries [word, lang, syn] in ~20ms without
+                     * touching huge Tier-3/Tier-5 language posting trees).
+                     * Pass 2: for any still-unmatched words, probe physicality_t3 anchored by
+                     * endpoint=1 (word at position 0, never scanning code_id's Tier-3 posting tree). */
                     for (size_t ci = 0; ci < pl->code_ids.n; ci++) {
-                        int nrem_lo = 0;
-                        int16 max_hi_tier = -1;
+                        int nrem = 0;
                         for (size_t wi = 0; wi < probe_words.n; wi++) {
-                            if (wmatched[wi]) continue;
-                            if (word_tiers[wi] <= 1) {
-                                rem_words[nrem_lo] = probe_words.v[wi];
-                                rem_orig[nrem_lo] = (int)wi;
-                                nrem_lo++;
-                            } else if (word_tiers[wi] > max_hi_tier) {
-                                max_hi_tier = word_tiers[wi];
+                            if (!wmatched[wi]) {
+                                rem_words[nrem] = probe_words.v[wi];
+                                rem_orig[nrem] = (int)wi;
+                                nrem++;
                             }
                         }
-                        if (nrem_lo > 0) {
-                            RfWordLangProbe wp = { .matched = wmatched, .orig_idx = rem_orig, .nwords = nrem_lo };
-                            lp_pg_holders_bounded_direct(rem_words, nrem_lo,
-                                                         &pl->code_ids.v[ci], 1,
-                                                         true, 0, 2, 1, 3, 0, 0,
-                                                         rf_word_lang_hit, &wp);
-                        }
-                        for (int16 wt = 2; wt <= max_hi_tier; wt++) {
-                            int nrem_hi = 0;
-                            for (size_t wi = 0; wi < probe_words.n; wi++) {
-                                if (!wmatched[wi] && word_tiers[wi] == wt) {
-                                    rem_words[nrem_hi] = probe_words.v[wi];
-                                    rem_orig[nrem_hi] = (int)wi;
-                                    nrem_hi++;
-                                }
-                            }
-                            if (nrem_hi > 0) {
-                                RfWordLangProbe wp = { .matched = wmatched, .orig_idx = rem_orig, .nwords = nrem_hi };
-                                lp_pg_holders_bounded_direct(rem_words, nrem_hi,
-                                                             &pl->code_ids.v[ci], 1,
-                                                             true, wt, (int16)(wt + 1), 1, 3, 0, 0,
-                                                             rf_word_lang_hit, &wp);
+                        if (nrem == 0) break;
+                        RfWordLangProbe wp = { .matched = wmatched, .orig_idx = rem_orig, .nwords = nrem };
+                        lp_pg_holders_bounded_direct(rem_words, nrem,
+                                                     &pl->code_ids.v[ci], 1,
+                                                     true, 0, 2, 1, 3, 0, 0,
+                                                     rf_word_lang_hit, &wp);
+                    }
+                    for (size_t ci = 0; ci < pl->code_ids.n; ci++) {
+                        int nrem = 0;
+                        for (size_t wi = 0; wi < probe_words.n; wi++) {
+                            if (!wmatched[wi]) {
+                                rem_words[nrem] = probe_words.v[wi];
+                                rem_orig[nrem] = (int)wi;
+                                nrem++;
                             }
                         }
+                        if (nrem == 0) break;
+                        RfWordLangProbe wp = { .matched = wmatched, .orig_idx = rem_orig, .nwords = nrem };
+                        lp_pg_holders_bounded_direct(rem_words, nrem,
+                                                     &pl->code_ids.v[ci], 1,
+                                                     true, 2, 3, 1, 3, 0, 1,
+                                                     rf_word_lang_hit, &wp);
                     }
                     pfree(rem_orig);
                     pfree(rem_words);
-                    pfree(word_tiers);
                     for (size_t i = 0; i < samples.n; i++) {
                         const DescSample *ds = &samples.v[i];
                         if (ds->nwords == 0) continue;
