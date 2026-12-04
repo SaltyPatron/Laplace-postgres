@@ -1152,6 +1152,12 @@ static void entity_tier_visit(TupleTableSlot *slot,const PresenceKey *key,void *
     }
 }
 
+static void entity_present_tier_visit(TupleTableSlot *slot,const PresenceKey *key,void *context)
+{
+    int16 *tiers=context;(void)slot;
+    if(tiers[key->ordinal-1]<0) tiers[key->ordinal-1]=0;
+}
+
 void lp_pg_lookup_entity_tiers(const lp_id *ids,size_t count,int16 *tiers)
 {
     if(!count)return;
@@ -1172,8 +1178,21 @@ void lp_pg_lookup_entity_tiers(const lp_id *ids,size_t count,int16 *tiers)
     pfree(keys);table_close(parent,NoLock);
     if(!has_ent_tier){
         const lp_tier0_record *t0=lp_pg_tier0();
+        size_t nmiss=0;
         for(size_t i=0;i<count;i++){
             if(tiers[i]<0 && lp_tier0_codepoint(t0,&ids[i])>=0) tiers[i]=0;
+            else if(tiers[i]<0) nmiss++;
+        }
+        if(nmiss>0){
+            const char *sel_id[]={"id"};
+            const char *ecol;
+            Relation ep=lp_pg_read_parent(ent_target,&ecol,sel_id,1);
+            PresenceKey *ekeys=palloc_extended(nmiss*sizeof(*ekeys),MCXT_ALLOC_HUGE);
+            size_t m=0;
+            for(size_t i=0;i<count;i++)
+                if(tiers[i]<0) ekeys[m++]=(PresenceKey){.id=ids[i],.ordinal=(int64)i+1};
+            lp_pg_indexed_keys(ep,ecol,ekeys,m,entity_present_tier_visit,tiers);
+            pfree(ekeys);table_close(ep,NoLock);
         }
     }
 }

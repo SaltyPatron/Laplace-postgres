@@ -1164,8 +1164,10 @@ Datum laplace_search_code(PG_FUNCTION_ARGS){
                         else if (!hn && lp_id_eq(&pair->v[0].id, &id_filename)) { fname = pair->v[1].id; hn = true; }
                     }
                     if (hp) {
+                        const lp_tier0_record *t0_seg = lp_pg_tier0();
                         const CodeAstNode *pn = (hn && lp_id_eq(&pname, &fname)) ? NULL : lp_idmap_lookup(nodes, &pname);
-                        if (pn && pn->n > 0) {
+                        bool seg_is_cp = (pn && pn->n > 0 && t0_seg && lp_tier0_codepoint(t0_seg, &pn->v[0].id) >= 0);
+                        if (pn && pn->n > 0 && !seg_is_cp) {
                             for (size_t z = 0; z < pn->n && z < 128; z++) {
                                 lp_push(&pspecs[i].segs, pn->v[z].id);
                                 tnode(text_tree, &pn->v[z].id);

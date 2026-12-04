@@ -987,7 +987,7 @@ static void collect_continuations_native(const lp_id *ids, int n, int64 fan, boo
     int32 max_suffix_span = -1;
     for (int i = n - 1; i >= 0; i--) {
         CHECK_FOR_INTERRUPTS();
-        words += (tier[i] > 0 || (tier[i] == 0 && !couple_is_ws_id(t0, fl, ws_f, &ids[i])));
+        words += (tier[i] > 0 || !couple_is_ws_id(t0, fl, ws_f, &ids[i]));
         if (tier[i] > floor) floor = tier[i];
         int next = cur ^ 1, np = j - i + 1;
         held[next].n = 0;
