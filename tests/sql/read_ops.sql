@@ -615,10 +615,9 @@ BEGIN
     DECLARE
       s_en blake3 := pg_temp.put_node(ARRAY[w_lex_word, w_eng, w_ili]);
       s_fr blake3 := pg_temp.put_node(ARRAY[w_fr_word, w_fra, w_ili]);
-      r_ls blake3 := pg_temp.put_text('lexical sense');
     BEGIN
-      cl_tr1 := pg_temp.put_node(ARRAY[w_lex_word, r_ls, s_en], c_mask);
-      cl_tr2 := pg_temp.put_node(ARRAY[w_fr_word, r_ls, s_fr], c_mask);
+      cl_tr1 := pg_temp.put_node(ARRAY[w_lex_word, w_lex_sense, s_en], c_mask);
+      cl_tr2 := pg_temp.put_node(ARRAY[w_fr_word, w_lex_sense, s_fr], c_mask);
       INSERT INTO consensus(claim, rating, deviation, volatility, matches)
         VALUES (cl_tr1, 1950.0, 50.0, 0.06, 3),
                (cl_tr2, 1940.0, 50.0, 0.06, 3) ON CONFLICT DO NOTHING;

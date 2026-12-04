@@ -185,7 +185,7 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
     lp_id *w_ids = palloc(sizeof(lp_id) * (size_t)n);
     int *w_at = palloc(sizeof(int) * (size_t)n), nw = 0;
     for (int i = 0; i < n; i++) {
-        bool is_word_seg = tier[i] > 0 || (tier[i] == 0 && !couple_is_ws_id(t0, fl, ws_f, &ids[i]));
+        bool is_word_seg = tier[i] > 0 || !couple_is_ws_id(t0, fl, ws_f, &ids[i]);
         w_at[i] = -1; if (!is_word_seg) continue;
         for (int k = 0; k < nw; k++) if (lp_id_eq(&w_ids[k], &ids[i])) { w_at[i] = k; break; }
         if (w_at[i] < 0) { w_at[i] = nw; w_ids[nw++] = ids[i]; }
@@ -203,7 +203,7 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
         int cur = 0, have = 0, j = n - 1, floor = -1, words = 0;
         for (int i = n - 1; i >= 0; i--) {
             CHECK_FOR_INTERRUPTS();
-            words += (tier[i] > 0 || (tier[i] == 0 && !couple_is_ws_id(t0, fl, ws_f, &ids[i])));
+            words += (tier[i] > 0 || !couple_is_ws_id(t0, fl, ws_f, &ids[i]));
             if (tier[i] > floor) floor = tier[i];
             int next = cur ^ 1, np = j - i + 1; held[next].n = 0;
             if (!words) { have = 0; continue; }
@@ -252,11 +252,11 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
         for (int i = 0; i < n; i++) {
             CHECK_FOR_INTERRUPTS();
             MemoryContextReset(keepctx);
-            int cur = 0, have = 0, floor = tier[i], words = (tier[i] > 0 || (tier[i] == 0 && !couple_is_ws_id(t0, fl, ws_f, &ids[i])));
+            int cur = 0, have = 0, floor = tier[i], words = (tier[i] > 0 || !couple_is_ws_id(t0, fl, ws_f, &ids[i]));
             for (int j = i + 1; j < n; j++) {
                 CHECK_FOR_INTERRUPTS();
                 int prev_words = words, prev_floor = floor;
-                words += (tier[j] > 0 || (tier[j] == 0 && !couple_is_ws_id(t0, fl, ws_f, &ids[j])));
+                words += (tier[j] > 0 || !couple_is_ws_id(t0, fl, ws_f, &ids[j]));
                 if (tier[j] > floor) floor = tier[j];
                 int next = cur ^ 1, np = j - i + 1; held[next].n = 0;
                 if (!words) { have = 0; continue; }
