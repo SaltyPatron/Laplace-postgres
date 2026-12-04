@@ -649,14 +649,14 @@ BEGIN
     w_file_meta := pg_temp.put_node(ARRAY[w_pathname, w_fpath]);
     w_code_file := laplace_compose(ARRAY[w_file_meta, w_fn_unit]);
     meta_geom := laplace_path(ARRAY[w_file_meta, w_fn_unit]);
-    meta_geom := ST_SetPoint(meta_geom, 0, ST_MakePoint(ST_X(ST_PointN(meta_geom, 1)), ST_Y(ST_PointN(meta_geom, 1)), ST_Z(ST_PointN(meta_geom, 1)), m_meta));
+    meta_geom := ST_SetPoint(meta_geom, 0, ST_MakePoint(ST_X(ST_PointN(meta_geom, 1)), ST_Y(ST_PointN(meta_geom, 1)), ST_Z(ST_PointN(meta_geom, 1)), ST_M(ST_PointN(meta_geom, 1)) + m_meta));
     INSERT INTO entity(id, coord, hilbert, mask)
       SELECT w_code_file, coord, hilbert, laplace_mask_slot('kind', 'file') FROM entity WHERE id = w_fn_unit ON CONFLICT DO NOTHING;
     INSERT INTO physicality(entity, tier, path, mask)
       VALUES (w_code_file, 4, meta_geom, laplace_mask_slot('kind', 'file')) ON CONFLICT DO NOTHING;
     SELECT count(*) INTO n_found FROM public.laplace_search_code(
       ARRAY[blake3_send(w_fn_tok1), blake3_send(w_fn_tok2)], '_engine.c', 10, 0)
-      WHERE file_path = ('src/' || tag || '_engine.c') AND matched_keys = 2;
+      WHERE file_path = ('src/' || tag || '_engine.c') AND matched_keys = 3;
     IF n_found <> 1 THEN
       RAISE EXCEPTION 'laplace_search_code failed path filter or LCA unit realization: %', n_found;
     END IF;
