@@ -300,15 +300,23 @@ static void require_enrichment_acls(Oid target, bool paths, bool check_compat)
 {
     if (check_enable_rls(target, InvalidOid, false) == RLS_ENABLED)
         ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED), errmsg("laplace_enrich_stage does not support RLS on canonical tables")));
+    bool has_tier = (get_attnum(target, "tier") != InvalidAttrNumber);
     if (paths) {
         const char *base_sel[4] = {"entity", "tier", "mask", "path"};
         require_table_or_col_acl(target, ACL_SELECT, base_sel, check_compat ? 4 : 3);
-    } else {
+        const char *upd_cols[2] = {"tier", "mask"};
+        require_table_or_col_acl(target, ACL_UPDATE, upd_cols, 2);
+    } else if (has_tier) {
         const char *base_sel[5] = {"id", "tier", "mask", "coord", "hilbert"};
         require_table_or_col_acl(target, ACL_SELECT, base_sel, check_compat ? 5 : 3);
+        const char *upd_cols[2] = {"tier", "mask"};
+        require_table_or_col_acl(target, ACL_UPDATE, upd_cols, 2);
+    } else {
+        const char *base_sel[4] = {"id", "mask", "coord", "hilbert"};
+        require_table_or_col_acl(target, ACL_SELECT, base_sel, check_compat ? 4 : 2);
+        const char *upd_cols[1] = {"mask"};
+        require_table_or_col_acl(target, ACL_UPDATE, upd_cols, 1);
     }
-    const char *upd_cols[2] = {"tier", "mask"};
-    require_table_or_col_acl(target, ACL_UPDATE, upd_cols, 2);
 }
 
 /* ---------------------------------------------------------------- enrichment kernel */
@@ -407,12 +415,12 @@ static uint64 enrich_partition_rows(Oid partOid, Oid pkOid, Oid idtype, bool pat
             const StageEnrichRow *s = &rows[at];
             retry_lock:
             slot_getallattrs(old_slot);
-            bool d_null_t = false, d_null_m = false, d_null_c = false, d_null_h = true;
-            Datum d_tier_d = slot_getattr(old_slot, a_tier, &d_null_t);
+            bool d_null_t = true, d_null_m = false, d_null_c = false, d_null_h = true;
+            Datum d_tier_d = (a_tier != InvalidAttrNumber) ? slot_getattr(old_slot, a_tier, &d_null_t) : (Datum)0;
             Datum d_mask_d = slot_getattr(old_slot, a_mask, &d_null_m);
             Datum d_carrier_d = slot_getattr(old_slot, a_carrier, &d_null_c);
             Datum d_hilb_d = (a_hilbert != InvalidAttrNumber) ? slot_getattr(old_slot, a_hilbert, &d_null_h) : (Datum)0;
-            int16 d_tier = DatumGetInt16(d_tier_d);
+            int16 d_tier = (a_tier != InvalidAttrNumber && !d_null_t) ? DatumGetInt16(d_tier_d) : s->tier;
             lp_mask d_mask = lp_pg_mask_native(d_mask_d);
             int64 d_hilbert = d_null_h ? 0 : DatumGetInt64(d_hilb_d);
 
@@ -420,7 +428,7 @@ static uint64 enrich_partition_rows(Oid partOid, Oid pkOid, Oid idtype, bool pat
                 check_carrier_compatible(paths, did, &s->id, d_carrier_d, s->carrier, s->carrier_null,
                                          d_hilbert, d_null_h, s->hilbert, paths || s->hilbert_null);
 
-            int16 new_tier = Min(d_tier, s->tier);
+            int16 new_tier = (a_tier != InvalidAttrNumber) ? Min(d_tier, s->tier) : d_tier;
             if (new_tier != d_tier) {
                 Relation parent = table_open(parent_target, AccessShareLock);
                 PartitionKey pkey = RelationGetPartitionKey(parent);
@@ -470,8 +478,10 @@ static uint64 enrich_partition_rows(Oid partOid, Oid pkOid, Oid idtype, bool pat
                 new_slot->tts_values[c] = old_slot->tts_values[c];
                 new_slot->tts_isnull[c] = old_slot->tts_isnull[c];
             }
-            new_slot->tts_values[a_tier - 1] = Int16GetDatum(new_tier);
-            new_slot->tts_isnull[a_tier - 1] = false;
+            if (a_tier != InvalidAttrNumber) {
+                new_slot->tts_values[a_tier - 1] = Int16GetDatum(new_tier);
+                new_slot->tts_isnull[a_tier - 1] = false;
+            }
             new_slot->tts_values[a_mask - 1] = lp_pg_mask_sql(merged_mask);
             new_slot->tts_isnull[a_mask - 1] = false;
             if (path_changed) {
@@ -619,11 +629,12 @@ Datum laplace_enrich_stage(PG_FUNCTION_ARGS)
     const Oid *parts = NULL, *pks = NULL;
     int nparts = lp_pg_canonical_partitions(paths ? "physicality" : "entity", &parts, &pks, NULL, NULL);
 
+    bool target_has_tier = (get_attnum(target, "tier") != InvalidAttrNumber);
     AttrNumber a_tier = get_attnum(input, "tier");
     AttrNumber a_mask = get_attnum(input, "mask");
     AttrNumber a_hilbert = paths ? InvalidAttrNumber : get_attnum(input, "hilbert");
     AttrNumber a_carrier = get_attnum(input, paths ? "path" : "coord");
-    if (a_tier == InvalidAttrNumber || a_mask == InvalidAttrNumber)
+    if (((paths || target_has_tier) && a_tier == InvalidAttrNumber) || a_mask == InvalidAttrNumber)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("laplace_enrich_stage: stage table missing tier/mask")));
 
     MemoryContext batch_ctx = AllocSetContextCreate(CurrentMemoryContext, "Native enrich batch", ALLOCSET_DEFAULT_SIZES);
@@ -650,10 +661,15 @@ Datum laplace_enrich_stage(PG_FUNCTION_ARGS)
         }
         StageEnrichRow r = {0};
         memcpy(r.id.b, DatumGetPointer(id_d), sizeof(lp_id));
-        Datum tier_d = slot_getattr(slot, a_tier, &nt);
         Datum mask_d = slot_getattr(slot, a_mask, &nm);
-        if (nt || nm) ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION), errmsg("laplace_enrich_stage: null tier or mask")));
-        r.tier = DatumGetInt16(tier_d);
+        if (a_tier != InvalidAttrNumber) {
+            Datum tier_d = slot_getattr(slot, a_tier, &nt);
+            if (nt) ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION), errmsg("laplace_enrich_stage: null tier or mask")));
+            r.tier = DatumGetInt16(tier_d);
+        } else {
+            r.tier = 0;
+        }
+        if (nm) ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION), errmsg("laplace_enrich_stage: null tier or mask")));
         r.mask = lp_pg_mask_native(mask_d);
         r.hilbert_null = true;
         r.carrier_null = true;
@@ -1140,7 +1156,7 @@ static bool stage_load_and_validate(Relation stage_e, Relation stage_p, Oid ent_
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("path presence classification must be boolean")));
     bool use_pres = (ea_pres != InvalidAttrNumber && pa_pres != InvalidAttrNumber);
 
-    AttrNumber ea_id = get_attnum(e_oid, "id"), ea_tier = get_attnum(e_oid, "tier"),
+    AttrNumber ea_id = get_attnum(e_oid, "id"),
                ea_coord = get_attnum(e_oid, "coord"), ea_hilb = get_attnum(e_oid, "hilbert"),
                ea_mask = get_attnum(e_oid, "mask");
     AttrNumber pa_id = get_attnum(p_oid, "entity"), pa_tier = get_attnum(p_oid, "tier"),
@@ -1155,9 +1171,8 @@ static bool stage_load_and_validate(Relation stage_e, Relation stage_p, Oid ent_
         TupleTableSlot *slot = table_slot_create(stage_e, NULL);
         while (!invalid && table_scan_getnextslot(es, ForwardScanDirection, slot)) {
             CHECK_FOR_INTERRUPTS();
-            bool ni = false, nt = false, nc = false, nh = false, nm = false, np = false;
+            bool ni = false, nc = false, nh = false, nm = false, np = false;
             Datum di = slot_getattr(slot, ea_id, &ni);
-            Datum dt = slot_getattr(slot, ea_tier, &nt);
             Datum dc = slot_getattr(slot, ea_coord, &nc);
             Datum dh = slot_getattr(slot, ea_hilb, &nh);
             Datum dm = slot_getattr(slot, ea_mask, &nm);
@@ -1166,14 +1181,13 @@ static bool stage_load_and_validate(Relation stage_e, Relation stage_p, Oid ent_
                 Datum dp = slot_getattr(slot, ea_pres, &np);
                 pres = !np && DatumGetBool(dp);
             }
-            int16 tier = nt ? -1 : DatumGetInt16(dt);
             lp_mask mask = nm ? 0 : lp_pg_mask_native(dm), dummy;
-            if (ni || nt || nm || tier < 1 || tier > 255 || !lp_mask_merge(hw, mask, 0, &dummy) ||
+            if (ni || nm || !lp_mask_merge(hw, mask, 0, &dummy) ||
                 (!pres && (nc || nh))) {
                 invalid = true; ExecClearTuple(slot); break;
             }
             MergeRow row = {
-                .tier = tier, .mask = mask, .hilbert = nh ? 0 : DatumGetInt64(dh),
+                .tier = -1, .mask = mask, .hilbert = nh ? 0 : DatumGetInt64(dh),
                 .hilbert_null = nh, .carrier_null = nc, .present = pres
             };
             memcpy(row.id.b, DatumGetPointer(di), sizeof(lp_id));
@@ -1240,9 +1254,10 @@ static bool stage_load_and_validate(Relation stage_e, Relation stage_p, Oid ent_
             int64 found = lp_idmap_find(pairs, &row.id);
             if (found < 0) { invalid = true; ExecClearTuple(pslot); break; }
             MergePair *pair = lp_idmap_at(pairs, (size_t)found);
-            if (pair->p_idx >= 0 || erows->v[pair->e_idx].tier != row.tier || erows->v[pair->e_idx].present != row.present) {
+            if (pair->p_idx >= 0 || erows->v[pair->e_idx].present != row.present) {
                 invalid = true; ExecClearTuple(pslot); break;
             }
+            erows->v[pair->e_idx].tier = row.tier;
             row.hilbert = erows->v[pair->e_idx].hilbert;
             pair->p_idx = pair->e_idx;
             prows->v[pair->e_idx] = row;
@@ -1283,7 +1298,7 @@ static uint64 merge_insert_table(Relation parent, const char *relname, bool is_p
     if (!ins.n) return 0;
     /* physicality has no Hilbert/GiST index: order by (partition, id) for
      * sequential physicality_pkey insertion. entity orders by (partition,
-     * hilbert, id) so heap, entity_tier_hilbert, and 4D GiST entity_coord
+     * hilbert, id) so heap, entity_hilbert, and 4D GiST entity_coord
      * share spatial locality, while entity_pkey inserts in its own sorted pass. */
     lp_sort(ins.v, ins.n, sizeof(MergeRow), is_paths ? merge_insert_id_cmp : merge_insert_hilbert_cmp);
 
@@ -1334,7 +1349,7 @@ static uint64 merge_insert_table(Relation parent, const char *relname, bool is_p
                         ExecClearTuple(s);
                         memset(s->tts_isnull, 0, (size_t)natts * sizeof(bool));
                         s->tts_values[a_id - 1] = PointerGetDatum(&r->id);
-                        s->tts_values[a_tier - 1] = Int16GetDatum(r->tier);
+                        if (a_tier != InvalidAttrNumber) s->tts_values[a_tier - 1] = Int16GetDatum(r->tier);
                         s->tts_values[a_carrier - 1] = r->carrier;
                         if (!is_paths) s->tts_values[a_hilb - 1] = Int64GetDatum(r->hilbert);
                         s->tts_values[a_mask - 1] = lp_pg_mask_sql(r->mask);
@@ -1357,7 +1372,7 @@ static uint64 merge_insert_table(Relation parent, const char *relname, bool is_p
 
                 /* Phase 2: populate each live index one at a time in its own
                  * optimal key order (ascending id for PKs, ascending Hilbert
-                 * for entity_tier_hilbert and 4D GiST entity_coord) so sibling
+                 * for entity_hilbert and 4D GiST entity_coord) so sibling
                  * 2+ GB indexes never evict each other from shared_buffers. */
                 if (per_index_ok && npart > 0) {
                     const MergeRow **ord = palloc(sizeof(const MergeRow *) * npart);
@@ -1399,7 +1414,7 @@ static uint64 merge_insert_table(Relation parent, const char *relname, bool is_p
                             ExecClearTuple(s);
                             memset(s->tts_isnull, 0, (size_t)natts * sizeof(bool));
                             s->tts_values[a_id - 1] = PointerGetDatum(&r->id);
-                            s->tts_values[a_tier - 1] = Int16GetDatum(r->tier);
+                            if (a_tier != InvalidAttrNumber) s->tts_values[a_tier - 1] = Int16GetDatum(r->tier);
                             s->tts_values[a_carrier - 1] = r->carrier;
                             if (!is_paths) s->tts_values[a_hilb - 1] = Int64GetDatum(r->hilbert);
                             s->tts_values[a_mask - 1] = lp_pg_mask_sql(r->mask);
@@ -1441,7 +1456,7 @@ static uint64 merge_insert_table(Relation parent, const char *relname, bool is_p
                     ExecClearTuple(slot);
                     memset(slot->tts_isnull, 0, (size_t)RelationGetDescr(part)->natts * sizeof(bool));
                     slot->tts_values[a_id - 1] = PointerGetDatum(&r->id);
-                    slot->tts_values[a_tier - 1] = Int16GetDatum(r->tier);
+                    if (a_tier != InvalidAttrNumber) slot->tts_values[a_tier - 1] = Int16GetDatum(r->tier);
                     slot->tts_values[a_carrier - 1] = r->carrier;
                     if (!is_paths) slot->tts_values[a_hilb - 1] = Int64GetDatum(r->hilbert);
                     slot->tts_values[a_mask - 1] = lp_pg_mask_sql(r->mask);
@@ -1573,11 +1588,13 @@ Datum laplace_merge_stage(PG_FUNCTION_ARGS)
     Oid ent_oid = lp_pg_relation("entity"), path_oid = lp_pg_relation("physicality");
     Relation ent_parent = table_open(ent_oid, AccessShareLock);
     Relation path_parent = table_open(path_oid, AccessShareLock);
-    const char *e_req_sel[] = {"id", "tier", "mask", "coord", "hilbert"};
+    bool has_ent_tier = (get_attnum(ent_oid, "tier") != InvalidAttrNumber);
+    const char *e_req_sel_t[] = {"id", "tier", "mask", "coord", "hilbert"};
+    const char *e_req_sel_nt[] = {"id", "mask", "coord", "hilbert"};
     const char *p_req_sel[] = {"entity", "tier", "mask", "path"};
-    require_table_or_col_acl(ent_oid, ACL_SELECT, e_req_sel, 5);
-    require_table_or_col_acl(ent_oid, ACL_INSERT, e_req_sel, 5);
-    require_table_or_col_acl(ent_oid, ACL_UPDATE, (const char *[]){"tier", "mask"}, 2);
+    require_table_or_col_acl(ent_oid, ACL_SELECT, has_ent_tier ? e_req_sel_t : e_req_sel_nt, has_ent_tier ? 5 : 4);
+    require_table_or_col_acl(ent_oid, ACL_INSERT, has_ent_tier ? e_req_sel_t : e_req_sel_nt, has_ent_tier ? 5 : 4);
+    require_table_or_col_acl(ent_oid, ACL_UPDATE, has_ent_tier ? (const char *[]){"tier", "mask"} : (const char *[]){"mask"}, has_ent_tier ? 2 : 1);
     require_table_or_col_acl(path_oid, ACL_SELECT, p_req_sel, 4);
     require_table_or_col_acl(path_oid, ACL_INSERT, p_req_sel, 4);
     require_table_or_col_acl(path_oid, ACL_UPDATE, (const char *[]){"tier", "mask", "path"}, 3);
@@ -1837,7 +1854,7 @@ static void diag_scan_stage_rows(Relation rel, bool is_paths, MemoryContext ctx,
     AttrNumber a_hilb = is_paths ? InvalidAttrNumber : get_attnum(relid, "hilbert");
     AttrNumber a_mask = get_attnum(relid, "mask");
     AttrNumber a_pres = get_attnum(relid, "present");
-    if (a_id == InvalidAttrNumber || a_tier == InvalidAttrNumber ||
+    if (a_id == InvalidAttrNumber || (is_paths && a_tier == InvalidAttrNumber) ||
         a_carrier == InvalidAttrNumber || (!is_paths && a_hilb == InvalidAttrNumber) || a_mask == InvalidAttrNumber)
         ereport(ERROR, (errcode(ERRCODE_UNDEFINED_COLUMN), errmsg("laplace_merge_diagnostics: missing required stage column")));
     bool use_pres = (a_pres != InvalidAttrNumber && get_atttype(relid, a_pres) == BOOLOID);
@@ -1847,10 +1864,10 @@ static void diag_scan_stage_rows(Relation rel, bool is_paths, MemoryContext ctx,
     TupleTableSlot *slot = table_slot_create(rel, NULL);
     while (table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
         CHECK_FOR_INTERRUPTS();
-        bool ni = false, nt = false, nc = false, nh = true, nm = false, np = false;
+        bool ni = false, nt = (a_tier == InvalidAttrNumber), nc = false, nh = true, nm = false, np = false;
         Datum di = slot_getattr(slot, a_id, &ni);
         if (ni) { ExecClearTuple(slot); continue; }
-        Datum dt = slot_getattr(slot, a_tier, &nt);
+        Datum dt = (a_tier != InvalidAttrNumber) ? slot_getattr(slot, a_tier, &nt) : (Datum)0;
         Datum dc = slot_getattr(slot, a_carrier, &nc);
         Datum dh = (!is_paths && a_hilb != InvalidAttrNumber) ? slot_getattr(slot, a_hilb, &nh) : (Datum)0;
         Datum dm = slot_getattr(slot, a_mask, &nm);
@@ -1912,14 +1929,20 @@ Datum laplace_merge_diagnostics(PG_FUNCTION_ARGS)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_merge_diagnostics requires distinct UNLOGGED stage input tables")));
     }
-    require_table_or_col_acl(e_oid, ACL_SELECT, (const char *[]){"id", "tier", "coord", "hilbert", "mask"}, 5);
+    bool stage_e_has_tier = (get_attnum(e_oid, "tier") != InvalidAttrNumber);
+    if (stage_e_has_tier)
+        require_table_or_col_acl(e_oid, ACL_SELECT, (const char *[]){"id", "tier", "coord", "hilbert", "mask"}, 5);
+    else
+        require_table_or_col_acl(e_oid, ACL_SELECT, (const char *[]){"id", "coord", "hilbert", "mask"}, 4);
     require_table_or_col_acl(p_oid, ACL_SELECT, (const char *[]){"entity", "tier", "path", "mask"}, 4);
 
     Oid ent_oid = lp_pg_relation("entity"), path_oid = lp_pg_relation("physicality");
-    const char *e_cols[] = {"id", "tier", "coord", "hilbert"};
+    bool ent_has_tier = (get_attnum(ent_oid, "tier") != InvalidAttrNumber);
+    const char *e_cols_t[] = {"id", "tier", "coord", "hilbert"};
+    const char *e_cols_nt[] = {"id", "coord", "hilbert"};
     const char *p_cols[] = {"entity", "path"};
     const char *e_pk_col = NULL, *p_pk_col = NULL;
-    Relation ent_parent = lp_pg_read_parent(ent_oid, &e_pk_col, e_cols, 4);
+    Relation ent_parent = lp_pg_read_parent(ent_oid, &e_pk_col, ent_has_tier ? e_cols_t : e_cols_nt, ent_has_tier ? 4 : 3);
     Relation path_parent = lp_pg_read_parent(path_oid, &p_pk_col, p_cols, 2);
 
     MemoryContext diag_ctx = AllocSetContextCreate(CurrentMemoryContext, "Native merge diagnostics", ALLOCSET_DEFAULT_SIZES);
@@ -1955,7 +1978,8 @@ Datum laplace_merge_diagnostics(PG_FUNCTION_ARGS)
         for (size_t i = 0; i < erows.n; i++) {
             const DiagStageRow *r = &erows.v[i];
             lp_mask dummy = 0;
-            if (r->tier_null || r->mask_null || r->tier < 1 || r->tier > 255 || !lp_mask_merge(hw, r->mask, 0, &dummy)) {
+            bool bad_tier = stage_e_has_tier && (r->tier_null || r->tier < 1 || r->tier > 255);
+            if (bad_tier || r->mask_null || !lp_mask_merge(hw, r->mask, 0, &dummy)) {
                 char *ms = r->mask_null ? "NULL" : psprintf("0x%016llx", (unsigned long long)r->mask);
                 char *ts = r->tier_null ? "NULL" : psprintf("%d", (int)r->tier);
                 lp_push(&hits, ((DiagHit){.reason = "invalid entity carrier/tier", .id = r->id, .detail = psprintf("tier=%s mask=%s", ts, ms)}));
@@ -2087,24 +2111,25 @@ Datum laplace_merge_diagnostics(PG_FUNCTION_ARGS)
             lp_push(&hits, ((DiagHit){.reason = "entity without path", .id = s->id, .detail = ""}));
         }
 
-        /* 8. path without entity (probe canonical entity table via tiers: -1 = absent, even for Tier-0) */
+        /* 8. path without entity (probe canonical entity table directly, independent of physicality) */
         lp_vec(lp_id) miss_ent_ids = {0};
-        lp_vec(size_t) miss_ent_row = {0};
+        lp_vec(int16) miss_ent_tiers = {0};
         for (size_t i = 0; i < prows.n; i++) {
             const DiagStageRow *s = &prows.v[i];
             if (s->present || lp_idmap_find(ecounts, &s->id) >= 0) continue;
             lp_push(&miss_ent_ids, s->id);
-            lp_push(&miss_ent_row, i);
+            lp_push(&miss_ent_tiers, s->tier);
         }
         if (miss_ent_ids.n > 0) {
-            int16 *tiers = palloc(miss_ent_ids.n * sizeof(int16));
-            lp_pg_lookup_entity_tiers(miss_ent_ids.v, miss_ent_ids.n, tiers);
+            bool *present_ent = palloc0(miss_ent_ids.n * sizeof(bool));
+            lp_pg_present_tiers(miss_ent_ids.v, miss_ent_tiers.v, miss_ent_ids.n, present_ent);
             for (size_t k = 0; k < miss_ent_ids.n; k++) {
-                if (tiers[k] < 0)
+                if (!present_ent[k])
                     lp_push(&hits, ((DiagHit){.reason = "path without entity", .id = miss_ent_ids.v[k], .detail = ""}));
             }
+            pfree(present_ent);
         }
-        lp_vec_free(&miss_ent_ids); lp_vec_free(&miss_ent_row);
+        lp_vec_free(&miss_ent_ids); lp_vec_free(&miss_ent_tiers);
 
         /* Order by (reason, id) and emit LIMIT 8 with recorded physicality EWKB */
         if (hits.n > 1) lp_sort(hits.v, hits.n, sizeof(DiagHit), diag_hit_cmp);

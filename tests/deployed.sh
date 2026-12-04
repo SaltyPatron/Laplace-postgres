@@ -155,7 +155,8 @@ SQL
 echo 'PASS ingestion writer privileges'
 
 # Load ownership with two real clients; only this run's own stage tables.
-python3 "$source_root/tests/stage-lifecycle.py" --psql "$psql" --connection "$LAPLACE_CONNINFO"
+py=${PYTHON:-$(command -v python3 || command -v python)}
+"$py" "$source_root/tests/stage-lifecycle.py" --psql "$psql" --connection "$LAPLACE_CONNINFO"
 
 # Concurrent publication of the same content; both publications roll back.
 tr -d '\r' < "$source_root/tests/specs/stage_overlap.spec" | "$isolationtester" "$LAPLACE_CONNINFO" > "$work/stage-overlap.out"

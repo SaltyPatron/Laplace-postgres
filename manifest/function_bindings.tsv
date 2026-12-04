@@ -188,6 +188,7 @@ laplace_restore_function_bindings	true
 laplace_roles_of	false
 laplace_said	false
 laplace_salience	false
+laplace_salience_df	false
 laplace_segments	false
 laplace_separator_ids	false
 laplace_series	false
@@ -224,3 +225,11 @@ laplace_vertex_ids	false
 laplace_within4d	false
 laplace_witness_trust	false
 laplace_witnesses_named	false
+laplace_completions	false
+laplace_gram_schmidt_novelty	false
+laplace_lexical_senses	false
+laplace_lexical_translations	false
+laplace_search_code	false
+laplace_spectral_anchors	false
+laplace_subtrajectory_frechet4d	false
+laplace_walk_continuations	false

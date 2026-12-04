@@ -10,8 +10,9 @@ BEGIN;
 CREATE FUNCTION pg_temp.leaf(n integer) RETURNS blake3 LANGUAGE sql IMMUTABLE
 RETURN md5('Laplace check regression walks leaf '||n)::blake3;
 CREATE FUNCTION pg_temp.place(ids blake3[], t smallint) RETURNS void LANGUAGE sql AS $$
- INSERT INTO entity(id,tier,coord,hilbert)
- SELECT u.id,t,laplace_coord('walks '||u.id::text),laplace_hilbert('walks '||u.id::text) FROM unnest(ids) u(id)
+ INSERT INTO entity(id,coord,hilbert)
+ SELECT u.id,laplace_coord('walks '||u.id::text),laplace_hilbert('walks '||u.id::text) FROM unnest(ids) u(id)
+ ON CONFLICT DO NOTHING
 $$;
 CREATE FUNCTION pg_temp.hold(id blake3, parts blake3[], t smallint, claim boolean DEFAULT false) RETURNS void LANGUAGE sql AS $$
  SELECT pg_temp.place(ARRAY[id],t);

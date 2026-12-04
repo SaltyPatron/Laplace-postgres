@@ -17,11 +17,13 @@
 #include "miscadmin.h"
 #include "access/genam.h"
 #include "access/gist.h"
+#include "access/itup.h"
 #include "access/relscan.h"
 #include "access/skey.h"
 #include "access/stratnum.h"
 #include "access/table.h"
 #include "access/tableam.h"
+#include "access/visibilitymap.h"
 #include "utils/sortsupport.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
@@ -55,6 +57,7 @@ static inline float f32_hi(double v){
 
 #define LAPLACE_KNN 15             /* ORDER BY geometry <~>, <=> or <%> geometry: each class's own distance */
 #define LAPLACE_KNN_HAUSDORFF 16   /* ORDER BY geometry <%%> geometry (laplace_path4d_ops) */
+#define LAPLACE_KNN_ANGULAR 17     /* ORDER BY geometry <=> geometry on laplace_point4d_ops (entity_coord) */
 
 /* ---------------------------------------------------------------- the key type */
 static const double *point_of(Datum d){
@@ -269,14 +272,85 @@ Datum laplace_point4d_gist_same(PG_FUNCTION_ARGS){
     PG_RETURN_POINTER(r);
 }
 
+/* Admissible lower bound on exact angular distance (<=>) from query q to any non-zero point in outward-rounded Box4.
+ * Serves ORDER BY coord <=> q and laplace_knn4d(angular => true) directly over entity_coord (laplace_point4d_ops)
+ * without requiring a duplicate entity_angular GiST index. */
+static double box4_ray_deriv(const Box4 *b, const double u[4], double t){
+    double acc[4];
+    for (int d = 0; d < 4; d++) {
+        double x = t * u[d], lo = (double)b->lo[d], hi = (double)b->hi[d];
+        double cl = x < lo ? lo : x > hi ? hi : x;
+        acc[d] = u[d] * (x - cl);
+    }
+    return ((acc[0] + acc[1]) + acc[2]) + acc[3];
+}
+static double box4_angular_distance(const Box4 *b, const double q[4]){
+    if (box_is_nan(b)) return NAN;
+    double u[4];
+    direction_of(q, u);
+    if (isnan(u[0])) return 0.0;
+    bool has_origin = true;
+    double m2[4], max_d[4];
+    for (int d = 0; d < 4; d++) {
+        double lo = (double)b->lo[d], hi = (double)b->hi[d];
+        if (lo > 0.0 || hi < 0.0) has_origin = false;
+        double m = fmax(fabs(lo), fabs(hi));
+        m2[d] = m * m;
+        max_d[d] = fmax(u[d] * lo, u[d] * hi);
+    }
+    if (has_origin) return 0.0;
+    double rmax = sqrt(((m2[0] + m2[1]) + m2[2]) + m2[3]) * (1.0 + 1e-12);
+    if (!(rmax > 0.0)) return 0.0;
+    double unorm = sqrt(((u[0] * u[0] + u[1] * u[1]) + u[2] * u[2]) + u[3] * u[3]);
+    if (!(unorm > 0.0)) return 0.0;
+    double max_dot = ((max_d[0] + max_d[1]) + max_d[2]) + max_d[3];
+    double raw_ang;
+    if (max_dot <= 0.0) {
+        double c = max_dot / (unorm * rmax);
+        if (c < -1.0) c = -1.0;
+        if (c > 0.0) c = 0.0;
+        raw_ang = acos(c);
+    } else {
+        double t_lo = 0.0, t_hi = (2.0 * rmax) / unorm;
+        if (box4_ray_deriv(b, u, 0.0) >= 0.0) {
+            t_hi = 0.0;
+        } else {
+            for (int it = 0; it < 52; it++) {
+                double mid = 0.5 * (t_lo + t_hi);
+                if (box4_ray_deriv(b, u, mid) <= 0.0) t_lo = mid;
+                else t_hi = mid;
+            }
+        }
+        double g2[4];
+        for (int d = 0; d < 4; d++) {
+            double a = fmin(t_lo * u[d], t_hi * u[d]);
+            double c = fmax(t_lo * u[d], t_hi * u[d]);
+            double lo = (double)b->lo[d], hi = (double)b->hi[d];
+            double g = c < lo ? lo - c : a > hi ? a - hi : 0.0;
+            g2[d] = g * g;
+        }
+        double dmin = sqrt(((g2[0] + g2[1]) + g2[2]) + g2[3]);
+        double s = dmin / rmax;
+        if (s > 1.0) s = 1.0;
+        raw_ang = asin(s);
+    }
+    return raw_ang > 1e-12 ? raw_ang - 1e-12 : 0.0;
+}
+
 /* The query is read in place each call: a POINT ZM is stored inline, so this is a header check, not a copy. */
 PG_FUNCTION_INFO_V1(laplace_point4d_gist_distance);
 Datum laplace_point4d_gist_distance(PG_FUNCTION_ARGS){
     GISTENTRY *e = (GISTENTRY *)PG_GETARG_POINTER(0);
     StrategyNumber strategy = (StrategyNumber)PG_GETARG_UINT16(2); bool *recheck = (bool *)PG_GETARG_POINTER(4);
-    if (strategy != LAPLACE_KNN) ereport(ERROR, (errmsg("laplace_point4d_ops: unknown strategy %u", strategy)));
+    const Box4 *box = (const Box4 *)DatumGetPointer(e->key);
+    const double *q = point_of(PG_GETARG_DATUM(1));
     *recheck = true;    /* always evaluate the exact ordering operator on heap leaves */
-    PG_RETURN_FLOAT8(box4_distance((const Box4 *)DatumGetPointer(e->key), point_of(PG_GETARG_DATUM(1))));
+    if (strategy == LAPLACE_KNN)
+        PG_RETURN_FLOAT8(box4_distance(box, q));
+    if (strategy == LAPLACE_KNN_ANGULAR)
+        PG_RETURN_FLOAT8(box4_angular_distance(box, q));
+    ereport(ERROR, (errmsg("laplace_point4d_ops: unknown strategy %u", strategy)));
+    PG_RETURN_FLOAT8(0.0);
 }
 
 /* ---------------------------------------------------------------- laplace_path4d_ops: Fréchet KNN
@@ -374,6 +448,19 @@ PG_FUNCTION_INFO_V1(laplace_hausdorff4d);
 Datum laplace_hausdorff4d(PG_FUNCTION_ARGS){
     Geo a = path_of(PG_GETARG_DATUM(0)), b = path_of(PG_GETARG_DATUM(1));
     PG_RETURN_FLOAT8(lp_hausdorff4(xyzm(&a), a.p.n, xyzm(&b), b.p.n));
+}
+
+PG_FUNCTION_INFO_V1(laplace_subtrajectory_frechet4d);
+Datum laplace_subtrajectory_frechet4d(PG_FUNCTION_ARGS){
+    TupleDesc desc;
+    if (get_call_result_type(fcinfo, NULL, &desc) != TYPEFUNC_COMPOSITE)
+        ereport(ERROR, (errmsg("laplace_subtrajectory_frechet4d requires composite result")));
+    Geo a = path_of(PG_GETARG_DATUM(0)), b = path_of(PG_GETARG_DATUM(1));
+    size_t ms = 0, me = 0;
+    double dist = lp_frechet4_sub(xyzm(&a), a.p.n, xyzm(&b), b.p.n, &ms, &me);
+    Datum vals[3] = { Float8GetDatum(dist), Int32GetDatum((int32)ms + 1), Int32GetDatum((int32)me + 1) };
+    bool nulls[3] = { false, false, false };
+    PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(BlessTupleDesc(desc), vals, nulls)));
 }
 
 /* ---------------------------------------------------------------- 4D boxes as Hilbert ranges
@@ -522,7 +609,7 @@ typedef struct {
     Relation part, idx;
     TupleTableSlot *slot;
     IndexScanDesc scan;
-    AttrNumber a_id, a_tier, a_coord;
+    AttrNumber a_id, a_coord;
     double bound;
     bool active;
 } KnnPartScan;
@@ -557,13 +644,12 @@ static void knn_advance_partition(KnnPartScan *sc, const double query[4], const 
                                   const lp_id *exclude_id, KnnCand *top, int *count, int k){
     while (index_getnext_slot(sc->scan, ForwardScanDirection, sc->slot)) {
         CHECK_FOR_INTERRUPTS();
-        bool ni = false, nt = false, nc = false;
+        bool ni = false, nc = false;
         Datum di = slot_getattr(sc->slot, sc->a_id, &ni);
-        Datum dt = slot_getattr(sc->slot, sc->a_tier, &nt);
         Datum dc = slot_getattr(sc->slot, sc->a_coord, &nc);
-        if (ni || nt || nc)
+        int16 tier = -1;
+        if (ni || nc)
             ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION), errmsg("laplace_knn4d: null entity geometry metadata")));
-        int16 tier = DatumGetInt16(dt);
         double bound = (!sc->scan->xs_orderbynulls || !sc->scan->xs_orderbynulls[0])
             ? DatumGetFloat8(sc->scan->xs_orderbyvals[0]) : INFINITY;
         const double *cp = point_of(dc);
@@ -576,9 +662,22 @@ static void knn_advance_partition(KnnPartScan *sc, const double query[4], const 
             dist = lp_distance4(query, cp);
         }
         const uint8 *id_bytes = (const uint8 *)DatumGetPointer(di);
-        bool tier_ok = tier >= min_tier && (!has_max_tier || tier <= max_tier);
         bool id_ok = !exclude_id || memcmp(id_bytes, exclude_id->b, sizeof(lp_id)) != 0;
-        if (tier_ok && id_ok && !isnan(dist)) {
+        bool competitive = !(*count >= k && !isnan(dist) && dist > top[k - 1].distance);
+        bool tier_ok = true;
+        if (id_ok && competitive && !isnan(dist) && (min_tier > 0 || has_max_tier)) {
+            lp_id cid;
+            memcpy(cid.b, id_bytes, sizeof(lp_id));
+            if (lp_tier0_codepoint(lp_pg_tier0(), &cid) >= 0) {
+                tier = 0;
+            } else {
+                int16 pt = -1;
+                lp_pg_lookup_entity_tiers(&cid, 1, &pt);
+                tier = pt >= 0 ? pt : 0;
+            }
+            tier_ok = tier >= min_tier && (!has_max_tier || tier <= max_tier);
+        }
+        if (tier_ok && id_ok && competitive && !isnan(dist)) {
             KnnCand cand = { .tier = tier, .distance = dist };
             memcpy(cand.id.b, id_bytes, sizeof(lp_id));
             memcpy(cand.p, cp, sizeof(cand.p));
@@ -606,17 +705,14 @@ int lp_pg_knn4d(const double query[4], int k, bool angular, int16 min_tier, bool
                 const lp_id *exclude_id, PgKnnHit *out, MemoryContext result_ctx){
     if (k <= 0 || (has_max_tier && min_tier > max_tier)) return 0;
     Oid target = lp_pg_relation("entity");
-    const char *selected[] = {"id", "tier", "coord"};
+    const char *selected[] = {"id", "coord"};
     const char *column;
-    Relation parent = lp_pg_read_parent(target, &column, selected, 3);
+    Relation parent = lp_pg_read_parent(target, &column, selected, 2);
     Oid geom_oid = get_atttype(target, get_attnum(target, "coord"));
     table_close(parent, NoLock);
 
-    const Oid *parts = NULL, *aux = NULL, *aux2 = NULL;
-    const int16 *min_tiers = NULL, *max_tiers = NULL;
-    int nparts = lp_pg_canonical_partitions("entity", &parts, NULL, &aux, &aux2);
-    (void)lp_pg_canonical_tier_bounds("entity", &min_tiers, &max_tiers);
-    const Oid *gists = angular ? aux2 : aux;
+    const Oid *parts = NULL, *aux = NULL;
+    int nparts = lp_pg_canonical_partitions("entity", &parts, NULL, &aux, NULL);
 
     bytea *qgeom = make_point4d_geom(query);
     Datum qdatum = PointerGetDatum(qgeom);
@@ -633,22 +729,19 @@ int lp_pg_knn4d(const double query[4], int k, bool angular, int16 min_tier, bool
     PG_TRY(); {
         for (int p = 0; p < nparts; p++) {
             KnnPartScan *sc = &scans[p];
-            if (min_tiers && max_tiers &&
-                (max_tiers[p] < min_tier || (has_max_tier && min_tiers[p] > max_tier)))
-                continue;
-            if (!OidIsValid(gists[p]))
-                ereport(ERROR, (errmsg("laplace_knn4d: entity partition missing canonical %s GiST index",
-                    angular ? "laplace_angular4d_ops" : "laplace_point4d_ops")));
+            Oid gist_oid = aux[p];
+            StrategyNumber strat = angular ? LAPLACE_KNN_ANGULAR : LAPLACE_KNN;
+            if (!OidIsValid(gist_oid))
+                ereport(ERROR, (errmsg("laplace_knn4d: entity partition missing canonical laplace_point4d_ops GiST index")));
             sc->part = table_open(parts[p], AccessShareLock);
-            sc->idx = index_open(gists[p], AccessShareLock);
+            sc->idx = index_open(gist_oid, AccessShareLock);
             sc->a_id = get_attnum(parts[p], "id");
-            sc->a_tier = get_attnum(parts[p], "tier");
             sc->a_coord = get_attnum(parts[p], "coord");
-            Oid dist_op = get_opfamily_member(sc->idx->rd_opfamily[0], geom_oid, geom_oid, LAPLACE_KNN);
+            Oid dist_op = get_opfamily_member(sc->idx->rd_opfamily[0], geom_oid, geom_oid, strat);
             if (!OidIsValid(dist_op))
-                ereport(ERROR, (errmsg("laplace_knn4d: GiST opfamily missing distance operator")));
+                ereport(ERROR, (errmsg("laplace_knn4d: GiST opfamily missing distance operator (strategy %u)", (unsigned)strat)));
             ScanKeyData okey;
-            ScanKeyEntryInitialize(&okey, SK_ORDER_BY, 1, LAPLACE_KNN, geom_oid, InvalidOid,
+            ScanKeyEntryInitialize(&okey, SK_ORDER_BY, 1, strat, geom_oid, InvalidOid,
                 get_opcode(dist_op), qdatum);
             sc->slot = table_slot_create(sc->part, NULL);
             sc->scan = index_beginscan(sc->part, sc->idx, snap, NULL, 0, 1);
@@ -681,6 +774,16 @@ int lp_pg_knn4d(const double query[4], int k, bool angular, int16 min_tier, bool
         pfree(scans);
         pfree(qgeom);
     } PG_END_TRY();
+
+    if (found > 0 && min_tier <= 0 && !has_max_tier) {
+        lp_id *hids = palloc((Size)found * sizeof(lp_id));
+        int16 *htiers = palloc((Size)found * sizeof(int16));
+        for (int i = 0; i < found; i++) hids[i] = top[i].id;
+        lp_pg_lookup_entity_tiers(hids, (size_t)found, htiers);
+        for (int i = 0; i < found; i++) top[i].tier = htiers[i] >= 0 ? htiers[i] : 0;
+        pfree(htiers);
+        pfree(hids);
+    }
 
     MemoryContext old = MemoryContextSwitchTo(result_ctx ? result_ctx : CurrentMemoryContext);
     for (int i = 0; i < found; i++) {
@@ -797,6 +900,17 @@ static void insert_hilb_topk(HilbertNeighbor *buf, int *cnt, int cap, const Hilb
 
 /* Direct-AM 2-sided B-tree seek on (tier, hilbert, id) matching geometry.prompt.hilbert tie semantics. */
 PG_FUNCTION_INFO_V1(laplace_hilbert_neighbors);
+static bool hilb_cand_matches_tier(const lp_id *id, int16 target_tier)
+{
+    if (lp_tier0_codepoint(lp_pg_tier0(), id) >= 0)
+        return target_tier == 0;
+    if (target_tier == 0)
+        return false;
+    int16 pt = -1;
+    lp_pg_lookup_entity_tiers(id, 1, &pt);
+    return pt == target_tier;
+}
+
 Datum laplace_hilbert_neighbors(PG_FUNCTION_ARGS)
 {
     TupleDesc td;
@@ -817,14 +931,13 @@ Datum laplace_hilbert_neighbors(PG_FUNCTION_ARGS)
     if (k > 65536) k = 65536;
 
     Oid target = lp_pg_relation("entity");
-    const char *cols[] = { "id", "tier", "hilbert" }, *col = NULL;
-    Relation parent = lp_pg_read_parent(target, &col, cols, 3);
+    const char *cols[] = { "id", "hilbert" };
+    const char *col = NULL;
+    Relation parent = lp_pg_read_parent(target, &col, cols, 2);
     table_close(parent, NoLock);
 
     const Oid *parts = NULL;
-    const int16 *min_tiers = NULL, *max_tiers = NULL;
     int nparts = lp_pg_canonical_partitions("entity", &parts, NULL, NULL, NULL);
-    (void)lp_pg_canonical_tier_bounds("entity", &min_tiers, &max_tiers);
     Snapshot snap = GetActiveSnapshot();
 
     HilbertNeighbor *upper = palloc((Size)k * sizeof(*upper));
@@ -833,60 +946,108 @@ Datum laplace_hilbert_neighbors(PG_FUNCTION_ARGS)
 
     for (int p = 0; p < nparts; p++) {
         CHECK_FOR_INTERRUPTS();
-        if (min_tiers && max_tiers && (tier < min_tiers[p] || tier > max_tiers[p]))
-            continue;
         Relation part = table_open(parts[p], AccessShareLock);
         AttrNumber a_id = get_attnum(parts[p], "id");
-        AttrNumber a_tier = get_attnum(parts[p], "tier");
         AttrNumber a_hilb = get_attnum(parts[p], "hilbert");
-        Oid idx_oid = find_btree_on(part, a_tier, 2, a_hilb);
+        Oid idx_oid = find_btree_on(part, a_hilb, 2, a_id);
         if (!OidIsValid(idx_oid))
-            ereport(ERROR, (errmsg("laplace_hilbert_neighbors: entity partition missing (tier, hilbert, id) index")));
+            idx_oid = find_btree_on(part, a_hilb, 1, InvalidAttrNumber);
+        if (!OidIsValid(idx_oid))
+            ereport(ERROR, (errmsg("laplace_hilbert_neighbors: entity partition missing hilbert B-tree index")));
         Relation idx = index_open(idx_oid, AccessShareLock);
+        bool index_only = (idx->rd_index && idx->rd_index->indnkeyatts >= 2 &&
+                           idx->rd_index->indkey.values[0] == a_hilb &&
+                           idx->rd_index->indkey.values[1] == a_id &&
+                           index_can_return(idx, 1) && index_can_return(idx, 2));
         TupleTableSlot *slot = table_slot_create(part, NULL);
+        Buffer vmbuffer = InvalidBuffer;
 
-        /* Upper seek: tier = tier AND hilbert >= anchor_key */
-        ScanKeyData sk[2];
-        ScanKeyEntryInitialize(&sk[0], 0, 1, BTEqualStrategyNumber, INT2OID,
-                               idx->rd_indcollation[0], F_INT2EQ, Int16GetDatum(tier));
-        ScanKeyEntryInitialize(&sk[1], 0, 2, BTGreaterEqualStrategyNumber, INT8OID,
-                               idx->rd_indcollation[1], F_INT8GE, Int64GetDatum(anchor_key));
-        IndexScanDesc scan = index_beginscan(part, idx, snap, NULL, 2, 0);
-        index_rescan(scan, sk, 2, NULL, 0);
-        while (index_getnext_slot(scan, ForwardScanDirection, slot)) {
-            CHECK_FOR_INTERRUPTS();
-            bool ni = true, nh = true;
-            Datum di = slot_getattr(slot, a_id, &ni);
-            Datum dh = slot_getattr(slot, a_hilb, &nh);
-            if (!ni && !nh) {
-                HilbertNeighbor cand = { .hilbert = DatumGetInt64(dh) };
-                memcpy(cand.id.b, DatumGetPointer(di), sizeof(lp_id));
-                if (has_excl && lp_id_eq(&cand.id, &excl)) { ExecClearTuple(slot); continue; }
-                if (n_upper >= k && cmp_hilb_asc(&cand, &upper[k - 1]) >= 0) { ExecClearTuple(slot); break; }
-                insert_hilb_topk(upper, &n_upper, k, &cand, false);
+        ScanKeyData sk[1];
+        ScanKeyEntryInitialize(&sk[0], 0, 1, BTGreaterEqualStrategyNumber, INT8OID,
+                               idx->rd_indcollation[0], F_INT8GE, Int64GetDatum(anchor_key));
+        IndexScanDesc scan = index_beginscan(part, idx, snap, NULL, 1, 0);
+        if (index_only) scan->xs_want_itup = true;
+        index_rescan(scan, sk, 1, NULL, 0);
+        if (index_only) {
+            ItemPointer tid;
+            while ((tid = index_getnext_tid(scan, ForwardScanDirection)) != NULL) {
+                CHECK_FOR_INTERRUPTS();
+                if (!VM_ALL_VISIBLE(part, ItemPointerGetBlockNumber(tid), &vmbuffer)) {
+                    if (!index_fetch_heap(scan, slot)) continue;
+                    ExecClearTuple(slot);
+                }
+                bool ni = true, nh = true;
+                Datum dh = index_getattr(scan->xs_itup, 1, scan->xs_itupdesc, &nh);
+                Datum di = index_getattr(scan->xs_itup, 2, scan->xs_itupdesc, &ni);
+                if (!ni && !nh) {
+                    HilbertNeighbor cand = { .hilbert = DatumGetInt64(dh) };
+                    memcpy(cand.id.b, DatumGetPointer(di), sizeof(lp_id));
+                    if (has_excl && lp_id_eq(&cand.id, &excl)) continue;
+                    if (n_upper >= k && cmp_hilb_asc(&cand, &upper[k - 1]) >= 0) break;
+                    if (!hilb_cand_matches_tier(&cand.id, tier)) continue;
+                    insert_hilb_topk(upper, &n_upper, k, &cand, false);
+                }
             }
-            ExecClearTuple(slot);
+        } else {
+            while (index_getnext_slot(scan, ForwardScanDirection, slot)) {
+                CHECK_FOR_INTERRUPTS();
+                bool ni = true, nh = true;
+                Datum di = slot_getattr(slot, a_id, &ni);
+                Datum dh = slot_getattr(slot, a_hilb, &nh);
+                if (!ni && !nh) {
+                    HilbertNeighbor cand = { .hilbert = DatumGetInt64(dh) };
+                    memcpy(cand.id.b, DatumGetPointer(di), sizeof(lp_id));
+                    if (has_excl && lp_id_eq(&cand.id, &excl)) { ExecClearTuple(slot); continue; }
+                    if (n_upper >= k && cmp_hilb_asc(&cand, &upper[k - 1]) >= 0) { ExecClearTuple(slot); break; }
+                    if (!hilb_cand_matches_tier(&cand.id, tier)) { ExecClearTuple(slot); continue; }
+                    insert_hilb_topk(upper, &n_upper, k, &cand, false);
+                }
+                ExecClearTuple(slot);
+            }
         }
 
-        /* Lower seek: tier = tier AND hilbert < anchor_key (keep k + 1 to detect tie boundary) */
-        ScanKeyEntryInitialize(&sk[1], 0, 2, BTLessStrategyNumber, INT8OID,
-                               idx->rd_indcollation[1], F_INT8LT, Int64GetDatum(anchor_key));
-        index_rescan(scan, sk, 2, NULL, 0);
-        while (index_getnext_slot(scan, BackwardScanDirection, slot)) {
-            CHECK_FOR_INTERRUPTS();
-            bool ni = true, nh = true;
-            Datum di = slot_getattr(slot, a_id, &ni);
-            Datum dh = slot_getattr(slot, a_hilb, &nh);
-            if (!ni && !nh) {
-                HilbertNeighbor cand = { .hilbert = DatumGetInt64(dh) };
-                memcpy(cand.id.b, DatumGetPointer(di), sizeof(lp_id));
-                if (has_excl && lp_id_eq(&cand.id, &excl)) { ExecClearTuple(slot); continue; }
-                if (n_lower >= k + 1 && cmp_hilb_desc(&cand, &lower[k]) >= 0) { ExecClearTuple(slot); break; }
-                insert_hilb_topk(lower, &n_lower, k + 1, &cand, true);
+        ScanKeyEntryInitialize(&sk[0], 0, 1, BTLessStrategyNumber, INT8OID,
+                               idx->rd_indcollation[0], F_INT8LT, Int64GetDatum(anchor_key));
+        index_rescan(scan, sk, 1, NULL, 0);
+        if (index_only) {
+            ItemPointer tid;
+            while ((tid = index_getnext_tid(scan, BackwardScanDirection)) != NULL) {
+                CHECK_FOR_INTERRUPTS();
+                if (!VM_ALL_VISIBLE(part, ItemPointerGetBlockNumber(tid), &vmbuffer)) {
+                    if (!index_fetch_heap(scan, slot)) continue;
+                    ExecClearTuple(slot);
+                }
+                bool ni = true, nh = true;
+                Datum dh = index_getattr(scan->xs_itup, 1, scan->xs_itupdesc, &nh);
+                Datum di = index_getattr(scan->xs_itup, 2, scan->xs_itupdesc, &ni);
+                if (!ni && !nh) {
+                    HilbertNeighbor cand = { .hilbert = DatumGetInt64(dh) };
+                    memcpy(cand.id.b, DatumGetPointer(di), sizeof(lp_id));
+                    if (has_excl && lp_id_eq(&cand.id, &excl)) continue;
+                    if (n_lower >= k + 1 && cmp_hilb_desc(&cand, &lower[k]) >= 0) break;
+                    if (!hilb_cand_matches_tier(&cand.id, tier)) continue;
+                    insert_hilb_topk(lower, &n_lower, k + 1, &cand, true);
+                }
             }
-            ExecClearTuple(slot);
+        } else {
+            while (index_getnext_slot(scan, BackwardScanDirection, slot)) {
+                CHECK_FOR_INTERRUPTS();
+                bool ni = true, nh = true;
+                Datum di = slot_getattr(slot, a_id, &ni);
+                Datum dh = slot_getattr(slot, a_hilb, &nh);
+                if (!ni && !nh) {
+                    HilbertNeighbor cand = { .hilbert = DatumGetInt64(dh) };
+                    memcpy(cand.id.b, DatumGetPointer(di), sizeof(lp_id));
+                    if (has_excl && lp_id_eq(&cand.id, &excl)) { ExecClearTuple(slot); continue; }
+                    if (n_lower >= k + 1 && cmp_hilb_desc(&cand, &lower[k]) >= 0) { ExecClearTuple(slot); break; }
+                    if (!hilb_cand_matches_tier(&cand.id, tier)) { ExecClearTuple(slot); continue; }
+                    insert_hilb_topk(lower, &n_lower, k + 1, &cand, true);
+                }
+                ExecClearTuple(slot);
+            }
         }
 
+        if (vmbuffer != InvalidBuffer) ReleaseBuffer(vmbuffer);
         index_endscan(scan);
         ExecDropSingleTupleTableSlot(slot);
         index_close(idx, NoLock);
@@ -901,37 +1062,64 @@ Datum laplace_hilbert_neighbors(PG_FUNCTION_ARGS)
     if (has_tie) {
         for (int p = 0; p < nparts; p++) {
             CHECK_FOR_INTERRUPTS();
-            if (min_tiers && max_tiers && (tier < min_tiers[p] || tier > max_tiers[p]))
-                continue;
             Relation part = table_open(parts[p], AccessShareLock);
             AttrNumber a_id = get_attnum(parts[p], "id");
-            AttrNumber a_tier = get_attnum(parts[p], "tier");
             AttrNumber a_hilb = get_attnum(parts[p], "hilbert");
-            Oid idx_oid = find_btree_on(part, a_tier, 2, a_hilb);
+            Oid idx_oid = find_btree_on(part, a_hilb, 2, a_id);
+            if (!OidIsValid(idx_oid))
+                idx_oid = find_btree_on(part, a_hilb, 1, InvalidAttrNumber);
             Relation idx = index_open(idx_oid, AccessShareLock);
+            bool index_only = (idx->rd_index && idx->rd_index->indnkeyatts >= 2 &&
+                               idx->rd_index->indkey.values[0] == a_hilb &&
+                               idx->rd_index->indkey.values[1] == a_id &&
+                               index_can_return(idx, 1) && index_can_return(idx, 2));
             TupleTableSlot *slot = table_slot_create(part, NULL);
+            Buffer vmbuffer = InvalidBuffer;
 
-            ScanKeyData sk[2];
-            ScanKeyEntryInitialize(&sk[0], 0, 1, BTEqualStrategyNumber, INT2OID,
-                                   idx->rd_indcollation[0], F_INT2EQ, Int16GetDatum(tier));
-            ScanKeyEntryInitialize(&sk[1], 0, 2, BTEqualStrategyNumber, INT8OID,
-                                   idx->rd_indcollation[1], F_INT8EQ, Int64GetDatum(tie_key));
-            IndexScanDesc scan = index_beginscan(part, idx, snap, NULL, 2, 0);
-            index_rescan(scan, sk, 2, NULL, 0);
-            while (index_getnext_slot(scan, ForwardScanDirection, slot)) {
-                CHECK_FOR_INTERRUPTS();
-                bool ni = true, nh = true;
-                Datum di = slot_getattr(slot, a_id, &ni);
-                Datum dh = slot_getattr(slot, a_hilb, &nh);
-                if (!ni && !nh) {
-                    HilbertNeighbor cand = { .hilbert = DatumGetInt64(dh) };
-                    memcpy(cand.id.b, DatumGetPointer(di), sizeof(lp_id));
-                    if (has_excl && lp_id_eq(&cand.id, &excl)) { ExecClearTuple(slot); continue; }
-                    if (n_tie >= k && cmp_hilb_asc(&cand, &tie_rows[k - 1]) >= 0) { ExecClearTuple(slot); break; }
-                    insert_hilb_topk(tie_rows, &n_tie, k, &cand, false);
+            ScanKeyData sk[1];
+            ScanKeyEntryInitialize(&sk[0], 0, 1, BTEqualStrategyNumber, INT8OID,
+                                   idx->rd_indcollation[0], F_INT8EQ, Int64GetDatum(tie_key));
+            IndexScanDesc scan = index_beginscan(part, idx, snap, NULL, 1, 0);
+            if (index_only) scan->xs_want_itup = true;
+            index_rescan(scan, sk, 1, NULL, 0);
+            if (index_only) {
+                ItemPointer tid;
+                while ((tid = index_getnext_tid(scan, ForwardScanDirection)) != NULL) {
+                    CHECK_FOR_INTERRUPTS();
+                    if (!VM_ALL_VISIBLE(part, ItemPointerGetBlockNumber(tid), &vmbuffer)) {
+                        if (!index_fetch_heap(scan, slot)) continue;
+                        ExecClearTuple(slot);
+                    }
+                    bool ni = true, nh = true;
+                    Datum dh = index_getattr(scan->xs_itup, 1, scan->xs_itupdesc, &nh);
+                    Datum di = index_getattr(scan->xs_itup, 2, scan->xs_itupdesc, &ni);
+                    if (!ni && !nh) {
+                        HilbertNeighbor cand = { .hilbert = DatumGetInt64(dh) };
+                        memcpy(cand.id.b, DatumGetPointer(di), sizeof(lp_id));
+                        if (has_excl && lp_id_eq(&cand.id, &excl)) continue;
+                        if (n_tie >= k && cmp_hilb_asc(&cand, &tie_rows[k - 1]) >= 0) break;
+                        if (!hilb_cand_matches_tier(&cand.id, tier)) continue;
+                        insert_hilb_topk(tie_rows, &n_tie, k, &cand, false);
+                    }
                 }
-                ExecClearTuple(slot);
+            } else {
+                while (index_getnext_slot(scan, ForwardScanDirection, slot)) {
+                    CHECK_FOR_INTERRUPTS();
+                    bool ni = true, nh = true;
+                    Datum di = slot_getattr(slot, a_id, &ni);
+                    Datum dh = slot_getattr(slot, a_hilb, &nh);
+                    if (!ni && !nh) {
+                        HilbertNeighbor cand = { .hilbert = DatumGetInt64(dh) };
+                        memcpy(cand.id.b, DatumGetPointer(di), sizeof(lp_id));
+                        if (has_excl && lp_id_eq(&cand.id, &excl)) { ExecClearTuple(slot); continue; }
+                        if (n_tie >= k && cmp_hilb_asc(&cand, &tie_rows[k - 1]) >= 0) { ExecClearTuple(slot); break; }
+                        if (!hilb_cand_matches_tier(&cand.id, tier)) { ExecClearTuple(slot); continue; }
+                        insert_hilb_topk(tie_rows, &n_tie, k, &cand, false);
+                    }
+                    ExecClearTuple(slot);
+                }
             }
+            if (vmbuffer != InvalidBuffer) ReleaseBuffer(vmbuffer);
             index_endscan(scan);
             ExecDropSingleTupleTableSlot(slot);
             index_close(idx, NoLock);

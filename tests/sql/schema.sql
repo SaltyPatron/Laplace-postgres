@@ -10,26 +10,32 @@ CREATE FUNCTION pg_temp.leaf(n integer) RETURNS public.blake3 LANGUAGE sql IMMUT
 RETURN pg_catalog.md5('Laplace check regression schema leaf '||n)::public.blake3;
 -- word: a check-unique word of real codepoints. pair: two leaves no other
 -- content holds. said: the word followed by 'b', a record whose fact is 'b'.
-INSERT INTO public.entity(id,tier,coord,hilbert)
-SELECT public.laplace_id('lpcheckschema'),public.laplace_tier('lpcheckschema'),
-       public.laplace_coord('lpcheckschema'),public.laplace_hilbert('lpcheckschema');
+INSERT INTO public.entity(id,coord,hilbert)
+SELECT public.laplace_id('lpcheckschema'),
+       public.laplace_coord('lpcheckschema'),public.laplace_hilbert('lpcheckschema')
+ON CONFLICT DO NOTHING;
 INSERT INTO public.physicality(entity,tier,path)
-SELECT id,tier,public.laplace_path(ARRAY(
+SELECT id,public.laplace_tier('lpcheckschema'),public.laplace_path(ARRAY(
   SELECT public.laplace_cp_id(ascii(c)) FROM regexp_split_to_table('lpcheckschema','') c))
-FROM public.entity WHERE id=public.laplace_id('lpcheckschema');
-INSERT INTO public.entity(id,tier,coord,hilbert)
-SELECT public.laplace_compose(ARRAY[pg_temp.leaf(1),pg_temp.leaf(2)]),1,
-       public.laplace_coord('ab'),public.laplace_hilbert('ab');
+FROM public.entity WHERE id=public.laplace_id('lpcheckschema')
+ON CONFLICT DO NOTHING;
+INSERT INTO public.entity(id,coord,hilbert)
+SELECT public.laplace_compose(ARRAY[pg_temp.leaf(1),pg_temp.leaf(2)]),
+       public.laplace_coord('ab'),public.laplace_hilbert('ab')
+ON CONFLICT DO NOTHING;
 INSERT INTO public.physicality(entity,tier,path)
-SELECT id,tier,public.laplace_path(ARRAY[pg_temp.leaf(1),pg_temp.leaf(2)])
-FROM public.entity WHERE id=public.laplace_compose(ARRAY[pg_temp.leaf(1),pg_temp.leaf(2)]);
-INSERT INTO public.entity(id,tier,coord,hilbert)
-SELECT public.laplace_compose(ARRAY[e.id,public.laplace_cp_id(98)]),e.tier+1,e.coord,e.hilbert
-FROM public.entity e WHERE e.id=public.laplace_id('lpcheckschema');
+SELECT id,1::smallint,public.laplace_path(ARRAY[pg_temp.leaf(1),pg_temp.leaf(2)])
+FROM public.entity WHERE id=public.laplace_compose(ARRAY[pg_temp.leaf(1),pg_temp.leaf(2)])
+ON CONFLICT DO NOTHING;
+INSERT INTO public.entity(id,coord,hilbert)
+SELECT public.laplace_compose(ARRAY[e.id,public.laplace_cp_id(98)]),e.coord,e.hilbert
+FROM public.entity e WHERE e.id=public.laplace_id('lpcheckschema')
+ON CONFLICT DO NOTHING;
 INSERT INTO public.physicality(entity,tier,path)
-SELECT public.laplace_compose(ARRAY[e.id,public.laplace_cp_id(98)]),e.tier+1,
+SELECT public.laplace_compose(ARRAY[e.id,public.laplace_cp_id(98)]),(public.laplace_tier('lpcheckschema')+1)::smallint,
        public.laplace_path(ARRAY[e.id,public.laplace_cp_id(98)])
-FROM public.entity e WHERE e.id=public.laplace_id('lpcheckschema');
+FROM public.entity e WHERE e.id=public.laplace_id('lpcheckschema')
+ON CONFLICT DO NOTHING;
 SET LOCAL search_path=pg_catalog,pg_temp;
 CREATE DOMAIN pg_temp.test_blake3 AS public.blake3;
 DO $$ DECLARE id pg_temp.test_blake3:=public.laplace_id('lpcheckschema');

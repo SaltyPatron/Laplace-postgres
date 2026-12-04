@@ -8,10 +8,11 @@ DECLARE id blake3:=laplace_compose(parts); point geometry; altitude smallint; h 
 BEGIN
  SELECT ST_GeomFromEWKB(laplace_centroid4d_ewkb(coalesce(e.coord,
           ST_GeomFromEWKB(laplace_cp_coord_ewkb(laplace_codepoint(p)))))),
-        (max(coalesce(e.tier,0))+1)::smallint INTO point,altitude
- FROM unnest(parts) p LEFT JOIN entity e ON e.id=p;
+        (max(coalesce(ph.tier,0))+1)::smallint INTO point,altitude
+ FROM unnest(parts) p LEFT JOIN entity e ON e.id=p
+ LEFT JOIN LATERAL (SELECT max(tier) AS tier FROM physicality WHERE entity=p) ph ON true;
  h:=laplace_hilbert4(point);
- INSERT INTO entity(id,tier,coord,hilbert) VALUES(id,altitude,point,h) ON CONFLICT DO NOTHING;
+ INSERT INTO entity(id,coord,hilbert) VALUES(id,point,h) ON CONFLICT DO NOTHING;
  INSERT INTO physicality(entity,tier,path) VALUES(id,altitude,laplace_path(parts)) ON CONFLICT DO NOTHING;
  RETURN id;
 END $$;

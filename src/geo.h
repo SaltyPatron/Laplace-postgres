@@ -15,8 +15,10 @@
 #define G2_EXTENDED 0x10
 #define G2_VERSION 0x40
 
-typedef struct { uint32 type; lp_path p; } Geo;   /* POINT or LINESTRING with Z and M: its vertex block, as it lies */
+typedef struct { uint32 type; lp_path p; } Geo;   /* Any GeometryZM: zero-copy block on POINT/LINESTRING, span-gathered on general ZM */
 static inline const double *xyzm(const Geo *g){ return (const double *)g->p.v; }
+
+Geo lp_pg_geo_general_zm(Datum d, uint32 root_type);
 
 static inline Geo geo_of(Datum d){
     bytea *g = (bytea *)PG_DETOAST_DATUM(d); const uint8 *p = (const uint8 *)g; Geo r; uint32 n;
@@ -26,8 +28,9 @@ static inline Geo geo_of(Datum d){
     size_t off = 8;
     if (flags & G2_EXTENDED) off += 8;
     if (flags & G2_BBOX) off += (flags & G2_GEODETIC) ? 6 * sizeof(float) : 2 * 4 * sizeof(float);
-    memcpy(&r.type, p + off, 4); memcpy(&n, p + off + 4, 4);
-    if (r.type != 1 && r.type != 2) ereport(ERROR, (errmsg("laplace: expected a POINT or LINESTRING, got type %u", r.type)));
+    memcpy(&r.type, p + off, 4);
+    if (r.type != 1 && r.type != 2) return lp_pg_geo_general_zm(d, r.type);
+    memcpy(&n, p + off + 4, 4);
     if (off + 8 + (size_t)n * 32 > (size_t)VARSIZE(g)) ereport(ERROR, (errmsg("laplace: truncated geometry")));
     r.p = lp_path_block(p + off + 8, n);
     return r;

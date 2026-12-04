@@ -2261,8 +2261,8 @@ static int64 delete_part_matching_ids(Oid partOid, Oid pkOid, const char *relnam
     return deleted;
 }
 
-static int64 delete_ids_from_partitioned(const char *relname, const char *col, Oid native_id,
-                                         const lp_id *ids, size_t n)
+static int64 delete_ids_from_partitioned_tiers(const char *relname, const char *col, Oid native_id,
+                                               const lp_id *ids, const int16 *tiers, size_t n)
 {
     (void)col;
     if (!n) return 0;
@@ -2275,29 +2275,42 @@ static int64 delete_ids_from_partitioned(const char *relname, const char *col, O
                     tier_att != InvalidAttrNumber && pkey->partattrs[0] == tier_att);
     PartitionDesc pdesc = (!by_tier && pkey) ? RelationGetPartitionDesc(parent, true) : NULL;
 
+    const Oid *parts = NULL, *pks = NULL;
+    const int16 *min_t = NULL, *max_t = NULL;
+    int nparts = lp_pg_canonical_partitions(relname, &parts, &pks, NULL, NULL);
+    if (by_tier && tiers) (void)lp_pg_canonical_tier_bounds(relname, &min_t, &max_t);
+    bool route_by_tier = (by_tier && tiers && min_t && max_t);
+
     PartIdItem *items = palloc_extended(sizeof(*items) * n, MCXT_ALLOC_HUGE);
+    size_t kept = 0;
     for (size_t i = 0; i < n; i++) {
-        items[i] = (PartIdItem){
-            .id = ids[i],
-            .partition = by_tier ? InvalidOid : lp_pg_enrichment_partition(relid, pkey, pdesc, PointerGetDatum(&ids[i]))
-        };
+        Oid part_oid = InvalidOid;
+        if (route_by_tier) {
+            int16 t = tiers[i];
+            for (int p = 0; p < nparts; p++) {
+                if (t >= min_t[p] && t <= max_t[p]) { part_oid = parts[p]; break; }
+            }
+            if (!OidIsValid(part_oid)) continue;
+        } else if (!by_tier) {
+            part_oid = lp_pg_enrichment_partition(relid, pkey, pdesc, PointerGetDatum(&ids[i]));
+        }
+        items[kept++] = (PartIdItem){ .id = ids[i], .partition = part_oid };
     }
     table_close(parent, NoLock);
-    lp_sort(items, n, sizeof(*items), part_id_item_cmp);
+    if (!kept) { pfree(items); return 0; }
+    lp_sort(items, kept, sizeof(*items), part_id_item_cmp);
 
     size_t unique = 0;
-    for (size_t i = 0; i < n; i++) {
+    for (size_t i = 0; i < kept; i++) {
         if (!unique || items[unique - 1].partition != items[i].partition ||
             !lp_id_eq(&items[unique - 1].id, &items[i].id))
             items[unique++] = items[i];
     }
 
-    const Oid *parts = NULL, *pks = NULL;
-    int nparts = lp_pg_canonical_partitions(relname, &parts, &pks, NULL, NULL);
     size_t array_ids = (MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id);
     int64 deleted = 0;
 
-    if (by_tier) {
+    if (by_tier && !route_by_tier) {
         for (int p = 0; p < nparts; p++) {
             CHECK_FOR_INTERRUPTS();
             deleted += delete_part_matching_ids(parts[p], pks[p], relname, native_id, items, 0, unique, array_ids);
@@ -2317,6 +2330,12 @@ static int64 delete_ids_from_partitioned(const char *relname, const char *col, O
 
     pfree(items);
     return deleted;
+}
+
+static int64 delete_ids_from_partitioned(const char *relname, const char *col, Oid native_id,
+                                         const lp_id *ids, size_t n)
+{
+    return delete_ids_from_partitioned_tiers(relname, col, native_id, ids, NULL, n);
 }
 
 typedef struct {
@@ -2341,6 +2360,48 @@ static void sweep_collect_witness_ref(const lp_id *id, const lp_id *lineage, dou
     lp_idmap *refs = context;
     lp_idmap_put(refs, id, NULL);
     if (lineage) lp_idmap_put(refs, lineage, NULL);
+}
+
+typedef struct {
+    lp_idmap *cand;
+    uint32 *in_deg;
+    lp_vec(uint32) edge_u;
+    lp_vec(uint32) edge_v;
+} SweepDagCtx;
+
+static int cmp_u32(const void *a, const void *b)
+{
+    uint32 x = *(const uint32 *)a, y = *(const uint32 *)b;
+    return (x > y) - (x < y);
+}
+
+static void sweep_dag_path_visit(const lp_id *id, Datum path, Datum mask, void *context)
+{
+    (void)mask;
+    SweepDagCtx *c = context;
+    int64 upos = lp_idmap_find(c->cand, id);
+    if (upos < 0) return;
+    bytea *ewkb = lp_pg_path_ewkb(path);
+    int nv = 0;
+    lp_id *keys = lp_pg_path_keys(ewkb, &nv);
+    pfree(ewkb);
+    if (nv <= 0 || !keys) return;
+    lp_vec(uint32) uniq = {0};
+    for (int i = 0; i < nv; i++) {
+        if (lp_id_eq(id, &keys[i])) continue;
+        int64 vpos = lp_idmap_find(c->cand, &keys[i]);
+        if (vpos < 0 || vpos == upos) continue;
+        lp_push(&uniq, (uint32)vpos);
+    }
+    pfree(keys);
+    if (uniq.n > 1) lp_sort(uniq.v, uniq.n, sizeof(uint32), cmp_u32);
+    for (size_t j = 0; j < uniq.n; j++) {
+        if (j > 0 && uniq.v[j] == uniq.v[j - 1]) continue;
+        lp_push(&c->edge_u, (uint32)upos);
+        lp_push(&c->edge_v, uniq.v[j]);
+        c->in_deg[uniq.v[j]]++;
+    }
+    lp_vec_free(&uniq);
 }
 
 static int64 sweep_orphan_map(lp_idmap *cand, Oid native_id)
@@ -2368,6 +2429,140 @@ static int64 sweep_orphan_map(lp_idmap *cand, Oid native_id)
             table_close(part, NoLock);
         }
 
+        size_t init_ncand = lp_idmap_count(cand);
+        if (init_ncand <= 4000000 && (init_ncand <= 4096 || (double)init_ncand * 64.0 < total_paths)) {
+            /* Top-down topological peel (Kahn): each candidate is probed at most once,
+             * only after all its candidate parents are deleted. Any node with an
+             * external holder stays alive and immediately prunes its entire subtree. */
+            uint32 *in_deg = palloc_extended(init_ncand * sizeof(uint32), MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
+            bool *attested = palloc_extended(init_ncand * sizeof(bool), MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
+            int16 *cand_tier = palloc_extended(init_ncand * sizeof(int16), MCXT_ALLOC_HUGE);
+            for (size_t i = 0; i < init_ncand; i++) {
+                cand_tier[i] = -1;
+                if (lp_idmap_find(attested_refs, lp_idmap_key(cand, i)) >= 0)
+                    attested[i] = true;
+            }
+            lp_pg_lookup_entity_tiers(lp_idmap_keys(cand), init_ncand, cand_tier);
+
+            SweepDagCtx dctx = { .cand = cand, .in_deg = in_deg };
+            lp_pg_lookup_paths(lp_idmap_keys(cand), init_ncand, false, sweep_dag_path_visit, &dctx);
+
+            size_t nedges = dctx.edge_u.n;
+            size_t *child_off = palloc_extended((init_ncand + 1) * sizeof(size_t), MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
+            for (size_t e = 0; e < nedges; e++) child_off[dctx.edge_u.v[e] + 1]++;
+            for (size_t i = 0; i < init_ncand; i++) child_off[i + 1] += child_off[i];
+            uint32 *child_dst = nedges ? palloc_extended(nedges * sizeof(uint32), MCXT_ALLOC_HUGE) : NULL;
+            size_t *cursor = palloc_extended(init_ncand * sizeof(size_t), MCXT_ALLOC_HUGE);
+            memcpy(cursor, child_off, init_ncand * sizeof(size_t));
+            for (size_t e = 0; e < nedges; e++) {
+                uint32 u = dctx.edge_u.v[e];
+                child_dst[cursor[u]++] = dctx.edge_v.v[e];
+            }
+            pfree(cursor);
+            lp_vec_free(&dctx.edge_u);
+            lp_vec_free(&dctx.edge_v);
+
+            lp_vec(uint32) frontier = {0};
+            for (size_t i = 0; i < init_ncand; i++) {
+                if (in_deg[i] == 0 && !attested[i]) lp_push(&frontier, (uint32)i);
+            }
+
+            while (frontier.n > 0) {
+                CHECK_FOR_INTERRUPTS();
+                size_t nf = frontier.n;
+                bool *keep = palloc0(nf);
+                bool *needs_fb = palloc0(nf);
+                lp_id *probe_ids = palloc(nf * sizeof(lp_id));
+                int16 *probe_tiers = palloc(nf * sizeof(int16));
+                for (size_t i = 0; i < nf; i++) {
+                    uint32 idx = frontier.v[i];
+                    probe_ids[i] = *lp_idmap_key(cand, idx);
+                    probe_tiers[i] = cand_tier[idx];
+                }
+                lp_pg_mark_holders_exist(probe_ids, probe_tiers, nf, keep, needs_fb);
+
+                lp_vec(lp_id) fb_ids = {0};
+                lp_vec(size_t) fb_idx = {0};
+                for (size_t i = 0; i < nf; i++) {
+                    if (!keep[i] && needs_fb[i]) {
+                        lp_push(&fb_ids, probe_ids[i]);
+                        lp_push(&fb_idx, i);
+                    }
+                }
+                pfree(needs_fb);
+                pfree(probe_ids);
+                pfree(probe_tiers);
+
+                for (size_t off = 0; off < fb_ids.n; off += 4096) {
+                    CHECK_FOR_INTERRUPTS();
+                    size_t chunk = Min((size_t)4096, fb_ids.n - off);
+                    SweepHolderCtx hctx = {
+                        .chunk_ids = fb_ids.v + off,
+                        .chunk_idx = fb_idx.v + off,
+                        .n = chunk,
+                        .keep = keep
+                    };
+                    lp_pg_holders_direct(fb_ids.v + off, (int)chunk, NULL, 0,
+                                         true, -1, 2, 3, 0, 0, sweep_holder_visit, &hctx);
+                }
+                lp_vec_free(&fb_ids);
+                lp_vec_free(&fb_idx);
+
+                lp_vec(lp_id) to_delete = {0};
+                lp_vec(int16) del_tiers = {0};
+                lp_vec(uint32) del_idx = {0};
+                bool all_tiered = true;
+                for (size_t i = 0; i < nf; i++) {
+                    if (!keep[i]) {
+                        uint32 idx = frontier.v[i];
+                        lp_push(&to_delete, *lp_idmap_key(cand, idx));
+                        lp_push(&del_tiers, cand_tier[idx]);
+                        if (cand_tier[idx] < 0) all_tiered = false;
+                        lp_push(&del_idx, idx);
+                    }
+                }
+                pfree(keep);
+                frontier.n = 0;
+
+                if (!to_delete.n) {
+                    lp_vec_free(&to_delete);
+                    lp_vec_free(&del_tiers);
+                    lp_vec_free(&del_idx);
+                    break;
+                }
+
+                delete_ids_from_partitioned("consensus", "claim", native_id, to_delete.v, to_delete.n);
+                delete_ids_from_partitioned_tiers("physicality", "entity", native_id, to_delete.v,
+                                                  all_tiered ? del_tiers.v : NULL, to_delete.n);
+                deleted += delete_ids_from_partitioned_tiers("entity", "id", native_id, to_delete.v,
+                                                             all_tiered ? del_tiers.v : NULL, to_delete.n);
+                lp_vec_free(&to_delete);
+                lp_vec_free(&del_tiers);
+
+                for (size_t i = 0; i < del_idx.n; i++) {
+                    uint32 u = del_idx.v[i];
+                    for (size_t e = child_off[u]; e < child_off[u + 1]; e++) {
+                        uint32 v = child_dst[e];
+                        if (in_deg[v] > 0 && --in_deg[v] == 0 && !attested[v])
+                            lp_push(&frontier, v);
+                    }
+                }
+                lp_vec_free(&del_idx);
+
+                CommandCounterIncrement();
+                PopActiveSnapshot();
+                snap_pushed = false;
+                PushActiveSnapshot(GetTransactionSnapshot());
+                snap_pushed = true;
+            }
+
+            lp_vec_free(&frontier);
+            if (child_dst) pfree(child_dst);
+            pfree(child_off);
+            pfree(cand_tier);
+            pfree(attested);
+            pfree(in_deg);
+        } else {
         while (lp_idmap_count(cand) > 0) {
             CHECK_FOR_INTERRUPTS();
             size_t ncand = lp_idmap_count(cand);
@@ -2467,6 +2662,7 @@ static int64 sweep_orphan_map(lp_idmap *cand, Oid native_id)
             snap_pushed = false;
             PushActiveSnapshot(GetTransactionSnapshot());
             snap_pushed = true;
+        }
         }
     } PG_FINALLY(); {
         if (snap_pushed) PopActiveSnapshot();
@@ -2812,10 +3008,13 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
         const Oid *att_parts = NULL, *att_pks = NULL;
         int n_att = lp_pg_canonical_partitions("attestation", &att_parts, &att_pks, NULL, NULL);
         if (lp_idmap_count(candidates) > root_list.n) {
-            /* Probe attestation_pkey over (candidates union root_list) partitioned by claim. */
+            /* Only claim entities (claims_to_replay + stale_cons) and witness self-registration
+             * roots can appear as attestation.claim; non-claim words/paragraphs never do. */
             lp_idmap *del_keys_map = lp_idmap_new();
-            for (size_t i = 0; i < lp_idmap_count(candidates); i++)
-                lp_idmap_put(del_keys_map, lp_idmap_key(candidates, i), NULL);
+            for (size_t i = 0; i < lp_idmap_count(claims_to_replay); i++)
+                lp_idmap_put(del_keys_map, lp_idmap_key(claims_to_replay, i), NULL);
+            for (size_t i = 0; i < stale_cons.n; i++)
+                lp_idmap_put(del_keys_map, &stale_cons.v[i], NULL);
             for (size_t i = 0; i < root_list.n; i++)
                 lp_idmap_put(del_keys_map, &root_list.v[i], NULL);
             size_t ndel = lp_idmap_count(del_keys_map);
@@ -2847,11 +3046,19 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
                 pg_writer_open(&w, partOid, false);
                 if (!OidIsValid(pkOid)) pkOid = RelationGetPrimaryKeyIndex(w.rel, false);
                 if (!OidIsValid(pkOid)) ereport(ERROR, (errmsg("Native attestation: partition has no primary index")));
+                AttrNumber ac = get_attnum(partOid, "claim");
                 AttrNumber aw = get_attnum(partOid, "witness");
                 Relation idx = index_open(pkOid, AccessShareLock);
                 Oid eq_op = get_opfamily_member(idx->rd_opfamily[0], native_id, native_id, BTEqualStrategyNumber);
                 RegProcedure eq_proc = get_opcode(eq_op);
-                IndexScanDesc iscan = index_beginscan(w.rel, idx, w.snap, NULL, 1, 0);
+                bool single_root_key = (root_list.n == 1 && idx->rd_index &&
+                                        idx->rd_index->indnkeyatts >= 2 &&
+                                        idx->rd_index->indkey.values[0] == ac &&
+                                        idx->rd_index->indkey.values[1] == aw);
+                int nkeys = single_root_key ? 2 : 1;
+                Oid weq_op = single_root_key ? get_opfamily_member(idx->rd_opfamily[1], native_id, native_id, BTEqualStrategyNumber) : InvalidOid;
+                RegProcedure weq_proc = single_root_key ? get_opcode(weq_op) : InvalidOid;
+                IndexScanDesc iscan = index_beginscan(w.rel, idx, w.snap, NULL, nkeys, 0);
                 lp_vec(ItemPointerData) tids = {0};
                 for (size_t c0 = begin; c0 < end; c0 += array_ids) {
                     CHECK_FOR_INTERRUPTS();
@@ -2860,10 +3067,14 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
                     for (size_t k = 0; k < len; k++) vals[k] = PointerGetDatum(&pitems[c0 + k].id);
                     ArrayType *wanted = construct_array(vals, (int)len, native_id, sizeof(lp_id), false, TYPALIGN_CHAR);
                     pfree(vals);
-                    ScanKeyData sk;
-                    ScanKeyEntryInitialize(&sk, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
+                    ScanKeyData sk[2];
+                    ScanKeyEntryInitialize(&sk[0], SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
                                            idx->rd_indcollation[0], eq_proc, PointerGetDatum(wanted));
-                    index_rescan(iscan, &sk, 1, NULL, 0);
+                    if (single_root_key) {
+                        ScanKeyEntryInitialize(&sk[1], 0, 2, BTEqualStrategyNumber, native_id,
+                                               idx->rd_indcollation[1], weq_proc, PointerGetDatum(&root_list.v[0]));
+                    }
+                    index_rescan(iscan, sk, nkeys, NULL, 0);
                     while (index_getnext_slot(iscan, ForwardScanDirection, w.old_slot)) {
                         bool nw = false;
                         Datum dw = slot_getattr(w.old_slot, aw, &nw);
@@ -2885,8 +3096,14 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
             }
             pfree(pitems);
         } else {
-            /* Synthetic witness with no stored physicality tree: scan partitions for matching witness. */
-            for (int p = 0; p < n_att; p++) {
+            /* Synthetic witness with no stored physicality tree: check ~16 KB witness registry first so
+             * forgetting unregistered/nonexistent synthetic witnesses never seqscans all 16 attestation partitions. */
+            lp_idmap *reg_hits = lp_idmap_new();
+            if (root_list.n > 0)
+                lp_pg_lookup_witnesses(root_list.v, root_list.n, false, sweep_collect_witness_ref, reg_hits);
+            bool any_registered = (lp_idmap_count(reg_hits) > 0);
+            lp_idmap_free(reg_hits);
+            for (int p = 0; any_registered && p < n_att; p++) {
                 CHECK_FOR_INTERRUPTS();
                 PgRelWriter w;
                 pg_writer_open(&w, att_parts[p], false);
@@ -3630,9 +3847,11 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
 
         lp_vec(WitnessRegItem) to_reg = {0};
         lp_idmap *inferred = lp_idmap_sized(sizeof(WitnessRegItem));
+        lp_idmap *fresh_wits = lp_idmap_new();
         for (size_t i = 0; i < items.n; i++) {
             const MeasureAttestItem *m = &items.v[i];
             if (lp_idmap_find(reg_map, &m->witness) >= 0) continue;
+            lp_idmap_put(fresh_wits, &m->witness, NULL);
             bool fresh = false;
             WitnessRegItem *inf = lp_idmap_get(inferred, &m->witness, &fresh);
             if (fresh || (inf->has_lin && !m->has_lin)) {
@@ -3737,7 +3956,12 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
             AttrNumber atrust = get_attnum(partOid, "trust");
 
             lp_vec(lp_id) probe_claims = {0};
+            lp_id single_w = {0};
+            bool has_single_w = false, multi_w = false;
             for (size_t i = begin; i < end; i++) {
+                if (lp_idmap_find(fresh_wits, &items.v[i].witness) >= 0) continue;
+                if (!has_single_w) { single_w = items.v[i].witness; has_single_w = true; }
+                else if (!multi_w && !lp_id_eq(&single_w, &items.v[i].witness)) multi_w = true;
                 if (!probe_claims.n || !lp_id_eq(&probe_claims.v[probe_claims.n - 1], &items.v[i].claim))
                     lp_push(&probe_claims, items.v[i].claim);
             }
@@ -3745,15 +3969,26 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
                 Relation idx = index_open(pkOid, AccessShareLock);
                 Oid eq_op = get_opfamily_member(idx->rd_opfamily[0], native_id, native_id, BTEqualStrategyNumber);
                 RegProcedure eq_proc = get_opcode(eq_op);
-                IndexScanDesc iscan = index_beginscan(w.rel, idx, w.snap, NULL, 1, 0);
+                bool use_witness_key = (has_single_w && !multi_w && idx->rd_index &&
+                                        idx->rd_index->indnkeyatts >= 2 &&
+                                        idx->rd_index->indkey.values[0] == ac &&
+                                        idx->rd_index->indkey.values[1] == aw);
+                int nkeys = use_witness_key ? 2 : 1;
+                Oid weq_op = use_witness_key ? get_opfamily_member(idx->rd_opfamily[1], native_id, native_id, BTEqualStrategyNumber) : InvalidOid;
+                RegProcedure weq_proc = use_witness_key ? get_opcode(weq_op) : InvalidOid;
+                IndexScanDesc iscan = index_beginscan(w.rel, idx, w.snap, NULL, nkeys, 0);
                 for (size_t off = 0; off < probe_claims.n; off += array_ids) {
                     CHECK_FOR_INTERRUPTS();
                     size_t chunk = Min(array_ids, probe_claims.n - off);
                     ArrayType *wanted = id_array_of(native_id, probe_claims.v + off, (int)chunk);
-                    ScanKeyData sk;
-                    ScanKeyEntryInitialize(&sk, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
+                    ScanKeyData sk[2];
+                    ScanKeyEntryInitialize(&sk[0], SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
                                            idx->rd_indcollation[0], eq_proc, PointerGetDatum(wanted));
-                    index_rescan(iscan, &sk, 1, NULL, 0);
+                    if (use_witness_key) {
+                        ScanKeyEntryInitialize(&sk[1], 0, 2, BTEqualStrategyNumber, native_id,
+                                               idx->rd_indcollation[1], weq_proc, PointerGetDatum(&single_w));
+                    }
+                    index_rescan(iscan, sk, nkeys, NULL, 0);
                     while (index_getnext_slot(iscan, ForwardScanDirection, w.old_slot)) {
                         CHECK_FOR_INTERRUPTS();
                         bool mc = false, mw = false, ml = false;
@@ -3800,6 +4035,7 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
             pg_writer_close(&w);
             begin = end;
         }
+        lp_idmap_free(fresh_wits);
         CommandCounterIncrement();
     }
 

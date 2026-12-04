@@ -881,6 +881,7 @@ CREATE OPERATOR CLASS @extschema@.laplace_angular4d_ops
 CREATE OPERATOR FAMILY @extschema@.laplace_coord_ops USING gist;
 ALTER OPERATOR FAMILY @extschema@.laplace_coord_ops USING gist ADD
     OPERATOR 15 laplace.<->(@extschema:postgis@.geometry,@extschema:postgis@.geometry) FOR ORDER BY pg_catalog.float_ops ,
+    OPERATOR 17 @extschema@.<=>(@extschema:postgis@.geometry,@extschema:postgis@.geometry) FOR ORDER BY pg_catalog.float_ops ,
     FUNCTION 3 (@extschema:postgis@.geometry, @extschema:postgis@.geometry) @extschema@.laplace_point4d_gist_compress(internal) ,
     FUNCTION 8 (@extschema:postgis@.geometry, @extschema:postgis@.geometry) @extschema@.laplace_point4d_gist_distance(internal,@extschema:postgis@.geometry,smallint,oid,internal) ,
     FUNCTION 11 (@extschema:postgis@.geometry, @extschema:postgis@.geometry) @extschema@.laplace_point4d_gist_sortsupport(internal);
@@ -947,6 +948,7 @@ CREATE OPERATOR CLASS @extschema@.laplace_path_ops
 CREATE OPERATOR FAMILY @extschema@.laplace_point4d_ops USING gist;
 ALTER OPERATOR FAMILY @extschema@.laplace_point4d_ops USING gist ADD
     OPERATOR 15 @extschema@.<~>(@extschema:postgis@.geometry,@extschema:postgis@.geometry) FOR ORDER BY pg_catalog.float_ops ,
+    OPERATOR 17 @extschema@.<=>(@extschema:postgis@.geometry,@extschema:postgis@.geometry) FOR ORDER BY pg_catalog.float_ops ,
     FUNCTION 3 (@extschema:postgis@.geometry, @extschema:postgis@.geometry) @extschema@.laplace_point4d_gist_compress(internal) ,
     FUNCTION 8 (@extschema:postgis@.geometry, @extschema:postgis@.geometry) @extschema@.laplace_point4d_gist_distance(internal,@extschema:postgis@.geometry,smallint,oid,internal) ,
     FUNCTION 11 (@extschema:postgis@.geometry, @extschema:postgis@.geometry) @extschema@.laplace_point4d_gist_sortsupport(internal);
@@ -980,13 +982,12 @@ CREATE OPERATOR CLASS @extschema@.laplace_traj_ops
 
 CREATE TABLE @extschema@.entity (
     id @extschema@.blake3 NOT NULL,
-    tier smallint NOT NULL,
     coord @extschema:postgis@.geometry(PointZM) NOT NULL,
     hilbert bigint NOT NULL,
     mask bigint DEFAULT 0 NOT NULL,
     CONSTRAINT entity_mask_valid CHECK (@extschema@.laplace_mask_valid(mask))
 )
-PARTITION BY RANGE (tier);
+PARTITION BY RANGE (id);
 
 CREATE TABLE @extschema@.physicality (
     entity @extschema@.blake3 NOT NULL,
@@ -1024,7 +1025,7 @@ CREATE TABLE @extschema@.consensus (
 PARTITION BY RANGE (claim);
 
 ALTER TABLE @extschema@.entity
-    ADD CONSTRAINT entity_pkey PRIMARY KEY (id, tier);
+    ADD CONSTRAINT entity_pkey PRIMARY KEY (id);
 
 ALTER TABLE @extschema@.physicality
     ADD CONSTRAINT physicality_pkey PRIMARY KEY (entity, tier);
@@ -1042,19 +1043,19 @@ BEGIN
   suffix:=CASE WHEN i=8 THEN 't8plus' ELSE 't'||i::text END;
   lo:=CASE WHEN i=0 THEN 'MINVALUE' ELSE i::text END;
   hi:=CASE WHEN i=8 THEN 'MAXVALUE' ELSE (i+1)::text END;
-  EXECUTE pg_catalog.format('CREATE TABLE @extschema@.entity_%s PARTITION OF @extschema@.entity FOR VALUES FROM (%s) TO (%s)',suffix,lo,hi);
-  EXECUTE pg_catalog.format('CREATE TABLE @extschema@.physicality_%s PARTITION OF @extschema@.physicality FOR VALUES FROM (%s) TO (%s) WITH (parallel_workers=0)',suffix,lo,hi);
+  EXECUTE pg_catalog.format('CREATE TABLE @extschema@.physicality_%s PARTITION OF @extschema@.physicality FOR VALUES FROM (%s) TO (%s)',suffix,lo,hi);
  END LOOP;
  FOR i IN 0..15 LOOP
   suffix:=pg_catalog.to_hex(i);
   lo:=CASE WHEN i=0 THEN 'MINVALUE' ELSE pg_catalog.quote_literal(suffix||pg_catalog.repeat('0',31)) END;
   hi:=CASE WHEN i=15 THEN 'MAXVALUE' ELSE pg_catalog.quote_literal(pg_catalog.to_hex(i+1)||pg_catalog.repeat('0',31)) END;
+  EXECUTE pg_catalog.format('CREATE TABLE @extschema@.entity_%s PARTITION OF @extschema@.entity FOR VALUES FROM (%s) TO (%s)',suffix,lo,hi);
   EXECUTE pg_catalog.format('CREATE TABLE @extschema@.attestation_%s PARTITION OF @extschema@.attestation FOR VALUES FROM (%s) TO (%s) WITH (fillfactor=80)',suffix,lo,hi);
   EXECUTE pg_catalog.format('CREATE TABLE @extschema@.consensus_%s PARTITION OF @extschema@.consensus FOR VALUES FROM (%s) TO (%s) WITH (fillfactor=80)',suffix,lo,hi);
  END LOOP;
 END $partitions$;
 ALTER TABLE @extschema@.physicality ALTER COLUMN path SET STATISTICS 0;
-ALTER TABLE @extschema@.physicality ADD CONSTRAINT physicality_entity_fkey FOREIGN KEY(entity, tier) REFERENCES @extschema@.entity(id, tier) ON UPDATE CASCADE;
+ALTER TABLE @extschema@.physicality ADD CONSTRAINT physicality_entity_fkey FOREIGN KEY(entity) REFERENCES @extschema@.entity(id) ON UPDATE CASCADE;
 DO $dump_content$
 DECLARE item record;
 BEGIN

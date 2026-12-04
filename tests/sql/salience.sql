@@ -17,9 +17,10 @@ DECLARE
 BEGIN
   SELECT ST_GeomFromEWKB(laplace_centroid4d_ewkb(
            coalesce(e.coord, ST_GeomFromEWKB(laplace_cp_coord_ewkb(laplace_codepoint(p)))))),
-         (max(coalesce(e.tier, 0)) + 1)::smallint
+         (max(coalesce(ph.tier, 0)) + 1)::smallint
     INTO coord, altitude
-    FROM unnest(parts) p LEFT JOIN entity e ON e.id = p;
+    FROM unnest(parts) p LEFT JOIN entity e ON e.id = p
+    LEFT JOIN LATERAL (SELECT max(tier) AS tier FROM physicality WHERE entity = p) ph ON true;
   hilbert := laplace_hilbert4(coord);
   IF metadata IS NOT NULL THEN
     IF cardinality(metadata) <> ST_NPoints(path) THEN
@@ -30,8 +31,8 @@ BEGIN
       path := ST_SetPoint(path, i - 1, ST_MakePoint(ST_X(point), ST_Y(point), ST_Z(point), metadata[i]::double precision));
     END LOOP;
   END IF;
-  INSERT INTO entity (id, tier, coord, hilbert, mask)
-    VALUES (composed, altitude, coord, hilbert, carrier) ON CONFLICT DO NOTHING;
+  INSERT INTO entity (id, coord, hilbert, mask)
+    VALUES (composed, coord, hilbert, carrier) ON CONFLICT DO NOTHING;
   INSERT INTO physicality (entity, tier, path, mask)
     VALUES (composed, altitude, path, carrier) ON CONFLICT DO NOTHING;
   RETURN composed;

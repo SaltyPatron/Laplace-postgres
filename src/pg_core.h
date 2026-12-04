@@ -227,6 +227,8 @@ void lp_pg_holders_direct(const lp_id *ids, int count, const lp_id *required, in
 void lp_pg_holders_bounded_direct(const lp_id *ids, int count, const lp_id *required, int nrequired,
                                   bool per_part, int16 floor, int16 ceil, int64 cap, int16 kinds,
                                   lp_mask bits, int16 endpoint, lp_pg_holder_visit visit, void *context);
+void lp_pg_mark_holders_exist(const lp_id *ids, const int16 *tiers, size_t count,
+                              bool *has_holder, bool *needs_fallback);
 
 typedef struct {
     int64 i; lp_id entity; Datum path;
@@ -288,4 +290,25 @@ typedef struct {
     bool present;
 } PgStandingEntry;
 void lp_pg_lookup_standings(const lp_id *ids, size_t count, lp_idmap *out_map);
+
+typedef struct {
+    lp_id file;
+    uint64 keys;
+    uint64 hubs;
+    int32 levels;
+    bool cut;
+    lp_id unit;
+    int64 unit_length;
+    int64 total_hits;
+    const uint64 *counts;
+    size_t ncounts;
+    int16 unit_tier;
+} PgHeldFileHit;
+typedef void (*lp_pg_held_file_visit)(const PgHeldFileHit *hit, void *context);
+void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk,
+                             int64 cap, int64 most,
+                             uint64 *out_hubs, int32 *out_levels, bool *out_cut,
+                             lp_pg_held_file_visit visit, void *context);
+
+bool lp_pg_resolve_ref_id(text *input, lp_id *out);
 #endif

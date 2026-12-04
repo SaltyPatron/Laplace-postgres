@@ -262,7 +262,7 @@ Datum laplace_recoordinate(PG_FUNCTION_ARGS)
     const Oid *eparts = NULL, *pparts = NULL;
     int neparts = lp_pg_canonical_partitions("entity", &eparts, NULL, NULL, NULL);
     int npparts = lp_pg_canonical_partitions("physicality", &pparts, NULL, NULL, NULL);
-    if (neparts <= 0 || neparts != npparts)
+    if (neparts <= 0 || npparts <= 0)
         ereport(ERROR, (errmsg("laplace_recoordinate: canonical partition directories are inconsistent")));
 
     MemoryContext caller = CurrentMemoryContext;
@@ -287,7 +287,6 @@ Datum laplace_recoordinate(PG_FUNCTION_ARGS)
         for (int p = 0; p < neparts; p++) {
             Relation part = table_open(eparts[p], lmode);
             AttrNumber a_id = get_attnum(eparts[p], "id");
-            AttrNumber a_tier = get_attnum(eparts[p], "tier");
             AttrNumber a_coord = get_attnum(eparts[p], "coord");
             AttrNumber a_hilb = get_attnum(eparts[p], "hilbert");
             TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
@@ -301,12 +300,6 @@ Datum laplace_recoordinate(PG_FUNCTION_ARGS)
                 lp_id id;
                 memcpy(id.b, DatumGetPointer(d_id), sizeof id);
 
-                Datum d_tier = slot_getattr(slot, a_tier, &nl);
-                if (nl) ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION), errmsg("laplace_recoordinate: unpaired entity/path or invalid tier")));
-                int16 tier = DatumGetInt16(d_tier);
-                if (tier < 0 || tier > 255)
-                    ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION), errmsg("laplace_recoordinate: unpaired entity/path or invalid tier")));
-
                 Datum d_coord = slot_getattr(slot, a_coord, &nl);
                 Datum d_hilb = slot_getattr(slot, a_hilb, &nl);
                 if (nl) ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION), errmsg("laplace_recoordinate: null coordinate or hilbert")));
@@ -318,7 +311,7 @@ Datum laplace_recoordinate(PG_FUNCTION_ARGS)
                 RecoordNode *node = &nodes[n_nodes];
                 memset(node, 0, sizeof *node);
                 node->id = id;
-                node->tier = tier;
+                node->tier = -1;
                 node->part_idx = (uint16)p;
                 node->e_hilbert = DatumGetInt64(d_hilb);
                 node->e_tid = slot->tts_tid;
@@ -330,7 +323,6 @@ Datum laplace_recoordinate(PG_FUNCTION_ARGS)
                 if (!fresh)
                     ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION), errmsg("laplace_recoordinate: duplicate entity identity")));
                 *(uint32 *)lp_idmap_at(by_id, mpos) = (uint32)n_nodes;
-                tier_counts[tier]++;
                 n_nodes++;
                 ExecClearTuple(slot);
             }
@@ -343,6 +335,7 @@ Datum laplace_recoordinate(PG_FUNCTION_ARGS)
         for (int p = 0; p < npparts; p++) {
             Relation part = table_open(pparts[p], lmode);
             AttrNumber a_ent = get_attnum(pparts[p], "entity");
+            AttrNumber a_ptier = get_attnum(pparts[p], "tier");
             AttrNumber a_path = get_attnum(pparts[p], "path");
             TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
             TupleTableSlot *slot = table_slot_create(part, NULL);
@@ -361,6 +354,16 @@ Datum laplace_recoordinate(PG_FUNCTION_ARGS)
                 RecoordNode *node = &nodes[*slot_idx];
                 if (node->flags & RECOORD_HAS_PATH)
                     ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION), errmsg("laplace_recoordinate: unpaired entity/path or invalid tier")));
+
+                if (node->tier < 0) {
+                    Datum d_ptier = slot_getattr(slot, a_ptier, &nl);
+                    if (nl) ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION), errmsg("laplace_recoordinate: unpaired entity/path or invalid tier")));
+                    int16 ptier = DatumGetInt16(d_ptier);
+                    if (ptier < 0 || ptier > 255)
+                        ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION), errmsg("laplace_recoordinate: unpaired entity/path or invalid tier")));
+                    node->tier = ptier;
+                    tier_counts[ptier]++;
+                }
 
                 Datum d_path = slot_getattr(slot, a_path, &nl);
                 if (nl) ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION), errmsg("laplace_recoordinate: null path")));
@@ -390,9 +393,6 @@ Datum laplace_recoordinate(PG_FUNCTION_ARGS)
                     uint32 run = lp_path_run(g.p, i);
                     const uint32 *cidx = lp_idmap_lookup(by_id, &cid);
                     if (cidx) {
-                        if (nodes[*cidx].tier >= node->tier && !(node->tier == 0 && lp_id_eq(&cid, &id)))
-                            ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION),
-                                            errmsg("laplace_recoordinate: path violates strict child-to-parent tier ordering")));
                         edges[n_edges++] = (RecoordEdge){.idx = *cidx, .run = run};
                     } else {
                         const lp_tier0_record *atom = lp_tier0_find(floor, &cid);
@@ -411,9 +411,16 @@ Datum laplace_recoordinate(PG_FUNCTION_ARGS)
         }
 
         for (size_t i = 0; i < n_nodes; i++) {
-            if (!(nodes[i].flags & RECOORD_HAS_PATH))
+            if (!(nodes[i].flags & RECOORD_HAS_PATH) || nodes[i].tier < 0)
                 ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION),
                                 errmsg("laplace_recoordinate: unpaired entity/path or invalid tier")));
+            for (uint32 k = 0; k < nodes[i].n_edges; k++) {
+                uint32 cidx = edges[nodes[i].first_edge + k].idx;
+                if (cidx & 0x80000000u) continue;
+                if (nodes[cidx].tier >= nodes[i].tier && !(nodes[i].tier == 0 && cidx == (uint32)i))
+                    ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION),
+                                    errmsg("laplace_recoordinate: path violates strict child-to-parent tier ordering")));
+            }
         }
 
         size_t tier_off[256];
@@ -586,6 +593,14 @@ static char *hex32_str(const uint8 fp[32])
     return s;
 }
 
+static AuditEntity *audit_find_entity_mut(AuditBucket buckets[256], const lp_id *id)
+{
+    int b = (int)id->b[0];
+    AuditBucket *bk = &buckets[b];
+    if (!bk->n) return NULL;
+    return bsearch(id, bk->v, bk->n, sizeof(AuditEntity), cmp_audit_key);
+}
+
 static int16 audit_find_entity_tier(const AuditBucket buckets[256], int nparts, const lp_id *id)
 {
     (void)nparts;
@@ -645,7 +660,6 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
     Oid ent_oid = lp_pg_relation("entity");
     Oid path_oid = lp_pg_relation("physicality");
     AttrNumber a_eid = get_attnum(ent_oid, "id");
-    AttrNumber a_etier = get_attnum(ent_oid, "tier");
     AttrNumber a_pent = get_attnum(path_oid, "entity");
     AttrNumber a_ptier = get_attnum(path_oid, "tier");
     AttrNumber a_ppath = get_attnum(path_oid, "path");
@@ -686,12 +700,10 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
             TupleTableSlot *slot = table_slot_create(part, NULL);
             while (table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
                 CHECK_FOR_INTERRUPTS();
-                bool ni = true, nt = true;
+                bool ni = true;
                 Datum di = slot_getattr(slot, a_eid, &ni);
-                Datum dt = slot_getattr(slot, a_etier, &nt);
-                if (!ni && !nt) {
+                if (!ni) {
                     const lp_id *id = (const lp_id *)DatumGetPointer(di);
-                    int16 tier = DatumGetInt16(dt);
                     int b = (int)id->b[0];
                     AuditBucket *bk = &buckets[b];
                     if (bk->n == bk->cap) {
@@ -700,10 +712,8 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
                                       : palloc_extended(ncap * sizeof(AuditEntity), MCXT_ALLOC_HUGE);
                         bk->cap = ncap;
                     }
-                    bk->v[bk->n++] = (AuditEntity){ *id, tier };
+                    bk->v[bk->n++] = (AuditEntity){ *id, -1 };
                     entities++;
-                    if (tier > max_tier) max_tier = tier;
-                    if (tier >= 0 && tier <= 255) tier_counts[tier]++;
                 }
                 ExecClearTuple(slot);
             }
@@ -715,6 +725,42 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
         for (int b = 0; b < 256; b++) {
             if (buckets[b].n > 1)
                 lp_sort(buckets[b].v, buckets[b].n, sizeof(AuditEntity), cmp_audit_entity);
+        }
+
+        for (int p = 0; p < n_path; p++) {
+            CHECK_FOR_INTERRUPTS();
+            Relation part = table_open(path_parts[p], AccessShareLock);
+            TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
+            TupleTableSlot *slot = table_slot_create(part, NULL);
+            while (table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
+                CHECK_FOR_INTERRUPTS();
+                bool ne = true, nt = true;
+                Datum de = slot_getattr(slot, a_pent, &ne);
+                Datum dt = slot_getattr(slot, a_ptier, &nt);
+                if (!ne && !nt) {
+                    const lp_id *pid = (const lp_id *)DatumGetPointer(de);
+                    int16 ptier = DatumGetInt16(dt);
+                    AuditEntity *hit = audit_find_entity_mut(buckets, pid);
+                    if (hit) {
+                        hit->tier = ptier;
+                        if (ptier > max_tier) max_tier = ptier;
+                        if (ptier >= 0 && ptier <= 255) tier_counts[ptier]++;
+                    }
+                }
+                ExecClearTuple(slot);
+            }
+            table_endscan(scan);
+            ExecDropSingleTupleTableSlot(slot);
+            table_close(part, NoLock);
+        }
+        for (int b = 0; b < 256; b++) {
+            for (size_t i = 0; i < buckets[b].n; i++) {
+                if (buckets[b].v[i].tier < 0 && lp_tier0_codepoint(t0, &buckets[b].v[i].id) >= 0) {
+                    buckets[b].v[i].tier = 0;
+                    if (0 > max_tier) max_tier = 0;
+                    tier_counts[0]++;
+                }
+            }
         }
 
         MemoryContext row_ctx = AllocSetContextCreate(audit_ctx, "audit path row", ALLOCSET_DEFAULT_SIZES);

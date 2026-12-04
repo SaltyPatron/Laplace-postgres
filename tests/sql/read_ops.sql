@@ -15,12 +15,13 @@ DECLARE
 BEGIN
   SELECT ST_GeomFromEWKB(laplace_centroid4d_ewkb(
            coalesce(e.coord, ST_GeomFromEWKB(laplace_cp_coord_ewkb(laplace_codepoint(p)))))),
-         (max(coalesce(e.tier, 0)) + 1)::smallint
+         (max(coalesce(ph.tier, 0)) + 1)::smallint
     INTO coord, altitude
-    FROM unnest(parts) p LEFT JOIN entity e ON e.id = p;
+    FROM unnest(parts) p LEFT JOIN entity e ON e.id = p
+    LEFT JOIN LATERAL (SELECT max(tier) AS tier FROM physicality WHERE entity = p) ph ON true;
   hilbert := laplace_hilbert4(coord);
-  INSERT INTO entity (id, tier, coord, hilbert, mask)
-    VALUES (composed, altitude, coord, hilbert, carrier) ON CONFLICT DO NOTHING;
+  INSERT INTO entity (id, coord, hilbert, mask)
+    VALUES (composed, coord, hilbert, carrier) ON CONFLICT DO NOTHING;
   INSERT INTO physicality (entity, tier, path, mask)
     VALUES (composed, altitude, path, carrier) ON CONFLICT DO NOTHING;
   RETURN composed;
@@ -474,8 +475,8 @@ BEGIN
     w_seat_af := laplace_compose(ARRAY[w_fide_node, w_alice_alias, w_elo3]);
     p_geom := laplace_path(ARRAY[w_fide_node, w_alice_alias, w_elo3]);
     p_geom := ST_SetPoint(p_geom, 0, ST_MakePoint(ST_X(ST_PointN(p_geom, 1)), ST_Y(ST_PointN(p_geom, 1)), ST_Z(ST_PointN(p_geom, 1)), m_tuple));
-    INSERT INTO entity (id, tier, coord, hilbert, mask)
-      SELECT w_seat_af, 3, coord, hilbert, t_mask FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
+    INSERT INTO entity (id, coord, hilbert, mask)
+      SELECT w_seat_af, coord, hilbert, t_mask FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
     INSERT INTO physicality (entity, tier, path, mask) VALUES (w_seat_af, 3, p_geom, t_mask) ON CONFLICT DO NOTHING;
 
     -- Seat pair 1: [seat_a(TUPLE), seat_b(TUPLE)]
@@ -483,8 +484,8 @@ BEGIN
     p_geom := laplace_path(ARRAY[w_seat_a, w_seat_b]);
     p_geom := ST_SetPoint(p_geom, 0, ST_MakePoint(ST_X(ST_PointN(p_geom, 1)), ST_Y(ST_PointN(p_geom, 1)), ST_Z(ST_PointN(p_geom, 1)), m_tuple));
     p_geom := ST_SetPoint(p_geom, 1, ST_MakePoint(ST_X(ST_PointN(p_geom, 2)), ST_Y(ST_PointN(p_geom, 2)), ST_Z(ST_PointN(p_geom, 2)), m_tuple));
-    INSERT INTO entity (id, tier, coord, hilbert, mask)
-      SELECT w_pair1, 4, coord, hilbert, t_mask FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
+    INSERT INTO entity (id, coord, hilbert, mask)
+      SELECT w_pair1, coord, hilbert, t_mask FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
     INSERT INTO physicality (entity, tier, path, mask) VALUES (w_pair1, 4, p_geom, t_mask) ON CONFLICT DO NOTHING;
 
     -- Seat pair 2: [seat_b(TUPLE), seat_af(TUPLE)]
@@ -492,40 +493,40 @@ BEGIN
     p_geom := laplace_path(ARRAY[w_seat_b, w_seat_af]);
     p_geom := ST_SetPoint(p_geom, 0, ST_MakePoint(ST_X(ST_PointN(p_geom, 1)), ST_Y(ST_PointN(p_geom, 1)), ST_Z(ST_PointN(p_geom, 1)), m_tuple));
     p_geom := ST_SetPoint(p_geom, 1, ST_MakePoint(ST_X(ST_PointN(p_geom, 2)), ST_Y(ST_PointN(p_geom, 2)), ST_Z(ST_PointN(p_geom, 2)), m_tuple));
-    INSERT INTO entity (id, tier, coord, hilbert, mask)
-      SELECT w_pair2, 4, coord, hilbert, t_mask FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
+    INSERT INTO entity (id, coord, hilbert, mask)
+      SELECT w_pair2, coord, hilbert, t_mask FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
     INSERT INTO physicality (entity, tier, path, mask) VALUES (w_pair2, 4, p_geom, t_mask) ON CONFLICT DO NOTHING;
 
     -- Meta 1 (White wins, date 2026.11.11)
     w_meta1 := laplace_compose(ARRAY[w_pair1, cp_one, w_date1, w_ev, cp_dash, cp_dash, w_eco1, cp_dash, cp_dash, cp_dash]);
     p_geom := laplace_path(ARRAY[w_pair1, cp_one, w_date1, w_ev, cp_dash, cp_dash, w_eco1, cp_dash, cp_dash, cp_dash]);
     p_geom := ST_SetPoint(p_geom, 0, ST_MakePoint(ST_X(ST_PointN(p_geom, 1)), ST_Y(ST_PointN(p_geom, 1)), ST_Z(ST_PointN(p_geom, 1)), m_tuple));
-    INSERT INTO entity (id, tier, coord, hilbert, mask)
-      SELECT w_meta1, 5, coord, hilbert, t_mask FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
+    INSERT INTO entity (id, coord, hilbert, mask)
+      SELECT w_meta1, coord, hilbert, t_mask FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
     INSERT INTO physicality (entity, tier, path, mask) VALUES (w_meta1, 5, p_geom, t_mask) ON CONFLICT DO NOTHING;
 
     -- Meta 2 (Draw, date 2026.11.28)
     w_meta2 := laplace_compose(ARRAY[w_pair2, cp_eq, w_date2, w_ev, cp_dash, cp_dash, w_eco2, cp_dash, cp_dash, cp_dash]);
     p_geom := laplace_path(ARRAY[w_pair2, cp_eq, w_date2, w_ev, cp_dash, cp_dash, w_eco2, cp_dash, cp_dash, cp_dash]);
     p_geom := ST_SetPoint(p_geom, 0, ST_MakePoint(ST_X(ST_PointN(p_geom, 1)), ST_Y(ST_PointN(p_geom, 1)), ST_Z(ST_PointN(p_geom, 1)), m_tuple));
-    INSERT INTO entity (id, tier, coord, hilbert, mask)
-      SELECT w_meta2, 5, coord, hilbert, t_mask FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
+    INSERT INTO entity (id, coord, hilbert, mask)
+      SELECT w_meta2, coord, hilbert, t_mask FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
     INSERT INTO physicality (entity, tier, path, mask) VALUES (w_meta2, 5, p_geom, t_mask) ON CONFLICT DO NOTHING;
 
     -- Game rec 1: [line1, meta1(TUPLE)] (replays = true)
     w_rec1 := laplace_compose(ARRAY[w_line1, w_meta1]);
     p_geom := laplace_path(ARRAY[w_line1, w_meta1]);
     p_geom := ST_SetPoint(p_geom, 1, ST_MakePoint(ST_X(ST_PointN(p_geom, 2)), ST_Y(ST_PointN(p_geom, 2)), ST_Z(ST_PointN(p_geom, 2)), m_tuple));
-    INSERT INTO entity (id, tier, coord, hilbert, mask)
-      SELECT w_rec1, 6, coord, hilbert, 0 FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
+    INSERT INTO entity (id, coord, hilbert, mask)
+      SELECT w_rec1, coord, hilbert, 0 FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
     INSERT INTO physicality (entity, tier, path, mask) VALUES (w_rec1, 6, p_geom, 0) ON CONFLICT DO NOTHING;
 
     -- Game rec 2: [meta2(TUPLE), raw2] (replays = false)
     w_rec2 := laplace_compose(ARRAY[w_meta2, w_raw2]);
     p_geom := laplace_path(ARRAY[w_meta2, w_raw2]);
     p_geom := ST_SetPoint(p_geom, 0, ST_MakePoint(ST_X(ST_PointN(p_geom, 1)), ST_Y(ST_PointN(p_geom, 1)), ST_Z(ST_PointN(p_geom, 1)), m_tuple));
-    INSERT INTO entity (id, tier, coord, hilbert, mask)
-      SELECT w_rec2, 6, coord, hilbert, 0 FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
+    INSERT INTO entity (id, coord, hilbert, mask)
+      SELECT w_rec2, coord, hilbert, 0 FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
     INSERT INTO physicality (entity, tier, path, mask) VALUES (w_rec2, 6, p_geom, 0) ON CONFLICT DO NOTHING;
 
     res_j := public.laplace_chess_player(
@@ -574,6 +575,100 @@ BEGIN
       PERFORM public.laplace_chess_player(ARRAY[blake3_send(w_alice)], NULL, 25, -1, 25);
       RAISE EXCEPTION 'laplace_chess_player failed to reject negative off';
     EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+  END;
+
+  -- Verify zero-SPI lexical senses, translations, multi-tier completions, walk continuations, code search, and spectral anchors
+  DECLARE
+    w_ili blake3 := pg_temp.put_text('i999991');
+    w_eng blake3 := pg_temp.put_text('eng');
+    w_fra blake3 := pg_temp.put_text('fra');
+    w_fr_word blake3 := pg_temp.put_text(tag || 'chien');
+    w_c1 blake3 := pg_temp.put_text(tag || 'capital');
+    w_c2 blake3 := pg_temp.put_text(tag || 'of');
+    w_c3 blake3 := pg_temp.put_text(tag || 'france');
+    w_c4 blake3 := pg_temp.put_text(tag || 'paris');
+    cp_sp blake3 := laplace_cp_id(32);
+    ph_1 blake3;
+    ph_2 blake3;
+    sent_up blake3;
+    cl_tr1 blake3;
+    cl_tr2 blake3;
+    w_pathname blake3 := pg_temp.put_text('pathname');
+    w_fpath blake3 := pg_temp.put_text('src/' || tag || '_engine.c');
+    w_fn_tok1 blake3 := pg_temp.put_text(tag || 'fnalpha');
+    w_fn_tok2 blake3 := pg_temp.put_text(tag || 'fnbeta');
+    w_fn_unit blake3;
+    w_file_meta blake3;
+    w_code_file blake3;
+    meta_geom geometry;
+    m_meta bigint := 4294967296; -- LP_SAID_METADATA
+    n_found integer;
+  BEGIN
+    -- Senses: w_lex_word already wired in Phase-2 lexical fixtures above
+    SELECT count(*) INTO n_found FROM public.laplace_lexical_senses(
+      blake3_send(w_lex_word), ARRAY['definition', 'synset_of'], 10);
+    IF n_found < 1 THEN
+      RAISE EXCEPTION 'laplace_lexical_senses returned 0 rows for w_lex_word';
+    END IF;
+
+    -- Translations via shared ILI [src, 'lexical sense', [src, eng, ili]] + [dst, 'lexical sense', [dst, fra, ili]]
+    DECLARE
+      s_en blake3 := pg_temp.put_node(ARRAY[w_lex_word, w_eng, w_ili]);
+      s_fr blake3 := pg_temp.put_node(ARRAY[w_fr_word, w_fra, w_ili]);
+      r_ls blake3 := pg_temp.put_text('lexical sense');
+    BEGIN
+      cl_tr1 := pg_temp.put_node(ARRAY[w_lex_word, r_ls, s_en], c_mask);
+      cl_tr2 := pg_temp.put_node(ARRAY[w_fr_word, r_ls, s_fr], c_mask);
+      INSERT INTO consensus(claim, rating, deviation, volatility, matches)
+        VALUES (cl_tr1, 1950.0, 50.0, 0.06, 3),
+               (cl_tr2, 1940.0, 50.0, 0.06, 3) ON CONFLICT DO NOTHING;
+    END;
+    SELECT count(*) INTO n_found FROM public.laplace_lexical_translations(tag || 'canine', 10)
+      WHERE translation = (tag || 'chien') AND language = 'fra';
+    IF n_found <> 1 THEN
+      RAISE EXCEPTION 'laplace_lexical_translations missed ILI bridge translation: %', n_found;
+    END IF;
+
+    -- Multi-tier upward physicality ascent in laplace_completions & laplace_walk_continuations:
+    -- ph_1 = [capital, ' ', of], ph_2 = [france, ' ', paris], sent_up = [ph_1, ' ', ph_2]
+    ph_1 := pg_temp.put_node(ARRAY[w_c1, cp_sp, w_c2]);
+    ph_2 := pg_temp.put_node(ARRAY[w_c3, cp_sp, w_c4]);
+    sent_up := pg_temp.put_node(ARRAY[ph_1, cp_sp, ph_2]);
+    SELECT count(*) INTO n_found FROM public.laplace_completions((tag || 'capital') || ' ' || (tag || 'of'), 10)
+      WHERE label IN ((tag || 'france'), ((tag || 'france') || ' ' || (tag || 'paris')));
+    IF n_found < 1 THEN
+      RAISE EXCEPTION 'laplace_completions failed multi-tier upward physicality ascent without trailing space';
+    END IF;
+    SELECT count(*) INTO n_found FROM public.laplace_walk_continuations(blake3_send(ph_1), 8, 0, 0.5, 32, 42)
+      WHERE reply IN ((tag || 'france'), ((tag || 'france') || ' ' || (tag || 'paris')));
+    IF n_found < 1 THEN
+      RAISE EXCEPTION 'laplace_walk_continuations failed multi-tier continuation from ph_1';
+    END IF;
+
+    -- Code search: file = [meta(LP_SAID_METADATA: [pathname, fpath]), fn_unit([fn_tok1, sp, fn_tok2])]
+    w_fn_unit := pg_temp.put_node(ARRAY[w_fn_tok1, cp_sp, w_fn_tok2]);
+    w_file_meta := pg_temp.put_node(ARRAY[w_pathname, w_fpath]);
+    w_code_file := laplace_compose(ARRAY[w_file_meta, w_fn_unit]);
+    meta_geom := laplace_path(ARRAY[w_file_meta, w_fn_unit]);
+    meta_geom := ST_SetPoint(meta_geom, 0, ST_MakePoint(ST_X(ST_PointN(meta_geom, 1)), ST_Y(ST_PointN(meta_geom, 1)), ST_Z(ST_PointN(meta_geom, 1)), m_meta));
+    INSERT INTO entity(id, coord, hilbert, mask)
+      SELECT w_code_file, coord, hilbert, laplace_mask_slot('kind', 'file') FROM entity WHERE id = w_fn_unit ON CONFLICT DO NOTHING;
+    INSERT INTO physicality(entity, tier, path, mask)
+      VALUES (w_code_file, 4, meta_geom, laplace_mask_slot('kind', 'file')) ON CONFLICT DO NOTHING;
+    SELECT count(*) INTO n_found FROM public.laplace_search_code(
+      ARRAY[blake3_send(w_fn_tok1), blake3_send(w_fn_tok2)], '_engine.c', 10, 0)
+      WHERE file_path = ('src/' || tag || '_engine.c') AND matched_keys = 2;
+    IF n_found <> 1 THEN
+      RAISE EXCEPTION 'laplace_search_code failed path filter or LCA unit realization: %', n_found;
+    END IF;
+
+    -- Gauge-locked spectral anchors (lp_eigenmap -> lp_procrustes against S^3/B^4 entity.coord)
+    SELECT count(*) INTO n_found FROM public.laplace_spectral_anchors(
+      ARRAY[w_a, w_b, w_bridge, w_lex_word, w_fr_word, w_ili], 2, 128)
+      WHERE fiedler_gap >= 0.0 AND cardinality(coords) = 2 AND procrustes_shift >= 0.0;
+    IF n_found <> 6 THEN
+      RAISE EXCEPTION 'laplace_spectral_anchors failed gauge-locked eigenmap contract: %', n_found;
+    END IF;
   END;
 END $$;
 

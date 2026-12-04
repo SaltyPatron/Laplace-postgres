@@ -21,7 +21,7 @@ SELECT *,laplace_hilbert4(coord) hilbert FROM chain WHERE depth>0;
 -- The database is shared and the transaction is rolled back. The first
 -- link, AB, is canonical content a source may already hold: a stored row with
 -- the same identity has the same constituents, so it is kept as it is.
-INSERT INTO entity(id,tier,coord,hilbert) SELECT id,depth::smallint,coord,hilbert FROM deep_expected
+INSERT INTO entity(id,coord,hilbert) SELECT id,coord,hilbert FROM deep_expected
 ON CONFLICT DO NOTHING;
 INSERT INTO physicality(entity,tier,path) SELECT id,depth::smallint,path FROM deep_expected
 ON CONFLICT DO NOTHING;

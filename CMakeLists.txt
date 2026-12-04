@@ -77,6 +77,9 @@ target_include_directories(laplace_pg PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 set_target_properties(laplace_pg PROPERTIES OUTPUT_NAME laplace PREFIX "" C_VISIBILITY_PRESET hidden
                                             BUILD_RPATH "${LAPLACE_ICU_DIR}/lib" INSTALL_RPATH "${LAPLACE_ICU_DIR}/lib")
 target_link_libraries(laplace_pg PRIVATE Laplace::text Laplace::laplace_static BLAKE3::blake3 laplace_pg_executor)
+if(TARGET Laplace::linalg)
+  target_link_libraries(laplace_pg PRIVATE Laplace::linalg)
+endif()
 if(WIN32)
   # PostgreSQL's Windows port headers come first, as in its own build; a module takes the server's symbols from the
   # import library postgres.lib, and exports only what PG_FUNCTION_INFO_V1 and PG_MODULE_MAGIC mark PGDLLEXPORT.
@@ -140,7 +143,7 @@ string(APPEND _sql "\nCOMMENT ON TABLE @extschema@.entity IS 'laplace-storage:${
 string(SHA256 _current_version "${_sql}")
 string(SUBSTRING "${_current_version}" 0 16 _current_version)
 set(_reconcile_sql
-  "-- Reconcile replaceable Laplace objects without touching storage tables.\n${_path_set_match}\n${_api}\n${_operations}\nDO $stamp$\nDECLARE ext_ns text;\nBEGIN\n  SELECT n.nspname INTO ext_ns FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'laplace';\n  IF ext_ns IS NOT NULL AND (SELECT p.partstrat::text || ':' || (SELECT count(*) FROM pg_catalog.pg_inherits i WHERE i.inhparent = c.oid) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_partitioned_table p ON p.partrelid = c.oid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ext_ns AND c.relname = 'entity') = 'r:9' THEN\n    EXECUTE pg_catalog.format('COMMENT ON TABLE %I.entity IS %L', ext_ns, 'laplace-storage:${_storage_version}');\n  END IF;\nEND $stamp$;\nSELECT @extschema@.laplace_restore_function_bindings();\n")
+  "-- Reconcile replaceable Laplace objects without touching storage tables.\n${_path_set_match}\n${_api}\n${_operations}\nDO $stamp$\nDECLARE ext_ns text;\nBEGIN\n  SELECT n.nspname INTO ext_ns FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'laplace';\n  IF ext_ns IS NOT NULL AND (SELECT p.partstrat::text || ':' || (SELECT count(*) FROM pg_catalog.pg_inherits i WHERE i.inhparent = c.oid) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_partitioned_table p ON p.partrelid = c.oid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ext_ns AND c.relname = 'entity') = 'r:16' THEN\n    EXECUTE pg_catalog.format('COMMENT ON TABLE %I.entity IS %L', ext_ns, 'laplace-storage:${_storage_version}');\n  END IF;\nEND $stamp$;\nSELECT @extschema@.laplace_restore_function_bindings();\n")
 string(CONCAT _verify_storage_sql
   "SELECT CASE\n"
   "  WHEN ext.ns IS NULL THEN 'missing'\n"
@@ -151,10 +154,10 @@ string(CONCAT _verify_storage_sql
   "    AND EXISTS (SELECT 1 FROM pg_catalog.pg_type t WHERE t.typnamespace = ext.nsoid AND t.typname = 'blake3' AND t.typlen = 16)\n"
   "    AND (SELECT p.partstrat::text || ':' || (SELECT count(*) FROM pg_catalog.pg_inherits i WHERE i.inhparent = c.oid)\n"
   "         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_partitioned_table p ON p.partrelid = c.oid\n"
-  "         WHERE c.relnamespace = ext.nsoid AND c.relname = 'entity') = 'r:9'\n"
+  "         WHERE c.relnamespace = ext.nsoid AND c.relname = 'entity') = 'r:16'\n"
   "    AND (SELECT pg_catalog.string_agg(a.attname, ',' ORDER BY a.attnum)\n"
   "         FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid\n"
-  "         WHERE c.relnamespace = ext.nsoid AND c.relname = 'entity' AND a.attnum > 0 AND NOT a.attisdropped) = 'id,tier,coord,hilbert,mask'\n"
+  "         WHERE c.relnamespace = ext.nsoid AND c.relname = 'entity' AND a.attnum > 0 AND NOT a.attisdropped) = 'id,coord,hilbert,mask'\n"
   "    AND (SELECT p.partstrat::text || ':' || (SELECT count(*) FROM pg_catalog.pg_inherits i WHERE i.inhparent = c.oid)\n"
   "         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_partitioned_table p ON p.partrelid = c.oid\n"
   "         WHERE c.relnamespace = ext.nsoid AND c.relname = 'physicality') = 'r:9'\n"

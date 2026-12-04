@@ -11,13 +11,13 @@ RETURN md5('Laplace check regression holders leaf '||n)::blake3;
 CREATE TEMP TABLE holder_fixture(label text,id blake3,claim boolean);
 INSERT INTO holder_fixture SELECT value,laplace_compose(ARRAY[pg_temp.leaf(ascii(substr(value,1,1))),pg_temp.leaf(ascii(substr(value,2,1)))]),claim
 FROM (VALUES('ab',true),('ac',true),('ad',false),('bb',false),('bc',true)) v(value,claim);
-INSERT INTO entity(id,tier,coord,hilbert)
-SELECT id,laplace_tier(label),laplace_coord(label),laplace_hilbert(label) FROM holder_fixture;
+INSERT INTO entity(id,coord,hilbert)
+SELECT id,laplace_coord(label),laplace_hilbert(label) FROM holder_fixture;
 INSERT INTO physicality(entity,tier,path,mask)
-SELECT f.id,e.tier,laplace_path(ARRAY[
- pg_temp.leaf(ascii(substr(label,1,1))),pg_temp.leaf(ascii(substr(label,2,1)))]),
- CASE WHEN claim THEN laplace_mask_slot('kind','claim') ELSE 0::bigint END
-FROM holder_fixture f JOIN entity e ON e.id=f.id;
+SELECT f.id,laplace_tier(f.label),laplace_path(ARRAY[
+ pg_temp.leaf(ascii(substr(f.label,1,1))),pg_temp.leaf(ascii(substr(f.label,2,1)))]),
+ CASE WHEN f.claim THEN laplace_mask_slot('kind','claim') ELSE 0::bigint END
+FROM holder_fixture f;
 INSERT INTO consensus SELECT id,1550,60,0.06,7 FROM holder_fixture WHERE claim;
 DO $$
 DECLARE a blake3:=pg_temp.leaf(97); b blake3:=pg_temp.leaf(98); c blake3:=pg_temp.leaf(99);

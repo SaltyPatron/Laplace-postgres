@@ -2809,7 +2809,7 @@ static Oid find_entity_browse_btree(Relation part, AttrNumber a_tier, AttrNumber
         if (idx->rd_rel->relam == BTREE_AM_OID && idx->rd_index &&
             idx->rd_index->indisvalid && idx->rd_index->indisready && idx->rd_index->indislive &&
             idx->rd_index->indnkeyatts >= 1) {
-            if (!OidIsValid(tier_idx) && idx->rd_index->indkey.values[0] == a_tier)
+            if (a_tier != InvalidAttrNumber && !OidIsValid(tier_idx) && idx->rd_index->indkey.values[0] == a_tier)
                 tier_idx = ioid;
             if (!OidIsValid(id_idx) && idx->rd_index->indkey.values[0] == a_id)
                 id_idx = ioid;
@@ -2921,9 +2921,9 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
 
     /* Check SELECT privilege on entity once up front. */
     {
-        const char *selected[] = { "id", "tier", "mask" };
+        const char *selected_nt[] = { "id", "mask" };
         const char *column = NULL;
-        Relation ep = lp_pg_read_parent(lp_pg_relation("entity"), &column, selected, 3);
+        Relation ep = lp_pg_read_parent(lp_pg_relation("entity"), &column, selected_nt, 2);
         table_close(ep, NoLock);
     }
 
@@ -3125,9 +3125,7 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                                 errmsg("laplace_browse_entities: requires exact GIN search (gin_fuzzy_search_limit=0)")));
 
             const Oid *parts = NULL;
-            const int16 *min_t = NULL, *max_t = NULL;
             int nparts = lp_pg_canonical_partitions("entity", &parts, NULL, NULL, NULL);
-            (void)lp_pg_canonical_tier_bounds("entity", &min_t, &max_t);
             Snapshot snap = GetActiveSnapshot();
             Size bm_mem = Min((Size)work_mem * 1024, (Size)16 * 1024 * 1024);
             size_t pool_cap = Max((size_t)4096, need * 16);
@@ -3135,15 +3133,12 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
 
             for (int p = 0; p < nparts; p++) {
                 CHECK_FOR_INTERRUPTS();
-                if (min_t && max_t && !browse_part_tier_ok(&filter, min_t[p], max_t[p]))
-                    continue;
                 Relation part = table_open(parts[p], AccessShareLock);
                 if (RelationGetNumberOfBlocks(part) == 0) {
                     table_close(part, NoLock);
                     continue;
                 }
                 AttrNumber a_id = get_attnum(parts[p], "id");
-                AttrNumber a_tier = get_attnum(parts[p], "tier");
                 AttrNumber a_mask = get_attnum(parts[p], "mask");
 
                 int mask_col = 0;
@@ -3168,18 +3163,16 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                         uint64 lossy = 0, exact = 0;
                         while (table_scan_bitmap_next_tuple(heap, slot, &recheck, &lossy, &exact)) {
                             CHECK_FOR_INTERRUPTS();
-                            bool ni = true, nt = true, nm = true;
+                            bool ni = true, nm = true;
                             Datum dm = slot_getattr(slot, a_mask, &nm);
-                            Datum dt = slot_getattr(slot, a_tier, &nt);
-                            if (!nm && !nt && browse_mask_ok(&filter, DatumGetInt64(dm)) &&
-                                browse_tier_ok(&filter, DatumGetInt16(dt))) {
+                            if (!nm && browse_mask_ok(&filter, DatumGetInt64(dm))) {
                                 total_count++;
                                 if (pool.n < pool_cap) {
                                     Datum di = slot_getattr(slot, a_id, &ni);
                                     if (!ni) {
                                         BrowseCand bc = { 0 };
                                         memcpy(bc.id.b, DatumGetPointer(di), sizeof(lp_id));
-                                        bc.tier = DatumGetInt16(dt);
+                                        bc.tier = -1;
                                         bc.mask = DatumGetInt64(dm);
                                         bc.match_kind = BROWSE_KIND_MASK;
                                         lp_push(&pool, bc);
@@ -3200,18 +3193,16 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                     TupleTableSlot *slot = table_slot_create(part, NULL);
                     while (table_scan_getnextslot(tscan, ForwardScanDirection, slot)) {
                         CHECK_FOR_INTERRUPTS();
-                        bool ni = true, nt = true, nm = true;
+                        bool ni = true, nm = true;
                         Datum dm = slot_getattr(slot, a_mask, &nm);
-                        Datum dt = slot_getattr(slot, a_tier, &nt);
-                        if (!nm && !nt && browse_mask_ok(&filter, DatumGetInt64(dm)) &&
-                            browse_tier_ok(&filter, DatumGetInt16(dt))) {
+                        if (!nm && browse_mask_ok(&filter, DatumGetInt64(dm))) {
                             total_count++;
                             if (pool.n < pool_cap) {
                                 Datum di = slot_getattr(slot, a_id, &ni);
                                 if (!ni) {
                                     BrowseCand bc = { 0 };
                                     memcpy(bc.id.b, DatumGetPointer(di), sizeof(lp_id));
-                                    bc.tier = DatumGetInt16(dt);
+                                    bc.tier = -1;
                                     bc.mask = DatumGetInt64(dm);
                                     bc.match_kind = BROWSE_KIND_MASK;
                                     lp_push(&pool, bc);
@@ -3226,6 +3217,25 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                 table_close(part, NoLock);
             }
 
+            if (pool.n > 0) {
+                lp_id *tids = palloc(sizeof(lp_id) * pool.n);
+                int16 *ttiers = palloc(sizeof(int16) * pool.n);
+                for (size_t i = 0; i < pool.n; i++) tids[i] = pool.v[i].id;
+                lp_pg_lookup_entity_tiers(tids, pool.n, ttiers);
+                pfree(tids);
+                size_t kept = 0;
+                bool filter_tier = filter.has_tiers;
+                for (size_t i = 0; i < pool.n; i++) {
+                    int16 t = ttiers[i] >= 0 ? ttiers[i] : 0;
+                    if (filter_tier && !browse_tier_ok(&filter, t)) continue;
+                    pool.v[kept] = pool.v[i];
+                    pool.v[kept].tier = t;
+                    kept++;
+                }
+                pfree(ttiers);
+                if (filter_tier) total_count = (int64)kept;
+                pool.n = kept;
+            }
             if (pool.n > 0) {
                 lp_id *pids = palloc(sizeof(lp_id) * pool.n);
                 for (size_t i = 0; i < pool.n; i++) pids[i] = pool.v[i].id;
@@ -3330,13 +3340,16 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
             standing_merge_close(&merge);
 
             /* If standing rows didn't fill need (e.g., tier 0/1 entities without consensus),
-             * fill remaining rows via indexed B-tree scan on matching entity partitions. */
+             * fill remaining rows via indexed B-tree scan on matching partitions. */
             if (page.n < need) {
+                bool use_phys_for_tier = (filter.has_tiers && !browse_tier_ok(&filter, 0));
+                const char *scan_rel = use_phys_for_tier ? "physicality" : "entity";
                 const Oid *parts = NULL;
                 const int16 *min_t = NULL, *max_t = NULL;
-                int nparts = lp_pg_canonical_partitions("entity", &parts, NULL, NULL, NULL);
-                (void)lp_pg_canonical_tier_bounds("entity", &min_t, &max_t);
+                int nparts = lp_pg_canonical_partitions(scan_rel, &parts, NULL, NULL, NULL);
+                (void)lp_pg_canonical_tier_bounds(scan_rel, &min_t, &max_t);
                 Snapshot snap = GetActiveSnapshot();
+                size_t pre_fill = page.n;
 
                 for (int p = 0; p < nparts && page.n < need; p++) {
                     CHECK_FOR_INTERRUPTS();
@@ -3347,7 +3360,7 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                         table_close(part, NoLock);
                         continue;
                     }
-                    AttrNumber a_id = get_attnum(parts[p], "id");
+                    AttrNumber a_id = get_attnum(parts[p], use_phys_for_tier ? "entity" : "id");
                     AttrNumber a_tier = get_attnum(parts[p], "tier");
                     AttrNumber a_mask = get_attnum(parts[p], "mask");
                     Oid btree_oid = find_entity_browse_btree(part, a_tier, a_id);
@@ -3359,9 +3372,14 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                         index_rescan(iscan, NULL, 0, NULL, 0);
                         while (page.n < need && index_getnext_slot(iscan, ForwardScanDirection, slot)) {
                             CHECK_FOR_INTERRUPTS();
-                            bool ni = true, nt = true, nm = true;
-                            Datum dt = slot_getattr(slot, a_tier, &nt);
-                            if (!nt && browse_tier_ok(&filter, DatumGetInt16(dt))) {
+                            bool ni = true, nt = false, nm = true;
+                            int16 tier = -1;
+                            bool tier_ok = true;
+                            if (a_tier != InvalidAttrNumber) {
+                                Datum dt = slot_getattr(slot, a_tier, &nt);
+                                tier_ok = !nt && browse_tier_ok(&filter, (tier = DatumGetInt16(dt)));
+                            }
+                            if (tier_ok) {
                                 Datum di = slot_getattr(slot, a_id, &ni);
                                 Datum dm = slot_getattr(slot, a_mask, &nm);
                                 if (!ni) {
@@ -3372,7 +3390,7 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                                     if (fresh) {
                                         BrowseCand bc = {
                                             .id = id,
-                                            .tier = DatumGetInt16(dt),
+                                            .tier = tier,
                                             .mask = nm ? 0 : DatumGetInt64(dm),
                                             .match_kind = BROWSE_KIND_ENTITY
                                         };
@@ -3388,9 +3406,14 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                         TableScanDesc tscan = table_beginscan(part, snap, 0, NULL);
                         while (page.n < need && table_scan_getnextslot(tscan, ForwardScanDirection, slot)) {
                             CHECK_FOR_INTERRUPTS();
-                            bool ni = true, nt = true, nm = true;
-                            Datum dt = slot_getattr(slot, a_tier, &nt);
-                            if (!nt && browse_tier_ok(&filter, DatumGetInt16(dt))) {
+                            bool ni = true, nt = false, nm = true;
+                            int16 tier = -1;
+                            bool tier_ok = true;
+                            if (a_tier != InvalidAttrNumber) {
+                                Datum dt = slot_getattr(slot, a_tier, &nt);
+                                tier_ok = !nt && browse_tier_ok(&filter, (tier = DatumGetInt16(dt)));
+                            }
+                            if (tier_ok) {
                                 Datum di = slot_getattr(slot, a_id, &ni);
                                 Datum dm = slot_getattr(slot, a_mask, &nm);
                                 if (!ni) {
@@ -3401,7 +3424,7 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                                     if (fresh) {
                                         BrowseCand bc = {
                                             .id = id,
-                                            .tier = DatumGetInt16(dt),
+                                            .tier = tier,
                                             .mask = nm ? 0 : DatumGetInt64(dm),
                                             .match_kind = BROWSE_KIND_ENTITY
                                         };
@@ -3415,6 +3438,16 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                     }
                     ExecDropSingleTupleTableSlot(slot);
                     table_close(part, NoLock);
+                }
+                if (!use_phys_for_tier && page.n > pre_fill) {
+                    size_t nf = page.n - pre_fill;
+                    lp_id *fids = palloc(sizeof(lp_id) * nf);
+                    int16 *ftiers = palloc(sizeof(int16) * nf);
+                    for (size_t i = 0; i < nf; i++) fids[i] = page.v[pre_fill + i].id;
+                    lp_pg_lookup_entity_tiers(fids, nf, ftiers);
+                    for (size_t i = 0; i < nf; i++) page.v[pre_fill + i].tier = ftiers[i] >= 0 ? ftiers[i] : 0;
+                    pfree(ftiers);
+                    pfree(fids);
                 }
             }
 

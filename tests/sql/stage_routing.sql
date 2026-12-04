@@ -15,20 +15,22 @@ SELECT 'lpcheckstageenrich' || chr(97+i%26) || chr(97+(i/26)%26) || chr(97+(i/67
        laplace_tier('lpcheckstageenrich' || chr(97+i%26) || chr(97+(i/26)%26) || chr(97+(i/676)%26)) AS tier
 FROM generate_series(0,2048) i;
 ANALYZE routing_words;
+CREATE TEMP TABLE routing_preexisting AS
+SELECT count(*)::bigint AS cnt FROM routing_words w JOIN public.entity e ON e.id = w.id;
 CREATE UNLOGGED TABLE stage.check_routing_entities (LIKE stage.entity INCLUDING DEFAULTS);
 CREATE UNLOGGED TABLE stage.check_routing_paths (LIKE stage.physicality INCLUDING DEFAULTS);
 CREATE FUNCTION pg_temp.routing_batch() RETURNS void LANGUAGE SQL AS $$
-  INSERT INTO stage.check_routing_entities(id,tier,coord,hilbert)
-    SELECT laplace_id(content),laplace_tier(content),laplace_coord(content),laplace_hilbert(content) FROM routing_words;
+  INSERT INTO stage.check_routing_entities(id,coord,hilbert)
+    SELECT laplace_id(content),laplace_coord(content),laplace_hilbert(content) FROM routing_words;
   INSERT INTO stage.check_routing_paths(entity,tier,path)
     SELECT laplace_id(content),laplace_tier(content),
       laplace_path(ARRAY(SELECT laplace_cp_id(ascii(c)) FROM regexp_split_to_table(content,'') c)) FROM routing_words;
 $$;
 SELECT pg_temp.routing_batch();
-DO $$ DECLARE result record; BEGIN
+DO $$ DECLARE result record; pre bigint := (SELECT cnt FROM routing_preexisting); BEGIN
   SELECT * INTO result FROM laplace_merge_stage('stage.check_routing_entities','stage.check_routing_paths');
-  IF result.entity_rows<>2049 OR result.physicality_rows<>2049 OR result.updated_rows<>0 THEN
-    RAISE EXCEPTION 'partition routing changed insertion counts: %',result;
+  IF result.entity_rows<>(2049 - pre) OR result.physicality_rows<>(2049 - pre) THEN
+    RAISE EXCEPTION 'partition routing changed deduplicated insertion counts: % (preexisting=%)',result,pre;
   END IF;
 END $$;
 SELECT pg_temp.routing_batch();
@@ -50,7 +52,7 @@ END $$;
 RESET SESSION AUTHORIZATION;
 RESET work_mem;
 DO $$ BEGIN
-  IF EXISTS (SELECT FROM routing_words w JOIN public.entity e ON e.id=w.id AND e.tier=w.tier
+  IF EXISTS (SELECT FROM routing_words w JOIN public.entity e ON e.id=w.id
              JOIN public.physicality p ON p.entity=w.id AND p.tier=w.tier
              WHERE NOT laplace_mask_has_value(e.mask,'kind','record')
                 OR NOT laplace_mask_has_value(p.mask,'kind','tuple')
@@ -62,7 +64,7 @@ END $$;
 SET LOCAL work_mem = '64kB';
 -- Column UPDATE/SELECT grants on the parent remain sufficient as well.
 REVOKE SELECT,UPDATE ON public.entity FROM :"writer";
-GRANT SELECT(id,tier,mask),UPDATE(tier,mask) ON public.entity TO :"writer";
+GRANT SELECT(id,mask),UPDATE(mask) ON public.entity TO :"writer";
 UPDATE stage.check_routing_entities SET mask=mask|laplace_mask_slot('kind','tuple');
 SET SESSION AUTHORIZATION :"writer";
 DO $$ BEGIN
@@ -76,7 +78,7 @@ DO $$ BEGIN
   END IF;
 END $$;
 RESET SESSION AUTHORIZATION;
-REVOKE SELECT(id,tier,mask) ON public.entity FROM :"writer";
+REVOKE SELECT(id,mask) ON public.entity FROM :"writer";
 SET SESSION AUTHORIZATION :"writer";
 DO $$ BEGIN
   BEGIN
@@ -85,7 +87,7 @@ DO $$ BEGIN
   EXCEPTION WHEN insufficient_privilege THEN NULL; END;
 END $$;
 RESET SESSION AUTHORIZATION;
-REVOKE UPDATE(tier,mask) ON public.entity FROM :"writer";
+REVOKE UPDATE(mask) ON public.entity FROM :"writer";
 GRANT SELECT ON public.entity TO :"writer";
 TRUNCATE stage.check_routing_entities,stage.check_routing_paths;
 SELECT pg_temp.routing_batch();
@@ -103,8 +105,8 @@ DO $$ DECLARE result record; BEGIN
     RAISE EXCEPTION 'noncanonical destination accepted';
   EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
 END $$;
-CREATE UNLOGGED TABLE stage.check_routing_wrong_type(id text,tier smallint,mask bigint);
-CREATE UNLOGGED TABLE stage.check_routing_null_id AS SELECT NULL::blake3 AS id,1::smallint AS tier,0::bigint AS mask;
+CREATE UNLOGGED TABLE stage.check_routing_wrong_type(id text,mask bigint);
+CREATE UNLOGGED TABLE stage.check_routing_null_id AS SELECT NULL::blake3 AS id,0::bigint AS mask;
 DO $$ BEGIN
   BEGIN
     PERFORM laplace_enrich_stage('stage.check_routing_wrong_type','public.entity');

@@ -3,7 +3,9 @@
 #include "pg_core.h"
 #include "geo.h"
 #include "catalog/pg_type.h"
+#include "utils/builtins.h"
 #include "laplace/consensus.h"
+#include "laplace/linalg.h"
 #include <math.h>
 
 /* ---------------------------------------------------------------- fills
@@ -121,6 +123,45 @@ static int cmp_forward_suffix(const void *a, const void *b){
     return memcmp(x->next.b, y->next.b, sizeof(lp_id));
 }
 
+static inline bool couple_is_ws_id(const lp_tier0_record *t0, const lp_layout *fl, const lp_field *ws_f, const lp_id *id){
+    if (!t0 || !fl || !ws_f) return false;
+    int64_t cp = lp_tier0_codepoint(t0, id);
+    return cp >= 0 && lp_flags_get(fl, (uint32_t)cp, ws_f) != 0;
+}
+
+/* Single-pass lexical continuation scan for collect_continuations_native: for each match of phrase[0..np-1] in p,
+ * steps past any immediate White_Space vertices to emit at most 1 non-whitespace continuation per match (never
+ * double-counting a match), and sets *reaches_end when a match reaches the terminal end of p (allowing upward
+ * physicality container ascent). */
+static size_t path_follows_lexical_and_end(lp_path p, const lp_id *phrase, size_t np,
+                                           const lp_tier0_record *t0, const lp_layout *fl, const lp_field *ws_f,
+                                           lp_id *out, size_t cap, bool *reaches_end){
+    if (!np) return 0;
+    size_t plen = lp_path_len(p);
+    if (plen < np || plen > 4096) return 0;
+    lp_id stack_seq[128];
+    lp_id *seq = plen <= 128 ? stack_seq : palloc(sizeof(lp_id) * plen);
+    size_t n = lp_path_expand(p, seq, plen);
+    size_t emitted = 0;
+    for (size_t pos = 0; pos + np <= n; pos++) {
+        bool match = true;
+        for (size_t k = 0; k < np; k++) {
+            if (!lp_id_eq(&seq[pos + k], &phrase[k])) { match = false; break; }
+        }
+        if (!match) continue;
+        size_t after = pos + np;
+        while (after < n && couple_is_ws_id(t0, fl, ws_f, &seq[after])) after++;
+        if (after >= n) {
+            if (reaches_end) *reaches_end = true;
+        } else {
+            if (emitted < cap) out[emitted] = seq[after];
+            emitted++;
+        }
+    }
+    if (seq != stack_seq) pfree(seq);
+    return emitted;
+}
+
 static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
     TupleDesc td; Tuplestorestate *ts = set_begin(fcinfo, suffix_only ? "laplace_forward_suffix" : "laplace_forward", &td);
     if (PG_ARGISNULL(0) || PG_ARGISNULL(1)) PG_RETURN_NULL();
@@ -130,8 +171,11 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
         witnesses = ids_of(PG_GETARG_ARRAYTYPE_P(2), &nwitnesses);
         if (!nwitnesses) { pfree(witnesses); PG_RETURN_NULL(); }
     }
-    int n; lp_id *ids = ids_of(PG_GETARG_ARRAYTYPE_P(0), &n); int64 fan = PG_GETARG_INT64(1); if (n > 256) n = 256;
-    if (n < 2) { pfree(ids); if (witnesses) pfree(witnesses); PG_RETURN_NULL(); }
+    int n; lp_id *ids = ids_of(PG_GETARG_ARRAYTYPE_P(0), &n); int64 fan = PG_GETARG_INT64(1);
+    if (n < (suffix_only ? 1 : 2)) { pfree(ids); if (witnesses) pfree(witnesses); PG_RETURN_NULL(); }
+    const lp_tier0_record *t0 = lp_pg_tier0();
+    const lp_layout *fl = lp_pg_flags();
+    const lp_field *ws_f = fl ? lp_flags_field(fl, "White_Space") : NULL;
     int16 *tier = palloc(sizeof(int16) * (size_t)n);
     for (int i = 0; i < n; i++) tier[i] = -1;
     lp_pg_lookup_entity_tiers(ids, (size_t)n, tier);
@@ -141,44 +185,34 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
     lp_id *w_ids = palloc(sizeof(lp_id) * (size_t)n);
     int *w_at = palloc(sizeof(int) * (size_t)n), nw = 0;
     for (int i = 0; i < n; i++) {
-        w_at[i] = -1; if (tier[i] <= 0) continue;
+        bool is_word_seg = tier[i] > 0 || (tier[i] == 0 && !couple_is_ws_id(t0, fl, ws_f, &ids[i]));
+        w_at[i] = -1; if (!is_word_seg) continue;
         for (int k = 0; k < nw; k++) if (lp_id_eq(&w_ids[k], &ids[i])) { w_at[i] = k; break; }
         if (w_at[i] < 0) { w_at[i] = nw; w_ids[nw++] = ids[i]; }
     }
     Helds *w_held = palloc0(sizeof(Helds) * (size_t)(nw ? nw : 1));
     bool *w_hub = palloc0(sizeof(bool) * (size_t)(nw ? nw : 1));
-    if (nw > 0) {
+    if (!suffix_only && nw > 0) {
         ForwardBatchCtx bctx = { w_held, w_hub, nw, wordctx };
-        lp_pg_holders_direct(w_ids, nw, NULL, 0, true, 0, fan, 2, 0, 0, forward_batch_hit, &bctx);
+        lp_pg_holders_direct(w_ids, nw, NULL, 0, true, -1, fan, 2, 0, 0, forward_batch_hit, &bctx);
         if (has_scope) filter_forward_held(w_held, (size_t)nw, witnesses, nwitnesses);
     }
     Helds held[2] = { { 0 }, { 0 } };
     if (suffix_only) {
         lp_vec(ForwardSuffixRow) srows = { 0 };
-        int cur = 0, have = 0, j = n - 1, floor = tier[j], words = tier[j] > 0;
-        for (int i = n - 2; i >= 0; i--) {
-            words += tier[i] > 0; if (tier[i] > floor) floor = tier[i];
+        int cur = 0, have = 0, j = n - 1, floor = -1, words = 0;
+        for (int i = n - 1; i >= 0; i--) {
+            CHECK_FOR_INTERRUPTS();
+            words += (tier[i] > 0 || (tier[i] == 0 && !couple_is_ws_id(t0, fl, ws_f, &ids[i])));
+            if (tier[i] > floor) floor = tier[i];
             int next = cur ^ 1, np = j - i + 1; held[next].n = 0;
             if (!words) { have = 0; continue; }
             if (!have) {
-                int best_w = -1;
-                for (int k = i; k <= j; k++) if (w_at[k] >= 0 && !w_hub[w_at[k]]) {
-                    if (best_w < 0 || w_held[w_at[k]].n < w_held[best_w].n) best_w = w_at[k];
-                }
-                if (best_w >= 0) {
-                    const Helds *src = &w_held[best_w];
-                    for (size_t r = 0; r < src->n; r++) {
-                        const Held *h = &src->v[r]; Geo g = geo_of(h->path);
-                        if (h->tier > floor && lp_path_holds(g.p, ids + i, (size_t)np, true)) lp_push(&held[next], *h);
-                    }
-                    have = 1;
-                } else {
-                    int probe = i; for (int k = i; k <= j; k++) if (tier[k] == floor) { probe = k; break; }
-                    ForwardSegCtx sctx = { &held[next], false, keepctx };
-                    lp_pg_holders_direct(ids + probe, 1, ids + i, np, true, (int16)floor, fan, 2, 0, 0, forward_seg_hit, &sctx);
-                    if (has_scope && !sctx.is_hub) filter_forward_held(&held[next], 1, witnesses, nwitnesses);
-                    have = !sctx.is_hub;
-                }
+                int probe = i; for (int k = i; k <= j; k++) if (tier[k] == floor) { probe = k; break; }
+                ForwardSegCtx sctx = { &held[next], false, keepctx };
+                lp_pg_holders_direct(ids + probe, 1, ids + i, np, true, (int16)floor, fan, 2, 0, 0, forward_seg_hit, &sctx);
+                if (has_scope && !sctx.is_hub) filter_forward_held(&held[next], 1, witnesses, nwitnesses);
+                have = !sctx.is_hub;
                 if (!have) { cur = next; continue; }
             } else {
                 for (size_t r = 0; r < held[cur].n; r++) {
@@ -190,7 +224,7 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
             uint64 paths = held[next].n; int64 runs = 0;
             lp_idmap_clear(followed);
             for (size_t r = 0; r < held[next].n; r++) {
-                Geo g = geo_of(held[next].v[r].path); size_t cap = g.p.n * 4 + 16; lp_vec_reserve(&out, cap);
+                Geo g = geo_of(held[next].v[r].path); size_t cap = g.p.n * 2 + 8; lp_vec_reserve(&out, cap);
                 size_t found = lp_path_follows(g.p, ids + i, (size_t)np, out.v, cap);
                 if (!found) continue;
                 runs++; if (found > cap) found = cap;
@@ -216,11 +250,14 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
         lp_vec_free(&srows);
     } else {
         for (int i = 0; i < n; i++) {
+            CHECK_FOR_INTERRUPTS();
             MemoryContextReset(keepctx);
-            int cur = 0, have = 0, floor = tier[i], words = tier[i] > 0;
+            int cur = 0, have = 0, floor = tier[i], words = (tier[i] > 0 || (tier[i] == 0 && !couple_is_ws_id(t0, fl, ws_f, &ids[i])));
             for (int j = i + 1; j < n; j++) {
+                CHECK_FOR_INTERRUPTS();
                 int prev_words = words, prev_floor = floor;
-                words += tier[j] > 0; if (tier[j] > floor) floor = tier[j];
+                words += (tier[j] > 0 || (tier[j] == 0 && !couple_is_ws_id(t0, fl, ws_f, &ids[j])));
+                if (tier[j] > floor) floor = tier[j];
                 int next = cur ^ 1, np = j - i + 1; held[next].n = 0;
                 if (!words) { have = 0; continue; }
                 if (!have) {
@@ -259,7 +296,7 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
                 uint64 paths = held[next].n; int64 runs = 0; bool unfollowed = paths == 0;
                 lp_idmap_clear(followed);
                 for (size_t r = 0; r < held[next].n; r++) {
-                    Geo g = geo_of(held[next].v[r].path); size_t cap = g.p.n * 4 + 16; lp_vec_reserve(&out, cap);
+                    Geo g = geo_of(held[next].v[r].path); size_t cap = g.p.n * 2 + 8; lp_vec_reserve(&out, cap);
                     size_t found = lp_path_follows(g.p, ids + i, (size_t)np, out.v, cap);
                     if (!found) { unfollowed = true; continue; }
                     runs++; if (found > cap) found = cap;
@@ -347,7 +384,8 @@ static double measure(int shape, double shape_n, const double *a, size_t na, con
         case 1: return lp_frechet4_outliers(a, na, b, nb, (unsigned)shape_n);
         case 2: { size_t s; double d = lp_dtw4(a, na, b, nb, &s); return s ? d / (double)s : d; }
         case 3: return (double)lp_edr4(a, na, b, nb, shape_n);
-        default: return lp_frechet4(a, na, b, nb);
+        case 4: return lp_frechet4_sub(a, na, b, nb, NULL, NULL);
+        default: return nb > na ? lp_frechet4_sub(a, na, b, nb, NULL, NULL) : lp_frechet4(a, na, b, nb);
     }
 }
 typedef struct { int idx; lp_rating rt; lp_id target; lp_id rel; } StrandHit;
@@ -810,5 +848,778 @@ Datum laplace_fills_closure(PG_FUNCTION_ARGS){
         if (seed_times) pfree(seed_times);
         pfree(seeds);
     } PG_END_TRY();
+    PG_RETURN_NULL();
+}
+
+/* ---------------------------------------------------------------- zero-SPI completions & branch continuations
+ * Uses UAX #29 segmentation + physicality branch inspection + sub-trajectory 4D Fréchet (lp_frechet4_sub) + salience
+ * coupling inside PostgreSQL shared buffers, eliminating C# inline SQL CTE pyramids and ASCII space hacks. */
+typedef struct {
+    lp_id id;
+    int32 best_span;
+    int64 total_times;
+    int64 total_paths;
+} CompAcc;
+
+static bool is_ili_str_local(const char *s, int len){
+    if (len < 2 || s[0] != 'i') return false;
+    for (int i = 1; i < len; i++) if (s[i] < '0' || s[i] > '9') return false;
+    return true;
+}
+
+static bool is_blank_str_local(const char *s, int len){
+    for (int i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c > 0x20u) return false;
+    }
+    return true;
+}
+
+static void comp_accum(lp_idmap *acc, const lp_id *id, int32 span, int64 times, int64 paths){
+    bool fresh = false;
+    CompAcc *a = lp_idmap_get(acc, id, &fresh);
+    if (fresh) {
+        a->id = *id;
+        a->best_span = span;
+        a->total_times = times;
+        a->total_paths = paths;
+    } else {
+        if (span > a->best_span) a->best_span = span;
+        a->total_times = sat_add_i64(a->total_times, times);
+        a->total_paths = sat_add_i64(a->total_paths, paths);
+    }
+}
+
+typedef struct {
+    const lp_id *anchors;
+    int nanchors;
+    lp_idmap *by_target; /* target -> uint64 anchor_mask */
+    lp_idmap *score_sum; /* target -> double */
+} CompCoupleCtx;
+
+static void comp_couple_hit(const PgClaimHit *hit, void *context){
+    CompCoupleCtx *c = context;
+    int idx = (int)hit->i - 1;
+    if (idx < 0 || idx >= c->nanchors || idx >= 64 || !hit->path) return;
+    Geo g = geo_of(hit->path);
+    lp_id part[64];
+    size_t np = lp_path_expand(g.p, part, 64);
+    if (np < 2 || np > 64) return;
+    int other = lp_tuple_other(part, np, &c->anchors[idx]);
+    if (other < 0) return;
+    lp_rating rt = { hit->rating, hit->deviation, hit->volatility };
+    double conf = lp_confidence(&rt, 2.0);
+    if (conf < 0.05) conf = 0.05;
+    *(uint64 *)lp_idmap_get(c->by_target, &part[other], NULL) |= (UINT64_C(1) << idx);
+    *(double *)lp_idmap_get(c->score_sum, &part[other], NULL) += conf;
+}
+
+static int cmp_comp_acc(const void *pa, const void *pb){
+    const CompAcc *a = pa, *b = pb;
+    if (a->best_span != b->best_span) return a->best_span > b->best_span ? -1 : 1;
+    if (a->total_times != b->total_times) return a->total_times > b->total_times ? -1 : 1;
+    if (a->total_paths != b->total_paths) return a->total_paths > b->total_paths ? -1 : 1;
+    return memcmp(a->id.b, b->id.b, sizeof(lp_id));
+}
+
+/* Downward branch inspection helper: extracts the leading non-whitespace constituent of a higher-tier sibling. */
+typedef struct {
+    const lp_tier0_record *t0;
+    const lp_layout *fl;
+    const lp_field *ws_f;
+    lp_idmap *first_word;
+} SiblingLeadCtx;
+
+static void sibling_lead_visit(const lp_id *id, Datum path, Datum mask, void *context){
+    (void)mask;
+    SiblingLeadCtx *c = context;
+    if (!path) return;
+    Geo g = geo_of(path);
+    size_t plen = lp_path_len(g.p);
+    if (plen == 0 || plen > 4096) return;
+    lp_id stack_seq[128];
+    lp_id *seq = plen <= 128 ? stack_seq : palloc(sizeof(lp_id) * plen);
+    size_t n = lp_path_expand(g.p, seq, plen);
+    for (size_t k = 0; k < n; k++) {
+        if (!couple_is_ws_id(c->t0, c->fl, c->ws_f, &seq[k])) {
+            bool fresh = false;
+            lp_id *dst = lp_idmap_get(c->first_word, id, &fresh);
+            if (fresh) *dst = seq[k];
+            break;
+        }
+    }
+    if (seq != stack_seq) pfree(seq);
+}
+
+/* Inspect suffix + multi-tier upward/downward physicality continuations + sub-trajectory 4D Fréchet for ids[0..n-1]. */
+static void collect_continuations_native(const lp_id *ids, int n, int64 fan, bool include_coupled,
+                                         MemoryContext work_ctx, lp_idmap *acc){
+    if (n <= 0) return;
+    const lp_tier0_record *t0 = lp_pg_tier0();
+    const lp_layout *fl = lp_pg_flags();
+    const lp_field *ws_f = fl ? lp_flags_field(fl, "White_Space") : NULL;
+
+    int16 *tier = palloc(sizeof(int16) * (size_t)n);
+    for (int i = 0; i < n; i++) tier[i] = -1;
+    lp_pg_lookup_entity_tiers(ids, (size_t)n, tier);
+
+    Helds held[2] = { { 0 }, { 0 } };
+    lp_idmap *followed = lp_idmap_sized(sizeof(int64));
+    lp_idmap *ascend = lp_idmap_sized(sizeof(int32)); /* boundary container id -> span */
+    lp_vec(lp_id) out = { 0 };
+    Curves sub_cv = { 0 };
+    lp_idmap *sub_seen = lp_idmap_new();
+
+    /* Whole-sequence composite handle itself is a boundary candidate for upward physicality ascent */
+    if (n == 1) {
+        *(int32 *)lp_idmap_get(ascend, &ids[0], NULL) = 1;
+    } else {
+        int end_trim = n;
+        while (end_trim > 0 && couple_is_ws_id(t0, fl, ws_f, &ids[end_trim - 1])) end_trim--;
+        if (end_trim >= 2) {
+            lp_id comp;
+            lp_id_compose(ids, (size_t)end_trim, &comp);
+            *(int32 *)lp_idmap_get(ascend, &comp, NULL) = end_trim;
+        }
+    }
+
+    int cur = 0, have = 0, j = n - 1, floor = -1, words = 0;
+    int32 max_suffix_span = -1;
+    for (int i = n - 1; i >= 0; i--) {
+        CHECK_FOR_INTERRUPTS();
+        words += (tier[i] > 0 || (tier[i] == 0 && !couple_is_ws_id(t0, fl, ws_f, &ids[i])));
+        if (tier[i] > floor) floor = tier[i];
+        int next = cur ^ 1, np = j - i + 1;
+        held[next].n = 0;
+        if (!words) { have = 0; continue; }
+        if (!have) {
+            int probe = i;
+            for (int k = i; k <= j; k++) if (tier[k] == floor) { probe = k; break; }
+            ForwardSegCtx sctx = { &held[next], false, work_ctx };
+            lp_pg_holders_direct(ids + probe, 1, ids + i, np, true, (int16)floor, fan, 2, 0, 0, forward_seg_hit, &sctx);
+            have = !sctx.is_hub;
+            if (!have) { cur = next; continue; }
+            for (size_t r = 0; r < held[next].n && sub_cv.n < 128; r++)
+                nominate(&sub_cv, sub_seen, &held[next].v[r].entity, held[next].v[r].path);
+        } else {
+            for (size_t r = 0; r < held[cur].n; r++) {
+                const Held *h = &held[cur].v[r]; Geo g = geo_of(h->path);
+                if (h->tier > floor && lp_path_holds(g.p, ids + i, (size_t)np, true)) lp_push(&held[next], *h);
+            }
+        }
+        if (held[next].n == 0) break;
+        int64 paths = (int64)held[next].n;
+        int32 span = j - i;
+        lp_idmap_clear(followed);
+        for (size_t r = 0; r < held[next].n; r++) {
+            Geo g = geo_of(held[next].v[r].path);
+            size_t cap = g.p.n * 2 + 16;
+            lp_vec_reserve(&out, cap);
+            bool reaches_end = false;
+            size_t found = path_follows_lexical_and_end(g.p, ids + i, (size_t)np, t0, fl, ws_f, out.v, cap, &reaches_end);
+            if (found > cap) found = cap;
+            for (size_t x = 0; x < found; x++)
+                (*(int64 *)lp_idmap_get(followed, &out.v[x], NULL))++;
+            if (reaches_end && lp_idmap_count(ascend) < 64) {
+                bool fresh = false;
+                int32 *sp = lp_idmap_get(ascend, &held[next].v[r].entity, &fresh);
+                if (fresh || span + 1 > *sp) *sp = span + 1;
+            }
+        }
+        for (size_t x = 0; x < lp_idmap_count(followed); x++) {
+            if (span > max_suffix_span) max_suffix_span = span;
+            comp_accum(acc, lp_idmap_key(followed, x), span, *(int64 *)lp_idmap_at(followed, x), paths);
+        }
+        cur = next;
+    }
+
+    /* Multi-tier upward physicality ascent + downward sibling branch inspection when match reaches container end */
+    if (lp_idmap_count(ascend) > 0) {
+        size_t na = Min(lp_idmap_count(ascend), (size_t)32);
+        lp_id *a_ids = palloc(sizeof(lp_id) * na);
+        for (size_t k = 0; k < na; k++) a_ids[k] = *lp_idmap_key(ascend, k);
+        Helds parents = { 0 };
+        ForwardSegCtx pctx = { &parents, false, work_ctx };
+        lp_pg_holders_direct(a_ids, (int)na, NULL, 0, true, -1, Min(fan, INT64_C(256)), 2, 0, 0, forward_seg_hit, &pctx);
+        lp_idmap *sib_counts = lp_idmap_sized(sizeof(int64));
+        lp_idmap *sib_span = lp_idmap_sized(sizeof(int32));
+        for (size_t r = 0; r < parents.n; r++) {
+            if (sub_cv.n < 128)
+                nominate(&sub_cv, sub_seen, &parents.v[r].entity, parents.v[r].path);
+            Geo g = geo_of(parents.v[r].path);
+            size_t cap = g.p.n * 2 + 8;
+            lp_vec_reserve(&out, cap);
+            for (size_t k = 0; k < na; k++) {
+                int32 bspan = *(int32 *)lp_idmap_at(ascend, k);
+                size_t found = path_follows_lexical_and_end(g.p, &a_ids[k], 1, t0, fl, ws_f, out.v, cap, NULL);
+                if (found > cap) found = cap;
+                for (size_t x = 0; x < found; x++) {
+                    (*(int64 *)lp_idmap_get(sib_counts, &out.v[x], NULL))++;
+                    bool fresh = false;
+                    int32 *sp = lp_idmap_get(sib_span, &out.v[x], &fresh);
+                    if (fresh || bspan > *sp) *sp = bspan;
+                }
+            }
+        }
+        size_t nsib = lp_idmap_count(sib_counts);
+        if (nsib > 0) {
+            lp_id *sib_ids = palloc(sizeof(lp_id) * nsib);
+            for (size_t x = 0; x < nsib; x++) sib_ids[x] = *lp_idmap_key(sib_counts, x);
+            lp_idmap *first_word = lp_idmap_sized(sizeof(lp_id));
+            SiblingLeadCtx slc = { t0, fl, ws_f, first_word };
+            lp_pg_lookup_paths(sib_ids, nsib, false, sibling_lead_visit, &slc);
+            for (size_t x = 0; x < nsib; x++) {
+                const lp_id *sid = &sib_ids[x];
+                int64 cnt = *(int64 *)lp_idmap_at(sib_counts, x);
+                int32 sp = *(int32 *)lp_idmap_lookup(sib_span, sid);
+                if (sp > max_suffix_span) max_suffix_span = sp;
+                comp_accum(acc, sid, sp, cnt, (int64)parents.n);
+                const lp_id *lead = lp_idmap_lookup(first_word, sid);
+                if (lead && !lp_id_eq(lead, sid))
+                    comp_accum(acc, lead, sp, cnt, (int64)parents.n);
+            }
+            lp_idmap_free(first_word);
+            pfree(sib_ids);
+        }
+        lp_idmap_free(sib_span);
+        lp_idmap_free(sib_counts);
+        lp_vec_free(&parents);
+        pfree(a_ids);
+    }
+    lp_idmap_free(ascend);
+
+    /* Sub-trajectory 4D Fréchet inspection over physicalities when exact suffix match is short/absent (typos/case/fuzzy) */
+    if (max_suffix_span < 2 && n >= 2) {
+        PgSalience *sal = palloc(sizeof(PgSalience) * (size_t)n);
+        lp_pg_salience_df(ids, n, sal);
+        /* Nominate containers of the most salient constituent + GiST 4D centroid neighbors */
+        int best_s = -1;
+        for (int i = 0; i < n; i++) {
+            if (sal[i].df > 0 && !couple_is_ws_id(t0, fl, ws_f, &ids[i])) {
+                if (best_s < 0 || sal[i].salience > sal[best_s].salience) best_s = i;
+            }
+        }
+        if (best_s >= 0 && sub_cv.n < 64) {
+            Helds sh = { 0 };
+            ForwardSegCtx sctx = { &sh, false, work_ctx };
+            lp_pg_holders_direct(&ids[best_s], 1, NULL, 0, true, tier[best_s], 96, 2, 0, 0, forward_seg_hit, &sctx);
+            for (size_t r = 0; r < sh.n && sub_cv.n < 128; r++)
+                nominate(&sub_cv, sub_seen, &sh.v[r].entity, sh.v[r].path);
+            lp_vec_free(&sh);
+        }
+        lp_idmap *kc = lp_idmap_sized(sizeof(Coord4));
+        for (int i = 0; i < n; i++) lp_idmap_put(kc, &ids[i], NULL);
+        for (size_t i = 0; i < sub_cv.n; i++)
+            for (int k = 0; k < sub_cv.v[i].nv; k++) lp_idmap_put(kc, &sub_cv.v[i].v[k], NULL);
+        coords_load(kc);
+
+        double *qa = palloc(sizeof(double) * 4 * (size_t)n);
+        int nqa = 0;
+        for (int i = 0; i < n; i++) {
+            const Coord4 *c = lp_idmap_lookup(kc, &ids[i]);
+            if (c && c->has) memcpy(qa + 4 * nqa++, c->x, 32);
+        }
+        if (nqa >= 2 && sub_cv.n > 0) {
+            double *cb = palloc(sizeof(double) * 4 * 1024);
+            int *cidx = palloc(sizeof(int) * 1024);
+            for (size_t i = 0; i < sub_cv.n; i++) {
+                int ncb = 0;
+                for (int k = 0; k < sub_cv.v[i].nv && ncb < 1024; k++) {
+                    const Coord4 *c = lp_idmap_lookup(kc, &sub_cv.v[i].v[k]);
+                    if (c && c->has) { memcpy(cb + 4 * ncb, c->x, 32); cidx[ncb] = k; ncb++; }
+                }
+                if (ncb <= nqa) continue;
+                size_t ms = 0, me = 0;
+                double df = lp_frechet4_sub(qa, (size_t)nqa, cb, (size_t)ncb, &ms, &me);
+                /* Tight DUCET/B4 neighborhood (< 0.12 chord bottleneck) aligns typos, case variants & inflections */
+                if (df <= 0.12 && me + 1 < (size_t)ncb) {
+                    int after = cidx[me] + 1;
+                    while (after < sub_cv.v[i].nv && couple_is_ws_id(t0, fl, ws_f, &sub_cv.v[i].v[after])) after++;
+                    if (after < sub_cv.v[i].nv) {
+                        comp_accum(acc, &sub_cv.v[i].v[after], (int32)(nqa - 1), 1, 1);
+                    }
+                }
+            }
+            pfree(cidx);
+            pfree(cb);
+        }
+        pfree(qa);
+        lp_idmap_free(kc);
+
+        /* Multi-anchor spider-colony strand convergence when >= 2 salient anchors exist */
+        if (include_coupled) {
+            int top_idx[4] = { -1, -1, -1, -1 }, ntop = 0;
+            for (int slot = 0; slot < 4; slot++) {
+                int pick = -1;
+                for (int i = 0; i < n; i++) {
+                    if (sal[i].df <= 0 || sal[i].info_bits < 8.0 || couple_is_ws_id(t0, fl, ws_f, &ids[i])) continue;
+                    bool dup = false;
+                    for (int s = 0; s < ntop; s++) if (lp_id_eq(&ids[top_idx[s]], &ids[i])) { dup = true; break; }
+                    if (dup) continue;
+                    if (pick < 0 || sal[i].salience > sal[pick].salience) pick = i;
+                }
+                if (pick < 0) break;
+                top_idx[ntop++] = pick;
+            }
+            if (ntop >= 2) {
+                lp_id anchors[4];
+                for (int s = 0; s < ntop; s++) anchors[s] = ids[top_idx[s]];
+                lp_idmap *by_t = lp_idmap_sized(sizeof(uint64));
+                lp_idmap *sc_t = lp_idmap_sized(sizeof(double));
+                CompCoupleCtx cctx = { anchors, ntop, by_t, sc_t };
+                lp_pg_claims_each_direct(anchors, ntop, 512, lp_pg_kind_mask("claim"),
+                                         NULL, 0, 0, NULL, 0, 0, NULL, 0, comp_couple_hit, &cctx);
+                for (size_t x = 0; x < lp_idmap_count(by_t); x++) {
+                    uint64 m = *(uint64 *)lp_idmap_at(by_t, x);
+                    int deg = __builtin_popcountll(m);
+                    if (deg < 2) continue;
+                    const lp_id *cand = lp_idmap_key(by_t, x);
+                    bool in_prompt = false;
+                    for (int i = 0; i < n; i++) if (lp_id_eq(&ids[i], cand)) { in_prompt = true; break; }
+                    if (in_prompt || couple_is_ws_id(t0, fl, ws_f, cand)) continue;
+                    double sc = *(double *)lp_idmap_lookup(sc_t, cand);
+                    int64 wt = (int64)llround(sc * 100.0);
+                    if (wt < 1) wt = 1;
+                    comp_accum(acc, cand, deg * 4, wt, deg);
+                }
+                lp_idmap_free(sc_t);
+                lp_idmap_free(by_t);
+            }
+        }
+        pfree(sal);
+    }
+
+    lp_idmap_free(sub_seen);
+    lp_vec_free(&sub_cv);
+    lp_vec_free(&out);
+    lp_idmap_free(followed);
+    lp_vec_free(&held[0]);
+    lp_vec_free(&held[1]);
+    pfree(tier);
+}
+
+PG_FUNCTION_INFO_V1(laplace_completions);
+Datum laplace_completions(PG_FUNCTION_ARGS){
+    TupleDesc td;
+    Tuplestorestate *ts = set_begin(fcinfo, "laplace_completions", &td);
+    if (PG_ARGISNULL(0)) PG_RETURN_NULL();
+    text *prompt = PG_GETARG_TEXT_PP(0);
+    int32 lim = (PG_NARGS() > 1 && !PG_ARGISNULL(1)) ? PG_GETARG_INT32(1) : 16;
+    if (lim <= 0 || VARSIZE_ANY_EXHDR(prompt) <= 0) PG_RETURN_NULL();
+
+    MemoryContext cctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_completions", ALLOCSET_DEFAULT_SIZES);
+    lp_idmap *acc = lp_idmap_sized(sizeof(CompAcc));
+    lp_idmap *labels = lp_idmap_sized(sizeof(PgLabelEntry));
+
+    PG_TRY(); {
+        size_t np = 0;
+        trunk_of(prompt, NULL, 0, &np);
+        if (np > 0) {
+            lp_ref *parts = MemoryContextAlloc(cctx, sizeof(lp_ref) * np);
+            size_t got = 0;
+            trunk_of(prompt, parts, np, &got);
+            lp_id *ids = MemoryContextAlloc(cctx, sizeof(lp_id) * Max(got, (size_t)1));
+            for (size_t i = 0; i < got; i++) ids[i] = parts[i].id;
+            collect_continuations_native(ids, (int)got, 2048, true, cctx, acc);
+        }
+
+        size_t ncand = lp_idmap_count(acc);
+        if (ncand > 0) {
+            CompAcc *rows = MemoryContextAlloc(cctx, sizeof(CompAcc) * ncand);
+            for (size_t i = 0; i < ncand; i++) rows[i] = *(const CompAcc *)lp_idmap_at(acc, i);
+            lp_sort(rows, ncand, sizeof(CompAcc), cmp_comp_acc);
+
+            size_t lcap = Min(ncand, (size_t)Max(lim * 4, 64));
+            lp_id *lids = MemoryContextAlloc(cctx, sizeof(lp_id) * lcap);
+            for (size_t i = 0; i < lcap; i++) lids[i] = rows[i].id;
+            lp_pg_realize_labels_map(lids, lcap, 256, false, cctx, labels);
+
+            int32 emitted = 0;
+            for (size_t i = 0; i < lcap && emitted < lim; i++) {
+                const PgLabelEntry *le = lp_idmap_lookup(labels, &rows[i].id);
+                if (!le || le->is_hex || le->len <= 0) continue;
+                if (is_blank_str_local(le->text, le->len) || is_ili_str_local(le->text, le->len)) continue;
+                text *t_lbl = cstring_to_text_with_len(le->text, le->len);
+                Datum v[5] = {
+                    PointerGetDatum(bytes_datum(rows[i].id.b, sizeof(lp_id))),
+                    PointerGetDatum(t_lbl),
+                    Int32GetDatum(rows[i].best_span),
+                    Int64GetDatum(rows[i].total_times),
+                    Int64GetDatum(rows[i].total_paths)
+                };
+                bool nl[5] = { false, false, false, false, false };
+                set_put(fcinfo, ts, td, v, nl);
+                pfree(DatumGetPointer(v[0]));
+                pfree(t_lbl);
+                emitted++;
+            }
+        }
+    } PG_FINALLY(); {
+        lp_idmap_free(labels);
+        lp_idmap_free(acc);
+        MemoryContextDelete(cctx);
+    } PG_END_TRY();
+    PG_RETURN_NULL();
+}
+
+typedef struct { lp_id *ids; int n; MemoryContext ctx; } TopicPartsCtx;
+static void topic_parts_visit(const lp_id *id, Datum path, Datum mask, void *context){
+    (void)id; (void)mask;
+    TopicPartsCtx *c = context;
+    if (!path || c->ids) return;
+    Geo g = geo_of(path);
+    size_t len = lp_path_len(g.p);
+    if (len == 0 || len > 4096) return;
+    MemoryContext old = MemoryContextSwitchTo(c->ctx);
+    c->ids = palloc(sizeof(lp_id) * len);
+    c->n = (int)lp_path_expand(g.p, c->ids, len);
+    MemoryContextSwitchTo(old);
+}
+
+typedef struct {
+    lp_id id;
+    int64 times;
+    int64 paths;
+    uint64 seed_tie;
+} WalkContRow;
+
+static int cmp_walk_cont(const void *pa, const void *pb){
+    const WalkContRow *a = pa, *b = pb;
+    if (a->paths != b->paths) return a->paths > b->paths ? -1 : 1;
+    if (a->times != b->times) return a->times > b->times ? -1 : 1;
+    if (a->seed_tie != b->seed_tie) return a->seed_tie < b->seed_tie ? -1 : 1;
+    return memcmp(a->id.b, b->id.b, sizeof(lp_id));
+}
+
+PG_FUNCTION_INFO_V1(laplace_walk_continuations);
+Datum laplace_walk_continuations(PG_FUNCTION_ARGS){
+    TupleDesc td;
+    Tuplestorestate *ts = set_begin(fcinfo, "laplace_walk_continuations", &td);
+    if (PG_ARGISNULL(0)) PG_RETURN_NULL();
+    bytea *topic_b = PG_GETARG_BYTEA_PP(0);
+    if (VARSIZE_ANY_EXHDR(topic_b) != sizeof(lp_id))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                        errmsg("laplace_walk_continuations: topic must be 16 bytes")));
+    lp_id topic;
+    memcpy(topic.b, VARDATA_ANY(topic_b), sizeof(lp_id));
+
+    int32 steps = (PG_NARGS() > 1 && !PG_ARGISNULL(1)) ? Max(1, PG_GETARG_INT32(1)) : 8;
+    int32 max_stride = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 0;
+    double spread = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_FLOAT8(3) : 0.25;
+    if (spread < 0.0) spread = 0.0;
+    if (spread > 1.0) spread = 1.0;
+    int32 breadth = (PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? Max(1, PG_GETARG_INT32(4)) : 32;
+    bool has_seed = (PG_NARGS() > 5 && !PG_ARGISNULL(5));
+    uint64 seed = has_seed ? (uint64)PG_GETARG_INT64(5) : 0;
+
+    MemoryContext wctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_walk_continuations", ALLOCSET_DEFAULT_SIZES);
+    lp_idmap *acc = lp_idmap_sized(sizeof(CompAcc));
+    lp_idmap *labels = lp_idmap_sized(sizeof(PgLabelEntry));
+
+    PG_TRY(); {
+        TopicPartsCtx tp = { NULL, 0, wctx };
+        lp_pg_lookup_paths(&topic, 1, false, topic_parts_visit, &tp);
+        const lp_id *seq = tp.n > 0 ? tp.ids : &topic;
+        int seq_n = tp.n > 0 ? tp.n : 1;
+        if (max_stride > 0 && seq_n > max_stride) {
+            seq += (seq_n - max_stride);
+            seq_n = max_stride;
+        }
+        collect_continuations_native(seq, seq_n, (int64)breadth, false, wctx, acc);
+
+        size_t ncand = lp_idmap_count(acc);
+        if (ncand > 0) {
+            int64 max_t = 0;
+            for (size_t i = 0; i < ncand; i++) {
+                const CompAcc *a = lp_idmap_at(acc, i);
+                if (a->total_times > max_t) max_t = a->total_times;
+            }
+            double floor_t = (double)max_t * (1.0 - spread);
+            WalkContRow *rows = MemoryContextAlloc(wctx, sizeof(WalkContRow) * ncand);
+            size_t nr = 0;
+            for (size_t i = 0; i < ncand; i++) {
+                const CompAcc *a = lp_idmap_at(acc, i);
+                if (max_t > 0 && (double)a->total_times + 1e-9 < floor_t) continue;
+                uint64 tie = 0;
+                if (has_seed) {
+                    uint8 buf[24];
+                    memcpy(buf, a->id.b, 16);
+                    memcpy(buf + 16, &seed, 8);
+                    tie = lp_hash_bytes(buf, 24);
+                }
+                rows[nr++] = (WalkContRow){ a->id, a->total_times, a->total_paths, tie };
+            }
+            if (nr > 0) {
+                lp_sort(rows, nr, sizeof(WalkContRow), cmp_walk_cont);
+                size_t lcap = Min(nr, (size_t)Max(steps * 4, 32));
+                lp_id *lids = MemoryContextAlloc(wctx, sizeof(lp_id) * lcap);
+                for (size_t i = 0; i < lcap; i++) lids[i] = rows[i].id;
+                lp_pg_realize_labels_map(lids, lcap, 256, false, wctx, labels);
+
+                int32 emitted = 0;
+                for (size_t i = 0; i < lcap && emitted < steps; i++) {
+                    const PgLabelEntry *le = lp_idmap_lookup(labels, &rows[i].id);
+                    const char *txt = NULL; int tlen = 0; char hex[33];
+                    if (le && le->len > 0 && !is_blank_str_local(le->text, le->len)) {
+                        txt = le->text; tlen = le->len;
+                    } else if (!le || le->is_hex) {
+                        lp_id_hex(&rows[i].id, hex); txt = hex; tlen = 32;
+                    } else {
+                        continue;
+                    }
+                    text *t_rep = cstring_to_text_with_len(txt, tlen);
+                    Datum v[3] = {
+                        PointerGetDatum(t_rep),
+                        Float8GetDatum((double)rows[i].times),
+                        Int64GetDatum(rows[i].paths)
+                    };
+                    bool nl[3] = { false, false, false };
+                    set_put(fcinfo, ts, td, v, nl);
+                    pfree(t_rep);
+                    emitted++;
+                }
+            }
+        }
+    } PG_FINALLY(); {
+        lp_idmap_free(labels);
+        lp_idmap_free(acc);
+        MemoryContextDelete(wctx);
+    } PG_END_TRY();
+    PG_RETURN_NULL();
+}
+
+/* ---------------------------------------------------------------- Gauge-locked spectral eigenmaps & Gram-Schmidt novelty
+ * Zero-SPI SQL/C operators backed by Laplace::linalg (lp_eigenmap -> lp_procrustes against S^3/B^4 entity.coord,
+ * and lp_gram_schmidt iterative orthogonal residual novelty). */
+typedef struct {
+    lp_idmap *idx_map;
+    double *W;
+    int n;
+} SpectralClaimCtx;
+
+static void spectral_claim_hit(const PgClaimHit *hit, void *context){
+    SpectralClaimCtx *c = context;
+    int src = (int)hit->i - 1;
+    if (src < 0 || src >= c->n || !hit->path) return;
+    Geo g = geo_of(hit->path);
+    lp_id part[64];
+    size_t np = lp_path_expand(g.p, part, 64);
+    if (np < 2 || np > 64) return;
+    lp_rating rt = { hit->rating, hit->deviation, hit->volatility };
+    double conf = lp_confidence(&rt, 2.0);
+    if (!(conf > 0.0)) return;
+    for (size_t k = 0; k < np; k++) {
+        const int *dstp = lp_idmap_lookup(c->idx_map, &part[k]);
+        if (!dstp || *dstp == src) continue;
+        int dst = *dstp;
+        /* Series-parallel conductance union: 1 - (1 - w_old)*(1 - conf) */
+        double w_old = c->W[(size_t)src * (size_t)c->n + (size_t)dst];
+        double w_new = 1.0 - (1.0 - w_old) * (1.0 - conf);
+        c->W[(size_t)src * (size_t)c->n + (size_t)dst] = w_new;
+        c->W[(size_t)dst * (size_t)c->n + (size_t)src] = w_new;
+    }
+}
+
+PG_FUNCTION_INFO_V1(laplace_spectral_anchors);
+Datum laplace_spectral_anchors(PG_FUNCTION_ARGS){
+    TupleDesc td;
+    Tuplestorestate *ts = set_begin(fcinfo, "laplace_spectral_anchors", &td);
+    if (PG_ARGISNULL(0)) PG_RETURN_NULL();
+    int n_in = 0;
+    lp_id *raw = ids_of(PG_GETARG_ARRAYTYPE_P(0), &n_in);
+    int32 dims = (PG_NARGS() > 1 && !PG_ARGISNULL(1)) ? PG_GETARG_INT32(1) : 4;
+    int64 fan = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT64(2) : 512;
+    if (dims < 1 || dims > 64) {
+        pfree(raw);
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("laplace_spectral_anchors: dims must be between 1 and 64")));
+    }
+
+    int n = (int)lp_ids_unique(raw, (size_t)n_in);
+    if (n < dims + 2 || n > 1024) {
+        pfree(raw);
+        PG_RETURN_NULL();
+    }
+
+    MemoryContext sctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_spectral_anchors", ALLOCSET_DEFAULT_SIZES);
+    lp_idmap *idx_map = lp_idmap_sized(sizeof(int));
+    lp_idmap *cmap = lp_idmap_sized(sizeof(Coord4));
+
+    PG_TRY(); {
+        for (int i = 0; i < n; i++) {
+            *(int *)lp_idmap_get(idx_map, &raw[i], NULL) = i;
+            lp_idmap_put(cmap, &raw[i], NULL);
+        }
+        coords_load(cmap);
+
+        double *W = MemoryContextAllocZero(sctx, sizeof(double) * (size_t)n * (size_t)n);
+        SpectralClaimCtx cctx = { idx_map, W, n };
+        lp_pg_claims_each_direct(raw, n, Max(fan, INT64_C(16)), lp_pg_kind_mask("claim"),
+                                 NULL, 0, 0, NULL, 0, 0, NULL, 0, spectral_claim_hit, &cctx);
+
+        /* Also add weak structural co-containment conductance when pairs share observed physicalities */
+        Helds ch = { 0 };
+        ForwardSegCtx hctx = { &ch, false, sctx };
+        lp_pg_holders_direct(raw, n, NULL, 0, true, -1, Min(Max(fan, INT64_C(16)), INT64_C(128)), 2, 0, 0, forward_seg_hit, &hctx);
+        for (size_t r = 0; r < ch.n; r++) {
+            Geo g = geo_of(ch.v[r].path);
+            size_t plen = lp_path_len(g.p);
+            if (plen < 2 || plen > 256) continue;
+            lp_id seq[256];
+            size_t np = lp_path_expand(g.p, seq, plen);
+            int hit_idx[64], nh = 0;
+            for (size_t k = 0; k < np && nh < 64; k++) {
+                const int *ip = lp_idmap_lookup(idx_map, &seq[k]);
+                if (!ip) continue;
+                bool dup = false;
+                for (int u = 0; u < nh; u++) if (hit_idx[u] == *ip) { dup = true; break; }
+                if (!dup) hit_idx[nh++] = *ip;
+            }
+            if (nh >= 2) {
+                double c_edge = 1.0 / (double)plen;
+                for (int a = 0; a < nh; a++) {
+                    for (int b = a + 1; b < nh; b++) {
+                        int u = hit_idx[a], v = hit_idx[b];
+                        double w_old = W[(size_t)u * (size_t)n + (size_t)v];
+                        double w_new = 1.0 - (1.0 - w_old) * (1.0 - c_edge);
+                        W[(size_t)u * (size_t)n + (size_t)v] = w_new;
+                        W[(size_t)v * (size_t)n + (size_t)u] = w_new;
+                    }
+                }
+            }
+        }
+        lp_vec_free(&ch);
+
+        double *Y = MemoryContextAllocZero(sctx, sizeof(double) * (size_t)n * (size_t)dims);
+        double *lambda = MemoryContextAllocZero(sctx, sizeof(double) * (size_t)dims);
+        if (lp_eigenmap(W, (size_t)n, (size_t)dims, Y, lambda) == 0) {
+            int d4 = Min(dims, 4);
+            double *A4 = MemoryContextAllocZero(sctx, sizeof(double) * (size_t)n * (size_t)d4);
+            double *B4 = MemoryContextAllocZero(sctx, sizeof(double) * (size_t)n * (size_t)d4);
+            for (int i = 0; i < n; i++) {
+                const Coord4 *c = lp_idmap_lookup(cmap, &raw[i]);
+                for (int d = 0; d < d4; d++) {
+                    A4[(size_t)i * (size_t)d4 + (size_t)d] = Y[(size_t)i * (size_t)dims + (size_t)d];
+                    B4[(size_t)i * (size_t)d4 + (size_t)d] = (c && c->has) ? c->x[d] : 0.0;
+                }
+            }
+            double R[16] = { 0 }, scale = 1.0;
+            bool locked = (lp_procrustes(A4, B4, (size_t)n, (size_t)d4, R, &scale) == 0 && isfinite(scale) && scale > 0.0);
+
+            Datum *cdat = MemoryContextAlloc(sctx, sizeof(Datum) * (size_t)dims);
+            for (int i = 0; i < n; i++) {
+                double shift2 = 0.0;
+                for (int d = 0; d < dims; d++) {
+                    double val = Y[(size_t)i * (size_t)dims + (size_t)d];
+                    if (locked && d < d4) {
+                        double rot = 0.0;
+                        for (int k = 0; k < d4; k++)
+                            rot += A4[(size_t)i * (size_t)d4 + (size_t)k] * R[(size_t)k * (size_t)d4 + (size_t)d];
+                        val = scale * rot;
+                        double diff = val - B4[(size_t)i * (size_t)d4 + (size_t)d];
+                        shift2 += diff * diff;
+                    }
+                    cdat[d] = Float8GetDatum(val);
+                }
+                ArrayType *carr = construct_array_builtin(cdat, dims, FLOAT8OID);
+                Datum row[5] = {
+                    Int32GetDatum(i + 1),
+                    id_datum(&raw[i]),
+                    Float8GetDatum(lambda[0]),
+                    PointerGetDatum(carr),
+                    Float8GetDatum(sqrt(shift2))
+                };
+                bool nl[5] = { false, false, false, false, false };
+                set_put(fcinfo, ts, td, row, nl);
+                pfree(DatumGetPointer(row[1]));
+                pfree(carr);
+            }
+        }
+    } PG_FINALLY(); {
+        lp_idmap_free(cmap);
+        lp_idmap_free(idx_map);
+        MemoryContextDelete(sctx);
+        pfree(raw);
+    } PG_END_TRY();
+    PG_RETURN_NULL();
+}
+
+PG_FUNCTION_INFO_V1(laplace_gram_schmidt_novelty);
+Datum laplace_gram_schmidt_novelty(PG_FUNCTION_ARGS){
+    TupleDesc td;
+    Tuplestorestate *ts = set_begin(fcinfo, "laplace_gram_schmidt_novelty", &td);
+    if (PG_ARGISNULL(0) || PG_ARGISNULL(1)) PG_RETURN_NULL();
+    ArrayType *arr = PG_GETARG_ARRAYTYPE_P(0);
+    int32 dim = PG_GETARG_INT32(1);
+    if (dim <= 0 || dim > 4096)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("laplace_gram_schmidt_novelty: dim must be between 1 and 4096")));
+    Datum *elems = NULL;
+    bool *nulls = NULL;
+    int nelems = 0;
+    deconstruct_array_builtin(arr, FLOAT8OID, &elems, &nulls, &nelems);
+    if (nelems == 0) PG_RETURN_NULL();
+    if (nelems % dim != 0)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("laplace_gram_schmidt_novelty: flat vector length %d is not a multiple of dim %d", nelems, dim)));
+    int m = nelems / dim;
+    for (int i = 0; i < nelems; i++) {
+        if (nulls[i] || !isfinite(DatumGetFloat8(elems[i])))
+            ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                            errmsg("laplace_gram_schmidt_novelty: vector elements must be finite non-null floats")));
+    }
+
+    double *Q = palloc0(sizeof(double) * (size_t)dim * (size_t)dim);
+    double *work = palloc0(sizeof(double) * (size_t)dim * (size_t)dim);
+    double *rvec = palloc(sizeof(double) * (size_t)dim);
+    Datum *bdat = palloc(sizeof(Datum) * (size_t)dim);
+    int rank = 0;
+
+    for (int i = 0; i < m; i++) {
+        for (int d = 0; d < dim; d++)
+            rvec[d] = DatumGetFloat8(elems[i * dim + d]);
+        /* Project out existing Householder-QR basis Q[0..rank-1] */
+        for (int j = 0; j < rank; j++) {
+            const double *qj = Q + (size_t)j * (size_t)dim;
+            double dot = 0.0;
+            for (int d = 0; d < dim; d++) dot += qj[d] * rvec[d];
+            for (int d = 0; d < dim; d++) rvec[d] -= dot * qj[d];
+        }
+        double norm2 = 0.0;
+        for (int d = 0; d < dim; d++) norm2 += rvec[d] * rvec[d];
+        double resid = sqrt(norm2);
+
+        if (resid > 1e-12 && rank < dim) {
+            memcpy(Q + (size_t)rank * (size_t)dim, rvec, sizeof(double) * (size_t)dim);
+            memcpy(work, Q, sizeof(double) * (size_t)(rank + 1) * (size_t)dim);
+            if (lp_gram_schmidt(work, (size_t)(rank + 1), (size_t)dim) == 0) {
+                memcpy(Q, work, sizeof(double) * (size_t)(rank + 1) * (size_t)dim);
+                for (int d = 0; d < dim; d++)
+                    bdat[d] = Float8GetDatum(Q[(size_t)rank * (size_t)dim + (size_t)d]);
+                rank++;
+            } else {
+                for (int d = 0; d < dim; d++) bdat[d] = Float8GetDatum(0.0);
+                resid = 0.0;
+            }
+        } else {
+            for (int d = 0; d < dim; d++) bdat[d] = Float8GetDatum(0.0);
+            if (resid <= 1e-12) resid = 0.0;
+        }
+
+        ArrayType *barr = construct_array_builtin(bdat, dim, FLOAT8OID);
+        Datum row[3] = {
+            Int32GetDatum(i + 1),
+            Float8GetDatum(resid),
+            PointerGetDatum(barr)
+        };
+        bool nl[3] = { false, false, false };
+        set_put(fcinfo, ts, td, row, nl);
+        pfree(barr);
+    }
+
+    pfree(bdat);
+    pfree(rvec);
+    pfree(work);
+    pfree(Q);
     PG_RETURN_NULL();
 }

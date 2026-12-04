@@ -440,16 +440,27 @@ Datum laplace_resolve_refs(PG_FUNCTION_ARGS){
     pfree(ids);pfree(present);pfree(values);pfree(surfaces);pfree(missing);pfree(unlabeled);PG_RETURN_NULL();
 }
 
+bool lp_pg_resolve_ref_id(text *input, lp_id *out){
+    lp_id id; bool present = false;
+    if (VARSIZE_ANY_EXHDR(input) == 32) {
+        char hex[33]; memcpy(hex, VARDATA_ANY(input), 32); hex[32] = 0;
+        if (!lp_id_unhex(hex, &id)) id = trunk_of(input, NULL, 0, NULL).id;
+    } else {
+        if (!VARSIZE_ANY_EXHDR(input)) return false;
+        id = trunk_of(input, NULL, 0, NULL).id;
+    }
+    present = lp_tier0_codepoint(lp_pg_tier0(), &id) >= 0;
+    lp_pg_present(&id, 1, &present);
+    if (!present) return false;
+    *out = id;
+    return true;
+}
+
 PG_FUNCTION_INFO_V1(laplace_resolve_ref);
 Datum laplace_resolve_ref(PG_FUNCTION_ARGS){
-    text *input=PG_GETARG_TEXT_PP(0);lp_id id;bool present=false;
-    if(VARSIZE_ANY_EXHDR(input)==32){char hex[33];memcpy(hex,VARDATA_ANY(input),32);hex[32]=0;
-        if(!lp_id_unhex(hex,&id))id=trunk_of(input,NULL,0,NULL).id;
-    }else{if(!VARSIZE_ANY_EXHDR(input))PG_RETURN_NULL();id=trunk_of(input,NULL,0,NULL).id;}
-    present=lp_tier0_codepoint(lp_pg_tier0(),&id)>=0;
-    lp_pg_present(&id,1,&present);
-    if(!present)PG_RETURN_NULL();
-    PG_RETURN_BYTEA_P(bytes_datum(id.b,sizeof id));
+    lp_id id;
+    if (!lp_pg_resolve_ref_id(PG_GETARG_TEXT_PP(0), &id)) PG_RETURN_NULL();
+    PG_RETURN_BYTEA_P(bytes_datum(id.b, sizeof id));
 }
 
 /* Selected claims use the same path frontier and display reader as labels.
@@ -972,4 +983,295 @@ Datum laplace_code_symbols(PG_FUNCTION_ARGS){
         pfree(files);
     } PG_END_TRY();
     return (Datum)0;
+}
+
+/* ---------------------------------------------------------------- zero-SPI code search with real file_path metadata */
+typedef struct {
+    lp_id file, unit;
+    uint64 keys;
+    int64 total_hits;
+    int32 matched_key_count;
+    int16 unit_tier;
+    char *file_path;
+    int file_path_len;
+} CodeSearchCand;
+typedef lp_vec(CodeSearchCand) CodeSearchVec;
+
+static void code_search_hit(const PgHeldFileHit *hit, void *context){
+    CodeSearchVec *v = context;
+    CodeSearchCand c = {
+        .file = hit->file,
+        .unit = hit->unit,
+        .keys = hit->keys,
+        .total_hits = hit->total_hits,
+        .matched_key_count = __builtin_popcountll(hit->keys),
+        .unit_tier = hit->unit_tier,
+        .file_path = NULL,
+        .file_path_len = 0
+    };
+    lp_push(v, c);
+}
+
+static int cmp_code_cand_initial(const void *pa, const void *pb){
+    const CodeSearchCand *a = pa, *b = pb;
+    if (a->matched_key_count != b->matched_key_count)
+        return a->matched_key_count > b->matched_key_count ? -1 : 1;
+    if (a->total_hits != b->total_hits)
+        return a->total_hits > b->total_hits ? -1 : 1;
+    return memcmp(a->file.b, b->file.b, sizeof(lp_id));
+}
+
+static int cmp_code_cand_final(const void *pa, const void *pb){
+    const CodeSearchCand *a = pa, *b = pb;
+    if (a->matched_key_count != b->matched_key_count)
+        return a->matched_key_count > b->matched_key_count ? -1 : 1;
+    if (a->total_hits != b->total_hits)
+        return a->total_hits > b->total_hits ? -1 : 1;
+    int lmin = a->file_path_len < b->file_path_len ? a->file_path_len : b->file_path_len;
+    int cmp = lmin > 0 ? memcmp(a->file_path, b->file_path, (size_t)lmin) : 0;
+    if (cmp != 0) return cmp;
+    if (a->file_path_len != b->file_path_len) return a->file_path_len < b->file_path_len ? -1 : 1;
+    return memcmp(a->file.b, b->file.b, sizeof(lp_id));
+}
+
+static bool ascii_icontains(const char *hay, int hlen, const char *needle, int nlen){
+    if (nlen <= 0) return true;
+    if (hlen < nlen) return false;
+    for (int i = 0; i <= hlen - nlen; i++) {
+        bool ok = true;
+        for (int j = 0; j < nlen; j++) {
+            unsigned char ca = (unsigned char)hay[i + j];
+            unsigned char cb = (unsigned char)needle[j];
+            if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+            if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+            if (ca != cb) { ok = false; break; }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+PG_FUNCTION_INFO_V1(laplace_search_code);
+Datum laplace_search_code(PG_FUNCTION_ARGS){
+    TupleDesc td;
+    Tuplestorestate *ts = set_begin(fcinfo, "laplace_search_code", &td);
+    if (PG_ARGISNULL(0)) PG_RETURN_NULL();
+
+    ArrayType *arr = PG_GETARG_ARRAYTYPE_P(0);
+    Datum *elems = NULL; bool *nulls = NULL; int raw_n = 0;
+    deconstruct_array(arr, BYTEAOID, -1, false, TYPALIGN_INT, &elems, &nulls, &raw_n);
+    if (raw_n <= 0) {
+        if (elems) pfree(elems);
+        if (nulls) pfree(nulls);
+        PG_RETURN_NULL();
+    }
+    lp_id *terms = palloc(sizeof(lp_id) * (Size)raw_n);
+    int nt = 0;
+    for (int i = 0; i < raw_n; i++) {
+        if (nulls[i]) continue;
+        bytea *b = DatumGetByteaPP(elems[i]);
+        if (VARSIZE_ANY_EXHDR(b) != sizeof(lp_id))
+            ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                            errmsg("laplace_search_code: term ID must be 16 bytes")));
+        memcpy(terms[nt++].b, VARDATA_ANY(b), sizeof(lp_id));
+    }
+    if (elems) pfree(elems);
+    if (nulls) pfree(nulls);
+    if (nt <= 0) { pfree(terms); PG_RETURN_NULL(); }
+    nt = (int)lp_ids_unique(terms, (size_t)nt);
+
+    const char *filter_ptr = NULL; int filter_len = 0;
+    if (PG_NARGS() > 1 && !PG_ARGISNULL(1)) {
+        text *ft = PG_GETARG_TEXT_PP(1);
+        const char *s = VARDATA_ANY(ft);
+        int sl = VARSIZE_ANY_EXHDR(ft);
+        while (sl > 0 && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) { s++; sl--; }
+        while (sl > 0 && (s[sl - 1] == ' ' || s[sl - 1] == '\t' || s[sl - 1] == '\r' || s[sl - 1] == '\n')) sl--;
+        if (sl > 0) { filter_ptr = s; filter_len = sl; }
+    }
+    int32 lim = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 20;
+    int32 off = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_INT32(3) : 0;
+    if (lim < 0 || off < 0)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("laplace_search_code: lim and off must be non-negative")));
+    if (lim == 0) { pfree(terms); PG_RETURN_NULL(); }
+
+    int32 cand_cap = filter_ptr == NULL
+        ? Min(2048, Max(1, lim + off))
+        : Min(2048, Max(512, (lim + off) * 16));
+
+    lp_text *tx = lp_pg_text_context();
+    lp_id id_pathname = {0}, id_filename = {0};
+    if (!lp_text_id(tx, "pathname", 8, &id_pathname) ||
+        !lp_text_id(tx, "filename", 8, &id_filename))
+        ereport(ERROR, (errmsg("laplace_search_code: tier0 lacks ASCII lookup atoms")));
+
+    MemoryContext caller = CurrentMemoryContext;
+    MemoryContext sctx = AllocSetContextCreate(caller, "laplace_search_code", ALLOCSET_DEFAULT_SIZES);
+    CodeSearchVec cands = {0};
+    lp_idmap *nodes = lp_idmap_sized(sizeof(CodeAstNode));
+    lp_idmap *text_tree = lp_idmap_sized(sizeof(TNode));
+    lp_idmap *unit_texts = lp_idmap_sized(sizeof(PgLabelEntry));
+    lp_realizer *walk = lp_realizer_new();
+
+    PG_TRY(); {
+        lp_pg_held_files_direct(terms, nt, NULL, 4096, 400000, NULL, NULL, NULL, code_search_hit, &cands);
+        if (cands.n > 0) {
+            lp_sort(cands.v, cands.n, sizeof(CodeSearchCand), cmp_code_cand_initial);
+            if (cands.n > (size_t)cand_cap) cands.n = (size_t)cand_cap;
+
+            /* Bounded metadata walk (depth <= 8) to resolve pathname/filename for each candidate file */
+            RealizeIdVec meta_heads = {0}, meta_kids = {0}, path_nodes = {0};
+            CodeAstCollect collect = { .nodes = nodes, .meta_next = NULL, .ctx = sctx, .record_roles = false };
+            for (size_t i = 0; i < cands.n; i++) lp_push(&meta_heads, cands.v[i].file);
+            for (int depth = 0; depth < 8 && meta_heads.n > 0; depth++) {
+                CHECK_FOR_INTERRUPTS();
+                code_fetch_missing(&collect, meta_heads.v, meta_heads.n);
+                meta_kids.n = 0;
+                RealizeIdVec next_heads = {0};
+                for (size_t i = 0; i < meta_heads.n; i++) {
+                    const CodeAstNode *n = lp_idmap_lookup(nodes, &meta_heads.v[i]);
+                    if (!n || !n->n) continue;
+                    for (size_t k = 0; k < n->n && k < 64; k++) lp_push(&meta_kids, n->v[k].id);
+                    lp_push(&next_heads, n->v[0].id);
+                }
+                code_fetch_missing(&collect, meta_kids.v, meta_kids.n);
+                path_nodes.n = 0;
+                for (size_t i = 0; i < meta_kids.n; i++) {
+                    const CodeAstNode *pair = lp_idmap_lookup(nodes, &meta_kids.v[i]);
+                    if (pair && pair->n == 2 && lp_id_eq(&pair->v[0].id, &id_pathname))
+                        lp_push(&path_nodes, pair->v[1].id);
+                }
+                if (path_nodes.n > 0) code_fetch_missing(&collect, path_nodes.v, path_nodes.n);
+                meta_heads.n = 0;
+                for (size_t i = 0; i < next_heads.n; i++) lp_push(&meta_heads, next_heads.v[i]);
+                lp_vec_free(&next_heads);
+            }
+            lp_vec_free(&meta_heads); lp_vec_free(&meta_kids); lp_vec_free(&path_nodes);
+
+            typedef struct { RealizeIdVec segs; lp_id fname; bool has_p, has_n; } PathSpec;
+            PathSpec *pspecs = MemoryContextAllocZero(sctx, sizeof(PathSpec) * cands.n);
+            for (size_t i = 0; i < cands.n; i++) {
+                lp_id at = cands.v[i].file;
+                for (int depth = 0; depth < 8; depth++) {
+                    const CodeAstNode *kn = lp_idmap_lookup(nodes, &at);
+                    if (!kn || !kn->n) break;
+                    lp_id pname = {0}, fname = {0}; bool hp = false, hn = false;
+                    for (size_t k = 0; k < kn->n && k < 64; k++) {
+                        const CodeAstNode *pair = lp_idmap_lookup(nodes, &kn->v[k].id);
+                        if (!pair || pair->n != 2) continue;
+                        if (!hp && lp_id_eq(&pair->v[0].id, &id_pathname)) { pname = pair->v[1].id; hp = true; }
+                        else if (!hn && lp_id_eq(&pair->v[0].id, &id_filename)) { fname = pair->v[1].id; hn = true; }
+                    }
+                    if (hp) {
+                        const CodeAstNode *pn = (hn && lp_id_eq(&pname, &fname)) ? NULL : lp_idmap_lookup(nodes, &pname);
+                        if (pn && pn->n > 0) {
+                            for (size_t z = 0; z < pn->n && z < 128; z++) {
+                                lp_push(&pspecs[i].segs, pn->v[z].id);
+                                tnode(text_tree, &pn->v[z].id);
+                            }
+                        } else {
+                            lp_push(&pspecs[i].segs, pname);
+                            tnode(text_tree, &pname);
+                        }
+                        pspecs[i].has_p = true;
+                        break;
+                    }
+                    if (hn) {
+                        pspecs[i].fname = fname; pspecs[i].has_n = true;
+                        tnode(text_tree, &fname);
+                        break;
+                    }
+                    at = kn->v[0].id;
+                }
+            }
+            read_levels(text_tree, sctx, false, NULL);
+
+            /* Fallback label map for any file without pathname/filename metadata */
+            lp_idmap *fallback_ids = lp_idmap_new();
+            for (size_t i = 0; i < cands.n; i++) {
+                if (!pspecs[i].has_p && !pspecs[i].has_n)
+                    lp_idmap_put(fallback_ids, &cands.v[i].file, NULL);
+            }
+            lp_idmap *fallback_labels = lp_idmap_sized(sizeof(PgLabelEntry));
+            if (lp_idmap_count(fallback_ids) > 0)
+                lp_pg_realize_labels_map(lp_idmap_keys(fallback_ids), lp_idmap_count(fallback_ids), 256, false, sctx, fallback_labels);
+            lp_idmap_free(fallback_ids);
+
+            size_t kept = 0;
+            for (size_t i = 0; i < cands.n; i++) {
+                StringInfoData fp; initStringInfo(&fp);
+                if (pspecs[i].has_p) {
+                    for (size_t z = 0; z < pspecs[i].segs.n; z++) {
+                        if (z > 0) appendStringInfoChar(&fp, '/');
+                        render_exact(walk, text_tree, &pspecs[i].segs.v[z], &fp);
+                    }
+                } else if (pspecs[i].has_n) {
+                    render_exact(walk, text_tree, &pspecs[i].fname, &fp);
+                } else {
+                    const PgLabelEntry *fl = lp_idmap_lookup(fallback_labels, &cands.v[i].file);
+                    if (fl && fl->len > 0) appendBinaryStringInfo(&fp, fl->text, fl->len);
+                    else { char hex[33]; lp_id_hex(&cands.v[i].file, hex); appendStringInfoString(&fp, hex); }
+                }
+                lp_vec_free(&pspecs[i].segs);
+                if (filter_ptr && !ascii_icontains(fp.data, fp.len, filter_ptr, filter_len)) {
+                    pfree(fp.data);
+                    continue;
+                }
+                char *saved = MemoryContextAlloc(sctx, (Size)fp.len + 1);
+                if (fp.len > 0) memcpy(saved, fp.data, (size_t)fp.len);
+                saved[fp.len] = '\0';
+                pfree(fp.data);
+                cands.v[kept] = cands.v[i];
+                cands.v[kept].file_path = saved;
+                cands.v[kept].file_path_len = fp.len;
+                kept++;
+            }
+            lp_idmap_free(fallback_labels);
+            cands.n = kept;
+
+            if (cands.n > (size_t)off) {
+                lp_sort(cands.v, cands.n, sizeof(CodeSearchCand), cmp_code_cand_final);
+                size_t end = Min(cands.n, (size_t)off + (size_t)lim);
+                lp_idmap *uids = lp_idmap_new();
+                for (size_t i = (size_t)off; i < end; i++)
+                    lp_idmap_put(uids, &cands.v[i].unit, NULL);
+                lp_pg_realize_text_map(lp_idmap_keys(uids), lp_idmap_count(uids), 2048, sctx, unit_texts);
+                lp_idmap_free(uids);
+
+                for (size_t i = (size_t)off; i < end; i++) {
+                    CHECK_FOR_INTERRUPTS();
+                    const CodeSearchCand *cs = &cands.v[i];
+                    const PgLabelEntry *snip = lp_idmap_lookup(unit_texts, &cs->unit);
+                    const char *s_txt = (snip && !snip->is_hex && snip->len > 0) ? snip->text : cs->file_path;
+                    int s_len = (snip && !snip->is_hex && snip->len > 0) ? snip->len : cs->file_path_len;
+                    text *t_fp = cstring_to_text_with_len(cs->file_path, cs->file_path_len);
+                    text *t_sn = cstring_to_text_with_len(s_txt, s_len);
+                    Datum v[6] = {
+                        PointerGetDatum(bytes_datum(cs->file.b, sizeof(lp_id))),
+                        PointerGetDatum(t_fp),
+                        PointerGetDatum(bytes_datum(cs->unit.b, sizeof(lp_id))),
+                        Int16GetDatum(cs->unit_tier),
+                        Int64GetDatum((int64)cs->keys),
+                        PointerGetDatum(t_sn)
+                    };
+                    bool nl[6] = { false, false, false, false, false, false };
+                    set_put(fcinfo, ts, td, v, nl);
+                    pfree(DatumGetPointer(v[0]));
+                    pfree(t_fp);
+                    pfree(DatumGetPointer(v[2]));
+                    pfree(t_sn);
+                }
+            }
+        }
+    } PG_FINALLY(); {
+        lp_realizer_free(walk);
+        lp_idmap_free(unit_texts);
+        lp_idmap_free(text_tree);
+        lp_idmap_free(nodes);
+        lp_vec_free(&cands);
+        MemoryContextDelete(sctx);
+        pfree(terms);
+    } PG_END_TRY();
+    PG_RETURN_NULL();
 }

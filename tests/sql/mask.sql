@@ -93,16 +93,16 @@ CREATE UNLOGGED TABLE stage.check_mask_entity (LIKE public.entity INCLUDING DEFA
 CREATE UNLOGGED TABLE stage.check_mask_physicality (LIKE public.physicality INCLUDING DEFAULTS INCLUDING CONSTRAINTS);
 
 DO $$ BEGIN
-  INSERT INTO stage.check_mask_entity (id, tier, coord, hilbert, mask)
-  VALUES (laplace_compose(ARRAY[pg_temp.leaf(97), pg_temp.leaf(98)]), laplace_tier('ab'), laplace_coord('ab'), laplace_hilbert('ab'), laplace_mask_slot('upos', 'NOUN'));
+  INSERT INTO stage.check_mask_entity (id, coord, hilbert, mask)
+  VALUES (laplace_compose(ARRAY[pg_temp.leaf(97), pg_temp.leaf(98)]), laplace_coord('ab'), laplace_hilbert('ab'), laplace_mask_slot('upos', 'NOUN'));
   INSERT INTO stage.check_mask_physicality (entity, tier, path, mask)
   VALUES (laplace_compose(ARRAY[pg_temp.leaf(97), pg_temp.leaf(98)]), laplace_tier('ab'),
           laplace_path(ARRAY[pg_temp.leaf(97), pg_temp.leaf(98)]), laplace_mask_slot('kind', 'claim'));
   PERFORM laplace_merge_stage('stage.check_mask_entity', 'stage.check_mask_physicality');
 
   TRUNCATE stage.check_mask_entity, stage.check_mask_physicality;
-  INSERT INTO stage.check_mask_entity (id, tier, coord, hilbert, mask)
-  VALUES (laplace_compose(ARRAY[pg_temp.leaf(97), pg_temp.leaf(98)]), laplace_tier('ab'), laplace_coord('ab'), laplace_hilbert('ab'), laplace_mask_slot('lexfile', 'noun.animal'));
+  INSERT INTO stage.check_mask_entity (id, coord, hilbert, mask)
+  VALUES (laplace_compose(ARRAY[pg_temp.leaf(97), pg_temp.leaf(98)]), laplace_coord('ab'), laplace_hilbert('ab'), laplace_mask_slot('lexfile', 'noun.animal'));
   INSERT INTO stage.check_mask_physicality (entity, tier, path, mask)
   VALUES (laplace_compose(ARRAY[pg_temp.leaf(97), pg_temp.leaf(98)]), laplace_tier('ab'),
           laplace_path(ARRAY[pg_temp.leaf(97), pg_temp.leaf(98)]),
@@ -131,15 +131,21 @@ BEGIN
   EXECUTE 'EXPLAIN (FORMAT JSON) SELECT entity FROM public.physicality WHERE path @> ARRAY[pg_temp.leaf(97)] AND mask ? 0::smallint'
     INTO query_plan;
   IF query_plan::text NOT LIKE '%Bitmap Index Scan%' THEN RAISE EXCEPTION 'the query did not use its GIN index'; END IF;
+  IF (SELECT count(*) FROM public.entity WHERE id = laplace_compose(ARRAY[pg_temp.leaf(97), pg_temp.leaf(98)]) AND mask ? laplace_bank_bit('upos', 'NOUN')) <> 1 THEN
+    RAISE EXCEPTION 'entity.mask bit-flag query failed for upos NOUN';
+  END IF;
+  EXECUTE 'EXPLAIN (FORMAT JSON) SELECT id FROM public.entity WHERE mask ? laplace_bank_bit(''upos'', ''NOUN'')'
+    INTO query_plan;
+  IF query_plan::text NOT LIKE '%Bitmap Index Scan%' THEN RAISE EXCEPTION 'entity.mask query did not use its entity_mask GIN index'; END IF;
+  -- Verify full 64-bit immutable GIN extraction also indexes enum-bank bits without GUC restriction.
+  DECLARE
+    enum_bit smallint := (SELECT b::smallint FROM generate_series(0, 63) b
+                          WHERE (laplace_mask_slot('lexfile', 'noun.animal') & (1::bigint << b)) <> 0 LIMIT 1);
   BEGIN
-    PERFORM laplace_bank_bit('upos', 'NOUN');
-    IF (SELECT count(*) FROM public.entity WHERE id = laplace_compose(ARRAY[pg_temp.leaf(97), pg_temp.leaf(98)]) AND mask ? laplace_bank_bit('upos', 'NOUN')) <> 1 THEN
-      RAISE EXCEPTION 'entity.mask bit-flag query failed for upos NOUN';
+    IF enum_bit IS NULL OR (SELECT count(*) FROM public.entity
+        WHERE id = laplace_compose(ARRAY[pg_temp.leaf(97), pg_temp.leaf(98)]) AND mask ? enum_bit) <> 1 THEN
+      RAISE EXCEPTION 'immutable 64-bit entity_mask GIN failed enum-bank bit probe';
     END IF;
-    EXECUTE 'EXPLAIN (FORMAT JSON) SELECT id FROM public.entity WHERE mask ? laplace_bank_bit(''upos'', ''NOUN'')'
-      INTO query_plan;
-    IF query_plan::text NOT LIKE '%Bitmap Index Scan%' THEN RAISE EXCEPTION 'entity.mask query did not use its entity_mask GIN index'; END IF;
-  EXCEPTION WHEN invalid_parameter_value THEN NULL;
   END;
 END $$;
 RESET enable_seqscan;

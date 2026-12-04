@@ -15,8 +15,8 @@ SELECT content,laplace_compose(ARRAY[pg_temp.leaf(0),pg_temp.leaf(i+1)]) AS id,
        laplace_path(ARRAY[pg_temp.leaf(0),pg_temp.leaf(i+1)]) AS path
 FROM (SELECT i,'lpcheckfrontier' || chr(97 + i % 26) || chr(97 + (i / 26) % 26) || chr(97 + (i / 676) % 26) AS content
       FROM generate_series(0,16999) i) w;
-INSERT INTO public.entity(id,tier,coord,hilbert)
-SELECT id,1,laplace_coord(content),laplace_hilbert(content) FROM frontier_words;
+INSERT INTO public.entity(id,coord,hilbert)
+SELECT id,laplace_coord(content),laplace_hilbert(content) FROM frontier_words;
 INSERT INTO public.physicality(entity,tier,path)
 SELECT id,1,path FROM frontier_words;
 SET LOCAL work_mem='16MB';
@@ -46,14 +46,14 @@ DO $$
 DECLARE ids blake3[]; coords geometry[]; parent blake3; path geometry;
         projection record; child_tier smallint; index_id oid; found bigint; memory text; endpoint smallint;
 BEGIN
- SELECT array_agg(e.id ORDER BY e.id),array_agg(e.coord ORDER BY e.id),max(e.tier)
+ SELECT array_agg(e.id ORDER BY e.id),array_agg(e.coord ORDER BY e.id),1::smallint
  INTO ids,coords,child_tier FROM frontier_words w JOIN public.entity e ON e.id=w.id;
  parent:=laplace_compose(ids); path:=laplace_path(ids);
  path:=ST_SetPoint(path,0,ST_MakePoint(ST_X(ST_PointN(path,1)),ST_Y(ST_PointN(path,1)),
    ST_Z(ST_PointN(path,1)),ST_M(ST_PointN(path,1))+1073741824));
  SELECT * INTO projection FROM laplace_project_path(parent,path,ids,coords);
- INSERT INTO public.entity(id,tier,coord,hilbert)
- VALUES(parent,child_tier+1,ST_GeomFromEWKB(projection.coord_ewkb),projection.hilbert);
+ INSERT INTO public.entity(id,coord,hilbert)
+ VALUES(parent,ST_GeomFromEWKB(projection.coord_ewkb),projection.hilbert);
  INSERT INTO public.physicality(entity,tier,path,mask)
  VALUES(parent,child_tier+1,path,laplace_mask_slot('kind','claim'));
  INSERT INTO public.consensus

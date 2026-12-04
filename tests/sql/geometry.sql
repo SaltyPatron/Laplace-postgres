@@ -66,6 +66,17 @@ BEGIN
       IF attempt<>2 OR SQLERRM<>'laplace: IDs cannot be null' THEN RAISE; END IF;
     END;
   END LOOP;
+  -- Open GeometryZM support: trajectory and curve operators accept POLYGON ZM, MULTILINESTRING ZM,
+  -- MULTIPOINT ZM, and GEOMETRYCOLLECTION ZM directly without requiring LINESTRING ZM conversion.
+  IF EXISTS (
+    SELECT 1 FROM geometry_cases g
+    WHERE g.expected <> '{}'::blake3[]
+      AND (cardinality(laplace_parts(g.path)) = 0
+           OR laplace_frechet4d(g.path, g.path) <> 0
+           OR (SELECT distance FROM laplace_subtrajectory_frechet4d(g.path, g.path)) <> 0)
+  ) THEN
+    RAISE EXCEPTION 'open GeometryZM operator support failed on non-LineString ZM families';
+  END IF;
 END $$;
 ROLLBACK;
 SELECT 'geometry: all seven ZM families, 2/3/8 vertices, RLE, empties and EWKB roundtrip passed';

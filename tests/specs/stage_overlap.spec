@@ -10,8 +10,8 @@ setup
   CREATE UNLOGGED TABLE stage.check_overlap_a_paths (LIKE stage.physicality INCLUDING DEFAULTS);
   CREATE UNLOGGED TABLE stage.check_overlap_b_entities (LIKE stage.entity INCLUDING DEFAULTS);
   CREATE UNLOGGED TABLE stage.check_overlap_b_paths (LIKE stage.physicality INCLUDING DEFAULTS);
-  INSERT INTO stage.check_overlap_a_entities(id,tier,coord,hilbert)
-    SELECT laplace_id('lpcheckstageoverlap'),laplace_tier('lpcheckstageoverlap'),
+  INSERT INTO stage.check_overlap_a_entities(id,coord,hilbert)
+    SELECT laplace_id('lpcheckstageoverlap'),
       laplace_coord('lpcheckstageoverlap'),laplace_hilbert('lpcheckstageoverlap');
   INSERT INTO stage.check_overlap_a_paths(entity,tier,path)
     SELECT laplace_id('lpcheckstageoverlap'),laplace_tier('lpcheckstageoverlap'),

@@ -6,10 +6,13 @@
 #include "access/tableam.h"
 #include "access/htup_details.h"
 #include "access/genam.h"
+#include "access/itup.h"
 #include "access/nbtree.h"
 #include "access/skey.h"
 #include "access/stratnum.h"
 #include "access/tupconvert.h"
+#include "access/visibilitymap.h"
+#include "storage/bufmgr.h"
 #include "utils/fmgroids.h"
 #include "catalog/namespace.h"
 #include "laplace/consensus.h"
@@ -229,7 +232,7 @@ static int tier_probe_priority(int16 lo, int16 hi, bool is_paths)
 /* Shared indexed membership kernel for client frontiers and the final flat
  * overlap verification. Neither path reads coordinates to establish identity. */
 static void indexed_keys_until(Relation parent,const char *column,PresenceKey *keys,size_t count,
-                               NativeKeyVisit visit,void *context,const bool *done)
+                               NativeKeyVisit visit,void *context,const bool *done,bool presence_only)
 {
     if(!count)return;
     Oid target=RelationGetRelid(parent);
@@ -299,7 +302,9 @@ static void indexed_keys_until(Relation parent,const char *column,PresenceKey *k
                 if(!OidIsValid(primary))ereport(ERROR,(errmsg("Native ID reader: relation partition has no unique ID index")));
                 Relation index=index_open(primary,AccessShareLock);
                 Oid equality=get_opfamily_member(index->rd_opfamily[0],native_id,native_id,BTEqualStrategyNumber);
+                bool index_only=presence_only && index_can_return(index,1);
                 TupleTableSlot *slot=table_slot_create(table,NULL);
+                Buffer vmbuffer=InvalidBuffer;
 
                 for(size_t c0=0;c0<remaining && (!done || !*done);){
                     size_t c1=Min(remaining,c0+array_ids);
@@ -311,29 +316,53 @@ static void indexed_keys_until(Relation parent,const char *column,PresenceKey *k
                     ScanKeyEntryInitialize(&scan_key,SK_SEARCHARRAY,1,BTEqualStrategyNumber,native_id,
                         index->rd_indcollation[0],get_opcode(equality),PointerGetDatum(wanted));
                     IndexScanDesc scan=index_beginscan(table,index,GetActiveSnapshot(),NULL,1,0);
+                    if(index_only)scan->xs_want_itup=true;
                     index_rescan(scan,&scan_key,1,NULL,0);
                     size_t at=c0;
-                    while((!done || !*done) && index_getnext_slot(scan,ForwardScanDirection,slot)){
-                        CHECK_FOR_INTERRUPTS();bool missing;
-                        Datum found=slot_getattr(slot,stored_attribute,&missing);
-                        if(missing)ereport(ERROR,(errmsg("Native ID reader: null primary ID")));
-                        const lp_id *id=(const lp_id *)DatumGetPointer(found);
-                        TupleTableSlot *row=conversion?execute_attr_map_slot(conversion->attrMap,slot,projected):slot;
-                        while(at<c1 && memcmp(rem_ids[at].b,id->b,sizeof(lp_id))<0)at++;
-                        if(at<c1 && lp_id_eq(&rem_ids[at],id)){
-                            size_t ui=rem_u[at];
-                            matched[ui]=true;
-                            for(size_t k=spans[ui].begin;k<spans[ui].end && (!done || !*done);k++)
-                                visit(row,&keys[k],context);
+                    if(index_only){
+                        ItemPointer tid;
+                        while((!done || !*done) && (tid=index_getnext_tid(scan,ForwardScanDirection))!=NULL){
+                            CHECK_FOR_INTERRUPTS();
+                            if(!VM_ALL_VISIBLE(table,ItemPointerGetBlockNumber(tid),&vmbuffer)){
+                                if(!index_fetch_heap(scan,slot))continue;
+                                ExecClearTuple(slot);
+                            }
+                            bool missing=false;
+                            Datum found=index_getattr(scan->xs_itup,1,scan->xs_itupdesc,&missing);
+                            if(missing)ereport(ERROR,(errmsg("Native ID reader: null primary ID")));
+                            const lp_id *id=(const lp_id *)DatumGetPointer(found);
+                            while(at<c1 && memcmp(rem_ids[at].b,id->b,sizeof(lp_id))<0)at++;
+                            if(at<c1 && lp_id_eq(&rem_ids[at],id)){
+                                size_t ui=rem_u[at];
+                                matched[ui]=true;
+                                for(size_t k=spans[ui].begin;k<spans[ui].end && (!done || !*done);k++)
+                                    visit(NULL,&keys[k],context);
+                            }
                         }
-                        if(projected)ExecClearTuple(projected);
-                        ExecClearTuple(slot);
+                    }else{
+                        while((!done || !*done) && index_getnext_slot(scan,ForwardScanDirection,slot)){
+                            CHECK_FOR_INTERRUPTS();bool missing;
+                            Datum found=slot_getattr(slot,stored_attribute,&missing);
+                            if(missing)ereport(ERROR,(errmsg("Native ID reader: null primary ID")));
+                            const lp_id *id=(const lp_id *)DatumGetPointer(found);
+                            TupleTableSlot *row=conversion?execute_attr_map_slot(conversion->attrMap,slot,projected):slot;
+                            while(at<c1 && memcmp(rem_ids[at].b,id->b,sizeof(lp_id))<0)at++;
+                            if(at<c1 && lp_id_eq(&rem_ids[at],id)){
+                                size_t ui=rem_u[at];
+                                matched[ui]=true;
+                                for(size_t k=spans[ui].begin;k<spans[ui].end && (!done || !*done);k++)
+                                    visit(row,&keys[k],context);
+                            }
+                            if(projected)ExecClearTuple(projected);
+                            ExecClearTuple(slot);
+                        }
                     }
                     index_endscan(scan);
                     pfree(wanted);
                     c0=c1;
                 }
 
+                if(vmbuffer!=InvalidBuffer)ReleaseBuffer(vmbuffer);
                 ExecDropSingleTupleTableSlot(slot);
                 if(projected){ExecDropSingleTupleTableSlot(projected);free_conversion_map(conversion);}
                 index_close(index,NoLock);
@@ -376,25 +405,48 @@ static void indexed_keys_until(Relation parent,const char *column,PresenceKey *k
         ArrayType *wanted=construct_array(values,(int)(end-begin),native_id,sizeof(lp_id),false,TYPALIGN_CHAR);
         pfree(values);
         Oid equality=get_opfamily_member(index->rd_opfamily[0],native_id,native_id,BTEqualStrategyNumber);
+        bool index_only=presence_only && index_can_return(index,1);
         ScanKeyData scan_key;
         ScanKeyEntryInitialize(&scan_key,SK_SEARCHARRAY,1,BTEqualStrategyNumber,native_id,
             index->rd_indcollation[0],get_opcode(equality),PointerGetDatum(wanted));
         IndexScanDesc scan=index_beginscan(table,index,GetActiveSnapshot(),NULL,1,0);
+        if(index_only)scan->xs_want_itup=true;
         index_rescan(scan,&scan_key,1,NULL,0);
         TupleTableSlot *slot=table_slot_create(table,NULL);size_t at=begin;
-        while((!done || !*done) && index_getnext_slot(scan,ForwardScanDirection,slot)){
-            CHECK_FOR_INTERRUPTS();bool missing;
-            Datum found=slot_getattr(slot,stored_attribute,&missing);
-            if(missing)ereport(ERROR,(errmsg("Native ID reader: null primary ID")));
-            const lp_id *id=(const lp_id *)DatumGetPointer(found);
-            TupleTableSlot *row=conversion?execute_attr_map_slot(conversion->attrMap,slot,projected):slot;
-            while(at<end && memcmp(keys[at].id.b,id->b,sizeof(lp_id))<0)at++;
-            while(at<end && lp_id_eq(&keys[at].id,id)){
-                visit(row,&keys[at++],context);
+        Buffer vmbuffer=InvalidBuffer;
+        if(index_only){
+            ItemPointer tid;
+            while((!done || !*done) && (tid=index_getnext_tid(scan,ForwardScanDirection))!=NULL){
+                CHECK_FOR_INTERRUPTS();
+                if(!VM_ALL_VISIBLE(table,ItemPointerGetBlockNumber(tid),&vmbuffer)){
+                    if(!index_fetch_heap(scan,slot))continue;
+                    ExecClearTuple(slot);
+                }
+                bool missing=false;
+                Datum found=index_getattr(scan->xs_itup,1,scan->xs_itupdesc,&missing);
+                if(missing)ereport(ERROR,(errmsg("Native ID reader: null primary ID")));
+                const lp_id *id=(const lp_id *)DatumGetPointer(found);
+                while(at<end && memcmp(keys[at].id.b,id->b,sizeof(lp_id))<0)at++;
+                while(at<end && lp_id_eq(&keys[at].id,id)){
+                    visit(NULL,&keys[at++],context);
+                }
             }
-            if(projected)ExecClearTuple(projected);
-            ExecClearTuple(slot);
+        }else{
+            while((!done || !*done) && index_getnext_slot(scan,ForwardScanDirection,slot)){
+                CHECK_FOR_INTERRUPTS();bool missing;
+                Datum found=slot_getattr(slot,stored_attribute,&missing);
+                if(missing)ereport(ERROR,(errmsg("Native ID reader: null primary ID")));
+                const lp_id *id=(const lp_id *)DatumGetPointer(found);
+                TupleTableSlot *row=conversion?execute_attr_map_slot(conversion->attrMap,slot,projected):slot;
+                while(at<end && memcmp(keys[at].id.b,id->b,sizeof(lp_id))<0)at++;
+                while(at<end && lp_id_eq(&keys[at].id,id)){
+                    visit(row,&keys[at++],context);
+                }
+                if(projected)ExecClearTuple(projected);
+                ExecClearTuple(slot);
+            }
         }
+        if(vmbuffer!=InvalidBuffer)ReleaseBuffer(vmbuffer);
         ExecDropSingleTupleTableSlot(slot);index_endscan(scan);pfree(wanted);
         if(projected){ExecDropSingleTupleTableSlot(projected);free_conversion_map(conversion);}
         index_close(index,NoLock);table_close(table,NoLock);begin=end;
@@ -404,7 +456,7 @@ static void indexed_keys_until(Relation parent,const char *column,PresenceKey *k
 void lp_pg_indexed_keys(Relation parent,const char *column,PresenceKey *keys,size_t count,
                         NativeKeyVisit visit,void *context)
 {
-    indexed_keys_until(parent,column,keys,count,visit,context,NULL);
+    indexed_keys_until(parent,column,keys,count,visit,context,NULL,false);
 }
 
 /* Reuse GIN's acquired row locations after standing qualification. Sorting by
@@ -459,7 +511,7 @@ void lp_pg_presence_keys(FunctionCallInfo fcinfo,Tuplestorestate *output,TupleDe
                          Relation parent,const char *column,PresenceKey *keys,int count)
 {
     PresenceOutput out={fcinfo,output,descriptor};
-    lp_pg_indexed_keys(parent,column,keys,(size_t)count,presence_visit,&out);
+    indexed_keys_until(parent,column,keys,(size_t)count,presence_visit,&out,NULL,true);
 }
 
 Relation lp_pg_read_parent(Oid target,const char **column,const char *const *selected,int columns)
@@ -498,31 +550,53 @@ Relation lp_pg_presence_parent(Oid target,const char **column,int columns)
  * IDs have no row. Tier-0 cache entries remain virtual until admitted. */
 typedef struct {
     PresenceOutput output;AttrNumber attributes[6];int columns;
+    const int16 *synth_tiers;bool synthesize_tier;
 } StoredRows;
 static void stored_row(TupleTableSlot *slot,const PresenceKey *key,void *context)
 {
     StoredRows *out=context;Datum values[7];bool nulls[7]={false};
     values[0]=Int64GetDatum(key->ordinal);
-    for(int i=0;i<out->columns;i++)values[i+1]=slot_getattr(slot,out->attributes[i],&nulls[i+1]);
+    if(out->synthesize_tier){
+        values[1]=slot_getattr(slot,out->attributes[0],&nulls[1]);
+        int16 t=out->synth_tiers[key->ordinal-1];
+        if(t>=0){values[2]=Int16GetDatum(t);nulls[2]=false;}
+        else{values[2]=(Datum)0;nulls[2]=true;}
+        values[3]=slot_getattr(slot,out->attributes[1],&nulls[3]);
+        values[4]=slot_getattr(slot,out->attributes[2],&nulls[4]);
+        values[5]=slot_getattr(slot,out->attributes[3],&nulls[5]);
+    }else{
+        for(int i=0;i<out->columns;i++)values[i+1]=slot_getattr(slot,out->attributes[i],&nulls[i+1]);
+    }
     set_put(out->output.fcinfo,out->output.output,out->output.descriptor,values,nulls);
 }
 static Datum stored_rows(FunctionCallInfo fcinfo,int kind)
 {
-    const char *entities[]={"id","tier","coord","hilbert","mask"};
+    const char *entities_t[]={"id","tier","coord","hilbert","mask"};
+    const char *entities_nt[]={"id","coord","hilbert","mask"};
     const char *physicalities[]={"entity","tier","path","mask"};
     const char *standings[]={"claim","rating","deviation","volatility","matches"};
-    const char *const *selected=kind==2?standings:kind==1?physicalities:entities;
     const char *name=kind==2?"laplace_standings":kind==1?"laplace_physicalities":"laplace_entities";
-    StoredRows out={.columns=kind==1?4:5};out.output.fcinfo=fcinfo;
+    StoredRows out={0};out.output.fcinfo=fcinfo;
     out.output.output=set_begin(fcinfo,name,&out.output.descriptor);
     int count;lp_id *ids=ids_of(PG_GETARG_ARRAYTYPE_P(0),&count);
     if(!count){pfree(ids);return (Datum)0;}
     Oid target=lp_pg_relation(kind==2?"consensus":kind==1?"physicality":"entity");const char *column;
+    bool has_ent_tier=(kind!=0)||(get_attnum(target,"tier")!=InvalidAttrNumber);
+    const char *const *selected=kind==2?standings:kind==1?physicalities:(has_ent_tier?entities_t:entities_nt);
+    out.columns=(kind==1||!has_ent_tier)?4:5;
+    out.synthesize_tier=(kind==0&&!has_ent_tier);
+    int16 *synth_tiers=NULL;
+    if(out.synthesize_tier){
+        synth_tiers=palloc_extended((Size)count*sizeof(int16),MCXT_ALLOC_HUGE);
+        lp_pg_lookup_entity_tiers(ids,(size_t)count,synth_tiers);
+        out.synth_tiers=synth_tiers;
+    }
     Relation parent=lp_pg_read_parent(target,&column,selected,out.columns);
     for(int i=0;i<out.columns;i++)out.attributes[i]=get_attnum(target,selected[i]);
     PresenceKey *keys=palloc_extended((Size)count*sizeof(*keys),MCXT_ALLOC_HUGE);
     for(int i=0;i<count;i++)keys[i]=(PresenceKey){.id=ids[i],.ordinal=(int64)i+1};
     lp_pg_indexed_keys(parent,column,keys,(size_t)count,stored_row,&out);
+    if(synth_tiers)pfree(synth_tiers);
     pfree(keys);pfree(ids);table_close(parent,NoLock);return (Datum)0;
 }
 PG_FUNCTION_INFO_V1(laplace_entities);
@@ -733,7 +807,9 @@ static void scan_one_partition_sorted_keys(Relation parent,const char *column,Oi
     if(!OidIsValid(primary))ereport(ERROR,(errmsg("Native ID reader: relation partition has no unique ID index")));
     Relation index=index_open(primary,AccessShareLock);
     Oid equality=get_opfamily_member(index->rd_opfamily[0],native_id,native_id,BTEqualStrategyNumber);
+    bool index_only=index_can_return(index,1);
     TupleTableSlot *slot=table_slot_create(table,NULL);
+    Buffer vmbuffer=InvalidBuffer;
 
     PG_TRY();{
         for(size_t c0=0;c0<nu;){
@@ -747,27 +823,49 @@ static void scan_one_partition_sorted_keys(Relation parent,const char *column,Oi
             ScanKeyEntryInitialize(&scan_key,SK_SEARCHARRAY,1,BTEqualStrategyNumber,native_id,
                 index->rd_indcollation[0],get_opcode(equality),PointerGetDatum(wanted));
             IndexScanDesc scan=index_beginscan(table,index,GetActiveSnapshot(),NULL,1,0);
+            if(index_only)scan->xs_want_itup=true;
             index_rescan(scan,&scan_key,1,NULL,0);
             size_t at=c0;
-            while(index_getnext_slot(scan,ForwardScanDirection,slot)){
-                CHECK_FOR_INTERRUPTS();bool missing;
-                Datum found=slot_getattr(slot,stored_attribute,&missing);
-                if(missing)ereport(ERROR,(errmsg("Native ID reader: null primary ID")));
-                const lp_id *id=(const lp_id *)DatumGetPointer(found);
-                TupleTableSlot *row=conversion?execute_attr_map_slot(conversion->attrMap,slot,projected):slot;
-                while(at<c1 && memcmp(unique_ids[at].b,id->b,sizeof(lp_id))<0)at++;
-                if(at<c1 && lp_id_eq(&unique_ids[at],id)){
-                    for(size_t k=spans[at].begin;k<spans[at].end;k++)
-                        visit(row,&keys[k],context);
+            if(index_only){
+                ItemPointer tid;
+                while((tid=index_getnext_tid(scan,ForwardScanDirection))!=NULL){
+                    CHECK_FOR_INTERRUPTS();
+                    if(!VM_ALL_VISIBLE(table,ItemPointerGetBlockNumber(tid),&vmbuffer)){
+                        if(!index_fetch_heap(scan,slot))continue;
+                        ExecClearTuple(slot);
+                    }
+                    bool missing=false;
+                    Datum found=index_getattr(scan->xs_itup,1,scan->xs_itupdesc,&missing);
+                    if(missing)ereport(ERROR,(errmsg("Native ID reader: null primary ID")));
+                    const lp_id *id=(const lp_id *)DatumGetPointer(found);
+                    while(at<c1 && memcmp(unique_ids[at].b,id->b,sizeof(lp_id))<0)at++;
+                    if(at<c1 && lp_id_eq(&unique_ids[at],id)){
+                        for(size_t k=spans[at].begin;k<spans[at].end;k++)
+                            visit(NULL,&keys[k],context);
+                    }
                 }
-                if(projected)ExecClearTuple(projected);
-                ExecClearTuple(slot);
+            }else{
+                while(index_getnext_slot(scan,ForwardScanDirection,slot)){
+                    CHECK_FOR_INTERRUPTS();bool missing;
+                    Datum found=slot_getattr(slot,stored_attribute,&missing);
+                    if(missing)ereport(ERROR,(errmsg("Native ID reader: null primary ID")));
+                    const lp_id *id=(const lp_id *)DatumGetPointer(found);
+                    TupleTableSlot *row=conversion?execute_attr_map_slot(conversion->attrMap,slot,projected):slot;
+                    while(at<c1 && memcmp(unique_ids[at].b,id->b,sizeof(lp_id))<0)at++;
+                    if(at<c1 && lp_id_eq(&unique_ids[at],id)){
+                        for(size_t k=spans[at].begin;k<spans[at].end;k++)
+                            visit(row,&keys[k],context);
+                    }
+                    if(projected)ExecClearTuple(projected);
+                    ExecClearTuple(slot);
+                }
             }
             index_endscan(scan);
             pfree(wanted);
             c0=c1;
         }
     }PG_FINALLY();{
+        if(vmbuffer!=InvalidBuffer)ReleaseBuffer(vmbuffer);
         ExecDropSingleTupleTableSlot(slot);
         if(projected){ExecDropSingleTupleTableSlot(projected);free_conversion_map(conversion);}
         index_close(index,NoLock);
@@ -792,7 +890,7 @@ void lp_pg_present(const lp_id *ids,size_t count,bool *present)
     size_t at=0;
     for(size_t i=0;i<count;i++)if(!present[i])keys[at++]=(PresenceKey){.id=ids[i],.ordinal=(int64)i+1};
     const char *column;Relation parent=lp_pg_presence_parent(lp_pg_relation("entity"),&column,1);
-    lp_pg_indexed_keys(parent,column,keys,wanted,present_bitmap_row,present);
+    indexed_keys_until(parent,column,keys,wanted,present_bitmap_row,present,NULL,true);
     pfree(keys);table_close(parent,NoLock);
 }
 void lp_pg_present_tiers(const lp_id *ids,const int16 *tiers,size_t count,bool *present)
@@ -814,7 +912,7 @@ void lp_pg_present_tiers(const lp_id *ids,const int16 *tiers,size_t count,bool *
         PresenceKey *keys=palloc_extended(sizeof(*keys)*wanted,MCXT_ALLOC_HUGE);
         size_t at=0;
         for(size_t i=0;i<count;i++)if(!present[i])keys[at++]=(PresenceKey){.id=ids[i],.ordinal=(int64)i+1};
-        lp_pg_indexed_keys(parent,column,keys,wanted,present_bitmap_row,present);
+        indexed_keys_until(parent,column,keys,wanted,present_bitmap_row,present,NULL,true);
         pfree(keys);table_close(parent,NoLock);
         return;
     }
@@ -877,7 +975,32 @@ Datum laplace_present_ids_tier(PG_FUNCTION_ARGS)
     bool by_tier=(pkey && pkey->strategy==PARTITION_STRATEGY_RANGE && pkey->partnatts==1 &&
                   tier_att!=InvalidAttrNumber && pkey->partattrs[0]==tier_att);
     if(!by_tier){
-        lp_pg_presence_keys(fcinfo,output,descriptor,parent,column,keys,count);
+        if(target_tier==0){
+            const lp_tier0_record *t0=lp_pg_tier0();
+            int n0=0;
+            for(int i=0;i<count;i++){
+                if(lp_tier0_codepoint(t0,&keys[i].id)>=0) keys[n0++]=keys[i];
+            }
+            if(n0>0) lp_pg_presence_keys(fcinfo,output,descriptor,parent,column,keys,n0);
+        }else if(target_tier>0){
+            /* On tier-free entity(id PK), tier membership lives in the single matching physicality partition. */
+            const char *pcol=NULL;
+            Oid phys_target=lp_pg_relation("physicality");
+            Relation phys_parent=lp_pg_presence_parent(phys_target,&pcol,1);
+            const Oid *parts=NULL,*pks=NULL;
+            const int16 *min_t=NULL,*max_t=NULL;
+            int nparts=lp_pg_canonical_partitions("physicality",&parts,&pks,NULL,NULL);
+            (void)lp_pg_canonical_tier_bounds("physicality",&min_t,&max_t);
+            int match=-1;
+            for(int p=0;p<nparts;p++)if(target_tier>=min_t[p] && target_tier<=max_t[p]){match=p;break;}
+            if(match>=0){
+                Oid native_id=get_atttype(phys_target,get_attnum(phys_target,pcol));
+                lp_sort(keys,(size_t)count,sizeof(*keys),presence_order);
+                PresenceOutput out={fcinfo,output,descriptor};
+                scan_one_partition_sorted_keys(phys_parent,pcol,parts[match],pks[match],native_id,keys,(size_t)count,presence_visit,&out);
+            }
+            table_close(phys_parent,NoLock);
+        }
     }else{
         const Oid *parts=NULL,*pks=NULL;
         const int16 *min_t=NULL,*max_t=NULL;
@@ -962,6 +1085,7 @@ typedef struct {
     lp_pg_entity_coord_visit visit;
     void *context;
     AttrNumber a_tier,a_coord,a_hilbert;
+    const int16 *synth_tiers;
     MemoryContext tuple_context;
 } EntityCoordRead;
 
@@ -969,12 +1093,19 @@ static void entity_coord_visit(TupleTableSlot *slot,const PresenceKey *key,void 
 {
     EntityCoordRead *read=context;
     bool nt=false,nc=false,nh=false;
-    Datum dt=slot_getattr(slot,read->a_tier,&nt);
+    int16 tier=-1;
+    if(read->a_tier!=InvalidAttrNumber){
+        Datum dt=slot_getattr(slot,read->a_tier,&nt);
+        if(nt)ereport(ERROR,(errcode(ERRCODE_DATA_EXCEPTION),errmsg("Native entity coord lookup: null column")));
+        tier=DatumGetInt16(dt);
+    }else if(read->synth_tiers){
+        tier=read->synth_tiers[key->ordinal-1];
+    }
     Datum dc=slot_getattr(slot,read->a_coord,&nc);
     Datum dh=slot_getattr(slot,read->a_hilbert,&nh);
-    if(nt||nc||nh)ereport(ERROR,(errcode(ERRCODE_DATA_EXCEPTION),errmsg("Native entity coord lookup: null column")));
+    if(nc||nh)ereport(ERROR,(errcode(ERRCODE_DATA_EXCEPTION),errmsg("Native entity coord lookup: null column")));
     MemoryContext prev=MemoryContextSwitchTo(read->tuple_context);
-    read->visit(key->ordinal-1,&key->id,DatumGetInt16(dt),dc,DatumGetInt64(dh),read->context);
+    read->visit(key->ordinal-1,&key->id,tier,dc,DatumGetInt64(dh),read->context);
     MemoryContextSwitchTo(prev);
     MemoryContextReset(read->tuple_context);
 }
@@ -985,18 +1116,28 @@ void lp_pg_lookup_entity_coords(const lp_id *ids,size_t count,lp_pg_entity_coord
     if(count>MaxAllocHugeSize/sizeof(PresenceKey))
         ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("Native entity coord lookup exceeds addressable memory")));
     Oid target=lp_pg_relation("entity");
-    const char *selected[]={"id","tier","coord","hilbert"};
+    AttrNumber a_tier=get_attnum(target,"tier");
+    const char *selected_with_tier[]={"id","tier","coord","hilbert"};
+    const char *selected_no_tier[]={"id","coord","hilbert"};
     const char *column;
-    Relation parent=lp_pg_read_parent(target,&column,selected,4);
+    Relation parent=lp_pg_read_parent(target,&column,
+        a_tier!=InvalidAttrNumber?selected_with_tier:selected_no_tier,
+        a_tier!=InvalidAttrNumber?4:3);
+    int16 *synth_tiers=NULL;
+    if(a_tier==InvalidAttrNumber){
+        synth_tiers=palloc_extended(count*sizeof(int16),MCXT_ALLOC_HUGE);
+        lp_pg_lookup_entity_tiers(ids,count,synth_tiers);
+    }
     PresenceKey *keys=palloc_extended(count*sizeof(*keys),MCXT_ALLOC_HUGE);
     for(size_t i=0;i<count;i++)keys[i]=(PresenceKey){.id=ids[i],.ordinal=(int64)i+1};
     EntityCoordRead read={
         .visit=visit,.context=context,
-        .a_tier=get_attnum(target,"tier"),.a_coord=get_attnum(target,"coord"),.a_hilbert=get_attnum(target,"hilbert"),
+        .a_tier=a_tier,.a_coord=get_attnum(target,"coord"),.a_hilbert=get_attnum(target,"hilbert"),
+        .synth_tiers=synth_tiers,
         .tuple_context=AllocSetContextCreate(CurrentMemoryContext,"Native entity coord tuple",ALLOCSET_DEFAULT_SIZES)
     };
     lp_pg_indexed_keys(parent,column,keys,count,entity_coord_visit,&read);
-    MemoryContextDelete(read.tuple_context);pfree(keys);table_close(parent,NoLock);
+    MemoryContextDelete(read.tuple_context);if(synth_tiers)pfree(synth_tiers);pfree(keys);table_close(parent,NoLock);
 }
 
 static void entity_tier_visit(TupleTableSlot *slot,const PresenceKey *key,void *context)
@@ -1004,7 +1145,11 @@ static void entity_tier_visit(TupleTableSlot *slot,const PresenceKey *key,void *
     typedef struct { AttrNumber a_tier; int16 *tiers; } TierOut;
     TierOut *out=context;bool nt=false;
     Datum dt=slot_getattr(slot,out->a_tier,&nt);
-    out->tiers[key->ordinal-1]=nt?-1:DatumGetInt16(dt);
+    if(!nt){
+        int16 t=DatumGetInt16(dt);
+        if(out->tiers[key->ordinal-1]<0 || t<out->tiers[key->ordinal-1])
+            out->tiers[key->ordinal-1]=t;
+    }
 }
 
 void lp_pg_lookup_entity_tiers(const lp_id *ids,size_t count,int16 *tiers)
@@ -1013,15 +1158,24 @@ void lp_pg_lookup_entity_tiers(const lp_id *ids,size_t count,int16 *tiers)
     for(size_t i=0;i<count;i++)tiers[i]=-1;
     if(count>MaxAllocHugeSize/sizeof(PresenceKey))
         ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("Native entity tier lookup exceeds addressable memory")));
-    Oid target=lp_pg_relation("entity");
-    const char *selected[]={"id","tier"};
+    Oid ent_target=lp_pg_relation("entity");
+    bool has_ent_tier=(get_attnum(ent_target,"tier")!=InvalidAttrNumber);
+    Oid target=has_ent_tier?ent_target:lp_pg_relation("physicality");
+    const char *selected_e[]={"id","tier"};
+    const char *selected_p[]={"entity","tier"};
     const char *column;
-    Relation parent=lp_pg_read_parent(target,&column,selected,2);
+    Relation parent=lp_pg_read_parent(target,&column,has_ent_tier?selected_e:selected_p,2);
     PresenceKey *keys=palloc_extended(count*sizeof(*keys),MCXT_ALLOC_HUGE);
     for(size_t i=0;i<count;i++)keys[i]=(PresenceKey){.id=ids[i],.ordinal=(int64)i+1};
     struct { AttrNumber a_tier; int16 *tiers; } out={get_attnum(target,"tier"),tiers};
     lp_pg_indexed_keys(parent,column,keys,count,entity_tier_visit,&out);
     pfree(keys);table_close(parent,NoLock);
+    if(!has_ent_tier){
+        const lp_tier0_record *t0=lp_pg_tier0();
+        for(size_t i=0;i<count;i++){
+            if(tiers[i]<0 && lp_tier0_codepoint(t0,&ids[i])>=0) tiers[i]=0;
+        }
+    }
 }
 
 typedef struct { AttrNumber a_tier, a_mask; lp_idmap *out_map; } EntityMetaCtx;
@@ -1029,12 +1183,16 @@ static void entity_meta_visit(TupleTableSlot *slot, const PresenceKey *key, void
 {
     EntityMetaCtx *c = context;
     bool nt = true, nm = true;
-    Datum dt = slot_getattr(slot, c->a_tier, &nt);
+    int16 tier = 0;
+    if (c->a_tier != InvalidAttrNumber) {
+        Datum dt = slot_getattr(slot, c->a_tier, &nt);
+        if (!nt) tier = DatumGetInt16(dt);
+    }
     Datum dm = slot_getattr(slot, c->a_mask, &nm);
     PgEntityMeta *m = lp_idmap_get(c->out_map, &key->id, NULL);
-    m->tier = nt ? 0 : DatumGetInt16(dt);
+    m->tier = tier;
     m->mask = nm ? 0 : DatumGetInt64(dm);
-    m->present = !nt;
+    m->present = (c->a_tier != InvalidAttrNumber) ? !nt : !nm;
 }
 
 void lp_pg_lookup_entity_meta(const lp_id *ids, size_t count, lp_idmap *out_map)
@@ -1043,15 +1201,28 @@ void lp_pg_lookup_entity_meta(const lp_id *ids, size_t count, lp_idmap *out_map)
     if (count > MaxAllocHugeSize / sizeof(PresenceKey))
         ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("Native entity meta lookup exceeds addressable memory")));
     Oid target = lp_pg_relation("entity");
-    const char *selected[] = { "id", "tier", "mask" };
+    AttrNumber a_tier = get_attnum(target, "tier");
+    const char *selected_t[] = { "id", "tier", "mask" };
+    const char *selected_nt[] = { "id", "mask" };
     const char *column = NULL;
-    Relation parent = lp_pg_read_parent(target, &column, selected, 3);
+    Relation parent = lp_pg_read_parent(target, &column,
+        a_tier != InvalidAttrNumber ? selected_t : selected_nt,
+        a_tier != InvalidAttrNumber ? 3 : 2);
     PresenceKey *keys = palloc_extended(count * sizeof(*keys), MCXT_ALLOC_HUGE);
     for (size_t i = 0; i < count; i++) keys[i] = (PresenceKey){ .id = ids[i], .ordinal = (int64)i + 1 };
-    EntityMetaCtx ctx = { get_attnum(target, "tier"), get_attnum(target, "mask"), out_map };
+    EntityMetaCtx ctx = { a_tier, get_attnum(target, "mask"), out_map };
     lp_pg_indexed_keys(parent, column, keys, count, entity_meta_visit, &ctx);
     pfree(keys);
     table_close(parent, NoLock);
+    if (a_tier == InvalidAttrNumber) {
+        int16 *tiers = palloc(sizeof(int16) * count);
+        lp_pg_lookup_entity_tiers(ids, count, tiers);
+        for (size_t i = 0; i < count; i++) {
+            PgEntityMeta *m = lp_idmap_lookup(out_map, &ids[i]);
+            if (m && m->present && tiers[i] >= 0) m->tier = tiers[i];
+        }
+        pfree(tiers);
+    }
 }
 
 typedef struct { AttrNumber a_rating, a_dev, a_vol, a_matches; lp_idmap *out_map; } StandingMapCtx;

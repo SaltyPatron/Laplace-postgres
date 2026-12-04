@@ -367,6 +367,14 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_salience(occ @extschema@.blake3[]
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_salience';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_salience_df(occ @extschema@.blake3[],
+    OUT ord integer, OUT id @extschema@.blake3, OUT tier smallint,
+    OUT df bigint, OUT total bigint,
+    OUT info_bits double precision, OUT span_lift double precision,
+    OUT loss_contrast double precision, OUT salience double precision) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_salience_df';
+
 -- High-level zero-SPI Native read operators retiring C# inline SQL CTE pyramids.
 CREATE OR REPLACE FUNCTION @extschema@.laplace_response_field(
     seeds bytea[],
@@ -543,3 +551,93 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_chess_player(
     opp_lim integer DEFAULT 25) RETURNS text
     LANGUAGE c STABLE PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_chess_player';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_lexical_senses(
+    term bytea,
+    def_relations text[],
+    lim integer DEFAULT 12,
+    OUT sense bytea,
+    OUT synset bytea,
+    OUT synset_label text,
+    OUT confidence double precision,
+    OUT witnesses bigint) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 12 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_lexical_senses';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_lexical_translations(
+    term text,
+    lim integer DEFAULT 24,
+    OUT translation text,
+    OUT language text,
+    OUT confidence double precision,
+    OUT witnesses bigint) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 24 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_lexical_translations';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_completions(
+    prompt text,
+    lim integer DEFAULT 16,
+    OUT id bytea,
+    OUT label text,
+    OUT best_span integer,
+    OUT total_times bigint,
+    OUT total_paths bigint) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 16 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_completions';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_walk_continuations(
+    topic bytea,
+    steps integer DEFAULT 8,
+    max_stride integer DEFAULT 0,
+    spread double precision DEFAULT 0.25,
+    breadth integer DEFAULT 32,
+    seed bigint DEFAULT NULL,
+    OUT reply text,
+    OUT times double precision,
+    OUT paths bigint) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 16 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_walk_continuations';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_search_code(
+    terms bytea[],
+    path_filter text DEFAULT NULL,
+    lim integer DEFAULT 20,
+    off integer DEFAULT 0,
+    OUT file bytea,
+    OUT file_path text,
+    OUT unit bytea,
+    OUT unit_tier smallint,
+    OUT matched_keys bigint,
+    OUT snippet text) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 20 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_search_code';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_subtrajectory_frechet4d(
+    query @extschema:postgis@.geometry,
+    container @extschema:postgis@.geometry,
+    OUT distance double precision,
+    OUT match_start integer,
+    OUT match_end integer) RETURNS record
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_subtrajectory_frechet4d';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_spectral_anchors(
+    ids @extschema@.blake3[],
+    dims integer DEFAULT 4,
+    fan bigint DEFAULT 512,
+    OUT ordinal integer,
+    OUT id @extschema@.blake3,
+    OUT fiedler_gap double precision,
+    OUT coords double precision[],
+    OUT procrustes_shift double precision) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_spectral_anchors';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_gram_schmidt_novelty(
+    vectors double precision[],
+    dim integer,
+    OUT ordinal integer,
+    OUT residual_norm double precision,
+    OUT basis double precision[]) RETURNS SETOF record
+    LANGUAGE c IMMUTABLE STRICT ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_gram_schmidt_novelty';

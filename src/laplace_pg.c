@@ -266,18 +266,46 @@ static int32 geom_srid_of(Datum geometry){
     }
     return DatumGetInt32(OidFunctionCall1(getter, geometry));
 }
+typedef struct { double *dst; size_t at; } GeoSpanGather;
+static bool gather_zm_span(void *context, const lp_ewkb_span *span){
+    GeoSpanGather *g = context;
+    for (size_t i = 0; i < span->count; i++) {
+        lp_ewkb_vertex(span, i, g->dst + 4 * g->at);
+        g->at++;
+    }
+    return true;
+}
+Geo lp_pg_geo_general_zm(Datum d, uint32 root_type){
+    bytea *ewkb = lp_pg_path_export(d);
+    lp_ewkb_info info;
+    if (!lp_ewkb_visit((const uint8 *)VARDATA_ANY(ewkb), VARSIZE_ANY_EXHDR(ewkb), NULL, NULL, &info)) {
+        pfree(ewkb);
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("laplace: expected a complete GeometryZM")));
+    }
+    Geo r = { .type = root_type, .p = { NULL, 0 } };
+    if (info.vertices > 0) {
+        if (info.vertices > MaxAllocSize / (4 * sizeof(double))) {
+            pfree(ewkb);
+            ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("laplace: geometry has too many vertices")));
+        }
+        double *buf = palloc(info.vertices * (4 * sizeof(double)));
+        GeoSpanGather gather = { buf, 0 };
+        lp_ewkb_visit((const uint8 *)VARDATA_ANY(ewkb), VARSIZE_ANY_EXHDR(ewkb), gather_zm_span, &gather, NULL);
+        r.p = lp_path_block(buf, gather.at);
+    }
+    pfree(ewkb);
+    return r;
+}
+
 static bytea *enrich_path_ewkb(Datum rec_geom, Datum inc_geom){
-    bytea *a = lp_pg_path_ewkb(rec_geom), *b = lp_pg_path_ewkb(inc_geom);
-    lp_path recorded = lp_path_of((const uint8 *)VARDATA_ANY(a), VARSIZE_ANY_EXHDR(a));
-    lp_path incoming = lp_path_of((const uint8 *)VARDATA_ANY(b), VARSIZE_ANY_EXHDR(b));
-    size_t size = lp_ewkb_enrich_path(recorded, incoming, NULL, 0);
-    if (!size) { pfree(a); pfree(b); return NULL; }
+    Geo recorded = geo_of(rec_geom), incoming = geo_of(inc_geom);
+    size_t size = lp_ewkb_enrich_path(recorded.p, incoming.p, NULL, 0);
+    if (!size) return NULL;
     if (size > MaxAllocSize - VARHDRSZ)
         ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("laplace: enriched path exceeds the geometry allocation limit")));
     bytea *out = palloc(VARHDRSZ + size);
     SET_VARSIZE(out, VARHDRSZ + size);
-    lp_ewkb_enrich_path(recorded, incoming, (uint8 *)VARDATA(out), size);
-    pfree(a); pfree(b);
+    lp_ewkb_enrich_path(recorded.p, incoming.p, (uint8 *)VARDATA(out), size);
     return out;
 }
 Datum lp_pg_path_enrich_datum(Datum recorded, Datum incoming){
@@ -935,9 +963,10 @@ Datum laplace_estate_summary(PG_FUNCTION_ARGS) {
     }
 
     int64 *tier_counts = exact ? palloc0(sizeof(int64) * 256) : NULL;
+    bool ent_has_tier = (get_attnum(lp_pg_relation("entity"), "tier") != InvalidAttrNumber);
     PartRelStats ent_s, path_s, att_s, con_s;
-    collect_canonical_stats("entity", exact, tier_counts, &ent_s);
-    collect_canonical_stats("physicality", exact, NULL, &path_s);
+    collect_canonical_stats("entity", exact, ent_has_tier ? tier_counts : NULL, &ent_s);
+    collect_canonical_stats("physicality", exact, ent_has_tier ? NULL : tier_counts, &path_s);
     collect_canonical_stats("attestation", exact, NULL, &att_s);
     collect_canonical_stats("consensus", exact, NULL, &con_s);
     int64 db_bytes = exact
@@ -1173,50 +1202,90 @@ Datum laplace_entity_tier_sample(PG_FUNCTION_ARGS)
 {
     TupleDesc td;
     Tuplestorestate *ts = set_begin(fcinfo, "laplace_entity_tier_sample", &td);
-    Oid target = lp_pg_relation("entity");
+    const char *relname = "physicality";
+    Oid target = lp_pg_relation(relname);
     const char *cols[] = { "tier" }, *col = NULL;
     Relation ep = lp_pg_read_parent(target, &col, cols, 1);
     AttrNumber a_tier = get_attnum(target, "tier");
     table_close(ep, NoLock);
 
     const Oid *parts = NULL;
-    int nparts = lp_pg_canonical_partitions("entity", &parts, NULL, NULL, NULL);
+    const int16 *min_t = NULL, *max_t = NULL;
+    int nparts = lp_pg_canonical_partitions(relname, &parts, NULL, NULL, NULL);
+    (void)lp_pg_canonical_tier_bounds(relname, &min_t, &max_t);
+    bool by_tier = (min_t && max_t && nparts > 0 && max_t[0] != INT16_MAX);
     double est_total = 0.0;
+    double *part_est = palloc0(sizeof(double) * (Size)(nparts > 0 ? nparts : 1));
     for (int p = 0; p < nparts; p++) {
         HeapTuple ctup = SearchSysCache1(RELOID, ObjectIdGetDatum(parts[p]));
         if (HeapTupleIsValid(ctup)) {
             Form_pg_class c = (Form_pg_class)GETSTRUCT(ctup);
-            if (c->reltuples > 0.0f) est_total += c->reltuples;
+            if (c->reltuples > 0.0f) {
+                part_est[p] = c->reltuples;
+                est_total += c->reltuples;
+            }
             ReleaseSysCache(ctup);
         }
     }
 
-    int step = (nparts >= 8 && est_total >= 100000.0) ? Max(1, nparts / 4) : 1;
     int64 counts[256] = {0};
-    int sampled = 0;
+    double scale = 1.0;
     Snapshot snap = GetActiveSnapshot();
-    for (int p = 0; p < nparts; p += step) {
-        CHECK_FOR_INTERRUPTS();
-        sampled++;
-        Relation part = table_open(parts[p], AccessShareLock);
-        TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
-        TupleTableSlot *slot = table_slot_create(part, NULL);
-        while (table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
+    if (by_tier) {
+        /* Never stride across tier-range partitions (striding drops entire tiers).
+         * On large tables, single-tier partitions (t0..t7) read O(1) reltuples;
+         * mixed-tier partitions (t8plus) and small tables scan exactly. */
+        for (int p = 0; p < nparts; p++) {
             CHECK_FOR_INTERRUPTS();
-            bool isnull = true;
-            Datum dt = slot_getattr(slot, a_tier, &isnull);
-            if (!isnull) {
-                int16 tier = DatumGetInt16(dt);
-                if (tier >= 0 && tier <= 255) counts[tier]++;
+            if (est_total >= 100000.0 && min_t[p] == max_t[p] &&
+                min_t[p] >= 0 && min_t[p] <= 255 && part_est[p] > 0.0) {
+                counts[min_t[p]] += (int64)llround(part_est[p]);
+                continue;
             }
-            ExecClearTuple(slot);
+            Relation part = table_open(parts[p], AccessShareLock);
+            TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
+            TupleTableSlot *slot = table_slot_create(part, NULL);
+            while (table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
+                CHECK_FOR_INTERRUPTS();
+                bool isnull = true;
+                Datum dt = slot_getattr(slot, a_tier, &isnull);
+                if (!isnull) {
+                    int16 tier = DatumGetInt16(dt);
+                    if (tier >= 0 && tier <= 255) counts[tier]++;
+                }
+                ExecClearTuple(slot);
+            }
+            ExecDropSingleTupleTableSlot(slot);
+            table_endscan(scan);
+            table_close(part, NoLock);
         }
-        ExecDropSingleTupleTableSlot(slot);
-        table_endscan(scan);
-        table_close(part, NoLock);
+    } else {
+        int step = (nparts >= 8 && est_total >= 100000.0) ? Max(1, nparts / 4) : 1;
+        int sampled = 0;
+        for (int p = 0; p < nparts; p += step) {
+            CHECK_FOR_INTERRUPTS();
+            sampled++;
+            Relation part = table_open(parts[p], AccessShareLock);
+            TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
+            TupleTableSlot *slot = table_slot_create(part, NULL);
+            while (table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
+                CHECK_FOR_INTERRUPTS();
+                bool isnull = true;
+                Datum dt = slot_getattr(slot, a_tier, &isnull);
+                if (!isnull) {
+                    int16 tier = DatumGetInt16(dt);
+                    if (tier >= 0 && tier <= 255) counts[tier]++;
+                }
+                ExecClearTuple(slot);
+            }
+            ExecDropSingleTupleTableSlot(slot);
+            table_endscan(scan);
+            table_close(part, NoLock);
+        }
+        scale = sampled > 0 ? ((double)nparts / (double)sampled) : 1.0;
     }
+    pfree(part_est);
 
-    double scale = sampled > 0 ? ((double)nparts / (double)sampled) : 1.0;
     for (int t = 0; t <= 255; t++) {
         if (!counts[t]) continue;
         Datum v[2] = { Int16GetDatum((int16)t), Int64GetDatum((int64)llround((double)counts[t] * scale)) };
@@ -1252,7 +1321,8 @@ PG_FUNCTION_INFO_V1(laplace_entity_tier_count);
 Datum laplace_entity_tier_count(PG_FUNCTION_ARGS)
 {
     int16 target_tier = PG_GETARG_INT16(0);
-    Oid target = lp_pg_relation("entity");
+    const char *relname = "physicality";
+    Oid target = lp_pg_relation(relname);
     const char *cols[] = { "tier" }, *col = NULL;
     Relation ep = lp_pg_read_parent(target, &col, cols, 1);
     AttrNumber a_tier = get_attnum(target, "tier");
@@ -1260,8 +1330,8 @@ Datum laplace_entity_tier_count(PG_FUNCTION_ARGS)
 
     const Oid *parts = NULL;
     const int16 *min_t = NULL, *max_t = NULL;
-    int nparts = lp_pg_canonical_partitions("entity", &parts, NULL, NULL, NULL);
-    (void)lp_pg_canonical_tier_bounds("entity", &min_t, &max_t);
+    int nparts = lp_pg_canonical_partitions(relname, &parts, NULL, NULL, NULL);
+    (void)lp_pg_canonical_tier_bounds(relname, &min_t, &max_t);
     Snapshot snap = GetActiveSnapshot();
     int64 total = 0;
 

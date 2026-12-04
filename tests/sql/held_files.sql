@@ -15,8 +15,8 @@ SELECT content,laplace_compose(ARRAY[pg_temp.leaf(2*n::integer),pg_temp.leaf(2*n
 FROM unnest(ARRAY['alpha','beta','gamma','delta','one','two','three','source','epsilon']) WITH ORDINALITY w(content,n);
 CREATE FUNCTION pg_temp.word(label text) RETURNS blake3 LANGUAGE sql STABLE
 RETURN (SELECT id FROM held_words WHERE content=label);
-INSERT INTO entity(id,tier,coord,hilbert)
-SELECT id,1,laplace_coord(content),laplace_hilbert(content) FROM held_words;
+INSERT INTO entity(id,coord,hilbert)
+SELECT id,laplace_coord(content),laplace_hilbert(content) FROM held_words;
 INSERT INTO physicality(entity,tier,path)
 SELECT id,1,path FROM held_words;
 CREATE FUNCTION pg_temp.held_node(parts blake3[],metadata bigint[] DEFAULT NULL) RETURNS blake3
@@ -25,8 +25,9 @@ DECLARE composed blake3:=laplace_compose(parts); point geometry; path geometry:=
         coord geometry; altitude smallint; hilbert bigint;
 BEGIN
   SELECT ST_GeomFromEWKB(laplace_centroid4d_ewkb(coalesce(e.coord,ST_GeomFromEWKB(laplace_cp_coord_ewkb(laplace_codepoint(p)))))),
-         (max(coalesce(e.tier,0))+1)::smallint
-    INTO coord,altitude FROM unnest(parts) p LEFT JOIN entity e ON e.id=p;
+         (max(coalesce(ph.tier,0))+1)::smallint
+    INTO coord,altitude FROM unnest(parts) p LEFT JOIN entity e ON e.id=p
+    LEFT JOIN LATERAL (SELECT max(tier) AS tier FROM physicality WHERE entity=p) ph ON true;
   hilbert:=laplace_hilbert4(coord);
   IF metadata IS NOT NULL THEN
     FOR i IN 1..cardinality(metadata) LOOP
@@ -34,7 +35,7 @@ BEGIN
       path:=ST_SetPoint(path,i-1,ST_MakePoint(ST_X(point),ST_Y(point),ST_Z(point),ST_M(point)+metadata[i]));
     END LOOP;
   END IF;
-  INSERT INTO entity(id,tier,coord,hilbert) VALUES(composed,altitude,coord,hilbert) ON CONFLICT DO NOTHING;
+  INSERT INTO entity(id,coord,hilbert) VALUES(composed,coord,hilbert) ON CONFLICT DO NOTHING;
   INSERT INTO physicality(entity,tier,path) VALUES(composed,altitude,path) ON CONFLICT DO NOTHING;
   RETURN composed;
 END $$;

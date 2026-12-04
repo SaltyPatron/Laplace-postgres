@@ -28,7 +28,7 @@ WITH padding AS MATERIALIZED (
 SELECT i,id,coord,laplace_hilbert4(coord) AS hilbert,
  ST_SetPoint(path,0,ST_MakePoint(ST_X(ST_PointN(path,1)),ST_Y(ST_PointN(path,1)),ST_Z(ST_PointN(path,1)),ST_M(ST_PointN(path,1))+1073741824)) path
 FROM composed;
-INSERT INTO public.entity(id,tier,coord,hilbert) SELECT id,1,coord,hilbert FROM dense_expected;
+INSERT INTO public.entity(id,coord,hilbert) SELECT id,coord,hilbert FROM dense_expected;
 INSERT INTO public.physicality(entity,tier,path)
  SELECT id,1,path FROM dense_expected ORDER BY i;
 SET LOCAL work_mem='64kB';
@@ -104,7 +104,7 @@ WITH children AS (
  FROM children
 )
 SELECT *,laplace_hilbert4(coord) AS hilbert FROM paths;
-INSERT INTO public.entity(id,tier,coord,hilbert) SELECT id,1,coord,hilbert FROM sparse_expected;
+INSERT INTO public.entity(id,coord,hilbert) SELECT id,coord,hilbert FROM sparse_expected;
 INSERT INTO public.physicality(entity,tier,path) SELECT id,1,path FROM sparse_expected;
 DO $$ DECLARE before_scans bigint; after_scans bigint; found bigint; selected oid[]; BEGIN
  SELECT array_agg(h.inhrelid) INTO selected FROM pg_inherits h

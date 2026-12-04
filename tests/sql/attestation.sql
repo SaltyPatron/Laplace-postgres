@@ -17,11 +17,13 @@ CREATE UNLOGGED TABLE stage.attestation_test (
 -- Real canonical content, coordinates and containment paths. Tier-0 atoms
 -- remain in the mapped cache; no codepoint rows are inserted in the database.
 CREATE TEMP TABLE series_words AS SELECT unnest(ARRAY['lpcheckxdog','lpcheckxis','lpcheckxnoun','lpcheckxsource','lpcheckxfile','lpcheckxone','lpcheckxtwo','lpcheckxthree']) AS content;
-INSERT INTO entity (id, tier, coord, hilbert)
-  SELECT laplace_id(content), laplace_tier(content), laplace_coord(content), laplace_hilbert(content) FROM series_words;
+INSERT INTO entity (id, coord, hilbert)
+  SELECT laplace_id(content), laplace_coord(content), laplace_hilbert(content) FROM series_words
+  ON CONFLICT DO NOTHING;
 INSERT INTO physicality (entity, tier, path)
   SELECT laplace_id(content), laplace_tier(content),
-    laplace_path(ARRAY(SELECT laplace_cp_id(ascii(c)) FROM regexp_split_to_table(content, '') c)) FROM series_words;
+    laplace_path(ARRAY(SELECT laplace_cp_id(ascii(c)) FROM regexp_split_to_table(content, '') c)) FROM series_words
+  ON CONFLICT DO NOTHING;
 CREATE FUNCTION pg_temp.series_node(parts blake3[], kind text DEFAULT NULL, metadata bigint[] DEFAULT NULL) RETURNS blake3
 LANGUAGE plpgsql AS $$
 DECLARE composed blake3 := laplace_compose(parts); point geometry; path geometry := laplace_path(parts);
@@ -32,8 +34,9 @@ BEGIN
   SELECT ST_GeomFromEWKB(laplace_centroid4d_ewkb(
            coalesce(e.coord,ST_GeomFromEWKB(laplace_cp_coord_ewkb(laplace_codepoint(p))),
                     laplace_coord('lpcheckxleaf')))),
-         (max(coalesce(e.tier,0)) + 1)::smallint
-    INTO coord, altitude FROM unnest(parts) p LEFT JOIN entity e ON e.id = p;
+         (max(coalesce(ph.tier,0)) + 1)::smallint
+    INTO coord, altitude FROM unnest(parts) p LEFT JOIN entity e ON e.id = p
+    LEFT JOIN LATERAL (SELECT max(tier) AS tier FROM physicality WHERE entity = p) ph ON true;
   hilbert := laplace_hilbert4(coord);
   IF kind IS NOT NULL THEN carrier := laplace_mask_slot('kind', kind); END IF;
   IF metadata IS NOT NULL THEN
@@ -43,7 +46,7 @@ BEGIN
       path := ST_SetPoint(path, i - 1, ST_MakePoint(ST_X(point), ST_Y(point), ST_Z(point), ST_M(point) + metadata[i]));
     END LOOP;
   END IF;
-  INSERT INTO entity (id, tier, coord, hilbert, mask) VALUES (composed, altitude, coord, hilbert, carrier) ON CONFLICT DO NOTHING;
+  INSERT INTO entity (id, coord, hilbert, mask) VALUES (composed, coord, hilbert, carrier) ON CONFLICT DO NOTHING;
   INSERT INTO physicality (entity, tier, path, mask) VALUES (composed, altitude, path, carrier) ON CONFLICT DO NOTHING;
   RETURN composed;
 END $$;
@@ -670,7 +673,6 @@ BEGIN
   INSERT INTO attestation(claim,witness,lineage,games,tokens,score,"position",trust) VALUES (inner_source,inner_source,NULL,0,0,0,NULL,0.85);
   outer_source := pg_temp.series_node(ARRAY[laplace_id('lpcheckxthree'),inner_source], 'file', ARRAY[4294967296,0]::bigint[]);
   INSERT INTO attestation(claim,witness,lineage,games,tokens,score,"position",trust) VALUES (outer_source,outer_source,NULL,0,0,0,NULL,0.85);
-  UPDATE entity SET tier=1 WHERE id=outer_source;
   UPDATE physicality SET tier=1 WHERE entity=outer_source;
   SELECT count(*) INTO found FROM laplace_attested(ARRAY[a,a])
     WHERE witness AND trunk IN (inner_source,outer_source) AND games=1000 AND score=1000;
@@ -742,8 +744,8 @@ DECLARE c blake3; cls blake3 := laplace_text_id('DerivedCalculation');
         calculated blake3; curated blake3; first_source blake3; second_source blake3;
         expected record; actual consensus%ROWTYPE; found integer;
 BEGIN
-  INSERT INTO entity (id,tier,coord,hilbert) VALUES
-    (cls,laplace_tier('DerivedCalculation'),laplace_coord('DerivedCalculation'),laplace_hilbert('DerivedCalculation'))
+  INSERT INTO entity (id,coord,hilbert) VALUES
+    (cls,laplace_coord('DerivedCalculation'),laplace_hilbert('DerivedCalculation'))
     ON CONFLICT DO NOTHING; -- the registry class may already be stored by real sources
   INSERT INTO physicality (entity,tier,path) VALUES
     (cls,laplace_tier('DerivedCalculation'),
@@ -1016,8 +1018,8 @@ DECLARE
   cl_w2 blake3 := laplace_compose(ARRAY[w_shared, rel, w_next2]);
   r1 double precision; r2 double precision;
 BEGIN
-  INSERT INTO entity(id,tier,coord,hilbert)
-  SELECT v.id, v.t, laplace_coord(v.lbl), laplace_hilbert(v.lbl)
+  INSERT INTO entity(id,coord,hilbert)
+  SELECT v.id, laplace_coord(v.lbl), laplace_hilbert(v.lbl)
   FROM (VALUES
     (w_prefix, 1::smallint, 'scopedprefix'),
     (w_shared, 1::smallint, 'scopedshared'),
@@ -1033,15 +1035,14 @@ BEGIN
   ) v(id, t, lbl);
 
   INSERT INTO physicality(entity,tier,path,mask)
-  SELECT e.id, e.tier, p.path, p.mask
+  SELECT p.id, p.t, p.path, p.mask
   FROM (VALUES
-    (obs_w1, laplace_path(ARRAY[w_prefix, w_shared, w_next1]), 0::bigint),
-    (obs_w2, laplace_path(ARRAY[w_prefix, w_shared, w_next2]), 0::bigint),
-    (doc_w1, laplace_path(ARRAY[obs_w1, w_extra]), 0::bigint),
-    (cl_both, laplace_path(ARRAY[w_shared, rel, w_next1]), laplace_mask_slot('kind','claim')),
-    (cl_w2, laplace_path(ARRAY[w_shared, rel, w_next2]), laplace_mask_slot('kind','claim'))
-  ) p(id, path, mask)
-  JOIN entity e ON e.id = p.id;
+    (obs_w1, 2::smallint, laplace_path(ARRAY[w_prefix, w_shared, w_next1]), 0::bigint),
+    (obs_w2, 2::smallint, laplace_path(ARRAY[w_prefix, w_shared, w_next2]), 0::bigint),
+    (doc_w1, 3::smallint, laplace_path(ARRAY[obs_w1, w_extra]), 0::bigint),
+    (cl_both, 2::smallint, laplace_path(ARRAY[w_shared, rel, w_next1]), laplace_mask_slot('kind','claim')),
+    (cl_w2, 2::smallint, laplace_path(ARRAY[w_shared, rel, w_next2]), laplace_mask_slot('kind','claim'))
+  ) p(id, t, path, mask);
 
   INSERT INTO consensus(claim,rating,deviation,volatility,matches) VALUES
     (cl_both, 1500, 350, 0.06, 2),

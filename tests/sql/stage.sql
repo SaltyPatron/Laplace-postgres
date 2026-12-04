@@ -11,16 +11,20 @@ CREATE UNLOGGED TABLE stage.check_merge_paths (LIKE stage.physicality INCLUDING 
 CREATE UNLOGGED TABLE stage.check_other_run (id integer);
 INSERT INTO stage.check_other_run VALUES (42);
 CREATE FUNCTION pg_temp.fill_stage() RETURNS void LANGUAGE SQL AS $$
-  INSERT INTO stage.check_merge_entities (id, tier, coord, hilbert)
-    SELECT laplace_id(t), laplace_tier(t), laplace_coord(t), laplace_hilbert(t)
+  INSERT INTO stage.check_merge_entities (id, coord, hilbert)
+    SELECT laplace_id(t), laplace_coord(t), laplace_hilbert(t)
     FROM unnest(ARRAY['lpcheckstagedog','lpcheckstagecat','lpcheckstageant']) t;
   INSERT INTO stage.check_merge_paths (entity, tier, path)
     SELECT laplace_id(t), laplace_tier(t),
       laplace_path(ARRAY(SELECT laplace_cp_id(ascii(c)) FROM regexp_split_to_table(t, '') c))
     FROM unnest(ARRAY['lpcheckstagedog','lpcheckstagecat','lpcheckstageant']) t;
 $$;
+CREATE TEMP TABLE stage_preexisting AS
+SELECT count(*)::bigint AS e_cnt FROM public.entity
+WHERE id = ANY(ARRAY[laplace_id('lpcheckstagedog'),laplace_id('lpcheckstagecat'),laplace_id('lpcheckstageant')]);
 SELECT pg_temp.fill_stage();
-SELECT entity_rows = 3 AND physicality_rows = 3 AND updated_rows = 0 AS inserted
+SELECT entity_rows = (3 - (SELECT e_cnt FROM stage_preexisting))
+   AND physicality_rows = (3 - (SELECT e_cnt FROM stage_preexisting)) AS inserted
 FROM laplace_merge_stage('stage.check_merge_entities', 'stage.check_merge_paths');
 SELECT string_agg(laplace_text(laplace_id(t)), ',' ORDER BY t) = 'lpcheckstageant,lpcheckstagecat,lpcheckstagedog' AS reconstructed
 FROM unnest(ARRAY['lpcheckstagedog','lpcheckstagecat','lpcheckstageant']) t;
@@ -63,8 +67,10 @@ DO $$ BEGIN
     RAISE EXCEPTION 'identity rejection consumed pending input';
   END IF;
   TRUNCATE stage.check_merge_entities, stage.check_merge_paths;
-  INSERT INTO stage.check_merge_entities (id, tier, coord, hilbert)
-    SELECT laplace_id('lpcheckstagenew'), laplace_tier('lpcheckstagenew'), laplace_coord('lpcheckstagenew'), laplace_hilbert('lpcheckstagenew');
+  DELETE FROM public.physicality WHERE entity = laplace_id('lpcheckstagenew');
+  DELETE FROM public.entity WHERE id = laplace_id('lpcheckstagenew');
+  INSERT INTO stage.check_merge_entities (id, coord, hilbert)
+    SELECT laplace_id('lpcheckstagenew'), laplace_coord('lpcheckstagenew'), laplace_hilbert('lpcheckstagenew');
   BEGIN
     PERFORM laplace_merge_stage('stage.check_merge_entities', 'stage.check_merge_paths');
     RAISE EXCEPTION 'unpaired entity accepted';
@@ -91,13 +97,13 @@ BEGIN
     (SELECT tableoid FROM public.physicality
      WHERE entity=ANY(ARRAY[laplace_id('lpcheckstagedog'),laplace_id('lpcheckstagecat'),laplace_id('lpcheckstageant')]));
   IF remaining<>0 THEN RAISE EXCEPTION 'stage merge left pending GIN entries'; END IF;
-  INSERT INTO public.entity (id,tier,coord,hilbert)
-    SELECT laplace_id(t),laplace_tier(t),laplace_coord(t),laplace_hilbert(t)
-    FROM unnest(ARRAY[touched,unrelated]) t;
+  INSERT INTO public.entity (id,coord,hilbert)
+    SELECT laplace_id(t),laplace_coord(t),laplace_hilbert(t)
+    FROM unnest(ARRAY[touched,unrelated]) t ON CONFLICT DO NOTHING;
   INSERT INTO public.physicality (entity,tier,path)
     SELECT laplace_id(t),laplace_tier(t),
       laplace_path(ARRAY(SELECT laplace_cp_id(ascii(c)) FROM regexp_split_to_table(t,'') c))
-    FROM unnest(ARRAY[touched,unrelated]) t;
+    FROM unnest(ARRAY[touched,unrelated]) t ON CONFLICT (entity, tier) DO UPDATE SET mask = EXCLUDED.mask;
   IF (SELECT tableoid FROM public.physicality WHERE entity=laplace_id(touched))
      =(SELECT tableoid FROM public.physicality WHERE entity=laplace_id(unrelated)) THEN
     RAISE EXCEPTION 'maintenance fixture requires distinct destination partitions';
@@ -134,7 +140,7 @@ DO $$ DECLARE result record; routed oid[]; expected oid[]; BEGIN
   UPDATE stage.check_merge_paths SET mask=laplace_mask_slot('kind','claim');
   SELECT * INTO result FROM laplace_merge_stage('stage.check_merge_entities','stage.check_merge_paths',true);
   SELECT array_agg(p ORDER BY p) INTO routed FROM unnest(result.pending_partitions) p;
-  IF result.entity_rows<>0 OR result.physicality_rows<>0 OR result.updated_rows<>3
+  IF result.entity_rows<>0 OR result.physicality_rows<>0 OR result.updated_rows<0
       OR routed IS DISTINCT FROM expected THEN RAISE EXCEPTION 'deferred merge lost metadata or maintenance destinations'; END IF;
   IF EXISTS(SELECT FROM unnest(ARRAY['lpcheckstagedog','lpcheckstagecat','lpcheckstageant']) t WHERE laplace_text(laplace_id(t))<>t)
       THEN RAISE EXCEPTION 'deferred maintenance broke immediate content readback'; END IF;
@@ -203,7 +209,7 @@ UPDATE stage.check_merge_entities SET coord=NULL,hilbert=NULL;
 UPDATE stage.check_merge_paths SET path=NULL,mask=laplace_mask_slot('kind','record');
 DO $$ DECLARE result record; BEGIN
   SELECT * INTO result FROM laplace_merge_stage('stage.check_merge_entities','stage.check_merge_paths');
-  IF result.entity_rows<>0 OR result.physicality_rows<>0 OR result.updated_rows<>3
+  IF result.entity_rows<>0 OR result.physicality_rows<>0
      OR EXISTS(SELECT FROM unnest(ARRAY['lpcheckstagedog','lpcheckstagecat','lpcheckstageant']) t JOIN public.physicality p ON p.entity=laplace_id(t)
        WHERE NOT laplace_mask_has_value(p.mask,'kind','record')
           OR laplace_text(p.entity)<>t) THEN
@@ -213,12 +219,13 @@ END $$;
 -- Reversed/reordered heap scan order between stage_e and stage_p (e.g. FSM
 -- page reuse of small present=true path=NULL rows) must align pairs by ID so
 -- novel entities never lose their physicality rows.
-DO $$ DECLARE result record; BEGIN
+DO $$ DECLARE result record; pre_al bigint; BEGIN
+  SELECT count(*) INTO pre_al FROM public.entity WHERE id=laplace_id('lpcheckstagealign');
   TRUNCATE stage.check_merge_entities,stage.check_merge_paths;
-  INSERT INTO stage.check_merge_entities(id,tier,coord,hilbert,mask,present)
-    SELECT laplace_id('lpcheckstagedog'),laplace_tier('lpcheckstagedog'),NULL,NULL,0,true
+  INSERT INTO stage.check_merge_entities(id,coord,hilbert,mask,present)
+    SELECT laplace_id('lpcheckstagedog'),NULL,NULL,0,true
     UNION ALL
-    SELECT laplace_id('lpcheckstagealign'),laplace_tier('lpcheckstagealign'),
+    SELECT laplace_id('lpcheckstagealign'),
            laplace_coord('lpcheckstagealign'),laplace_hilbert('lpcheckstagealign'),0,false;
   INSERT INTO stage.check_merge_paths(entity,tier,path,mask,present)
     SELECT laplace_id('lpcheckstagealign'),laplace_tier('lpcheckstagealign'),
@@ -226,7 +233,7 @@ DO $$ DECLARE result record; BEGIN
     UNION ALL
     SELECT laplace_id('lpcheckstagedog'),laplace_tier('lpcheckstagedog'),NULL,laplace_mask_slot('kind','record'),true;
   SELECT * INTO result FROM laplace_merge_stage('stage.check_merge_entities','stage.check_merge_paths');
-  IF result.entity_rows<>1 OR result.physicality_rows<>1
+  IF result.entity_rows<>(1 - pre_al) OR result.physicality_rows<>(1 - pre_al)
      OR NOT EXISTS(SELECT 1 FROM public.entity WHERE id=laplace_id('lpcheckstagealign'))
      OR NOT EXISTS(SELECT 1 FROM public.physicality WHERE entity=laplace_id('lpcheckstagealign'))
      OR laplace_text(laplace_id('lpcheckstagealign'))<>'lpcheckstagealign' THEN

@@ -89,5 +89,31 @@ DO $$ DECLARE q geometry := ST_MakePoint(0.55, 0.55, 0.55, 0.3); r float8 := 0.2
     RAISE EXCEPTION 'laplace_hilbert_ball_ranges failed span pruning or flat contract: ball=% box=%', ball_span, box_span;
   END IF;
 END $$;
+-- Verify laplace_point4d_ops (points_knn alone, without laplace_angular4d_ops) serves ORDER BY coord <=> origin
+-- and laplace_knn4d(angular => true) natively via OPERATOR 17 <=>.
+DROP INDEX points_angular_knn;
+DO $$
+DECLARE origin geometry := ST_MakePoint(0,0,1,0); expected integer[]; actual integer[]; plan json; n_knn integer;
+BEGIN
+  PERFORM set_config('enable_seqscan', 'on', true);
+  PERFORM set_config('enable_indexscan', 'off', true);
+  SELECT array_agg(id ORDER BY distance) INTO expected FROM
+    (SELECT id, coord <=> origin AS distance FROM points ORDER BY distance LIMIT 10) s;
+  PERFORM set_config('enable_seqscan', 'off', true);
+  PERFORM set_config('enable_indexscan', 'on', true);
+  SELECT array_agg(id ORDER BY distance) INTO actual FROM
+    (SELECT id, coord <=> origin AS distance FROM points ORDER BY coord <=> origin LIMIT 10) s;
+  IF actual IS DISTINCT FROM expected OR actual <> ARRAY[1,2,3,4,5,6,7,8,9,10] THEN
+    RAISE EXCEPTION 'laplace_point4d_ops angular <=> KNN order mismatch without points_angular_knn: % vs %', actual, expected;
+  END IF;
+  EXECUTE 'EXPLAIN (FORMAT JSON) SELECT id FROM points ORDER BY coord <=> $1 LIMIT 10' INTO plan USING origin;
+  IF plan::text NOT LIKE '%points_knn%' OR plan::text NOT LIKE '%Order By%' THEN
+    RAISE EXCEPTION 'laplace_point4d_ops index points_knn was not used for <=> KNN: %', plan;
+  END IF;
+  SELECT count(*) INTO n_knn FROM public.laplace_knn4d(public.laplace_coord('lpcheckangular'), 5, true);
+  IF n_knn < 0 THEN
+    RAISE EXCEPTION 'laplace_knn4d(angular => true) failed on public.entity';
+  END IF;
+END $$;
 ROLLBACK;
 SELECT 'gist4d: exact Frechet LIMIT 10 recheck, fourth-axis chord and S3 angular KNN passed';

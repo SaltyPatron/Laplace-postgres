@@ -17,7 +17,7 @@ SELECT laplace_compose(parts),greatest(laplace_tier('dog'),laplace_tier('cat'))+
 FROM (SELECT ARRAY[laplace_id('dog'),laplace_id('dog'),laplace_id('cat')] AS parts,
   ST_GeomFromEWKB((SELECT laplace_centroid4d_ewkb(p) FROM unnest(ARRAY[
     laplace_coord('dog'),laplace_coord('dog'),laplace_coord('cat')]) p)) AS point) composed;
-INSERT INTO entity(id,tier,coord,hilbert) SELECT id,tier,coord,hilbert FROM curve_fixture ON CONFLICT DO NOTHING;
+INSERT INTO entity(id,coord,hilbert) SELECT id,coord,hilbert FROM curve_fixture ON CONFLICT DO NOTHING;
 INSERT INTO physicality(entity,tier,path) SELECT id,tier,path FROM curve_fixture ON CONFLICT DO NOTHING;
 CREATE FUNCTION pg_temp.cp_point(cp integer) RETURNS geometry LANGUAGE SQL IMMUTABLE
 BEGIN ATOMIC SELECT ST_GeomFromEWKB(laplace_cp_coord_ewkb(cp)); END;
@@ -84,6 +84,27 @@ BEGIN
     IF laplace_frechet4d(cat_c,caaat_c)<>0 THEN
       RAISE EXCEPTION 'frechet4d(cat,caaat) should absorb continuous repeat runs to 0, got %', laplace_frechet4d(cat_c,caaat_c);
     END IF;
+    -- Sub-trajectory 4D Frechet aligns [dog, cat] onto [dog, dog, cat] at window [2..3] with distance 0.
+    DECLARE
+      sub_q geometry := ST_MakeLine(ARRAY[laplace_coord('dog'), laplace_coord('cat')]);
+      sub_r record;
+      gs_n integer;
+    BEGIN
+      SELECT * INTO sub_r FROM laplace_subtrajectory_frechet4d(sub_q, run_line);
+      IF sub_r.distance <> 0 OR sub_r.match_start <> 2 OR sub_r.match_end <> 3 THEN
+        RAISE EXCEPTION 'laplace_subtrajectory_frechet4d mismatch: dist=%, start=%, end=%',
+          sub_r.distance, sub_r.match_start, sub_r.match_end;
+      END IF;
+      -- Gram-Schmidt novelty: [1,0,0], [2,0,0] (collinear -> residual 0), [0,3,0] (orthogonal -> residual 3).
+      SELECT count(*) INTO gs_n FROM laplace_gram_schmidt_novelty(
+        ARRAY[1.0,0.0,0.0, 2.0,0.0,0.0, 0.0,3.0,0.0]::float8[], 3) g
+      WHERE (g.ordinal = 1 AND abs(g.residual_norm - 1.0) < 1e-12)
+         OR (g.ordinal = 2 AND g.residual_norm = 0.0)
+         OR (g.ordinal = 3 AND abs(g.residual_norm - 3.0) < 1e-12);
+      IF gs_n <> 3 THEN
+        RAISE EXCEPTION 'laplace_gram_schmidt_novelty failed collinearity/orthogonality test';
+      END IF;
+    END;
   END;
 END $$;
 ROLLBACK;

@@ -9,11 +9,11 @@ SET client_min_messages=warning;
 BEGIN;
 CREATE FUNCTION pg_temp.leaf(n integer) RETURNS blake3 LANGUAGE sql IMMUTABLE
 RETURN md5('Laplace check regression stored_rows leaf '||n)::blake3;
-INSERT INTO entity(id,tier,coord,hilbert)
-SELECT laplace_compose(ARRAY[pg_temp.leaf(97),pg_temp.leaf(98),pg_temp.leaf(98)]),laplace_tier('abb'),
+INSERT INTO entity(id,coord,hilbert)
+SELECT laplace_compose(ARRAY[pg_temp.leaf(97),pg_temp.leaf(98),pg_temp.leaf(98)]),
        laplace_coord('abb'),laplace_hilbert('abb');
 INSERT INTO physicality(entity,tier,path)
-SELECT id,tier,laplace_path(ARRAY[pg_temp.leaf(97),pg_temp.leaf(98),pg_temp.leaf(98)])
+SELECT id,laplace_tier('abb'),laplace_path(ARRAY[pg_temp.leaf(97),pg_temp.leaf(98),pg_temp.leaf(98)])
 FROM entity WHERE id=laplace_compose(ARRAY[pg_temp.leaf(97),pg_temp.leaf(98),pg_temp.leaf(98)]);
 DO $$
 DECLARE known blake3:=laplace_compose(ARRAY[pg_temp.leaf(97),pg_temp.leaf(98),pg_temp.leaf(98)]);
@@ -31,7 +31,8 @@ BEGIN
   RAISE EXCEPTION 'stored-row request positions or absent IDs changed';
  END IF;
  IF EXISTS(SELECT FROM laplace_entities(requested) r JOIN entity e ON e.id=r.id
-           WHERE r.tier<>e.tier OR r.hilbert<>e.hilbert OR r.mask<>e.mask
+           LEFT JOIN LATERAL (SELECT max(tier) AS tier FROM physicality WHERE entity=e.id) ph ON true
+           WHERE r.tier<>ph.tier OR r.hilbert<>e.hilbert OR r.mask<>e.mask
               OR ST_AsEWKB(r.coord)<>ST_AsEWKB(e.coord))
  OR EXISTS(SELECT FROM laplace_physicalities(requested) r JOIN physicality p ON p.entity=r.entity
            WHERE r.tier<>p.tier OR r.mask<>p.mask
@@ -63,7 +64,7 @@ DO $$ DECLARE reader text:='laplace_check_stored_reader_'||pg_backend_pid(); den
 BEGIN
  EXECUTE format('CREATE ROLE %I',reader);
  EXECUTE format('GRANT USAGE ON SCHEMA public TO %I',reader);
- EXECUTE format('GRANT SELECT(id,tier,coord,hilbert,mask) ON entity TO %I',reader);
+ EXECUTE format('GRANT SELECT(id,coord,hilbert,mask) ON entity TO %I',reader);
  EXECUTE format('GRANT SELECT(entity,tier,path,mask) ON physicality TO %I',reader);
  EXECUTE format('SET LOCAL ROLE %I',reader);
  IF (SELECT count(*) FROM laplace_entities(ARRAY[known]))<>1
@@ -100,14 +101,14 @@ RETURN md5('Laplace check regression stored_rows leaf '||n)::blake3;
 -- nominations must still be checked against the complete constituent set.
 CREATE TEMP TABLE wide_container AS
 SELECT array_agg(pg_temp.leaf(i) ORDER BY i) ids FROM generate_series(10000,11999) i;
-INSERT INTO entity(id,tier,coord,hilbert)
-SELECT laplace_compose(ids),1,coord,laplace_hilbert4(coord)
+INSERT INTO entity(id,coord,hilbert)
+SELECT laplace_compose(ids),coord,laplace_hilbert4(coord)
 FROM wide_container CROSS JOIN LATERAL (
  SELECT ST_GeomFromEWKB(laplace_centroid4d_ewkb(ST_GeomFromEWKB(laplace_cp_coord_ewkb(i)))) coord
  FROM generate_series(10000,11999) i
 ) c;
 INSERT INTO physicality(entity,tier,path)
-SELECT laplace_compose(w.ids),e.tier,laplace_path(w.ids)
+SELECT laplace_compose(w.ids),1::smallint,laplace_path(w.ids)
 FROM wide_container w JOIN entity e ON e.id=laplace_compose(w.ids);
 DO $$ DECLARE ids blake3[]:=(SELECT w.ids FROM wide_container w); BEGIN
  IF (SELECT count(*) FROM laplace_containers(ids,'{}'::smallint[]))<>1
