@@ -61,18 +61,34 @@ add_library(laplace_pg MODULE
   src/projection.c
   src/provenance.c
   src/attribution.c
+  src/attribution_witness.c
+  src/attribution_stage.c
+  src/attribution_series.c
+  src/attribution_sweep.c
   src/frontier_index.c
+  src/frontier_index_lookup.c
+  src/frontier_index_catalog.c
   src/frontier_gin.c
+  src/frontier_gin_held.c
+  src/frontier_gin_claims.c
+  src/frontier_gin_salience.c
   src/enrichment.c
+  src/enrichment_merge.c
+  src/enrichment_diag.c
   src/walk.c
   src/sequences.c
   src/read_ops.c
+  src/read_ops_response.c
+  src/read_ops_browse.c
+  src/read_ops_leaderboard.c
   src/lexical_ops.c
   src/chess_read.c
   src/chess_roster.c
   src/facet_ops.c
   src/explore_ops.c
   src/query_ops.c
+  src/query_ops_converse.c
+  src/query_ops_trace.c
   src/function_bindings.c
   src/binding.c
 )

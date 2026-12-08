@@ -1,0 +1,49 @@
+/* Internal shared types and cross-TU helpers for the partition-routed B-tree
+ * primary index kernel and ID-addressed frontier reads (frontier_index*.c). */
+#ifndef LAPLACE_PG_FRONTIER_INDEX_INTERNAL_H
+#define LAPLACE_PG_FRONTIER_INDEX_INTERNAL_H
+
+#include "pg_core.h"
+#include "geo.h"
+#include "access/table.h"
+#include "access/tableam.h"
+#include "access/htup_details.h"
+#include "access/genam.h"
+#include "access/itup.h"
+#include "access/nbtree.h"
+#include "access/skey.h"
+#include "access/stratnum.h"
+#include "access/tupconvert.h"
+#include "access/visibilitymap.h"
+#include "storage/bufmgr.h"
+#include "utils/fmgroids.h"
+#include "catalog/namespace.h"
+#include "laplace/consensus.h"
+#include "catalog/pg_am_d.h"
+#include "catalog/pg_class.h"
+#include "catalog/pg_inherits.h"
+#include "catalog/pg_opclass.h"
+#include "catalog/pg_operator.h"
+#include "utils/acl.h"
+#include "utils/builtins.h"
+#include "utils/partcache.h"
+#include "utils/rel.h"
+#include "utils/rls.h"
+#include "utils/snapmgr.h"
+#include "partitioning/partdesc.h"
+#include "partitioning/partbounds.h"
+
+typedef struct {
+    lp_id id, lineage;
+    double trust;
+    bool present, has_lineage;
+} WitnessPick;
+
+Oid lp_pg_fi_find_unique_col_btree(Relation part, AttrNumber target_col);
+int lp_pg_fi_presence_order(const void *a, const void *b);
+int lp_pg_fi_cmp_lp_id(const void *a, const void *b);
+void lp_pg_fi_indexed_keys_until(Relation parent, const char *column, PresenceKey *keys, size_t count,
+                                 NativeKeyVisit visit, void *context, const bool *done, bool presence_only);
+void lp_pg_fi_presence_visit(TupleTableSlot *slot, const PresenceKey *key, void *context);
+
+#endif

@@ -1,0 +1,634 @@
+/* Stage-to-canonical bulk merge kernel (laplace_merge_stage). */
+#include "enrichment_internal.h"
+
+typedef struct {
+    lp_id id;
+    Oid partition;
+    ItemPointerData tid;
+    int16 tier;
+    lp_mask mask;
+    int64 hilbert;
+    bool hilbert_null;
+    bool carrier_null;
+    Datum carrier;
+    bool present;
+} MergeRow;
+typedef lp_vec(MergeRow) MergeRowVec;
+
+typedef struct {
+    int e_idx, p_idx;
+} MergePair;
+
+static int merge_insert_hilbert_cmp(const void *a, const void *b)
+{
+    const MergeRow *x = a, *y = b;
+    int c = lp_pg_enr_oid_cmp(&x->partition, &y->partition);
+    if (c) return c;
+    c = (x->hilbert > y->hilbert) - (x->hilbert < y->hilbert);
+    return c ? c : memcmp(x->id.b, y->id.b, sizeof(lp_id));
+}
+
+static int merge_insert_id_cmp(const void *a, const void *b)
+{
+    const MergeRow *x = a, *y = b;
+    int c = lp_pg_enr_oid_cmp(&x->partition, &y->partition);
+    return c ? c : memcmp(x->id.b, y->id.b, sizeof(lp_id));
+}
+
+static int merge_row_ptr_id_cmp(const void *a, const void *b)
+{
+    const MergeRow *x = *(const MergeRow *const *)a;
+    const MergeRow *y = *(const MergeRow *const *)b;
+    return memcmp(x->id.b, y->id.b, sizeof(lp_id));
+}
+
+static bool stage_load_and_validate(Relation stage_e, Relation stage_p, Oid ent_oid, Oid path_oid,
+                                    MemoryContext ctx, MergeRowVec *erows, MergeRowVec *prows)
+{
+    (void)ent_oid; (void)path_oid;
+    Oid e_oid = RelationGetRelid(stage_e), p_oid = RelationGetRelid(stage_p);
+    AttrNumber ea_pres = get_attnum(e_oid, "present"), pa_pres = get_attnum(p_oid, "present");
+    if (ea_pres != InvalidAttrNumber && get_atttype(e_oid, ea_pres) != BOOLOID)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("entity presence classification must be boolean")));
+    if (pa_pres != InvalidAttrNumber && get_atttype(p_oid, pa_pres) != BOOLOID)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("path presence classification must be boolean")));
+    bool use_pres = (ea_pres != InvalidAttrNumber && pa_pres != InvalidAttrNumber);
+
+    AttrNumber ea_id = get_attnum(e_oid, "id"),
+               ea_coord = get_attnum(e_oid, "coord"), ea_hilb = get_attnum(e_oid, "hilbert"),
+               ea_mask = get_attnum(e_oid, "mask");
+    AttrNumber pa_id = get_attnum(p_oid, "entity"), pa_tier = get_attnum(p_oid, "tier"),
+               pa_path = get_attnum(p_oid, "path"), pa_mask = get_attnum(p_oid, "mask");
+    const lp_highway *hw = lp_pg_highway();
+    Snapshot snap = GetActiveSnapshot();
+    lp_idmap *pairs = lp_idmap_sized(sizeof(MergePair));
+    bool invalid = false;
+
+    PG_TRY(); {
+        TableScanDesc es = table_beginscan(stage_e, snap, 0, NULL);
+        TupleTableSlot *slot = table_slot_create(stage_e, NULL);
+        while (!invalid && table_scan_getnextslot(es, ForwardScanDirection, slot)) {
+            CHECK_FOR_INTERRUPTS();
+            bool ni = false, nc = false, nh = false, nm = false, np = false;
+            Datum di = slot_getattr(slot, ea_id, &ni);
+            Datum dc = slot_getattr(slot, ea_coord, &nc);
+            Datum dh = slot_getattr(slot, ea_hilb, &nh);
+            Datum dm = slot_getattr(slot, ea_mask, &nm);
+            bool pres = false;
+            if (use_pres) {
+                Datum dp = slot_getattr(slot, ea_pres, &np);
+                pres = !np && DatumGetBool(dp);
+            }
+            lp_mask mask = nm ? 0 : lp_pg_mask_native(dm), dummy;
+            if (ni || nm || !lp_mask_merge(hw, mask, 0, &dummy) ||
+                (!pres && (nc || nh))) {
+                invalid = true; ExecClearTuple(slot); break;
+            }
+            MergeRow row = {
+                .tier = -1, .mask = mask, .hilbert = nh ? 0 : DatumGetInt64(dh),
+                .hilbert_null = nh, .carrier_null = nc, .present = pres
+            };
+            memcpy(row.id.b, DatumGetPointer(di), sizeof(lp_id));
+            if (!nc) {
+                bytea *raw = (bytea *)PG_DETOAST_DATUM(dc);
+                Size sz = VARSIZE_ANY(raw);
+                bytea *cp = MemoryContextAlloc(ctx, sz);
+                memcpy(cp, raw, sz);
+                row.carrier = PointerGetDatum(cp);
+            }
+            bool fresh = false;
+            size_t at = lp_idmap_put(pairs, &row.id, &fresh);
+            MergePair *pair = lp_idmap_at(pairs, at);
+            if (!fresh) { invalid = true; ExecClearTuple(slot); break; }
+            pair->e_idx = (int)erows->n;
+            pair->p_idx = -1;
+            lp_push(erows, row);
+            ExecClearTuple(slot);
+        }
+        ExecDropSingleTupleTableSlot(slot);
+        table_endscan(es);
+
+        /* Align prows strictly by pair->e_idx so erows[i] and prows[i] always refer to
+         * the exact same entity regardless of heap page placement (FSM reuse / TOAST /
+         * synchronized seqscans) between stage_e and stage_p. */
+        if (!invalid && erows->n > 0) {
+            lp_vec_reserve(prows, erows->n);
+            memset(prows->v, 0, erows->n * sizeof(MergeRow));
+        }
+        size_t p_seen = 0;
+
+        TableScanDesc ps = table_beginscan(stage_p, snap, 0, NULL);
+        TupleTableSlot *pslot = table_slot_create(stage_p, NULL);
+        while (!invalid && table_scan_getnextslot(ps, ForwardScanDirection, pslot)) {
+            CHECK_FOR_INTERRUPTS();
+            bool ni = false, nt = false, nc = false, nm = false, np = false;
+            Datum di = slot_getattr(pslot, pa_id, &ni);
+            Datum dt = slot_getattr(pslot, pa_tier, &nt);
+            Datum dc = slot_getattr(pslot, pa_path, &nc);
+            Datum dm = slot_getattr(pslot, pa_mask, &nm);
+            bool pres = false;
+            if (use_pres) {
+                Datum dp = slot_getattr(pslot, pa_pres, &np);
+                pres = !np && DatumGetBool(dp);
+            }
+            int16 tier = nt ? -1 : DatumGetInt16(dt);
+            lp_mask mask = nm ? 0 : lp_pg_mask_native(dm), dummy;
+            if (ni || nt || nm || tier < 1 || tier > 255 || !lp_mask_merge(hw, mask, 0, &dummy) ||
+                (!pres && nc)) {
+                invalid = true; ExecClearTuple(pslot); break;
+            }
+            MergeRow row = {
+                .tier = tier, .mask = mask, .hilbert = 0,
+                .hilbert_null = true, .carrier_null = nc, .present = pres
+            };
+            memcpy(row.id.b, DatumGetPointer(di), sizeof(lp_id));
+            if (!nc) {
+                bytea *raw = (bytea *)PG_DETOAST_DATUM(dc);
+                Size sz = VARSIZE_ANY(raw);
+                bytea *cp = MemoryContextAlloc(ctx, sz);
+                memcpy(cp, raw, sz);
+                row.carrier = PointerGetDatum(cp);
+            }
+            int64 found = lp_idmap_find(pairs, &row.id);
+            if (found < 0) { invalid = true; ExecClearTuple(pslot); break; }
+            MergePair *pair = lp_idmap_at(pairs, (size_t)found);
+            if (pair->p_idx >= 0 || erows->v[pair->e_idx].present != row.present) {
+                invalid = true; ExecClearTuple(pslot); break;
+            }
+            erows->v[pair->e_idx].tier = row.tier;
+            row.hilbert = erows->v[pair->e_idx].hilbert;
+            pair->p_idx = pair->e_idx;
+            prows->v[pair->e_idx] = row;
+            p_seen++;
+            ExecClearTuple(pslot);
+        }
+        ExecDropSingleTupleTableSlot(pslot);
+        table_endscan(ps);
+
+        prows->n = p_seen;
+        if (!invalid && erows->n != p_seen) invalid = true;
+    } PG_FINALLY(); {
+        lp_idmap_free(pairs);
+    } PG_END_TRY();
+    if (invalid)
+        ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION),
+                        errmsg("laplace_merge_stage: duplicate IDs, invalid carriers or unpaired entity/path input")));
+    return use_pres;
+}
+
+#define MERGE_MULTI_BATCH 512
+
+static uint64 merge_insert_table(Relation parent, const char *relname, bool is_paths, Oid idtype,
+                                 int nparts, const Oid *parts, const Oid *pks,
+                                 MergeRow *rows, size_t nrows,
+                                 MergeRowVec *concurrent_landed, HTAB *touched_parts,
+                                 bool fast_multi)
+{
+    (void)relname; (void)idtype;
+    PartitionKey pkey = RelationGetPartitionKey(parent);
+    PartitionDesc pdesc = pkey ? RelationGetPartitionDesc(parent, true) : NULL;
+    lp_vec(MergeRow) ins = {0};
+    for (size_t i = 0; i < nrows; i++) {
+        if (!rows[i].present) {
+            rows[i].partition = lp_pg_enr_route_canonical_partition(RelationGetRelid(parent), pkey, pdesc, &rows[i].id, rows[i].tier);
+            lp_push(&ins, rows[i]);
+        }
+    }
+    if (!ins.n) return 0;
+    /* physicality has no Hilbert/GiST index: order by (partition, id) for
+     * sequential physicality_pkey insertion. entity orders by (partition,
+     * hilbert, id) so heap, entity_hilbert, and 4D GiST entity_coord
+     * share spatial locality, while entity_pkey inserts in its own sorted pass. */
+    lp_sort(ins.v, ins.n, sizeof(MergeRow), is_paths ? merge_insert_id_cmp : merge_insert_hilbert_cmp);
+
+    uint64 inserted = 0;
+    CommandId cid = GetCurrentCommandId(true);
+    for (size_t begin = 0; begin < ins.n;) {
+        size_t end = begin + 1;
+        while (end < ins.n && ins.v[end].partition == ins.v[begin].partition) end++;
+        Oid partOid = ins.v[begin].partition;
+        Relation part = table_open(partOid, RowExclusiveLock);
+        Oid pkOid = lp_pg_enr_find_partition_pk(nparts, parts, pks, part, partOid);
+        List *arbiter = list_make1_oid(pkOid);
+
+        EState *estate = CreateExecutorState();
+        ResultRelInfo *rri = makeNode(ResultRelInfo);
+        InitResultRelInfo(rri, part, 0, NULL, 0);
+        ExecOpenIndices(rri, !fast_multi /* speculative */);
+
+        AttrNumber a_id = get_attnum(partOid, is_paths ? "entity" : "id");
+        AttrNumber a_tier = get_attnum(partOid, "tier");
+        AttrNumber a_carrier = get_attnum(partOid, is_paths ? "path" : "coord");
+        AttrNumber a_hilb = is_paths ? InvalidAttrNumber : get_attnum(partOid, "hilbert");
+        AttrNumber a_mask = get_attnum(partOid, "mask");
+        BulkInsertState bistate = GetBulkInsertState();
+        bool part_inserted = false;
+
+        if (fast_multi) {
+            int natts = RelationGetDescr(part)->natts;
+            size_t npart = end - begin;
+            int nslots = (int)Min((size_t)MERGE_MULTI_BATCH, npart);
+            TupleTableSlot **slots = palloc(sizeof(TupleTableSlot *) * (size_t)nslots);
+            for (int k = 0; k < nslots; k++) slots[k] = table_slot_create(part, NULL);
+
+            bool per_index_ok = (rri->ri_NumIndices > 0);
+            for (int idx_i = 0; idx_i < rri->ri_NumIndices && per_index_ok; idx_i++) {
+                IndexInfo *ii = rri->ri_IndexRelationInfo[idx_i];
+                if (ii->ii_ExclusionOps != NULL) per_index_ok = false;
+            }
+
+            PG_TRY(); {
+                /* Phase 1: bulk-insert heap tuples and record assigned TIDs. */
+                for (size_t off = begin; off < end;) {
+                    CHECK_FOR_INTERRUPTS();
+                    int nbatch = (int)Min((size_t)nslots, end - off);
+                    for (int k = 0; k < nbatch; k++) {
+                        MergeRow *r = &ins.v[off + (size_t)k];
+                        TupleTableSlot *s = slots[k];
+                        ExecClearTuple(s);
+                        memset(s->tts_isnull, 0, (size_t)natts * sizeof(bool));
+                        s->tts_values[a_id - 1] = PointerGetDatum(&r->id);
+                        if (a_tier != InvalidAttrNumber) s->tts_values[a_tier - 1] = Int16GetDatum(r->tier);
+                        s->tts_values[a_carrier - 1] = r->carrier;
+                        if (!is_paths) s->tts_values[a_hilb - 1] = Int64GetDatum(r->hilbert);
+                        s->tts_values[a_mask - 1] = lp_pg_mask_sql(r->mask);
+                        ExecStoreVirtualTuple(s);
+                    }
+                    table_multi_insert(part, slots, nbatch, cid, 0, bistate);
+                    for (int k = 0; k < nbatch; k++) {
+                        ins.v[off + (size_t)k].tid = slots[k]->tts_tid;
+                        if (!per_index_ok) {
+                            List *recheck = ExecInsertIndexTuples(rri, slots[k], estate, false, false, NULL, NIL, false);
+                            list_free(recheck);
+                        }
+                        ExecClearTuple(slots[k]);
+                    }
+                    inserted += (uint64)nbatch;
+                    part_inserted = true;
+                    off += (size_t)nbatch;
+                }
+                if (part_inserted) table_finish_bulk_insert(part, 0);
+
+                /* Phase 2: populate each live index one at a time in its own
+                 * optimal key order (ascending id for PKs, ascending Hilbert
+                 * for entity_hilbert and 4D GiST entity_coord) so sibling
+                 * 2+ GB indexes never evict each other from shared_buffers. */
+                if (per_index_ok && npart > 0) {
+                    const MergeRow **ord = palloc(sizeof(const MergeRow *) * npart);
+                    const MergeRow **id_ord = NULL;
+                    ExprContext *econtext = GetPerTupleExprContext(estate);
+                    TupleTableSlot *s = slots[0];
+                    for (size_t k = 0; k < npart; k++) ord[k] = &ins.v[begin + k];
+
+                    for (int idx_i = 0; idx_i < rri->ri_NumIndices; idx_i++) {
+                        Relation indexRel = rri->ri_IndexRelationDescs[idx_i];
+                        IndexInfo *indexInfo = rri->ri_IndexRelationInfo[idx_i];
+                        if (!indexInfo->ii_ReadyForInserts) continue;
+
+                        const MergeRow **pass = ord;
+                        if (!is_paths && indexRel->rd_rel->relam == BTREE_AM_OID &&
+                            indexInfo->ii_NumIndexKeyAttrs >= 1 &&
+                            indexInfo->ii_IndexAttrNumbers[0] == a_id && npart > 1) {
+                            if (!id_ord) {
+                                id_ord = palloc(sizeof(const MergeRow *) * npart);
+                                memcpy(id_ord, ord, sizeof(const MergeRow *) * npart);
+                                lp_sort(id_ord, npart, sizeof(const MergeRow *), merge_row_ptr_id_cmp);
+                            }
+                            pass = id_ord;
+                        }
+
+                        bool is_entity_mask_gin = (!is_paths && indexRel->rd_rel->relam == GIN_AM_OID &&
+                                                   indexInfo->ii_NumIndexKeyAttrs == 1 &&
+                                                   indexInfo->ii_IndexAttrNumbers[0] == a_mask);
+                        if (indexInfo->ii_Predicate != NIL && indexInfo->ii_PredicateState == NULL)
+                            indexInfo->ii_PredicateState = ExecPrepareQual(indexInfo->ii_Predicate, estate);
+                        IndexUniqueCheck checkUnique = indexInfo->ii_Unique
+                            ? (indexRel->rd_index->indimmediate ? UNIQUE_CHECK_YES : UNIQUE_CHECK_PARTIAL)
+                            : UNIQUE_CHECK_NO;
+
+                        for (size_t k = 0; k < npart; k++) {
+                            CHECK_FOR_INTERRUPTS();
+                            const MergeRow *r = pass[k];
+                            if (is_entity_mask_gin && r->mask == 0) continue;
+                            ExecClearTuple(s);
+                            memset(s->tts_isnull, 0, (size_t)natts * sizeof(bool));
+                            s->tts_values[a_id - 1] = PointerGetDatum(&r->id);
+                            if (a_tier != InvalidAttrNumber) s->tts_values[a_tier - 1] = Int16GetDatum(r->tier);
+                            s->tts_values[a_carrier - 1] = r->carrier;
+                            if (!is_paths) s->tts_values[a_hilb - 1] = Int64GetDatum(r->hilbert);
+                            s->tts_values[a_mask - 1] = lp_pg_mask_sql(r->mask);
+                            s->tts_tid = r->tid;
+                            ExecStoreVirtualTuple(s);
+                            ResetExprContext(econtext);
+                            econtext->ecxt_scantuple = s;
+                            if (indexInfo->ii_Predicate != NIL && !ExecQual(indexInfo->ii_PredicateState, econtext)) {
+                                ExecClearTuple(s);
+                                continue;
+                            }
+                            Datum values[INDEX_MAX_KEYS];
+                            bool isnull[INDEX_MAX_KEYS];
+                            FormIndexDatum(indexInfo, s, estate, values, isnull);
+                            ItemPointerData tid_copy = r->tid;
+                            index_insert(indexRel, values, isnull, &tid_copy, part, checkUnique, false, indexInfo);
+                            ExecClearTuple(s);
+                        }
+                    }
+                    if (id_ord) pfree(id_ord);
+                    pfree(ord);
+                }
+            } PG_FINALLY(); {
+                for (int k = 0; k < nslots; k++) ExecDropSingleTupleTableSlot(slots[k]);
+                pfree(slots);
+                FreeBulkInsertState(bistate);
+                ExecCloseIndices(rri);
+                FreeExecutorState(estate);
+                list_free(arbiter);
+                table_close(part, NoLock);
+            } PG_END_TRY();
+        } else {
+            TupleTableSlot *slot = table_slot_create(part, NULL);
+
+            PG_TRY(); {
+                for (size_t i = begin; i < end; i++) {
+                    CHECK_FOR_INTERRUPTS();
+                    MergeRow *r = &ins.v[i];
+                    ExecClearTuple(slot);
+                    memset(slot->tts_isnull, 0, (size_t)RelationGetDescr(part)->natts * sizeof(bool));
+                    slot->tts_values[a_id - 1] = PointerGetDatum(&r->id);
+                    if (a_tier != InvalidAttrNumber) slot->tts_values[a_tier - 1] = Int16GetDatum(r->tier);
+                    slot->tts_values[a_carrier - 1] = r->carrier;
+                    if (!is_paths) slot->tts_values[a_hilb - 1] = Int64GetDatum(r->hilbert);
+                    slot->tts_values[a_mask - 1] = lp_pg_mask_sql(r->mask);
+                    ExecStoreVirtualTuple(slot);
+
+                    ItemPointerData conflictTid;
+                    for (;;) {
+                        if (!ExecCheckIndexConstraints(rri, slot, estate, &conflictTid, NULL, arbiter)) {
+                            if (IsolationUsesXactSnapshot())
+                                ereport(ERROR, (errcode(ERRCODE_UNIQUE_VIOLATION),
+                                                errmsg("duplicate key value violates unique constraint")));
+                            lp_push(concurrent_landed, *r);
+                            break;
+                        }
+                        uint32 specToken = SpeculativeInsertionLockAcquire(GetTopTransactionId());
+                        table_tuple_insert_speculative(part, slot, cid, 0, bistate, specToken);
+                        bool specConflict = false;
+                        List *recheck = ExecInsertIndexTuples(rri, slot, estate, false, true, &specConflict, arbiter, false);
+                        list_free(recheck);
+                        if (specConflict) {
+                            table_tuple_complete_speculative(part, slot, specToken, false);
+                            SpeculativeInsertionLockRelease(GetTopTransactionId());
+                        } else {
+                            table_tuple_complete_speculative(part, slot, specToken, true);
+                            SpeculativeInsertionLockRelease(GetTopTransactionId());
+                            inserted++;
+                            part_inserted = true;
+                            break;
+                        }
+                    }
+                    ExecClearTuple(slot);
+                }
+                if (part_inserted) table_finish_bulk_insert(part, 0);
+            } PG_FINALLY(); {
+                FreeBulkInsertState(bistate);
+                ExecDropSingleTupleTableSlot(slot);
+                ExecCloseIndices(rri);
+                FreeExecutorState(estate);
+                list_free(arbiter);
+                table_close(part, NoLock);
+            } PG_END_TRY();
+        }
+        if (part_inserted && touched_parts) hash_search(touched_parts, &partOid, HASH_ENTER, NULL);
+        begin = end;
+    }
+    lp_vec_free(&ins);
+    return inserted;
+}
+
+static uint64 merge_enrich_subset(Relation parent, bool is_paths, Oid idtype, int nparts, const Oid *parts, const Oid *pks,
+                                  const MergeRow *rows, size_t n, Snapshot snap, HTAB *touched_parts)
+{
+    if (!n) return 0;
+    PartitionKey pkey = RelationGetPartitionKey(parent);
+    PartitionDesc pdesc = pkey ? RelationGetPartitionDesc(parent, true) : NULL;
+    Oid parent_oid = RelationGetRelid(parent);
+    bool by_tier = lp_pg_enr_canonical_is_by_tier(parent_oid, pkey);
+    StageEnrichRow *er = palloc(sizeof(StageEnrichRow) * n);
+    for (size_t i = 0; i < n; i++) {
+        er[i] = (StageEnrichRow){
+            .id = rows[i].id,
+            .partition = lp_pg_enr_route_canonical_partition(parent_oid, pkey, pdesc, &rows[i].id, rows[i].tier),
+            .tier = rows[i].tier, .mask = rows[i].mask,
+            .carrier_null = rows[i].carrier_null, .hilbert_null = rows[i].hilbert_null,
+            .carrier = rows[i].carrier, .hilbert = rows[i].hilbert
+        };
+    }
+    lp_sort(er, n, sizeof(*er), lp_pg_enr_stage_enrich_cmp);
+    uint64 updated = 0;
+    for (size_t begin = 0; begin < n;) {
+        size_t end = begin + 1;
+        while (end < n && er[end].partition == er[begin].partition) end++;
+        Oid partOid = er[begin].partition;
+        Relation part = table_open(partOid, RowExclusiveLock);
+        Oid pkOid = lp_pg_enr_find_partition_pk(nparts, parts, pks, part, partOid);
+        table_close(part, NoLock);
+        bool touched = false;
+        size_t part_matched = 0;
+        updated += lp_pg_enr_enrich_partition_rows(partOid, pkOid, idtype, is_paths, true, true,
+                                                   parent_oid, er + begin, end - begin, snap, &touched, &part_matched);
+        if (by_tier && part_matched < (end - begin)) {
+            size_t sn = end - begin;
+            lp_id *sids = palloc(sn * sizeof(lp_id));
+            int16 *actual_tiers = palloc(sn * sizeof(int16));
+            for (size_t k = 0; k < sn; k++) sids[k] = er[begin + k].id;
+            lp_pg_lookup_entity_tiers(sids, sn, actual_tiers);
+            for (size_t k = 0; k < sn; k++) {
+                if (actual_tiers[k] >= 0 &&
+                    lp_pg_enr_route_canonical_partition(parent_oid, pkey, pdesc, &sids[k], actual_tiers[k]) != partOid) {
+                    pfree(actual_tiers);
+                    pfree(sids);
+                    pfree(er);
+                    ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION),
+                                    errmsg("laplace_merge_stage: conflicting entity tier")));
+                }
+            }
+            pfree(actual_tiers);
+            pfree(sids);
+        }
+        if (touched && touched_parts) hash_search(touched_parts, &partOid, HASH_ENTER, NULL);
+        begin = end;
+    }
+    pfree(er);
+    return updated;
+}
+
+PG_FUNCTION_INFO_V1(laplace_merge_stage);
+Datum laplace_merge_stage(PG_FUNCTION_ARGS)
+{
+    bool has_defer = (PG_NARGS() >= 3);
+    if (has_defer && PG_ARGISNULL(2))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("laplace_merge_stage requires an explicit index-maintenance policy")));
+    bool defer_index = has_defer ? PG_GETARG_BOOL(2) : false;
+
+    Oid e_oid = PG_GETARG_OID(0), p_oid = PG_GETARG_OID(1);
+    Relation stage_e = try_relation_open(e_oid, ShareLock);
+    Relation stage_p = try_relation_open(p_oid, ShareLock);
+    Oid stage_ns = get_namespace_oid("stage", false);
+    if (!stage_e || !stage_p || e_oid == p_oid ||
+        RelationGetNamespace(stage_e) != stage_ns || stage_e->rd_rel->relpersistence != RELPERSISTENCE_UNLOGGED || stage_e->rd_rel->relkind != RELKIND_RELATION ||
+        RelationGetNamespace(stage_p) != stage_ns || stage_p->rd_rel->relpersistence != RELPERSISTENCE_UNLOGGED || stage_p->rd_rel->relkind != RELKIND_RELATION) {
+        if (stage_e) table_close(stage_e, NoLock);
+        if (stage_p) table_close(stage_p, NoLock);
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("laplace_merge_stage requires distinct UNLOGGED stage input tables")));
+    }
+
+    Oid ent_oid = lp_pg_relation("entity"), path_oid = lp_pg_relation("physicality");
+    Relation ent_parent = table_open(ent_oid, AccessShareLock);
+    Relation path_parent = table_open(path_oid, AccessShareLock);
+    bool has_ent_tier = (get_attnum(ent_oid, "tier") != InvalidAttrNumber);
+    const char *e_req_sel_t[] = {"id", "tier", "mask", "coord", "hilbert"};
+    const char *e_req_sel_nt[] = {"id", "mask", "coord", "hilbert"};
+    const char *p_req_sel[] = {"entity", "tier", "mask", "path"};
+    lp_pg_enr_require_table_or_col_acl(ent_oid, ACL_SELECT, has_ent_tier ? e_req_sel_t : e_req_sel_nt, has_ent_tier ? 5 : 4);
+    lp_pg_enr_require_table_or_col_acl(ent_oid, ACL_INSERT, has_ent_tier ? e_req_sel_t : e_req_sel_nt, has_ent_tier ? 5 : 4);
+    lp_pg_enr_require_table_or_col_acl(ent_oid, ACL_UPDATE, has_ent_tier ? (const char *[]){"tier", "mask"} : (const char *[]){"mask"}, has_ent_tier ? 2 : 1);
+    lp_pg_enr_require_table_or_col_acl(path_oid, ACL_SELECT, p_req_sel, 4);
+    lp_pg_enr_require_table_or_col_acl(path_oid, ACL_INSERT, p_req_sel, 4);
+    lp_pg_enr_require_table_or_col_acl(path_oid, ACL_UPDATE, (const char *[]){"tier", "mask", "path"}, 3);
+
+    MemoryContext merge_ctx = AllocSetContextCreate(CurrentMemoryContext, "Native merge payload", ALLOCSET_DEFAULT_SIZES);
+    MergeRowVec erows = {0}, prows = {0};
+    MergeRowVec e_conc = {0}, p_conc = {0};
+    MergeRowVec e_exist = {0}, p_exist = {0};
+    stage_load_and_validate(stage_e, stage_p, ent_oid, path_oid, merge_ctx, &erows, &prows);
+
+    /* Close stage relations before truncate while keeping ShareLock to EOT. */
+    table_close(stage_e, NoLock);
+    table_close(stage_p, NoLock);
+
+    Oid e_idtype = get_atttype(ent_oid, get_attnum(ent_oid, "id"));
+    Oid p_idtype = get_atttype(path_oid, get_attnum(path_oid, "entity"));
+    const Oid *eparts = NULL, *epks = NULL, *pparts = NULL, *ppks = NULL;
+    int neparts = lp_pg_canonical_partitions("entity", &eparts, &epks, NULL, NULL);
+    int npparts = lp_pg_canonical_partitions("physicality", &pparts, &ppks, NULL, NULL);
+
+    /* Try non-blocking per-prefix advisory locks before presence probing.
+     * Parallel ingest lanes own disjoint id.b[0] prefixes and succeed without
+     * contention, enabling batched table_multi_insert without speculative
+     * double-pinning. Overlapping concurrent writers fall back immediately to
+     * speculative insertion and preserve Lock|transactionid waiting semantics. */
+    bool exclusive_buckets = !IsolationUsesXactSnapshot();
+    size_t n = erows.n;
+    if (n > 0) {
+        if (exclusive_buckets) {
+            uint8_t b0_seen[256] = {0};
+            for (size_t i = 0; i < n; i++)
+                if (!erows.v[i].present || !prows.v[i].present)
+                    b0_seen[erows.v[i].id.b[0]] = 1;
+            for (int b = 0; b < 256; b++) {
+                if (!b0_seen[b]) continue;
+                if (!DatumGetBool(DirectFunctionCall2(pg_try_advisory_xact_lock_int4,
+                                                      Int32GetDatum(1279348804), Int32GetDatum(b)))) {
+                    exclusive_buckets = false;
+                    break;
+                }
+            }
+        }
+        lp_id *probe_ids = palloc(n * sizeof(lp_id));
+        int16 *probe_tiers = palloc(n * sizeof(int16));
+        size_t *probe_idx = palloc(n * sizeof(size_t));
+        bool *probe_res = palloc0(n * sizeof(bool));
+        size_t np = 0;
+        for (size_t i = 0; i < n; i++)
+            if (!erows.v[i].present || !prows.v[i].present) {
+                probe_ids[np] = erows.v[i].id;
+                probe_tiers[np] = erows.v[i].tier;
+                probe_idx[np++] = i;
+            }
+        if (np > 0) {
+            lp_pg_present_tiers(probe_ids, probe_tiers, np, probe_res);
+            for (size_t k = 0; k < np; k++)
+                if (probe_res[k]) {
+                    erows.v[probe_idx[k]].present = true;
+                    prows.v[probe_idx[k]].present = true;
+                }
+        }
+        pfree(probe_ids); pfree(probe_tiers); pfree(probe_idx); pfree(probe_res);
+    }
+
+    for (size_t i = 0; i < erows.n; i++) if (erows.v[i].present) lp_push(&e_exist, erows.v[i]);
+    for (size_t i = 0; i < prows.n; i++) if (prows.v[i].present) lp_push(&p_exist, prows.v[i]);
+
+    HASHCTL hctl = {.keysize = sizeof(Oid), .entrysize = sizeof(Oid)};
+    HTAB *touched_parts = hash_create("Merge touched physicality partitions", Max(npparts, 1), &hctl, HASH_ELEM | HASH_BLOBS);
+
+    /* Fail fast on known-row compatibility before inserting novel rows, then insert novel, then enrich concurrently landed. */
+    Snapshot snap = GetActiveSnapshot();
+    uint64 updated_rows = merge_enrich_subset(ent_parent, false, e_idtype, neparts, eparts, epks, e_exist.v, e_exist.n, snap, NULL);
+    updated_rows += merge_enrich_subset(path_parent, true, p_idtype, npparts, pparts, ppks, p_exist.v, p_exist.n, snap, touched_parts);
+
+    uint64 entity_rows = merge_insert_table(ent_parent, "entity", false, e_idtype, neparts, eparts, epks, erows.v, erows.n, &e_conc, NULL, exclusive_buckets);
+    uint64 physicality_rows = merge_insert_table(path_parent, "physicality", true, p_idtype, npparts, pparts, ppks, prows.v, prows.n, &p_conc, touched_parts, exclusive_buckets);
+    if (entity_rows != physicality_rows)
+        ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
+                        errmsg("laplace_merge_stage: unpaired entity/physicality insert count (%llu != %llu)",
+                               (unsigned long long)entity_rows, (unsigned long long)physicality_rows)));
+
+    if (e_conc.n > 0 || p_conc.n > 0) {
+        Snapshot latest = RegisterSnapshot(GetLatestSnapshot());
+        PG_TRY(); {
+            if (e_conc.n > 0)
+                updated_rows += merge_enrich_subset(ent_parent, false, e_idtype, neparts, eparts, epks, e_conc.v, e_conc.n, latest, NULL);
+            if (p_conc.n > 0)
+                updated_rows += merge_enrich_subset(path_parent, true, p_idtype, npparts, pparts, ppks, p_conc.v, p_conc.n, latest, touched_parts);
+        } PG_FINALLY(); {
+            UnregisterSnapshot(latest);
+        } PG_END_TRY();
+    }
+
+    int ntouched = hash_get_num_entries(touched_parts);
+    Oid *pending_oids = palloc((Size)Max(ntouched, 1) * sizeof(Oid));
+    int pi = 0;
+    HASH_SEQ_STATUS hseq;
+    hash_seq_init(&hseq, touched_parts);
+    Oid *po;
+    while ((po = hash_seq_search(&hseq))) pending_oids[pi++] = *po;
+    hash_destroy(touched_parts);
+    if (pi > 1) qsort(pending_oids, (size_t)pi, sizeof(Oid), lp_pg_enr_oid_cmp);
+
+    ArrayType *pending_arr = NULL;
+    if (defer_index && pi > 0) {
+        Datum *od = palloc((Size)pi * sizeof(Datum));
+        for (int i = 0; i < pi; i++) od[i] = ObjectIdGetDatum(pending_oids[i]);
+        pending_arr = construct_array(od, pi, OIDOID, sizeof(Oid), true, TYPALIGN_INT);
+        pfree(od);
+    } else {
+        if (!defer_index && pi > 0) lp_pg_enr_clean_partition_oid_list(pending_oids, pi);
+        pending_arr = construct_empty_array(OIDOID);
+    }
+    pfree(pending_oids);
+
+    table_close(ent_parent, NoLock);
+    table_close(path_parent, NoLock);
+    lp_vec_free(&erows); lp_vec_free(&prows);
+    lp_vec_free(&e_exist); lp_vec_free(&p_exist);
+    lp_vec_free(&e_conc); lp_vec_free(&p_conc);
+    MemoryContextDelete(merge_ctx);
+
+    CommandCounterIncrement();
+    lp_pg_truncate_rel(e_oid, p_oid);
+
+    TupleDesc desc;
+    if (get_call_result_type(fcinfo, NULL, &desc) != TYPEFUNC_COMPOSITE)
+        ereport(ERROR, (errmsg("laplace_merge_stage requires composite result")));
+    Datum vals[4] = {
+        Int64GetDatum((int64)entity_rows),
+        Int64GetDatum((int64)physicality_rows),
+        Int64GetDatum((int64)updated_rows),
+        pending_arr ? PointerGetDatum(pending_arr) : (Datum)0
+    };
+    bool nulls[4] = {false, false, false, pending_arr == NULL};
+    PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(BlessTupleDesc(desc), vals, nulls)));
+}

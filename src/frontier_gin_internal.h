@@ -1,0 +1,56 @@
+/* Internal shared declarations for the GIN containment, holders, claims,
+ * upward closure, and trajectory salience subsystem (frontier_gin*.c). */
+#pragma once
+#include "pg_core.h"
+#include "geo.h"
+#include "access/relation.h"
+#include "access/table.h"
+#include "access/tableam.h"
+#include "access/htup_details.h"
+#include "access/genam.h"
+#include "access/gin.h"
+#include "access/gin_private.h"
+#include "access/tupconvert.h"
+#include "catalog/namespace.h"
+#include "catalog/pg_am_d.h"
+#include "catalog/pg_class.h"
+#include "catalog/pg_inherits.h"
+#include "catalog/pg_type_d.h"
+#include "nodes/makefuncs.h"
+#include "nodes/tidbitmap.h"
+#include "parser/parse_func.h"
+#include "storage/bufmgr.h"
+#include "utils/syscache.h"
+#include "utils/rel.h"
+#include "utils/snapmgr.h"
+#include "partitioning/partdesc.h"
+#include <math.h>
+#include <limits.h>
+
+typedef struct { uint64 epoch, held[2]; int head; } HolderKey;
+typedef struct { uint64 epoch[2], sent[2], nom_epoch[2], nominated[2]; int head, floor; } ClaimKey;
+typedef bool (*ContainerVisit)(TupleTableSlot *slot, void *context);
+
+static inline Datum lp_pg_gin_path_member_key(const lp_id *id)
+{
+    uint8 bytes[17];
+    bytes[0] = 0;
+    memcpy(bytes + 1, id->b, 16);
+    return PointerGetDatum(bytes_datum(bytes, sizeof bytes));
+}
+
+Relation lp_pg_gin_container_index(Relation table, AttrNumber path, Oid array_type,
+                                   StrategyNumber strategy, List *predicate,
+                                   int *column, Oid *operation,
+                                   Oid *cached_id, int *cached_col);
+bool lp_pg_gin_container_matches(TupleTableSlot *slot, AttrNumber path,
+                                 lp_idmap *wanted, bool all, uint64 *epoch);
+void lp_pg_gin_scan_container_rows(Relation parent, const char *column,
+                                   lp_idmap *wanted, StrategyNumber strategy,
+                                   lp_idmap *required, bool required_any,
+                                   int endpoint, lp_idmap *opposite,
+                                   lp_mask bits, bool assertions, uint64 nom_cap,
+                                   int16 min_floor, int16 max_ceil,
+                                   ContainerVisit visit, void *context);
+bool lp_pg_gin_read_mask_bits(ArrayType *array, lp_mask *mask);
+int64 lp_pg_gin_part_rows(Relation table, Oid relid, Oid pk_oid, int64 pending, Snapshot snap);
