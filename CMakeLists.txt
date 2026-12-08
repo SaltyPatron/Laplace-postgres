@@ -69,6 +69,10 @@ add_library(laplace_pg MODULE
   src/read_ops.c
   src/lexical_ops.c
   src/chess_read.c
+  src/chess_roster.c
+  src/facet_ops.c
+  src/explore_ops.c
+  src/query_ops.c
   src/function_bindings.c
   src/binding.c
 )

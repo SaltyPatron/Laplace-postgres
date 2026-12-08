@@ -289,6 +289,58 @@ static void indexed_keys_until(Relation parent,const char *column,PresenceKey *k
 
         size_t remaining=nu;
         PG_TRY();{
+            if(nu>=512 && nparts>1){
+                enum { NSAMP = 32 };
+                Datum samp_vals[NSAMP];
+                for(int s=0;s<NSAMP;s++)
+                    samp_vals[s]=PointerGetDatum(&rem_ids[((size_t)s*nu)/NSAMP]);
+                ArrayType *samp_arr=construct_array(samp_vals,NSAMP,native_id,sizeof(lp_id),false,TYPALIGN_CHAR);
+                for(int oi=0;oi<nparts;oi++){
+                    int p=order[oi];
+                    Relation stbl=table_open(parts[p],AccessShareLock);
+                    Oid spk=pks[p];
+                    if(!OidIsValid(spk))spk=find_unique_col_btree(stbl,get_attnum(parts[p],column));
+                    if(!OidIsValid(spk))spk=RelationGetPrimaryKeyIndex(stbl,false);
+                    int hits=0;
+                    if(OidIsValid(spk)){
+                        Relation sidx=index_open(spk,AccessShareLock);
+                        Oid seq=get_opfamily_member(sidx->rd_opfamily[0],native_id,native_id,BTEqualStrategyNumber);
+                        bool sio=index_can_return(sidx,1);
+                        TupleTableSlot *sslot=table_slot_create(stbl,NULL);
+                        Buffer svmbuf=InvalidBuffer;
+                        ScanKeyData ssk;
+                        ScanKeyEntryInitialize(&ssk,SK_SEARCHARRAY,1,BTEqualStrategyNumber,native_id,
+                            sidx->rd_indcollation[0],get_opcode(seq),PointerGetDatum(samp_arr));
+                        IndexScanDesc sscan=index_beginscan(stbl,sidx,GetActiveSnapshot(),NULL,1,0);
+                        if(sio)sscan->xs_want_itup=true;
+                        index_rescan(sscan,&ssk,1,NULL,0);
+                        if(sio){
+                            ItemPointer stid;
+                            while((stid=index_getnext_tid(sscan,ForwardScanDirection))!=NULL){
+                                if(!VM_ALL_VISIBLE(stbl,ItemPointerGetBlockNumber(stid),&svmbuf)){
+                                    if(!index_fetch_heap(sscan,sslot))continue;
+                                    ExecClearTuple(sslot);
+                                }
+                                hits++;
+                            }
+                        }else{
+                            while(index_getnext_slot(sscan,ForwardScanDirection,sslot)){
+                                hits++;
+                                ExecClearTuple(sslot);
+                            }
+                        }
+                        index_endscan(sscan);
+                        if(svmbuf!=InvalidBuffer)ReleaseBuffer(svmbuf);
+                        ExecDropSingleTupleTableSlot(sslot);
+                        index_close(sidx,NoLock);
+                    }
+                    table_close(stbl,NoLock);
+                    prio[oi]-=hits*16;
+                }
+                pfree(samp_arr);
+                for(int a=1;a<nparts;a++){int k=order[a],pk=prio[a],b=a-1;while(b>=0 && prio[b]>pk){order[b+1]=order[b];prio[b+1]=prio[b];b--;}order[b+1]=k;prio[b+1]=pk;}
+            }
+
             for(int oi=0;oi<nparts && remaining>0 && (!done || !*done);oi++){
                 CHECK_FOR_INTERRUPTS();
                 int p=order[oi];

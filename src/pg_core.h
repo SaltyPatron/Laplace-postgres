@@ -311,4 +311,45 @@ void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk,
                              lp_pg_held_file_visit visit, void *context);
 
 bool lp_pg_resolve_ref_id(text *input, lp_id *out);
+
+typedef struct {
+    int32 band;
+    const char *name;
+    const char *const *preds;
+    int npreds;
+} PgGovernedBandDef;
+const PgGovernedBandDef *lp_pg_governed_bands(int *out_count);
+bool lp_pg_is_cili_code(const char *s, int len);
+void lp_pg_resolve_ili_labels_default(const lp_id *ili_ids, size_t n_ili,
+                                      lp_idmap *part_text_map,
+                                      const char *lang_code, int lang_len,
+                                      int32 max_text, MemoryContext ctx,
+                                      lp_idmap *out_ili_labels);
+
+typedef struct {
+    const char *category;
+    const char *highway_list;
+    const char *highway_say;
+    char *banks_json;
+} PgEntityClass;
+void lp_pg_classify_entity(const lp_id *id, lp_mask emask, lp_mask pmask,
+                           MemoryContext ctx, PgEntityClass *out);
+
+typedef struct {
+    lp_id witness;
+    lp_id record_id;
+    double trust;
+    char *name;
+    int name_len;
+} PgWitnessNameEntry;
+void lp_pg_load_witness_names(MemoryContext ctx, lp_idmap *out_by_witness, lp_idmap *out_by_record);
+
+typedef struct {
+    lp_id id;
+    int32 best_span;
+    int64 total_times;
+    int64 total_paths;
+} PgCompAcc;
+void lp_pg_collect_continuations(const lp_id *ids, int n, int64 fan, bool include_coupled,
+                                 MemoryContext work_ctx, lp_idmap *acc);
 #endif

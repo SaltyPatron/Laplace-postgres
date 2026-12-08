@@ -1198,6 +1198,12 @@ static void collect_continuations_native(const lp_id *ids, int n, int64 fan, boo
     pfree(tier);
 }
 
+void lp_pg_collect_continuations(const lp_id *ids, int n, int64 fan, bool include_coupled,
+                                 MemoryContext work_ctx, lp_idmap *acc)
+{
+    collect_continuations_native(ids, n, fan, include_coupled, work_ctx, acc);
+}
+
 PG_FUNCTION_INFO_V1(laplace_completions);
 Datum laplace_completions(PG_FUNCTION_ARGS){
     TupleDesc td;
@@ -1525,7 +1531,7 @@ Datum laplace_spectral_anchors(PG_FUNCTION_ARGS){
                 Datum row[5] = {
                     Int32GetDatum(i + 1),
                     id_datum(&raw[i]),
-                    Float8GetDatum(lambda[0]),
+                    Float8GetDatum(lambda[0] < 0.0 ? 0.0 : lambda[0]),
                     PointerGetDatum(carr),
                     Float8GetDatum(sqrt(shift2))
                 };

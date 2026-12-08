@@ -503,7 +503,15 @@ static void rf_strand_hit(const PgClaimHit *hit, void *context)
     s->seed_idx = idx;
     s->claim = hit->entity;
     s->target = part[other];
-    s->relation = (np >= 3) ? part[1] : c->anchors[idx];
+    if (np >= 3) {
+        s->relation = part[1];
+    } else {
+        lp_id id_mem = { { 0 } };
+        if (lp_text_id(lp_pg_text_context(), "member", 6, &id_mem))
+            s->relation = id_mem;
+        else
+            s->relation = c->anchors[idx];
+    }
     s->rating = hit->rating;
     s->deviation = hit->deviation;
     s->volatility = hit->volatility;
@@ -2174,6 +2182,38 @@ static void lb_resolve_ili_labels(const lp_id *ili_ids, size_t n_ili,
     rf_pref_lang_free(&fallback_pl);
 }
 
+const PgGovernedBandDef *lp_pg_governed_bands(int *out_count)
+{
+    if (out_count) *out_count = 5;
+    return (const PgGovernedBandDef *)governed_bands;
+}
+
+bool lp_pg_is_cili_code(const char *s, int len)
+{
+    return rf_is_cili_ili_code(s, len);
+}
+
+void lp_pg_resolve_ili_labels_default(const lp_id *ili_ids, size_t n_ili,
+                                      lp_idmap *part_text_map,
+                                      const char *lang_code, int lang_len,
+                                      int32 max_text, MemoryContext ctx,
+                                      lp_idmap *out_ili_labels)
+{
+    RfPrefLang pl = { 0 };
+    if (lang_code && lang_len > 0)
+        rf_pref_lang_init(&pl, lang_code, lang_len, ctx);
+    lb_resolve_ili_labels(ili_ids, n_ili, part_text_map, pl.active ? &pl : NULL, max_text, ctx, out_ili_labels);
+    rf_pref_lang_free(&pl);
+}
+
+static int cmp_standing_row_matches_desc(const void *a, const void *b)
+{
+    const StandingRow *x = a, *y = b;
+    if (x->matches != y->matches) return x->matches > y->matches ? -1 : 1;
+    if (x->confidence != y->confidence) return x->confidence > y->confidence ? -1 : 1;
+    return memcmp(x->claim.b, y->claim.b, sizeof(lp_id));
+}
+
 PG_FUNCTION_INFO_V1(laplace_leaderboard);
 Datum laplace_leaderboard(PG_FUNCTION_ARGS)
 {
@@ -2192,6 +2232,9 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
         if (pref_lang_len > 0)
             pref_lang_str = pnstrdup(VARDATA_ANY(pt), (Size)pref_lang_len);
     }
+    bool has_target_tier = (PG_NARGS() > 6 && !PG_ARGISNULL(6));
+    int16 target_tier = has_target_tier ? PG_GETARG_INT16(6) : 0;
+    bool sort_by_matches = (PG_NARGS() > 7 && !PG_ARGISNULL(7)) ? PG_GETARG_BOOL(7) : false;
 
     if (lim < 0) {
         if (pref_lang_str) pfree(pref_lang_str);
@@ -2217,6 +2260,7 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
     int want_bands[5];
     int n_bands = 0;
     bool has_band_filter = false;
+    bool want_band0 = false;
     if (!PG_ARGISNULL(0)) {
         ArrayType *ba = PG_GETARG_ARRAYTYPE_P(0);
         if (ARR_NDIM(ba) > 1) {
@@ -2235,21 +2279,23 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
                                 errmsg("laplace_leaderboard: bands array cannot contain NULL")));
             }
             int32 b = DatumGetInt32(elems[i]);
-            if (b < 1 || b > 5) {
+            if (b < 0 || b > 5) {
                 pfree(elems); pfree(nulls);
                 if (pref_lang_str) pfree(pref_lang_str);
                 ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                                errmsg("laplace_leaderboard: unknown relation band %d (valid bands are 1..5)", b)));
+                                errmsg("laplace_leaderboard: unknown relation band %d (valid bands are 0..5)", b)));
             }
-            if (!seen_b[b]) {
+            if (b == 0) {
+                want_band0 = true;
+            } else if (!seen_b[b]) {
                 seen_b[b] = true;
                 want_bands[n_bands++] = b;
             }
         }
         if (elems) pfree(elems);
         if (nulls) pfree(nulls);
-        if (n_bands > 0) {
-            has_band_filter = true;
+        if (n_bands > 0 || want_band0) {
+            has_band_filter = (n_bands > 0);
             /* Sort requested bands ascending for deterministic output. */
             for (int a = 1; a < n_bands; a++) {
                 int k = want_bands[a], j = a - 1;
@@ -2284,16 +2330,61 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
         size_t need = (size_t)off + (size_t)lim;
 
         if (!has_band_filter) {
-            StandingRow sr;
-            size_t skipped = 0;
-            while (final_rows.n < (size_t)lim && standing_merge_next(&merge, &sr)) {
-                CHECK_FOR_INTERRUPTS();
-                if (skipped < (size_t)off) { skipped++; continue; }
-                LbFinalRow fr = { 0, "consensus", sr };
-                lp_push(&final_rows, fr);
+            if (!has_target_tier && !sort_by_matches) {
+                StandingRow sr;
+                size_t skipped = 0;
+                while (final_rows.n < (size_t)lim && standing_merge_next(&merge, &sr)) {
+                    CHECK_FOR_INTERRUPTS();
+                    if (skipped < (size_t)off) { skipped++; continue; }
+                    LbFinalRow fr = { 0, "consensus", sr };
+                    lp_push(&final_rows, fr);
+                }
+                standing_merge_close(&merge);
+            } else {
+                size_t pool_cap = Max((size_t)1024, need * 16);
+                StandingRowVec pool = { 0 };
+                StandingRow sr;
+                while (pool.n < pool_cap && standing_merge_next(&merge, &sr)) {
+                    CHECK_FOR_INTERRUPTS();
+                    lp_push(&pool, sr);
+                }
+                standing_merge_close(&merge);
+                if (pool.n > 0) {
+                    if (has_target_tier) {
+                        lp_id *pids = palloc(sizeof(lp_id) * pool.n);
+                        for (size_t i = 0; i < pool.n; i++) pids[i] = pool.v[i].claim;
+                        lp_pg_lookup_entity_meta(pids, pool.n, meta_map);
+                        pfree(pids);
+                        size_t w = 0;
+                        for (size_t i = 0; i < pool.n; i++) {
+                            const PgEntityMeta *em = lp_idmap_lookup(meta_map, &pool.v[i].claim);
+                            int16 et = (em && em->present) ? em->tier : 0;
+                            if (et == target_tier) pool.v[w++] = pool.v[i];
+                        }
+                        pool.n = w;
+                    }
+                    if (sort_by_matches && pool.n > 1)
+                        lp_sort(pool.v, pool.n, sizeof(StandingRow), cmp_standing_row_matches_desc);
+                    for (size_t i = (size_t)off; i < pool.n && final_rows.n < (size_t)lim; i++) {
+                        LbFinalRow fr = { 0, "consensus", pool.v[i] };
+                        lp_push(&final_rows, fr);
+                    }
+                }
+                lp_vec_free(&pool);
             }
-            standing_merge_close(&merge);
         } else {
+            if (want_band0) {
+                StandingRow sr;
+                size_t skipped = 0;
+                while (final_rows.n < (size_t)lim && standing_merge_next(&merge, &sr)) {
+                    CHECK_FOR_INTERRUPTS();
+                    if (skipped < (size_t)off) { skipped++; continue; }
+                    LbFinalRow fr = { 0, "consensus", sr };
+                    lp_push(&final_rows, fr);
+                }
+                standing_merge_close(&merge);
+                standing_merge_open(&merge, min_matches);
+            }
             /* Resolve governed predicate IDs for each requested band. */
             lp_text *tx = lp_pg_text_context();
             lp_idmap *pred_to_mask = lp_idmap_sized(sizeof(uint32));

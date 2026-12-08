@@ -641,3 +641,452 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_gram_schmidt_novelty(
     OUT basis double precision[]) RETURNS SETOF record
     LANGUAGE c IMMUTABLE STRICT ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_gram_schmidt_novelty';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_leaderboard(
+    bands integer[],
+    lim integer,
+    off integer,
+    min_matches bigint,
+    max_text integer,
+    preferred_lang text,
+    target_tier smallint,
+    sort_by_matches boolean,
+    OUT id bytea,
+    OUT tier smallint,
+    OUT mask bigint,
+    OUT rating double precision,
+    OUT deviation double precision,
+    OUT matches bigint,
+    OUT label text,
+    OUT band integer,
+    OUT band_name text,
+    OUT confidence double precision,
+    OUT parts_json text,
+    OUT witnesses bigint) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 50 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_leaderboard';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_chess_players(
+    search text DEFAULT '',
+    lim integer DEFAULT 25,
+    off integer DEFAULT 0) RETURNS text
+    LANGUAGE c STABLE PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_chess_players';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_chess_continuations(
+    parent_pos bytea,
+    child_positions bytea[],
+    cap integer DEFAULT 64,
+    OUT ordinal integer,
+    OUT child_pos bytea,
+    OUT games bigint,
+    OUT rating double precision,
+    OUT deviation double precision,
+    OUT confidence double precision) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 32 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_chess_continuations';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_facets(
+    ids bytea[],
+    max_text integer DEFAULT 160,
+    OUT ordinal bigint,
+    OUT id bytea,
+    OUT present boolean,
+    OUT tier smallint,
+    OUT entity_mask bigint,
+    OUT path_mask bigint,
+    OUT category text,
+    OUT highway_list text,
+    OUT highway_say text,
+    OUT banks_json text,
+    OUT label text,
+    OUT hilbert bigint,
+    OUT x double precision,
+    OUT y double precision,
+    OUT z double precision,
+    OUT m double precision,
+    OUT radius double precision,
+    OUT path_len integer,
+    OUT rating double precision,
+    OUT deviation double precision,
+    OUT confidence double precision,
+    OUT matches bigint,
+    OUT witnesses bigint,
+    OUT parts_json text) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_entity_facets';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_named_entities(
+    member_ids bytea[],
+    exact_id bytea,
+    variant_ids bytea[] DEFAULT '{}',
+    discover boolean DEFAULT true,
+    off integer DEFAULT 0,
+    lim integer DEFAULT 25,
+    cap integer DEFAULT 2048,
+    max_text integer DEFAULT 160,
+    OUT id bytea,
+    OUT label text,
+    OUT tier smallint,
+    OUT category text,
+    OUT matched_id bytea,
+    OUT match_kind text,
+    OUT rating double precision,
+    OUT deviation double precision,
+    OUT confidence double precision,
+    OUT matches bigint,
+    OUT total_count bigint,
+    OUT truncated boolean) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 25 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_named_entities';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_trajectory_vertices(
+    id bytea,
+    max_text integer DEFAULT 160,
+    OUT ordinal integer,
+    OUT child_id bytea,
+    OUT child_label text,
+    OUT run_length integer,
+    OUT flags bigint,
+    OUT carrier_x double precision,
+    OUT carrier_y double precision,
+    OUT carrier_z double precision,
+    OUT carrier_m double precision,
+    OUT coord_x double precision,
+    OUT coord_y double precision,
+    OUT coord_z double precision,
+    OUT coord_m double precision,
+    OUT radius double precision) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_trajectory_vertices';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_record(
+    id bytea,
+    OUT confirmed bigint,
+    OUT contested bigint,
+    OUT refuted bigint,
+    OUT thin bigint) RETURNS record
+    LANGUAGE c STABLE PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_entity_record';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_claims(
+    ids bytea[],
+    direction smallint DEFAULT 0,
+    lim integer DEFAULT 64,
+    filter_meta boolean DEFAULT false,
+    with_sources boolean DEFAULT false,
+    max_text integer DEFAULT 160,
+    OUT ordinal bigint,
+    OUT claim_id bytea,
+    OUT subject_id bytea,
+    OUT subject_label text,
+    OUT relation_id bytea,
+    OUT relation_label text,
+    OUT object_id bytea,
+    OUT object_label text,
+    OUT confidence double precision,
+    OUT rating double precision,
+    OUT deviation double precision,
+    OUT matches bigint,
+    OUT witnesses bigint,
+    OUT sources_csv text) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_entity_claims';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_claim_testimony_labeled(
+    ids bytea[],
+    direction smallint DEFAULT 1,
+    lim integer DEFAULT 64,
+    by_claim boolean DEFAULT false,
+    max_text integer DEFAULT 160,
+    OUT ordinal bigint,
+    OUT claim_id bytea,
+    OUT relation_id bytea,
+    OUT relation_label text,
+    OUT peer_id bytea,
+    OUT peer_label text,
+    OUT confidence double precision,
+    OUT source_id bytea,
+    OUT source_label text,
+    OUT outcome smallint,
+    OUT games double precision,
+    OUT tokens double precision,
+    OUT score double precision,
+    OUT trust double precision,
+    OUT dependence_root bytea,
+    OUT position_val integer) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_claim_testimony_labeled';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_highway_divisions(
+    list_name text DEFAULT NULL,
+    lim integer DEFAULT 50,
+    off integer DEFAULT 0,
+    max_text integer DEFAULT 160,
+    OUT division text,
+    OUT description text,
+    OUT bank_name text,
+    OUT slot_count bigint,
+    OUT entity_id bytea,
+    OUT entity_label text,
+    OUT present boolean,
+    OUT claim_count bigint) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 50 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_highway_divisions';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_mesh(
+    id bytea,
+    out_lim integer DEFAULT 32,
+    in_lim integer DEFAULT 32,
+    max_text integer DEFAULT 160,
+    OUT dir text,
+    OUT id_raw bytea,
+    OUT label text,
+    OUT relation text,
+    OUT hub_type text,
+    OUT confidence double precision,
+    OUT witnesses bigint) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_entity_mesh';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_containers(
+    id bytea,
+    hops integer DEFAULT 2,
+    lim integer DEFAULT 32,
+    off integer DEFAULT 0,
+    max_text integer DEFAULT 160,
+    OUT entity_id bytea,
+    OUT tier smallint,
+    OUT category text,
+    OUT hop_count integer,
+    OUT label text,
+    OUT total_count bigint,
+    OUT source_id bytea,
+    OUT source_label text) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 32 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_entity_containers';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_web(
+    seed bytea,
+    hops integer DEFAULT 2,
+    fanout integer DEFAULT 16,
+    max_nodes integer DEFAULT 128,
+    OUT source_id bytea,
+    OUT type_id bytea,
+    OUT object_id bytea,
+    OUT hop smallint,
+    OUT confidence double precision,
+    OUT witnesses bigint,
+    OUT complete_weight double precision,
+    OUT refuted boolean) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 128 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_entity_web';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_induced_edges(
+    nodes bytea[],
+    fanout integer DEFAULT 32,
+    OUT source_id bytea,
+    OUT type_id bytea,
+    OUT object_id bytea,
+    OUT rating double precision,
+    OUT deviation double precision,
+    OUT volatility double precision,
+    OUT confidence double precision,
+    OUT witnesses bigint,
+    OUT complete_weight double precision,
+    OUT refuted boolean) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 128 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_induced_edges';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_neighbors4d(
+    anchor_id bytea DEFAULT NULL,
+    cx double precision DEFAULT NULL,
+    cy double precision DEFAULT NULL,
+    cz double precision DEFAULT NULL,
+    cm double precision DEFAULT NULL,
+    traj_coords double precision[] DEFAULT NULL,
+    geo_k integer DEFAULT 16,
+    frechet_k integer DEFAULT 16,
+    frechet_max double precision DEFAULT 1e9,
+    max_text integer DEFAULT 160,
+    OUT axis text,
+    OUT neighbor_id bytea,
+    OUT label text,
+    OUT tier smallint,
+    OUT geodesic double precision,
+    OUT frechet double precision,
+    OUT x double precision,
+    OUT y double precision,
+    OUT z double precision,
+    OUT m double precision,
+    OUT radius double precision) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 32 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_neighbors4d';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_compare_curves4d(
+    x_id bytea,
+    y_id bytea,
+    OUT side integer,
+    OUT ordinal integer,
+    OUT x double precision,
+    OUT y double precision,
+    OUT z double precision,
+    OUT m double precision,
+    OUT frechet double precision,
+    OUT dtw double precision,
+    OUT hausdorff double precision) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_compare_curves4d';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_matchup_contrast(
+    x_id bytea,
+    y_id bytea,
+    lim integer DEFAULT 32,
+    max_text integer DEFAULT 160,
+    OUT holder text,
+    OUT relation_label text,
+    OUT fact_label text,
+    OUT confidence double precision) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 32 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_matchup_contrast';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_relation_summary(
+    x_id bytea,
+    y_id bytea,
+    max_text integer DEFAULT 160,
+    OUT relation text,
+    OUT plane text,
+    OUT confidence double precision,
+    OUT matches bigint,
+    OUT geodesic double precision,
+    OUT verdict text) RETURNS record
+    LANGUAGE c STABLE PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_relation_summary';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_adjacency(
+    id bytea,
+    lim integer DEFAULT 24,
+    max_text integer DEFAULT 160,
+    OUT direction text,
+    OUT peer_id bytea,
+    OUT peer_label text,
+    OUT occurrences bigint,
+    OUT paths bigint) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 48 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_entity_adjacency';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_cooccurrence(
+    id bytea,
+    lim integer DEFAULT 24,
+    max_text integer DEFAULT 160,
+    OUT peer_id bytea,
+    OUT peer_label text,
+    OUT co_paths bigint,
+    OUT salience double precision) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 24 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_entity_cooccurrence';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_relation_bands(
+    OUT band integer,
+    OUT name text,
+    OUT rank integer,
+    OUT relation_types bigint,
+    OUT consensus_rows bigint) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 5 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_relation_bands';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_converse_intent(
+    shape text,
+    topic bytea DEFAULT NULL,
+    topic2 bytea DEFAULT NULL,
+    rel_type text DEFAULT NULL,
+    bands integer[] DEFAULT NULL,
+    lang text DEFAULT NULL,
+    context_ids bytea[] DEFAULT NULL,
+    depth integer DEFAULT 3,
+    breadth integer DEFAULT 8,
+    lim integer DEFAULT 40,
+    directed boolean DEFAULT false,
+    use_geometry boolean DEFAULT false,
+    prompt text DEFAULT NULL,
+    OUT reply text,
+    OUT eff_mu double precision,
+    OUT witnesses bigint) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 40 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_converse_intent';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_walk_trace(
+    prompt text DEFAULT NULL,
+    entity_hex text DEFAULT NULL,
+    rel_type text DEFAULT NULL,
+    depth integer DEFAULT 3,
+    breadth integer DEFAULT 8,
+    lim integer DEFAULT 100,
+    OUT hops integer,
+    OUT path_hex text[],
+    OUT claim_hex text[],
+    OUT chain_text text,
+    OUT entity_id bytea,
+    OUT entity_label text,
+    OUT confidence double precision,
+    OUT cost double precision,
+    OUT witnesses bigint) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_walk_trace';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_forward_trace(
+    prompt text,
+    steps integer DEFAULT 8,
+    max_stride integer DEFAULT 8,
+    spread double precision DEFAULT 0.25,
+    top_k integer DEFAULT 8,
+    hops integer DEFAULT 2,
+    fanout integer DEFAULT 16,
+    OUT step integer,
+    OUT entity_id_hex text,
+    OUT entity_label text,
+    OUT stride_used integer,
+    OUT root_id_hex text,
+    OUT candidate_count integer,
+    OUT ordered_context_count integer,
+    OUT proposal_channel_count integer,
+    OUT exact_channel_count integer,
+    OUT sequence_occurrences bigint,
+    OUT covered_occurrences integer,
+    OUT relation_families integer,
+    OUT opposed_occurrences integer,
+    OUT support_anchor_id_hex text,
+    OUT support_anchor_label text,
+    OUT support_relation_id_hex text,
+    OUT support_relation_label text,
+    OUT support_outbound boolean,
+    OUT support_rating bigint,
+    OUT support_rd bigint,
+    OUT support_witnesses bigint,
+    OUT support_sources integer,
+    OUT support_contexts integer,
+    OUT declared_result boolean,
+    OUT event text,
+    OUT routing_round integer) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 32 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_forward_trace';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_source_roster(
+    source_id bytea,
+    lim integer DEFAULT 25,
+    OUT subject_id bytea,
+    OUT subject_label text,
+    OUT relation_label text,
+    OUT object_id bytea,
+    OUT object_label text,
+    OUT observations bigint) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 25 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_source_roster';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_prompt_languages(
+    prompt text,
+    lim integer DEFAULT 10,
+    OUT language text,
+    OUT score integer) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 10 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_prompt_languages';

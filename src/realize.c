@@ -30,6 +30,26 @@ static void text_frontier_row(const lp_id *id,Datum path,Datum mask,void *contex
         if(lp_tier0_codepoint(lp_pg_tier0(),&child)<0){scalar_text=false;break;}
     }
     if(opaque && scalar_text)opaque=false;
+    if(front->labels && !scalar_text && !tuple && !opaque){
+        bool has_opaque_said=false,all_tuple_said=(p.n>=2);
+        for(size_t i=0;i<p.n;i++){
+            uint32 s=lp_path_said(p,i);
+            if(s==LP_SAID_HOLDS || s==LP_SAID_RECORD || s==LP_SAID_METADATA){has_opaque_said=true;break;}
+            if(s!=LP_SAID_TUPLE)all_tuple_said=false;
+        }
+        if(has_opaque_said)opaque=true;
+        else if(all_tuple_said)tuple=true;
+        else if(p.n>=2){
+            const lp_highway *hw=lp_pg_highway();
+            if(hw){
+                lp_id c0=lp_path_id(p,0),c1=lp_path_id(p,1);
+                if(lp_highway_contains(hw,&c0) && lp_highway_contains(hw,&c1)){
+                    if(p.n>16)opaque=true;
+                    else tuple=true;
+                }
+            }
+        }
+    }
     if(opaque && !inspect && (file || p.n==0 || p.n>64)){
         TNode *me=lp_idmap_at(front->nodes,tnode(front->nodes,id));me->have=true;me->opaque=true;return;
     }
