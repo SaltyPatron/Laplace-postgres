@@ -91,6 +91,42 @@ BEGIN
        IS DISTINCT FROM (SELECT array_agg(f ORDER BY f) FROM unnest(ARRAY[a::text||':1/0',c::text||':1/0']) f) THEN
     RAISE EXCEPTION 'Native held files: hub cap changed';
   END IF;
+  -- Two distinct AST branches attest the same term. Reversing their order
+  -- must preserve both occurrences and their nearest shared parent.
+  FOR i IN 1..2 LOOP
+    first_line:=pg_temp.held_node(ARRAY[beta,delta]);
+    second_line:=pg_temp.held_node(ARRAY[gamma,beta]);
+    body:=pg_temp.held_node(CASE WHEN i=1 THEN ARRAY[first_line,second_line] ELSE ARRAY[second_line,first_line] END);
+    d:=pg_temp.held_node(ARRAY[pg_temp.word('source'),body],ARRAY[meta,0]);
+    IF NOT EXISTS(SELECT FROM laplace_held_files(ARRAY[beta])
+                  WHERE file=d AND unit=body AND counts=ARRAY[2]::bigint[] AND NOT cut) THEN
+      RAISE EXCEPTION 'Native held files: lost sibling occurrence in permutation %',i;
+    END IF;
+  END LOOP;
+  -- Follow an unbranched path to its actual lowest unit, then force a
+  -- count from above two occurrences of that same deep subtree. The
+  -- second case also checks a shared child without expanding it twice.
+  body:=twice;
+  FOR i IN 1..270 LOOP
+    body:=pg_temp.held_node(ARRAY[body,one]);
+  END LOOP;
+  a:=pg_temp.held_node(ARRAY[pg_temp.word('source'),body],ARRAY[meta,0]);
+  b:=pg_temp.held_node(ARRAY[body,delta,body]);
+  c:=pg_temp.held_node(ARRAY[pg_temp.word('source'),b],ARRAY[meta,0]);
+  IF NOT EXISTS(SELECT FROM laplace_held_files(ARRAY[pg_temp.word('epsilon')])
+                WHERE file=a AND unit=twice AND counts=ARRAY[2]::bigint[] AND levels>270 AND NOT cut) THEN
+    RAISE EXCEPTION 'Native held files: deep unique path missed its lowest unit';
+  END IF;
+  IF NOT EXISTS(SELECT FROM laplace_held_files(ARRAY[pg_temp.word('epsilon')])
+                WHERE file=c AND unit=b AND counts=ARRAY[4]::bigint[] AND levels>270 AND NOT cut) THEN
+    RAISE EXCEPTION 'Native held files: lost occurrences in a deep shared subtree';
+  END IF;
+  -- One query term can itself contain the other. Treating that ancestor
+  -- as a leaf would claim both matched but return a zero count for one.
+  IF NOT EXISTS(SELECT FROM laplace_held_files(ARRAY[twice,pg_temp.word('epsilon')])
+                WHERE file=c AND keys=3 AND counts=ARRAY[2,4]::bigint[] AND NOT cut) THEN
+    RAISE EXCEPTION 'Native held files: nested query keys lost their child counts';
+  END IF;
   -- the walk is bounded: past max_nodes it stops and says so
   IF NOT (SELECT bool_and(cut) FROM laplace_held_files(ARRAY[alpha,gamma],NULL,-1,3)) THEN
     RAISE EXCEPTION 'Native held files: max_nodes did not bound the walk';

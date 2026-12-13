@@ -513,7 +513,8 @@ static int cmp_web_claim(const void *a, const void *b)
 {
     const WebClaim *x = (const WebClaim *)a, *y = (const WebClaim *)b;
     if (x->i != y->i) return x->i < y->i ? -1 : 1;
-    if (x->r.rating != y->r.rating) return x->r.rating > y->r.rating ? -1 : 1;
+    double a_conf=lp_confidence(&x->r,2.0), b_conf=lp_confidence(&y->r,2.0);
+    if (a_conf != b_conf) return a_conf > b_conf ? -1 : 1;
     return memcmp(x->claim.b, y->claim.b, sizeof(lp_id));
 }
 
@@ -540,9 +541,10 @@ Datum laplace_entity_web(PG_FUNCTION_ARGS)
     int32 maxhops = (PG_NARGS() > 1 && !PG_ARGISNULL(1)) ? PG_GETARG_INT32(1) : 2;
     int64 fan = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? (int64)PG_GETARG_INT32(2) : 16;
     int64 max_nodes = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? (int64)PG_GETARG_INT32(3) : 128;
-    if (maxhops < 1) maxhops = 1;
-    if (fan < 1) fan = 1;
-    if (max_nodes < 1) max_nodes = 1;
+    if (maxhops < 0 || fan < 0 || max_nodes < 0 || maxhops > PG_INT16_MAX)
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                       errmsg("laplace_entity_web: invalid hops, fanout or node budget")));
+    if (!maxhops || !fan || max_nodes <= 1) PG_RETURN_NULL();
 
     lp_id id_member = { { 0 } }, id_traj = { { 0 } };
     lp_text_id(lp_pg_text_context(), "member", 6, &id_member);
@@ -561,7 +563,10 @@ Datum laplace_entity_web(PG_FUNCTION_ARGS)
             lp_reached batch[64];
             int nb = 0;
             const lp_reached *x;
-            while (nb < 64 && nclosed < max_nodes && (x = lp_frontier_next(f))) {
+            /* Only settle a node after relaxing every cheaper predecessor.
+             * Closing a whole prefetch batch here consumes the node budget
+             * with superseded paths before their descendants can compete. */
+            if ((x = lp_frontier_next(f)) != NULL) {
                 batch[nb++] = *x;
                 closed[nclosed++] = x->id;
             }
@@ -719,7 +724,9 @@ Datum laplace_induced_edges(PG_FUNCTION_ARGS)
     lp_id *nodes = exp_parse_bytea_ids(PG_GETARG_ARRAYTYPE_P(0), &n, "laplace_induced_edges");
     if (n <= 0) { pfree(nodes); PG_RETURN_NULL(); }
     int32 fan = (PG_NARGS() > 1 && !PG_ARGISNULL(1)) ? PG_GETARG_INT32(1) : 32;
-    if (fan < 1) fan = 1;
+    if (fan < 0) ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                                       errmsg("laplace_induced_edges: fanout cannot be negative")));
+    if (!fan) { pfree(nodes); PG_RETURN_NULL(); }
 
     lp_idmap *nset = lp_idmap_new();
     lp_idmap *seen = lp_idmap_new();

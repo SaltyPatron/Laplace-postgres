@@ -8,14 +8,19 @@
  * frontier. Qualification precedes the caller's fan: masks, middle refusals,
  * tier and a real standing must all survive. ID order makes bounded results
  * independent of heap order; per-input duplicates retain their ordinals. */
-typedef struct {CarrierLocation carrier;Datum path;int16 tier;bool known;double rating,deviation,volatility;int64 matches;} ClaimStanding;
+typedef struct {CarrierLocation carrier;Datum path;int16 tier;bool known,selected;double rating,deviation,volatility;int64 matches;} ClaimStanding;
 typedef struct {
     PresenceOutput output;lp_idmap *wanted,*parents,*required,*opposite;lp_id *refuse,*include;int nrefuse,ninclude,*links;
     bool each,done,has_scope;const lp_id *witnesses;int nwitnesses;Oid idarr;
-    uint64 limit,sent,saturated,epoch,nom_epoch,nom_saturated;int floor,endpoint;int64 arity;lp_mask bits;
+    uint64 limit,sent,saturated,epoch;
+    size_t window,pending,bytes_pending;
+    bool selecting;
+    int floor,endpoint;int64 arity;lp_mask bits;
     AttrNumber id,path,tier,mask,standing[4];MemoryContext tuple_context;
     lp_pg_claim_visit visit;void *visit_context;
 } ClaimRead;
+static void rank_claim_window(ClaimRead *read,bool selecting);
+
 static bool claim_nominate(TupleTableSlot *slot,void *context)
 {
     ClaimRead *read=context;bool missing;Datum value=slot_getattr(slot,read->mask,&missing);
@@ -37,17 +42,15 @@ static bool claim_nominate(TupleTableSlot *slot,void *context)
     }
     if(lp_path_middle_any(path.p,read->refuse,(size_t)read->nrefuse))return true;
     if(read->include && !lp_path_middle_any(path.p,read->include,(size_t)read->ninclude))return true;
-    uint64 nom_cap=read->limit<UINT64_MAX?(read->has_scope?Max(read->limit*UINT64_C(32),UINT64_C(4096)):Max(read->limit,UINT64_C(64))):UINT64_MAX;
-    size_t target_dirs=lp_idmap_count(read->wanted)*(read->endpoint==3?2:1);
     if(read->each){
         bool eligible=false;
         for(size_t i=0;i<path.p.n;i++){
             if(read->endpoint && !((i==0 && (read->endpoint&1)) || (i==path.p.n-1 && (read->endpoint&2))))continue;
-            lp_id id=lp_path_id(path.p,i);int64 at=lp_idmap_find(read->wanted,&id);if(at<0)continue;
-            ClaimKey *part=lp_idmap_at(read->wanted,(size_t)at);int dir=(read->endpoint==3 && i>0)?1:0;
-            if(tier>part->floor && part->nominated[dir]<nom_cap){eligible=true;break;}
+            lp_id id=lp_path_id(path.p,i);
+            const ClaimKey *part=lp_idmap_lookup(read->wanted,&id);
+            if(part && tier>part->floor){eligible=true;break;}
         }
-        if(!eligible)return nom_cap==UINT64_MAX || read->nom_saturated<target_dirs;
+        if(!eligible)return true;
     }
     value=slot_getattr(slot,read->id,&missing);
     if(missing)ereport(ERROR,(errmsg("Native claim identity is null")));
@@ -59,21 +62,11 @@ static bool claim_nominate(TupleTableSlot *slot,void *context)
         standing->path=PointerGetDatum(copied);standing->tier=(int16)tier;
     }
     standing->carrier=(CarrierLocation){slot->tts_tableOid,slot->tts_tid};
-    if(nom_cap<UINT64_MAX){
-        if(!read->each)return lp_idmap_count(read->parents)<nom_cap;
-        if(++read->nom_epoch==0){
-            for(size_t i=0;i<lp_idmap_count(read->wanted);i++){ClaimKey *k=lp_idmap_at(read->wanted,i);k->nom_epoch[0]=k->nom_epoch[1]=0;}
-            read->nom_epoch=1;
-        }
-        for(size_t i=0;i<path.p.n;i++){
-            if(read->endpoint && !((i==0 && (read->endpoint&1)) || (i==path.p.n-1 && (read->endpoint&2))))continue;
-            lp_id id=lp_path_id(path.p,i);int64 ka=lp_idmap_find(read->wanted,&id);if(ka<0)continue;
-            ClaimKey *part=lp_idmap_at(read->wanted,(size_t)ka);int dir=(read->endpoint==3 && i>0)?1:0;
-            if(part->nom_epoch[dir]==read->nom_epoch || tier<=part->floor || part->nominated[dir]>=nom_cap)continue;
-            part->nom_epoch[dir]=read->nom_epoch;
-            if(++part->nominated[dir]>=nom_cap)read->nom_saturated++;
-        }
-        return read->nom_saturated<target_dirs;
+    if(fresh && read->limit<UINT64_MAX){
+        read->pending++;
+        read->bytes_pending+=VARSIZE_ANY(detoasted);
+        if(read->pending>=read->window || read->bytes_pending>=(size_t)work_mem*1024)
+            rank_claim_window(read,true);
     }
     return true;
 }
@@ -87,12 +80,13 @@ static void claim_standing(TupleTableSlot *slot,const PresenceKey *key,void *con
 }
 static void claim_emit_cached(ClaimRead *read,const PresenceKey *key)
 {
-    const ClaimStanding *standing=lp_idmap_at(read->parents,(size_t)key->ordinal-1);
+    ClaimStanding *standing=lp_idmap_at(read->parents,(size_t)key->ordinal-1);
     Datum path=standing->path;
     Datum values[]={0,PointerGetDatum(&key->id),path,Float8GetDatum(standing->rating),Float8GetDatum(standing->deviation),Float8GetDatum(standing->volatility),Int64GetDatum(standing->matches)};
     bool nulls[lengthof(values)]={false};
     if(!read->each){
-        if(read->visit){
+        if(read->selecting)standing->selected=true;
+        else if(read->visit){
             PgClaimHit hit={.i=0,.entity=key->id,.path=path,.rating=standing->rating,
                 .deviation=standing->deviation,.volatility=standing->volatility,.matches=standing->matches};
             read->visit(&hit,read->visit_context);
@@ -110,7 +104,8 @@ static void claim_emit_cached(ClaimRead *read,const PresenceKey *key)
             ClaimKey *part=lp_idmap_at(read->wanted,(size_t)at);int dir=(read->endpoint==3 && i>0)?1:0;
             if(part->epoch[dir]==read->epoch || part->sent[dir]>=read->limit || standing->tier<=part->floor)continue;
             part->epoch[dir]=read->epoch;
-            if(part->epoch[1-dir]!=read->epoch){
+            if(read->selecting)standing->selected=true;
+            else if(part->epoch[1-dir]!=read->epoch){
                 for(int input=part->head;input>=0;input=read->links[input]){
                     if(read->visit){
                         PgClaimHit hit={.i=(int64)input+1,.entity=key->id,.path=path,.rating=standing->rating,
@@ -138,6 +133,78 @@ static int cmp_ranked_claim_key(const void *a, const void *b)
     if (x->known != y->known) return x->known ? -1 : 1;
     if (x->conf != y->conf) return x->conf > y->conf ? -1 : 1;
     return memcmp(x->key.id.b, y->key.id.b, sizeof(lp_id));
+}
+
+/* Top K over a union is top K over the union of each batch's top K.
+ * Retain the union for every distinct input and direction. Reuse the same
+ * qualification and ordering on the final pass, when duplicate input
+ * ordinals are expanded. No SQL rows or callbacks escape intermediate passes. */
+static void rank_claim_window(ClaimRead *read,bool selecting)
+{
+    read->selecting=selecting;
+    size_t n=lp_idmap_count(read->parents);
+    if(!n)return;
+    const char *column;
+    Oid target;
+    PresenceKey *keys=palloc_extended((n?n:1)*sizeof(*keys),MCXT_ALLOC_HUGE);
+    for(size_t i=0;i<n;i++)keys[i]=(PresenceKey){.id=*lp_idmap_key(read->parents,i),.ordinal=(int64)i+1};
+    if(read->has_scope){
+        if(n>0&&read->nwitnesses>0){
+            lp_idmap *solved=lp_idmap_sized(sizeof(lp_standing));
+            PG_TRY();{
+                lp_pg_solve_scoped_standings(lp_idmap_keys(read->parents),(int)n,read->idarr,read->witnesses,read->nwitnesses,solved);
+                for(size_t i=0;i<n;i++){
+                    const lp_standing *st=lp_idmap_lookup(solved,&keys[i].id);
+                    if(!st)continue;
+                    ClaimStanding *standing=lp_idmap_at(read->parents,(size_t)keys[i].ordinal-1);
+                    standing->known=true;standing->rating=st->rating;standing->deviation=st->deviation;
+                    standing->volatility=st->volatility;standing->matches=(int64)st->matches;
+                }
+            }PG_FINALLY();{lp_idmap_free(solved);}PG_END_TRY();
+        }
+    }else{
+        const char *standing_columns[]={"claim","rating","deviation","volatility","matches"};target=lp_pg_relation("consensus");
+        Relation standings=lp_pg_read_parent(target,&column,standing_columns,lengthof(standing_columns));
+        for(int i=0;i<4;i++)read->standing[i]=get_attnum(target,standing_columns[i+1]);
+        lp_pg_indexed_keys(standings,column,keys,n,claim_standing,read);table_close(standings,NoLock);
+    }
+    /* Conflicts.md R2 / Web.md 15.5: emit bounded top-standing claims deterministically by (confidence DESC, claim_id ASC). */
+    if(n>1){
+        RankedClaimKey *ranked=palloc_extended(n*sizeof(*ranked),MCXT_ALLOC_HUGE);
+        for(size_t i=0;i<n;i++){
+            const ClaimStanding *st=lp_idmap_at(read->parents,(size_t)keys[i].ordinal-1);
+            lp_rating rt={st->rating,st->deviation,st->volatility};
+            ranked[i]=(RankedClaimKey){.key=keys[i],.known=st->known,.conf=st->known?lp_confidence(&rt,2.0):-1.0};
+        }
+        lp_sort(ranked,n,sizeof(*ranked),cmp_ranked_claim_key);
+        for(size_t i=0;i<n;i++)keys[i]=ranked[i].key;
+        pfree(ranked);
+    }
+    for(size_t i=0;i<n && !read->done;i++){
+        if(((ClaimStanding *)lp_idmap_at(read->parents,(size_t)keys[i].ordinal-1))->known)
+            claim_emit_cached(read,keys+i);
+    }
+    pfree(keys);
+    if(!selecting)return;
+
+    MemoryContext previous=MemoryContextSwitchTo(read->tuple_context);
+    lp_idmap *kept=lp_idmap_sized(sizeof(ClaimStanding));
+    for(size_t i=0;i<n;i++){
+        ClaimStanding *row=lp_idmap_at(read->parents,i);
+        if(row->selected){
+            row->selected=false;
+            *(ClaimStanding *)lp_idmap_get(kept,lp_idmap_key(read->parents,i),NULL)=*row;
+        }else pfree(DatumGetPointer(row->path));
+    }
+    MemoryContextSwitchTo(previous);
+    lp_idmap_free(read->parents);
+    read->parents=kept;
+    read->sent=read->saturated=read->pending=read->bytes_pending=0;
+    read->done=false;
+    for(size_t i=0;i<lp_idmap_count(read->wanted);i++){
+        ClaimKey *part=lp_idmap_at(read->wanted,i);
+        part->sent[0]=part->sent[1]=0;
+    }
 }
 
 static void run_claims_query(ClaimRead *read,const lp_id *ids,int count,const lp_id *opposite,int nopposite)
@@ -171,53 +238,15 @@ static void run_claims_query(ClaimRead *read,const lp_id *ids,int count,const lp
         const char *path_columns[]={"entity","path","tier","mask"};target=lp_pg_relation("physicality");
         Relation paths=lp_pg_read_parent(target,&column,path_columns,lengthof(path_columns));
         read->id=get_attnum(target,"entity");read->path=get_attnum(target,"path");read->tier=get_attnum(target,"tier");read->mask=get_attnum(target,"mask");
-        uint64 nom_cap=0;
-        if(read->each && read->limit<UINT64_MAX){
-            uint64 base=read->has_scope?Max(read->limit*UINT64_C(32),UINT64_C(4096)):Max(read->limit*UINT64_C(4),UINT64_C(256));
-            nom_cap=Min(base,UINT64_C(16384));
-            if(nom_cap<read->limit)nom_cap=read->limit;
-        }
-        lp_pg_gin_scan_container_rows(paths,column,read->wanted,read->each?3:7,read->required,true,read->endpoint,read->opposite,read->bits,false,nom_cap,gin_min_floor,-1,claim_nominate,read);
+        /* The bitmap scan visits heap locations, not ranked claims. Limit
+         * temporary storage, never the prefix of heap locations examined. */
+        read->window=Max((size_t)1,Min(frontier_window_ids(),
+            (size_t)work_mem*1024/(sizeof(ClaimStanding)+sizeof(RankedClaimKey)+sizeof(PresenceKey))));
+        lp_pg_gin_scan_container_rows(paths,column,read->wanted,read->each?3:7,read->required,true,
+            read->endpoint,read->opposite,read->bits,false,0,gin_min_floor,-1,claim_nominate,read);
         table_close(paths,NoLock);
-        n=lp_idmap_count(read->parents);PresenceKey *keys=palloc_extended((n?n:1)*sizeof(*keys),MCXT_ALLOC_HUGE);
-        for(size_t i=0;i<n;i++)keys[i]=(PresenceKey){.id=*lp_idmap_key(read->parents,i),.ordinal=(int64)i+1};
-        if(read->has_scope){
-            if(n>0&&read->nwitnesses>0){
-                lp_idmap *solved=lp_idmap_sized(sizeof(lp_standing));
-                PG_TRY();{
-                    lp_pg_solve_scoped_standings(lp_idmap_keys(read->parents),(int)n,read->idarr,read->witnesses,read->nwitnesses,solved);
-                    for(size_t i=0;i<n;i++){
-                        const lp_standing *st=lp_idmap_lookup(solved,&keys[i].id);
-                        if(!st)continue;
-                        ClaimStanding *standing=lp_idmap_at(read->parents,(size_t)keys[i].ordinal-1);
-                        standing->known=true;standing->rating=st->rating;standing->deviation=st->deviation;
-                        standing->volatility=st->volatility;standing->matches=(int64)st->matches;
-                    }
-                }PG_FINALLY();{lp_idmap_free(solved);}PG_END_TRY();
-            }
-        }else{
-            const char *standing_columns[]={"claim","rating","deviation","volatility","matches"};target=lp_pg_relation("consensus");
-            Relation standings=lp_pg_read_parent(target,&column,standing_columns,lengthof(standing_columns));
-            for(int i=0;i<4;i++)read->standing[i]=get_attnum(target,standing_columns[i+1]);
-            lp_pg_indexed_keys(standings,column,keys,n,claim_standing,read);table_close(standings,NoLock);
-        }
-        /* Conflicts.md R2 / Web.md 15.5: emit bounded top-standing claims deterministically by (confidence DESC, claim_id ASC). */
-        if(n>1){
-            RankedClaimKey *ranked=palloc_extended(n*sizeof(*ranked),MCXT_ALLOC_HUGE);
-            for(size_t i=0;i<n;i++){
-                const ClaimStanding *st=lp_idmap_at(read->parents,(size_t)keys[i].ordinal-1);
-                lp_rating rt={st->rating,st->deviation,st->volatility};
-                ranked[i]=(RankedClaimKey){.key=keys[i],.known=st->known,.conf=st->known?lp_confidence(&rt,2.0):-1.0};
-            }
-            lp_sort(ranked,n,sizeof(*ranked),cmp_ranked_claim_key);
-            for(size_t i=0;i<n;i++)keys[i]=ranked[i].key;
-            pfree(ranked);
-        }
-        for(size_t i=0;i<n && !read->done;i++){
-            if(((ClaimStanding *)lp_idmap_at(read->parents,(size_t)keys[i].ordinal-1))->known)
-                claim_emit_cached(read,keys+i);
-        }
-        MemoryContextDelete(read->tuple_context);read->tuple_context=NULL;pfree(keys);
+        rank_claim_window(read,false);
+        MemoryContextDelete(read->tuple_context);read->tuple_context=NULL;
     }PG_FINALLY();{if(read->tuple_context)MemoryContextDelete(read->tuple_context);lp_idmap_free(read->wanted);lp_idmap_free(read->parents);lp_idmap_free(read->required);lp_idmap_free(read->opposite);}PG_END_TRY();
     pfree(read->links);
 }

@@ -13,7 +13,7 @@
  * record and its content, so the tier is what tells a whole file from a line), and how many times each key stands
  * below it (the walked DAG's multiplicity). One row a file; a walk that reaches none returns one row with a null file, so hubs, levels
  * and cut are always answered. */
-typedef struct { uint64 keys; bool file; } HeldNode;
+typedef struct { uint64 keys; bool file,counting; } HeldNode;
 typedef struct { uint64 epoch,held[2]; } HeldKey;
 typedef struct { lp_id holder,key; Datum path; } HeldFirst;
 typedef struct { uint64 times,visit; } HeldEdgeTimes;
@@ -103,35 +103,72 @@ static void held_scope_row(const lp_id *id,Datum value,Datum mask,void *context)
     pfree(v);
 }
 /* The walk read down: each node's children among the walked nodes, with the times each is said. */
-typedef struct { uint32 *head,*next,*child;uint64 *times;size_t keys,all;lp_idmap *memo; } HeldDown;
-/* How many times each key stands below a node, by the multiplicity of the walked DAG (saturating). A key is a leaf. */
-static const uint64 *held_counts(HeldWalk *walk,HeldDown *down,uint32 node,int depth)
+typedef struct { uint32 node,edge; } HeldFrame;
+typedef struct {
+    uint32 *head,*next,*child;uint64 *times;size_t keys,all;lp_idmap *memo;
+    lp_vec(HeldFrame) stack;
+} HeldDown;
+
+/* Iterative postorder over the admitted DAG. Complete a shared subtree
+ * once, then multiply by each incoming edge's actual multiplicity. Never
+ * cache a partial count because of the depth at which it was first seen. */
+static const uint64 *held_counts(HeldWalk *walk,HeldDown *down,uint32 root)
 {
-    const lp_id *id=lp_idmap_key(walk->nodes,node);
-    uint64 *memo=lp_idmap_lookup(down->memo,id);if(memo)return memo;
-    uint64 *counts=palloc0(sizeof(uint64)*down->keys);
-    if(node<down->keys)counts[node]=1;
-    else if(depth<256)for(uint32 e=down->head[node];e!=UINT32_MAX;e=down->next[e]){
-        const uint64 *below=held_counts(walk,down,down->child[e],depth+1);
-        for(size_t k=0;k<down->keys;k++){
-            uint64 add=below[k]*down->times[e];
-            if(below[k] && (add/below[k]!=down->times[e] || counts[k]+add<counts[k]))counts[k]=UINT64_MAX;
-            else counts[k]+=add;
+    const lp_id *root_id=lp_idmap_key(walk->nodes,root);
+    const uint64 *memo=lp_idmap_lookup(down->memo,root_id);
+    if(memo)return memo;
+    HeldFrame start={root,down->head[root]};
+    lp_push(&down->stack,start);
+    while(down->stack.n){
+        CHECK_FOR_INTERRUPTS();
+        HeldFrame *frame=&down->stack.v[down->stack.n-1];
+        uint32 node=frame->node;
+        HeldNode *current=lp_idmap_at(walk->nodes,node);
+        current->counting=true;
+        if(frame->edge!=UINT32_MAX){
+            uint32 edge=frame->edge,child=down->child[edge];
+            frame->edge=down->next[edge];
+            if(lp_idmap_find(down->memo,lp_idmap_key(walk->nodes,child))>=0)continue;
+            if(((const HeldNode *)lp_idmap_at(walk->nodes,child))->counting)
+                ereport(ERROR,(errcode(ERRCODE_DATA_EXCEPTION),errmsg("laplace_held_files: cycle in content paths")));
+            HeldFrame next={child,down->head[child]};
+            lp_push(&down->stack,next);
+            continue;
         }
+        bool fresh;
+        uint64 *counts=lp_idmap_get(down->memo,lp_idmap_key(walk->nodes,node),&fresh);
+        memset(counts,0,sizeof(uint64)*down->keys);
+        if(node<down->keys)counts[node]=1;
+        for(uint32 e=down->head[node];e!=UINT32_MAX;e=down->next[e]){
+            const uint64 *below=lp_idmap_lookup(down->memo,lp_idmap_key(walk->nodes,down->child[e]));
+            for(size_t k=0;k<down->keys;k++){
+                uint64 add=below[k]*down->times[e];
+                if(below[k] && (add/below[k]!=down->times[e] || counts[k]+add<counts[k]))counts[k]=UINT64_MAX;
+                else counts[k]+=add;
+            }
+        }
+        current->counting=false;
+        down->stack.n--;
     }
-    bool fresh;memcpy(lp_idmap_get(down->memo,id,&fresh),counts,sizeof(uint64)*down->keys);pfree(counts);
-    return lp_idmap_lookup(down->memo,id);
+    return lp_idmap_lookup(down->memo,root_id);
 }
-/* A file's unit: down from it, while a walked child holds every key the file holds and is no key itself, to the lowest
- * such node, the keys' lowest common ancestor in its content. */
+/* Descend only through a unique occurrence containing all matches. When
+ * two branches hold a key (a declaration and a use, for instance), the
+ * current parent preserves both. Hash-table visitation order has no vote. */
 static uint32 held_unit(HeldWalk *walk,HeldDown *down,uint32 file)
 {
     uint64 want=((const HeldNode *)lp_idmap_at(walk->nodes,file))->keys;uint32 at=file;
-    for(int depth=0;depth<256;depth++){
+    size_t remaining=lp_idmap_count(walk->nodes);
+    for(;;){
+        if(!remaining--)
+            ereport(ERROR,(errcode(ERRCODE_DATA_EXCEPTION),errmsg("laplace_held_files: cycle in unit path")));
         uint32 next=UINT32_MAX;
         for(uint32 e=down->head[at];e!=UINT32_MAX;e=down->next[e]){
             uint32 child=down->child[e];
-            if(child>=down->all && ((const HeldNode *)lp_idmap_at(walk->nodes,child))->keys==want){next=child;break;}
+            uint64 keys=((const HeldNode *)lp_idmap_at(walk->nodes,child))->keys;
+            if(!keys)continue;
+            if(child<down->all || keys!=want || next!=UINT32_MAX || down->times[e]!=1)return at;
+            next=child;
         }
         if(next==UINT32_MAX)break;
         at=next;
@@ -180,7 +217,7 @@ void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk,
                 held_holder(&walk,&first->holder,first->path);
             }
             levels=1;
-            while(lp_idmap_count(walk.next) && levels<128 && !walk.cut){
+            while(lp_idmap_count(walk.next) && !walk.cut){
                 CHECK_FOR_INTERRUPTS();
                 lp_idmap_free(walk.front);walk.front=walk.next;walk.next=lp_idmap_new();
                 lp_pg_lookup_containers(lp_idmap_keys(walk.front),lp_idmap_count(walk.front),false,false,held_level,&walk);
@@ -190,11 +227,19 @@ void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk,
         if(trunk){
             HeldScope scan={lp_idmap_new(),lp_idmap_new(),trunk};
             lp_idmap *front=lp_idmap_new();lp_idmap_put(front,trunk,NULL);
-            for(int depth=0;depth<64 && lp_idmap_count(front);depth++){
+            lp_idmap *visited=lp_idmap_new();
+            while(lp_idmap_count(front)){
+                CHECK_FOR_INTERRUPTS();
+                for(size_t i=0;i<lp_idmap_count(front);i++)lp_idmap_put(visited,lp_idmap_key(front,i),NULL);
                 lp_pg_lookup_paths(lp_idmap_keys(front),lp_idmap_count(front),false,held_scope_row,&scan);
-                lp_idmap_free(front);front=scan.next;scan.next=lp_idmap_new();
+                lp_idmap_clear(front);
+                for(size_t i=0;i<lp_idmap_count(scan.next);i++){
+                    const lp_id *child=lp_idmap_key(scan.next,i);
+                    if(lp_idmap_find(visited,child)<0)lp_idmap_put(front,child,NULL);
+                }
+                lp_idmap_clear(scan.next);
             }
-            lp_idmap_free(front);lp_idmap_free(scan.next);scope=scan.files;
+            lp_idmap_free(visited);lp_idmap_free(front);lp_idmap_free(scan.next);scope=scan.files;
         }
         /* the walk read down: children by parent, with their times */
         size_t nodes=lp_idmap_count(walk.nodes),edges=lp_strmap_count(walk.edges);
@@ -228,7 +273,7 @@ void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk,
         for(size_t f=0;f<files.n;f++){
             CHECK_FOR_INTERRUPTS();
             const HeldNode *node=lp_idmap_at(walk.nodes,files.v[f]);
-            const uint64 *counts=held_counts(&walk,&down,units.v[f],0);
+            const uint64 *counts=held_counts(&walk,&down,units.v[f]);
             int64 total_hits=0;
             for(size_t k=0;k<down.keys;k++){
                 int64 ck=counts[k]>(uint64)PG_INT64_MAX?PG_INT64_MAX:(int64)counts[k];
@@ -246,7 +291,7 @@ void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk,
         lp_vec_free(&files);lp_vec_free(&units);lp_vec_free(&unit_ids);
     }PG_FINALLY();{
         lp_idmap_free(walk.nodes);lp_idmap_free(walk.front);lp_idmap_free(walk.next);lp_idmap_free(walk.keys);
-        lp_strmap_free(walk.edges);lp_idmap_free(down.memo);lp_idmap_free(lengths.length);
+        lp_strmap_free(walk.edges);lp_vec_free(&down.stack);lp_idmap_free(down.memo);lp_idmap_free(lengths.length);
         lp_vec_free(&walk.vertices);lp_vec_free(&walk.first);if(scope)lp_idmap_free(scope);
     }PG_END_TRY();
 }

@@ -139,4 +139,32 @@ BEGIN
   RAISE EXCEPTION 'Witness-scoped laplace_claims_each failed isolation or unscoped parity';
  END IF;
 END $$;
+-- The strongest claim and the smallest ID among tied runners-up are
+-- deliberately late in heap order. Change input multiplicity and direction.
+CREATE TEMP TABLE rank_fixture AS
+SELECT i, ids, laplace_compose(ids) id
+FROM generate_series(1,513) i
+CROSS JOIN LATERAL (SELECT ARRAY[pg_temp.leaf(-1),pg_temp.leaf(i+4096),pg_temp.leaf(-2)] ids) f;
+INSERT INTO entity(id,coord,hilbert)
+SELECT id,laplace_coord('abc'),laplace_hilbert('abc') FROM rank_fixture;
+INSERT INTO physicality(entity,tier,path,mask)
+SELECT id,1,laplace_path(ids),laplace_mask_slot('kind','claim')
+FROM rank_fixture ORDER BY i=513,id DESC;
+INSERT INTO consensus
+SELECT id,CASE WHEN i=513 THEN 1900 ELSE 1600 END,50,0.06,1 FROM rank_fixture;
+DO $$
+DECLARE a blake3:=pg_temp.leaf(-1); b blake3:=pg_temp.leaf(-2);
+        bits smallint[]:=ARRAY[laplace_bank_bit('kind','claim')];
+        expected blake3[]; width integer;
+BEGIN
+ SELECT array_agg(id ORDER BY i=513 DESC,id) INTO expected FROM rank_fixture;
+ FOREACH width IN ARRAY ARRAY[1,4,63,64,65,256,512,513] LOOP
+  IF (SELECT array_agg(entity ORDER BY ordinality) FROM laplace_claims(ARRAY[a,b],width,bits,'{}') WITH ORDINALITY)
+     IS DISTINCT FROM expected[1:width] OR
+     (SELECT count(*) FROM (SELECT i FROM laplace_claims_each(ARRAY[a,b,a],width,bits,'{}',3::smallint)
+           WITH ORDINALITY GROUP BY i HAVING array_agg(entity ORDER BY ordinality)=expected[1:width]) correct)<>3 THEN
+   RAISE EXCEPTION 'Fan % applied before the complete standing order',width;
+  END IF;
+ END LOOP;
+END $$;
 ROLLBACK;

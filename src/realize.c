@@ -1032,15 +1032,6 @@ static void code_search_hit(const PgHeldFileHit *hit, void *context){
     lp_push(v, c);
 }
 
-static int cmp_code_cand_initial(const void *pa, const void *pb){
-    const CodeSearchCand *a = pa, *b = pb;
-    if (a->matched_key_count != b->matched_key_count)
-        return a->matched_key_count > b->matched_key_count ? -1 : 1;
-    if (a->total_hits != b->total_hits)
-        return a->total_hits > b->total_hits ? -1 : 1;
-    return memcmp(a->file.b, b->file.b, sizeof(lp_id));
-}
-
 static int cmp_code_cand_final(const void *pa, const void *pb){
     const CodeSearchCand *a = pa, *b = pb;
     if (a->matched_key_count != b->matched_key_count)
@@ -1116,10 +1107,6 @@ Datum laplace_search_code(PG_FUNCTION_ARGS){
                         errmsg("laplace_search_code: lim and off must be non-negative")));
     if (lim == 0) { pfree(terms); PG_RETURN_NULL(); }
 
-    int32 cand_cap = filter_ptr == NULL
-        ? Min(2048, Max(1, lim + off))
-        : Min(2048, Max(512, (lim + off) * 16));
-
     lp_text *tx = lp_pg_text_context();
     lp_id id_pathname = {0}, id_filename = {0};
     if (!lp_text_id(tx, "pathname", 8, &id_pathname) ||
@@ -1137,8 +1124,8 @@ Datum laplace_search_code(PG_FUNCTION_ARGS){
     PG_TRY(); {
         lp_pg_held_files_direct(terms, nt, NULL, 4096, 400000, NULL, NULL, NULL, code_search_hit, &cands);
         if (cands.n > 0) {
-            lp_sort(cands.v, cands.n, sizeof(CodeSearchCand), cmp_code_cand_initial);
-            if (cands.n > (size_t)cand_cap) cands.n = (size_t)cand_cap;
+            /* The path is both a filter and part of the final order. Resolve it
+             * for the full candidate set before applying offset and limit. */
 
             /* Bounded metadata walk (depth <= 8) to resolve pathname/filename for each candidate file */
             RealizeIdVec meta_heads = {0}, meta_kids = {0}, path_nodes = {0};
