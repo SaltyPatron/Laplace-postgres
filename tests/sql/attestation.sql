@@ -173,6 +173,32 @@ BEGIN
     INSERT INTO series_sources VALUES (source_name, pg_temp.series_node(ARRAY[source_meta,file_trunk], 'file', ARRAY[4294967296,5368709120]::bigint[]));
   END LOOP;
 END $$;
+-- The same two roots physically contain both claims. Only one testimony
+-- has been admitted for a. Excluding it cannot promote a second container
+-- to a witness. The still unpublished b must keep its own fallback.
+SAVEPOINT publication_scope;
+DO $$
+DECLARE a blake3 := (SELECT id FROM series_claims WHERE name='a');
+        b blake3 := (SELECT id FROM series_claims WHERE name='b');
+        one_root blake3 := (SELECT id FROM series_sources WHERE name='one');
+        two_root blake3 := (SELECT id FROM series_sources WHERE name='two');
+        seen bigint[];
+BEGIN
+  INSERT INTO attestation(claim,witness,lineage,games,tokens,score,"position",trust) VALUES
+    (one_root,one_root,NULL,0,0,0,NULL,0.85),
+    (two_root,two_root,NULL,0,0,0,NULL,0.85),
+    (a,one_root,NULL,4,4,1,NULL,NULL);
+  SELECT array_agg(ordinal ORDER BY ordinal) INTO seen
+    FROM laplace_standings_scoped(ARRAY[a,b,a,b], ARRAY[two_root]);
+  IF seen IS DISTINCT FROM ARRAY[2,4]::bigint[] THEN
+    RAISE EXCEPTION 'scope restored excluded testimony or lost unpublished evidence, ordinals %', seen;
+  END IF;
+  IF (SELECT matches FROM laplace_standings_scoped(ARRAY[a], ARRAY[one_root,two_root])) IS DISTINCT FROM 4 THEN
+    RAISE EXCEPTION 'scope changed the admitted testimony count';
+  END IF;
+END $$;
+ROLLBACK TO publication_scope;
+RELEASE publication_scope;
 -- The same prepared topology serves independent roots and a root containing
 -- another requested root. Zero-count branches must not affect the latter's
 -- own series, and batching/reordering roots cannot change any testimony field.

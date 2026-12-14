@@ -688,6 +688,11 @@ Datum laplace_entity_coords(PG_FUNCTION_ARGS)
 
 void lp_pg_read_attestation_pk(const lp_id *claims, int n, const lp_idmap *roots, PgAttrRows *out, lp_idmap *witnesses)
 {
+    lp_pg_read_attestation_pk_present(claims, n, roots, out, witnesses, NULL);
+}
+
+void lp_pg_read_attestation_pk_present(const lp_id *claims, int n, const lp_idmap *roots, PgAttrRows *out, lp_idmap *witnesses, lp_idmap *published)
+{
     if (n <= 0) return;
     Oid target = lp_pg_relation("attestation");
     const char *selected[] = {"claim", "witness", "lineage", "games", "tokens", "score", "position", "trust"};
@@ -762,6 +767,9 @@ void lp_pg_read_attestation_pk(const lp_id *claims, int n, const lp_idmap *roots
                 if (missing) ereport(ERROR, (errmsg("laplace attestation: null witness")));
                 memcpy(row.trunk.b, DatumGetPointer(val), 16);
                 if (lp_id_eq(&row.claim, &row.trunk)) { ExecClearTuple(slot); continue; }
+                /* The claim is published even if the caller excludes this witness.
+                 * Do not fetch excluded testimony or hydrate its registry. */
+                if (published) lp_idmap_put(published, &row.claim, NULL);
                 if (roots && lp_idmap_find(roots, &row.trunk) < 0) { ExecClearTuple(slot); continue; }
                 val = slot_getattr(slot, al, &missing);
                 row.has_dependence = !missing;

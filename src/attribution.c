@@ -179,8 +179,7 @@ static void compute_attribution_rows(const lp_id *claims,int n,Oid idarr,const l
     *cleanup=(MemoryContextCallback){.func=lp_pg_attr_series_batch_free,.arg=batch};
     MemoryContextRegisterResetCallback(context,cleanup);
     batch->witnesses=lp_idmap_sized(sizeof(PgSeriesWitness));
-    lp_pg_read_attestation_rows(claims,n,scope,&batch->historical,batch->witnesses);
-    lp_pg_attested_unstored(claims,n,idarr,0,&batch->historical,batch->witnesses);
+    lp_pg_read_claim_evidence(claims,n,idarr,0,scope,&batch->historical,batch->witnesses);
     PgAttrRows *rows=&batch->historical;size_t kept=0;
     for(size_t i=0;i<rows->n;i++)if(rows->v[i].witness&&(!scope||lp_idmap_find(scope,&rows->v[i].trunk)>=0))
         rows->v[kept++]=rows->v[i];

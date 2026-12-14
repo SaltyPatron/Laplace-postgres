@@ -530,11 +530,15 @@ void lp_pg_read_attestation_stage(Oid selection_relid, PgAttrRows *out, lp_idmap
  * still read from containment. Per claim, never per batch: one published claim must
  * not hide the containment evidence of the others asked with it. registry, when given,
  * receives the containment witnesses not already in it. */
-void lp_pg_attested_unstored(const lp_id *claims,int n,Oid idarr,int include_files,PgAttrRows *rows,lp_idmap *registry)
+void lp_pg_read_claim_evidence(const lp_id *claims, int n, Oid idarr, int include_files,
+                               const lp_idmap *scope, PgAttrRows *rows, lp_idmap *registry)
 {
     if (n <= 0) return;
     lp_idmap *stored = lp_idmap_new();
-    for (size_t i = 0; i < rows->n; i++) lp_idmap_put(stored, &rows->v[i].claim, NULL);
+    /* Filtering testimony must not turn a published claim into an unstored
+     * one. File diagnostics explicitly request the full containment walk. */
+    if (!include_files)
+        lp_pg_read_attestation_pk_present(claims, n, scope, rows, registry, stored);
     lp_id *rest = palloc(sizeof(lp_id) * (size_t)n); int nrest = 0;
     lp_idmap *asked = lp_idmap_new();
     for (int i = 0; i < n; i++) {
@@ -545,17 +549,19 @@ void lp_pg_attested_unstored(const lp_id *claims,int n,Oid idarr,int include_fil
     if (nrest) {
         PgAttrRows found = {0}; lp_idmap *witnesses = NULL;
         lp_pg_compute_attested_registry(rest, nrest, idarr, 0, include_files, NULL, NULL, &found, registry ? &witnesses : NULL, NULL, NULL);
-        for (size_t i = 0; i < found.n; i++) lp_push(rows, found.v[i]);
+        for (size_t i = 0; i < found.n; i++)
+            if (!scope || lp_idmap_find(scope, &found.v[i].trunk) >= 0) lp_push(rows, found.v[i]);
         lp_vec_free(&found);
         if (witnesses) {
             for (size_t i = 0; i < lp_idmap_count(witnesses); i++) {
+                if (scope && lp_idmap_find(scope, lp_idmap_keys(witnesses) + i) < 0) continue;
                 bool fresh; PgSeriesWitness *w = lp_idmap_get(registry, lp_idmap_keys(witnesses) + i, &fresh);
                 if (fresh) *w = *(const PgSeriesWitness *)lp_idmap_at(witnesses, i);
             }
             lp_idmap_free(witnesses);
         }
-        if (rows->n) lp_sort(rows->v, rows->n, sizeof(PgAttrRow), by_attr_row);
     }
+    if (rows->n) lp_sort(rows->v, rows->n, sizeof(PgAttrRow), by_attr_row);
     pfree(rest);
 }
 
@@ -581,8 +587,7 @@ Datum laplace_attested_series(PG_FUNCTION_ARGS){
     int n; lp_id *claims=ids_of(PG_GETARG_ARRAYTYPE_P(0),&n); if (!n) PG_RETURN_NULL();
     Oid idarr=get_fn_expr_argtype(fcinfo->flinfo,0);
     PgAttrRows rows={0};
-    lp_pg_read_attestation_rows(claims,n,NULL,&rows,NULL);
-    lp_pg_attested_unstored(claims,n,idarr,0,&rows,NULL);
+    lp_pg_read_claim_evidence(claims, n, idarr, 0, NULL, &rows, NULL);
     for (size_t i=0; i<rows.n; i++) {
         const PgAttrRow *r=rows.v+i;
         Datum v[9]={id_datum(&r->claim),id_datum(&r->trunk),Float8GetDatum(r->games),Float8GetDatum(r->tokens),
@@ -603,8 +608,7 @@ Datum laplace_attested(PG_FUNCTION_ARGS)
     Oid idarr = get_fn_expr_argtype(fcinfo->flinfo, 0);
     PgAttrRows rows = {0};
     int include_files = PG_NARGS() > 1 && !PG_ARGISNULL(1) && PG_GETARG_BOOL(1);
-    if (!include_files) lp_pg_read_attestation_rows(claims, n, NULL, &rows, NULL);
-    lp_pg_attested_unstored(claims, n, idarr, include_files, &rows, NULL);
+    lp_pg_read_claim_evidence(claims, n, idarr, include_files, NULL, &rows, NULL);
     lp_pg_rollup_sources(&rows);
     for (size_t i = 0; i < rows.n; i++) {
         const PgAttrRow *r = &rows.v[i];
@@ -723,9 +727,7 @@ Datum laplace_replay_export(PG_FUNCTION_ARGS)
                 CHECK_FOR_INTERRUPTS();
                 size_t wn = Min(window, nclaims - begin);
                 PgAttrRows rows = {0};
-                if (!include_files)
-                    lp_pg_read_attestation_rows(sorted_claims + begin, (int)wn, NULL, &rows, NULL);
-                lp_pg_attested_unstored(sorted_claims + begin, (int)wn, InvalidOid, include_files, &rows, NULL);
+                lp_pg_read_claim_evidence(sorted_claims + begin, (int)wn, InvalidOid, include_files, NULL, &rows, NULL);
                 lp_pg_rollup_sources(&rows);
                 size_t kept = 0;
                 for (size_t i = 0; i < rows.n; i++) {

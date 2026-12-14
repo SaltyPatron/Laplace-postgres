@@ -112,7 +112,8 @@ typedef lp_vec(PgContainedSeriesRow) PgContainedSeriesRows;
 void lp_pg_contained_series(const lp_id *roots, int nroots, PgContainedSeriesRows *out);
 void lp_pg_read_attestation_rows(const lp_id *claims, int n, const lp_idmap *roots, PgAttrRows *out, lp_idmap *witnesses);
 void lp_pg_read_attestation_stage(Oid selection_relid, PgAttrRows *out, lp_idmap *witnesses);
-void lp_pg_attested_unstored(const lp_id *claims, int n, Oid idarr, int include_files, PgAttrRows *rows, lp_idmap *registry);
+void lp_pg_read_claim_evidence(const lp_id *claims, int n, Oid idarr, int include_files,
+                               const lp_idmap *scope, PgAttrRows *rows, lp_idmap *registry);
 
 /* The live parameter buffers and the actual PostgreSQL array boundary size
  * every indexed frontier transfer. This is a window, never an input limit. */
@@ -221,6 +222,7 @@ const lp_tier0_record *lp_pg_atom_point(const lp_tier0_record *floor, const lp_i
 size_t lp_pg_curve_points(lp_idmap *coords, const lp_id *ids, size_t count, double *points);
 void lp_pg_lookup_entity_tiers(const lp_id *ids, size_t count, int16 *tiers);
 void lp_pg_read_attestation_pk(const lp_id *claims, int n, const lp_idmap *roots, PgAttrRows *out, lp_idmap *witnesses);
+void lp_pg_read_attestation_pk_present(const lp_id *claims, int n, const lp_idmap *roots, PgAttrRows *out, lp_idmap *witnesses, lp_idmap *published);
 
 typedef struct { lp_id id; int16 tier; Datum coord; double distance; } PgKnnHit;
 int lp_pg_knn4d(const double query[4], int k, bool angular, int16 min_tier, bool has_max_tier, int16 max_tier, const lp_id *exclude_id, PgKnnHit *out, MemoryContext result_ctx);
