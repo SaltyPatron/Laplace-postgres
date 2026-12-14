@@ -1007,7 +1007,7 @@ Datum laplace_code_symbols(PG_FUNCTION_ARGS){
 
 /* ---------------------------------------------------------------- zero-SPI code search with real file_path metadata */
 typedef struct {
-    lp_id file, unit;
+    lp_id file, unit, excerpt;
     uint64 keys;
     int64 total_hits;
     int32 matched_key_count;
@@ -1022,6 +1022,7 @@ static void code_search_hit(const PgHeldFileHit *hit, void *context){
     CodeSearchCand c = {
         .file = hit->file,
         .unit = hit->unit,
+        .excerpt = hit->excerpt,
         .keys = hit->keys,
         .total_hits = hit->total_hits,
         .matched_key_count = __builtin_popcountll(hit->keys),
@@ -1122,7 +1123,12 @@ Datum laplace_search_code(PG_FUNCTION_ARGS){
     lp_realizer *walk = lp_realizer_new();
 
     PG_TRY(); {
-        lp_pg_held_files_direct(terms, nt, NULL, 4096, 400000, NULL, NULL, NULL, code_search_hit, &cands);
+        /* This SQL result has no partial-result flags. Unlike held_files it
+         * must not skip common keys or silently return an incomplete page. */
+        bool cut = false;
+        lp_pg_held_files_direct(terms, nt, NULL, -1, PG_INT32_MAX, NULL, NULL, &cut, code_search_hit, &cands);
+        if (cut) ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                                errmsg("laplace_search_code: containment walk exceeded index capacity")));
         if (cands.n > 0) {
             /* The path is both a filter and part of the final order. Resolve it
              * for the full candidate set before applying offset and limit. */
@@ -1244,16 +1250,37 @@ Datum laplace_search_code(PG_FUNCTION_ARGS){
                 size_t end = Min(cands.n, (size_t)off + (size_t)lim);
                 lp_idmap *uids = lp_idmap_new();
                 for (size_t i = (size_t)off; i < end; i++)
-                    lp_idmap_put(uids, &cands.v[i].unit, NULL);
-                lp_pg_realize_text_map(lp_idmap_keys(uids), lp_idmap_count(uids), 2048, sctx, unit_texts);
+                    lp_idmap_put(uids, &cands.v[i].excerpt, NULL);
+                for (int k = 0; k < nt; k++) lp_idmap_put(uids, &terms[k], NULL);
+                lp_pg_realize_text_map(lp_idmap_keys(uids), lp_idmap_count(uids), 0, sctx, unit_texts);
                 lp_idmap_free(uids);
 
                 for (size_t i = (size_t)off; i < end; i++) {
                     CHECK_FOR_INTERRUPTS();
                     const CodeSearchCand *cs = &cands.v[i];
-                    const PgLabelEntry *snip = lp_idmap_lookup(unit_texts, &cs->unit);
+                    const PgLabelEntry *snip = lp_idmap_lookup(unit_texts, &cs->excerpt);
                     const char *s_txt = (snip && !snip->is_hex && snip->len > 0) ? snip->text : cs->file_path;
                     int s_len = (snip && !snip->is_hex && snip->len > 0) ? snip->len : cs->file_path_len;
+                    /* A flat source path may have a very long prefix before
+                     * the matching token. Select a UTF-8-safe preview around
+                     * the earliest realized hit. Match evidence and ordering
+                     * come exclusively from the held keys above. */
+                    const int preview = 2048;
+                    if (snip && !snip->is_hex && s_len > preview) {
+                        const char *first = NULL;
+                        int width = 0;
+                        for (int k = 0; k < nt; k++) {
+                            if (!(cs->keys & (UINT64_C(1) << k))) continue;
+                            const PgLabelEntry *key = lp_idmap_lookup(unit_texts, terms + k);
+                            if (!key || key->is_hex || key->len <= 0) continue;
+                            const char *hit = strstr(s_txt, key->text);
+                            if (hit && (!first || hit < first)) { first = hit; width = key->len; }
+                        }
+                        int start = first ? Max(0, (int)(first - s_txt) - Max(0, preview - width) / 2) : 0;
+                        while (start < s_len && ((unsigned char)s_txt[start] & 0xc0) == 0x80) start++;
+                        s_txt += start;
+                        s_len = utf8_truncate_bytes(s_txt, s_len - start, preview);
+                    }
                     text *t_fp = cstring_to_text_with_len(cs->file_path, cs->file_path_len);
                     text *t_sn = cstring_to_text_with_len(s_txt, s_len);
                     Datum v[6] = {

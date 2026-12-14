@@ -73,6 +73,14 @@ typedef struct {
 
 typedef lp_vec(MeshLink) MeshLinkVec;
 
+/* Read the second logical occurrence, including an initial run. A relation
+ * label and the endpoints do not require expanding the intervening path. */
+static lp_id relation_label_id(lp_path path, lp_id member)
+{
+    if (lp_path_len(path) == 2) return member;
+    return lp_path_id(path, lp_path_run(path, 0) > 1 ? 0 : 1);
+}
+
 typedef struct {
     const char *dir;
     bool outbound;
@@ -85,13 +93,11 @@ static void mesh_claim_hit(const PgClaimHit *hit, void *ctx)
     MeshClaimCtx *c = (MeshClaimCtx *)ctx;
     if (!hit->path) return;
     Geo g = geo_of(hit->path);
-    lp_id pts[64];
-    size_t np = lp_path_expand(g.p, pts, 64);
-    if (np < 2 || np > 64) return;
+    if (lp_path_len(g.p) < 2) return;
     MeshLink ml;
     ml.dir = c->dir;
-    ml.peer = c->outbound ? pts[np - 1] : pts[0];
-    ml.rel = (np >= 3) ? pts[1] : c->id_member;
+    ml.peer = lp_path_id(g.p, c->outbound ? g.p.n - 1 : 0);
+    ml.rel = relation_label_id(g.p, c->id_member);
     ml.conf = exp_conf2(hit->rating, hit->deviation, hit->volatility);
     ml.matches = hit->matches;
     lp_push(c->links, ml);
@@ -755,23 +761,6 @@ Datum laplace_induced_edges(PG_FUNCTION_ARGS)
 /* ---------------------------------------------------------------- 4. 4D Curves & Neighbors */
 
 typedef struct {
-    bool has;
-    double c[4];
-} ExpCoord;
-
-static void exp_coord_visit(int64 ordinal, const lp_id *id, int16 tier, Datum coord, int64 hilbert, void *ctx)
-{
-    (void)ordinal; (void)tier; (void)hilbert;
-    lp_idmap *cmap = (lp_idmap *)ctx;
-    if (!coord) return;
-    Geo g = geo_of(coord);
-    if (g.p.n < 1) return;
-    ExpCoord *ec = (ExpCoord *)lp_idmap_get(cmap, id, NULL);
-    ec->has = true;
-    memcpy(ec->c, g.p.v, sizeof(ec->c));
-}
-
-typedef struct {
     lp_id *children;
     size_t n;
 } ExpCurvePath;
@@ -788,95 +777,33 @@ static void exp_curve_path_visit(const lp_id *id, Datum path, Datum mask, void *
     ExpCurvePathCtx *c = (ExpCurvePathCtx *)ctx;
     if (!path) return;
     Geo g = geo_of(path);
-    if (g.p.n == 0) return;
-    size_t cap = lp_path_len(g.p);
-    if (cap > 512) cap = 512;
+    size_t count = lp_path_len(g.p);
+    if (!count) return;
+    if (count > MaxAllocSize / (sizeof(double) * 4))
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                        errmsg("Curve exceeds PostgreSQL's allocation limit")));
     ExpCurvePath *ep = (ExpCurvePath *)lp_idmap_get(c->pmap, id, NULL);
-    ep->children = (lp_id *)MemoryContextAlloc(c->ctx, sizeof(lp_id) * cap);
-    size_t total = 0;
-    for (size_t i = 0; i < g.p.n && total < cap; i++) {
-        uint32 run = lp_path_run(g.p, i);
-        if (run == 0) run = 1;
-        lp_id cid = lp_path_id(g.p, i);
-        lp_idmap_put(c->child_set, &cid, NULL);
-        for (uint32 k = 0; k < run && total < cap; k++)
-            ep->children[total++] = cid;
+    ep->children = MemoryContextAlloc(c->ctx, sizeof(lp_id) * count);
+    ep->n = lp_path_expand(g.p, ep->children, count);
+    for (size_t i = 0; i < g.p.n; i++) {
+        lp_id child = lp_path_id(g.p, i);
+        lp_idmap_put(c->child_set, &child, NULL);
     }
-    ep->n = total;
 }
 
 static size_t build_real_curve4d(const lp_id *entity, lp_idmap *pmap, lp_idmap *cmap,
                                  MemoryContext ctx, double **out_pts)
 {
-    const lp_tier0_record *t0 = lp_pg_tier0();
-    const ExpCurvePath *ep = (const ExpCurvePath *)lp_idmap_lookup(pmap, entity);
-    if (ep && ep->n > 0) {
-        double *pts = (double *)MemoryContextAlloc(ctx, sizeof(double) * 4 * ep->n);
-        size_t w = 0;
-        for (size_t i = 0; i < ep->n; i++) {
-            const ExpCoord *ec = (const ExpCoord *)lp_idmap_lookup(cmap, &ep->children[i]);
-            if (ec && ec->has) {
-                memcpy(&pts[w * 4], ec->c, sizeof(double) * 4);
-                w++;
-            } else if (t0) {
-                int64_t cp = lp_tier0_codepoint(t0, &ep->children[i]);
-                if (cp >= 0) {
-                    pts[w * 4 + 0] = ldexp((double)t0[cp].m[0], -53);
-                    pts[w * 4 + 1] = ldexp((double)t0[cp].m[1], -53);
-                    pts[w * 4 + 2] = ldexp((double)t0[cp].m[2], -53);
-                    pts[w * 4 + 3] = ldexp((double)t0[cp].m[3], -53);
-                    w++;
-                }
-            }
-        }
-        if (w > 0) {
-            *out_pts = pts;
-            return w;
-        }
+    const ExpCurvePath *ep = lp_idmap_lookup(pmap, entity);
+    size_t count = ep ? ep->n : 1;
+    double *pts = MemoryContextAlloc(ctx, sizeof(double) * 4 * count);
+    if (!lp_pg_curve_points(cmap, ep ? ep->children : entity, count, pts)) {
+        pfree(pts);
+        *out_pts = NULL;
+        return 0;
     }
-    const ExpCoord *self_c = (const ExpCoord *)lp_idmap_lookup(cmap, entity);
-    if (self_c && self_c->has) {
-        double *pts = (double *)MemoryContextAlloc(ctx, sizeof(double) * 4);
-        memcpy(pts, self_c->c, sizeof(double) * 4);
-        *out_pts = pts;
-        return 1;
-    }
-    if (t0) {
-        int64_t cp = lp_tier0_codepoint(t0, entity);
-        if (cp >= 0) {
-            double *pts = (double *)MemoryContextAlloc(ctx, sizeof(double) * 4);
-            pts[0] = ldexp((double)t0[cp].m[0], -53);
-            pts[1] = ldexp((double)t0[cp].m[1], -53);
-            pts[2] = ldexp((double)t0[cp].m[2], -53);
-            pts[3] = ldexp((double)t0[cp].m[3], -53);
-            *out_pts = pts;
-            return 1;
-        }
-    }
-    *out_pts = NULL;
-    return 0;
-}
-
-static double hausdorff4d_compute(const double *a, size_t na, const double *b, size_t nb)
-{
-    double h = 0.0;
-    for (size_t i = 0; i < na; i++) {
-        double best = 1e30;
-        for (size_t j = 0; j < nb; j++) {
-            double d = lp_distance4(&a[i * 4], &b[j * 4]);
-            if (d < best) best = d;
-        }
-        if (best > h) h = best;
-    }
-    for (size_t j = 0; j < nb; j++) {
-        double best = 1e30;
-        for (size_t i = 0; i < na; i++) {
-            double d = lp_distance4(&a[i * 4], &b[j * 4]);
-            if (d < best) best = d;
-        }
-        if (best > h) h = best;
-    }
-    return h;
+    *out_pts = pts;
+    return count;
 }
 
 PG_FUNCTION_INFO_V1(laplace_neighbors4d);
@@ -930,28 +857,18 @@ Datum laplace_neighbors4d(PG_FUNCTION_ARGS)
 
     MemoryContext nctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_neighbors4d", ALLOCSET_DEFAULT_SIZES);
     lp_idmap *pmap = lp_idmap_sized(sizeof(ExpCurvePath));
-    lp_idmap *cmap = lp_idmap_sized(sizeof(ExpCoord));
-    lp_idmap *cset = lp_idmap_new();
+    lp_idmap *cmap = lp_idmap_sized(sizeof(PgCoord4));
     lp_idmap *lmap = lp_idmap_sized(sizeof(PgLabelEntry));
 
     PG_TRY();
     {
         if (has_anchor_id && !has_explicit_pt) {
-            lp_pg_lookup_entity_coords(&anchor_id, 1, exp_coord_visit, cmap);
-            const ExpCoord *ac = (const ExpCoord *)lp_idmap_lookup(cmap, &anchor_id);
+            lp_idmap_put(cmap, &anchor_id, NULL);
+            lp_pg_coords_load(cmap);
+            const PgCoord4 *ac = lp_idmap_lookup(cmap, &anchor_id);
             if (ac && ac->has) {
-                memcpy(query_pt, ac->c, sizeof(query_pt));
+                memcpy(query_pt, ac->x, sizeof(query_pt));
                 has_explicit_pt = true;
-            } else {
-                const lp_tier0_record *t0 = lp_pg_tier0();
-                int64_t cp = t0 ? lp_tier0_codepoint(t0, &anchor_id) : -1;
-                if (cp >= 0) {
-                    query_pt[0] = ldexp((double)t0[cp].m[0], -53);
-                    query_pt[1] = ldexp((double)t0[cp].m[1], -53);
-                    query_pt[2] = ldexp((double)t0[cp].m[2], -53);
-                    query_pt[3] = ldexp((double)t0[cp].m[3], -53);
-                    has_explicit_pt = true;
-                }
             }
         }
 
@@ -963,22 +880,22 @@ Datum laplace_neighbors4d(PG_FUNCTION_ARGS)
                 lp_vec(lp_id) curve_ents = { 0 };
                 if (has_anchor_id && !explicit_traj) {
                     lp_push(&curve_ents, anchor_id);
-                    lp_idmap_put(cset, &anchor_id, NULL);
+                    lp_idmap_put(cmap, &anchor_id, NULL);
                 }
                 int fcap = frechet_k < nhits ? frechet_k : nhits;
                 for (int i = 0; i < nhits; i++) {
-                    lp_idmap_put(cset, &hits[i].id, NULL);
+                    lp_idmap_put(cmap, &hits[i].id, NULL);
                     if (i < fcap) lp_push(&curve_ents, hits[i].id);
                 }
 
                 if (curve_ents.n > 0) {
-                    ExpCurvePathCtx epc = { pmap, cset, nctx };
+                    ExpCurvePathCtx epc = { pmap, cmap, nctx };
                     lp_pg_lookup_paths(curve_ents.v, curve_ents.n, false, exp_curve_path_visit, &epc);
                 }
                 lp_vec_free(&curve_ents);
 
-                if (lp_idmap_count(cset) > 0)
-                    lp_pg_lookup_entity_coords(lp_idmap_keys(cset), lp_idmap_count(cset), exp_coord_visit, cmap);
+                if (lp_idmap_count(cmap) > 0)
+                    lp_pg_coords_load(cmap);
 
                 lp_id *hids = (lp_id *)palloc(sizeof(lp_id) * (Size)nhits);
                 for (int i = 0; i < nhits; i++) hids[i] = hits[i].id;
@@ -999,8 +916,8 @@ Datum laplace_neighbors4d(PG_FUNCTION_ARGS)
                             hx = pts[0]; hy = pts[1]; hz = pts[2]; hm = pts[3];
                         }
                     } else {
-                        const ExpCoord *ec = (const ExpCoord *)lp_idmap_lookup(cmap, &hits[i].id);
-                        if (ec && ec->has) { hx = ec->c[0]; hy = ec->c[1]; hz = ec->c[2]; hm = ec->c[3]; }
+                        const PgCoord4 *ec = (const PgCoord4 *)lp_idmap_lookup(cmap, &hits[i].id);
+                        if (ec && ec->has) { hx = ec->x[0]; hy = ec->x[1]; hz = ec->x[2]; hm = ec->x[3]; }
                     }
                     double rad = sqrt(hx * hx + hy * hy + hz * hz + hm * hm);
 
@@ -1047,7 +964,6 @@ Datum laplace_neighbors4d(PG_FUNCTION_ARGS)
     PG_FINALLY();
     {
         lp_idmap_free(lmap);
-        lp_idmap_free(cset);
         lp_idmap_free(cmap);
         lp_idmap_free(pmap);
         MemoryContextDelete(nctx);
@@ -1074,16 +990,15 @@ Datum laplace_compare_curves4d(PG_FUNCTION_ARGS)
 
     MemoryContext cctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_compare_curves4d", ALLOCSET_DEFAULT_SIZES);
     lp_idmap *pmap = lp_idmap_sized(sizeof(ExpCurvePath));
-    lp_idmap *cmap = lp_idmap_sized(sizeof(ExpCoord));
-    lp_idmap *cset = lp_idmap_new();
+    lp_idmap *cmap = lp_idmap_sized(sizeof(PgCoord4));
 
     PG_TRY();
     {
-        lp_idmap_put(cset, &pair[0], NULL);
-        lp_idmap_put(cset, &pair[1], NULL);
-        ExpCurvePathCtx epc = { pmap, cset, cctx };
+        lp_idmap_put(cmap, &pair[0], NULL);
+        lp_idmap_put(cmap, &pair[1], NULL);
+        ExpCurvePathCtx epc = { pmap, cmap, cctx };
         lp_pg_lookup_paths(pair, 2, false, exp_curve_path_visit, &epc);
-        lp_pg_lookup_entity_coords(lp_idmap_keys(cset), lp_idmap_count(cset), exp_coord_visit, cmap);
+        lp_pg_coords_load(cmap);
 
         double *ca = NULL, *cb = NULL;
         size_t na = build_real_curve4d(&pair[0], pmap, cmap, cctx, &ca);
@@ -1091,7 +1006,7 @@ Datum laplace_compare_curves4d(PG_FUNCTION_ARGS)
         bool both = (na > 0 && nb > 0);
         double fr = both ? lp_frechet4(ca, na, cb, nb) : 0.0;
         double dtw = both ? lp_dtw4(ca, na, cb, nb, NULL) : 0.0;
-        double hd = both ? hausdorff4d_compute(ca, na, cb, nb) : 0.0;
+        double hd = both ? lp_hausdorff4(ca, na, cb, nb) : 0.0;
 
         for (int s = 0; s < 2; s++) {
             const double *pts = (s == 0) ? ca : cb;
@@ -1115,7 +1030,6 @@ Datum laplace_compare_curves4d(PG_FUNCTION_ARGS)
     }
     PG_FINALLY();
     {
-        lp_idmap_free(cset);
         lp_idmap_free(cmap);
         lp_idmap_free(pmap);
         MemoryContextDelete(cctx);
@@ -1270,13 +1184,10 @@ static void rel_sum_hit(const PgClaimHit *hit, void *ctx)
 {
     RelSumBest *b = (RelSumBest *)ctx;
     if (!hit->path) return;
-    if (b->found && hit->matches <= b->matches) return;
     Geo g = geo_of(hit->path);
-    lp_id pts[16];
-    size_t np = lp_path_expand(g.p, pts, 16);
-    if (np < 2 || np > 16) return;
+    if (lp_path_len(g.p) < 2) return;
     b->found = true;
-    b->rel = (np >= 3) ? pts[1] : b->id_member;
+    b->rel = relation_label_id(g.p, b->id_member);
     b->conf = exp_conf2(hit->rating, hit->deviation, hit->volatility);
     b->matches = hit->matches;
 }
@@ -1300,22 +1211,27 @@ Datum laplace_relation_summary(PG_FUNCTION_ARGS)
     int32 max_text = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 160;
 
     MemoryContext rctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_relation_summary", ALLOCSET_DEFAULT_SIZES);
-    lp_idmap *cmap = lp_idmap_sized(sizeof(ExpCoord));
+    lp_idmap *cmap = lp_idmap_sized(sizeof(PgCoord4));
     lp_idmap *lmap = lp_idmap_sized(sizeof(PgLabelEntry));
     HeapTuple tup = NULL;
 
     PG_TRY();
     {
-        lp_pg_lookup_entity_coords(pair, 2, exp_coord_visit, cmap);
-        const ExpCoord *ca = (const ExpCoord *)lp_idmap_lookup(cmap, &pair[0]);
-        const ExpCoord *cb = (const ExpCoord *)lp_idmap_lookup(cmap, &pair[1]);
+        lp_idmap_put(cmap, &pair[0], NULL);
+        lp_idmap_put(cmap, &pair[1], NULL);
+        lp_pg_coords_load(cmap);
+        const PgCoord4 *ca = (const PgCoord4 *)lp_idmap_lookup(cmap, &pair[0]);
+        const PgCoord4 *cb = (const PgCoord4 *)lp_idmap_lookup(cmap, &pair[1]);
         bool has_geo = (ca && ca->has && cb && cb->has);
-        double geo = has_geo ? lp_distance4(ca->c, cb->c) : 0.0;
+        double geo = has_geo ? lp_distance4(ca->x, cb->x) : 0.0;
 
         RelSumBest best = { 0 };
         lp_text_id(lp_pg_text_context(), "member", 6, &best.id_member);
-        lp_pg_claims_each_direct(&pair[0], 1, 64, lp_pg_kind_mask("claim"),
-                                 NULL, 0, 0, NULL, 0, 0, &pair[1], 1,
+        /* x -> y is ordered. The frontier qualifies both endpoints before
+         * selecting the single best standing (confidence, then claim ID).
+         * A reverse assertion must never be presented as x -> y. */
+        lp_pg_claims_each_direct(&pair[0], 1, 1, lp_pg_kind_mask("claim"),
+                                 NULL, 0, 1, NULL, 0, 0, &pair[1], 1,
                                  rel_sum_hit, &best);
 
         text *t_rel = NULL;

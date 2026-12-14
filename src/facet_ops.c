@@ -455,11 +455,10 @@ Datum laplace_entity_facets(PG_FUNCTION_ARGS)
                 hilbert = ce->hilbert;
                 has_xyzm = true;
             } else if (cp >= 0 && t0) {
-                const lp_tier0_record *rec = &t0[cp];
-                cx = ldexp((double)rec->m[0], -53);
-                cy = ldexp((double)rec->m[1], -53);
-                cz = ldexp((double)rec->m[2], -53);
-                cm_val = ldexp((double)rec->m[3], -53);
+                double point[4];
+                const lp_tier0_record *rec = lp_pg_atom_point(t0, id, point);
+                if (!rec) ereport(ERROR, (errmsg("Tier-0 ID and codepoint indexes disagree")));
+                cx = point[0]; cy = point[1]; cz = point[2]; cm_val = point[3];
                 hilbert = (int64)(rec->hilbert ^ UINT64_C(0x8000000000000000));
                 has_xyzm = true;
             }
@@ -966,12 +965,9 @@ Datum laplace_trajectory_vertices(PG_FUNCTION_ARGS)
                 if (ce && ce->has_coord) {
                     ex = ce->x; ey = ce->y; ez = ce->z; em = ce->m;
                 } else if (t0) {
-                    int64_t cp = lp_tier0_codepoint(t0, &tv->child);
-                    if (cp >= 0) {
-                        ex = ldexp((double)t0[cp].m[0], -53);
-                        ey = ldexp((double)t0[cp].m[1], -53);
-                        ez = ldexp((double)t0[cp].m[2], -53);
-                        em = ldexp((double)t0[cp].m[3], -53);
+                    double point[4];
+                    if (lp_pg_atom_point(t0, &tv->child, point)) {
+                        ex = point[0]; ey = point[1]; ez = point[2]; em = point[3];
                     }
                 }
                 double rad = sqrt(ex * ex + ey * ey + ez * ez + em * em);
@@ -1497,8 +1493,9 @@ Datum laplace_highway_divisions(PG_FUNCTION_ARGS)
     int32 lim = (PG_NARGS() > 1 && !PG_ARGISNULL(1)) ? PG_GETARG_INT32(1) : 50;
     int32 off = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 0;
     int32 max_text = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_INT32(3) : 160;
-    if (lim < 0) lim = 0;
-    if (off < 0) off = 0;
+    if (lim < 0 || off < 0)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("laplace_highway_divisions: lim and off must be non-negative")));
 
     MemoryContext hctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_highway_divisions", ALLOCSET_DEFAULT_SIZES);
 
@@ -1562,19 +1559,8 @@ Datum laplace_highway_divisions(PG_FUNCTION_ARGS)
                     lp_pg_resolve_ili_labels_default(sids, n, base_map, "eng", 3, max_text, hctx, ili_map);
                 }
 
-                lp_id *hids = (lp_id *)palloc(sizeof(lp_id) * n);
-                int64 *hclaims = (int64 *)palloc0(sizeof(int64) * n);
-                for (uint32 i = 0; i < n; i++) {
-                    hids[i] = sids[i];
-                    if (present[i]) {
-                        EntRecAcc acc = { 0 };
-                        lp_pg_claims_each_direct(&sids[i], 1, 64, lp_pg_kind_mask("claim"),
-                                                 NULL, 0, 0, NULL, 0, 0, NULL, 0,
-                                                 ent_rec_claim_hit, &acc);
-                        hclaims[i] = acc.confirmed + acc.contested + acc.refuted + acc.thin;
-                    }
-                }
-
+                int64 *hclaims = palloc(sizeof(int64) * n);
+                lp_pg_claim_holder_counts(sids, (int)n, hclaims);
                 text *t_name = cstring_to_text(lst->name);
                 text *t_say = cstring_to_text(lst->say);
                 for (uint32 i = 0; i < n; i++) {
@@ -1605,7 +1591,7 @@ Datum laplace_highway_divisions(PG_FUNCTION_ARGS)
                     pfree(b_id); pfree(t_lbl);
                 }
                 pfree(t_name); pfree(t_say);
-                pfree(hclaims); pfree(hids);
+                pfree(hclaims);
                 lp_idmap_free(base_map);
                 lp_idmap_free(ili_map);
                 pfree(present); pfree(sids);

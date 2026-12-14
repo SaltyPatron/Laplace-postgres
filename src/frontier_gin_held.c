@@ -13,7 +13,7 @@
  * record and its content, so the tier is what tells a whole file from a line), and how many times each key stands
  * below it (the walked DAG's multiplicity). One row a file; a walk that reaches none returns one row with a null file, so hubs, levels
  * and cut are always answered. */
-typedef struct { uint64 keys; bool file,counting; } HeldNode;
+typedef struct { uint64 keys; uint32 first,ordinal; bool file,counting; } HeldNode;
 typedef struct { uint64 epoch,held[2]; } HeldKey;
 typedef struct { lp_id holder,key; Datum path; } HeldFirst;
 typedef struct { uint64 times,visit; } HeldEdgeTimes;
@@ -50,6 +50,12 @@ static void held_holder(HeldWalk *walk,const lp_id *holder,Datum value)
     for(size_t k=0;k<count;k++){
         if(v[k].said==LP_SAID_METADATA || lp_idmap_find(walk->front,&v[k].id)<0)continue;
         int64 child=lp_idmap_find(walk->nodes,&v[k].id);if(child<0)continue;
+        /* The same parent can be visited from several different levels.
+         * Preserve path order independently of scan or hash-table order. */
+        if(!node->ordinal || k+1<node->ordinal){
+            node->first=(uint32)child;
+            node->ordinal=(uint32)(k+1);
+        }
         uint32 pair[2]={parent,(uint32)child};bool added;
         HeldEdgeTimes *edge=lp_strmap_get(walk->edges,pair,sizeof pair,&added);
         if(added || edge->visit!=walk->visit){edge->times=0;edge->visit=walk->visit;}
@@ -175,6 +181,20 @@ static uint32 held_unit(HeldWalk *walk,HeldDown *down,uint32 file)
     }
     return at;
 }
+/* The lowest shared unit may be a class or an entire file. Use a matching
+ * expression for the preview, retaining that shared unit for identity, counts
+ * and ranking. A query key's parent is the smallest context for that hit. */
+static uint32 held_excerpt(const HeldWalk *walk,const HeldDown *down,uint32 unit)
+{
+    for(size_t remaining=lp_idmap_count(walk->nodes);remaining;remaining--){
+        const HeldNode *n=lp_idmap_at(walk->nodes,unit);
+        if(!n->ordinal || n->first<down->all)return unit;
+        unit=n->first;
+    }
+    ereport(ERROR,(errcode(ERRCODE_DATA_EXCEPTION),errmsg("laplace_held_files: cycle in excerpt path")));
+    pg_unreachable();
+}
+
 typedef struct { lp_idmap *length; } HeldLength;
 static void held_length_row(const lp_id *id,Datum value,Datum mask,void *context)
 {
@@ -186,6 +206,9 @@ void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk,
                              uint64 *out_hubs, int32 *out_levels, bool *out_cut,
                              lp_pg_held_file_visit visit, void *context)
 {
+    if(count>64)
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                       errmsg("file search: a bigint match mask represents at most 64 distinct keys")));
     HeldWalk walk={.nodes=lp_idmap_sized(sizeof(HeldNode)),.front=lp_idmap_new(),.next=lp_idmap_new(),
         .keys=lp_idmap_sized(sizeof(HeldKey)),.edges=lp_strmap_sized(sizeof(HeldEdgeTimes)),.cap=cap,.max_nodes=(size_t)most,
         .owner=CurrentMemoryContext};
@@ -284,6 +307,7 @@ void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk,
                 .file=*lp_idmap_key(walk.nodes,files.v[f]),
                 .keys=node->keys,.hubs=hubs,.levels=levels,.cut=walk.cut,
                 .unit=unit_ids.v[f],.unit_length=length?*length:0,
+                .excerpt=*lp_idmap_key(walk.nodes,held_excerpt(&walk,&down,units.v[f])),
                 .total_hits=total_hits,.counts=counts,.ncounts=down.keys,.unit_tier=tiers[f]
             };
             visit(&hit,context);
@@ -323,6 +347,8 @@ Datum laplace_held_files(PG_FUNCTION_ARGS)
     int64 cap=PG_ARGISNULL(2)?-1:PG_GETARG_INT64(2),most=PG_ARGISNULL(3)?400000:PG_GETARG_INT64(3);
     if(cap<-1 || most<1)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_held_files: cap is -1 or more, max_nodes 1 or more")));
+    if(count>64)
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_held_files: at most 64 keys fit in a bigint mask")));
     for(int i=0;i<count;i++)for(int j=0;j<i;j++)if(!memcmp(ids[i].b,ids[j].b,16))
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_held_files: keys are distinct")));
     const lp_id *trunk = PG_ARGISNULL(1) ? NULL : (const lp_id *)DatumGetPointer(PG_GETARG_DATUM(1));

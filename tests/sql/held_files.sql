@@ -127,6 +127,33 @@ BEGIN
                 WHERE file=c AND keys=3 AND counts=ARRAY[2,4]::bigint[] AND NOT cut) THEN
     RAISE EXCEPTION 'Native held files: nested query keys lost their child counts';
   END IF;
+  -- An expression preview follows the first match in source order. The
+  -- returned unit stays the shared parent of both occurrences.
+  first_line:=pg_temp.held_node(ARRAY[laplace_text_id('L'),laplace_text_id('p'),laplace_text_id('9'),
+                                     laplace_text_id('x'),laplace_text_id('7'),laplace_text_id('v')]);
+  FOR i IN 1..2 LOOP
+    second_line:=pg_temp.held_node(ARRAY[first_line,laplace_text_id(i::text)]);
+    body:=pg_temp.held_node(ARRAY[pg_temp.held_node(ARRAY[second_line,one]),
+                                pg_temp.held_node(ARRAY[first_line,laplace_text_id('!')])]);
+    d:=pg_temp.held_node(ARRAY[pg_temp.word('source'),body],ARRAY[meta,0]);
+    IF NOT EXISTS(SELECT FROM laplace_search_code(ARRAY[blake3_send(first_line)],NULL,10,0)
+                  WHERE file=blake3_send(d) AND unit=blake3_send(body) AND matched_keys=1
+                    AND snippet='Lp9x7v'||i) THEN
+      RAISE EXCEPTION 'Search lost source order or shared unit in expression %',i;
+    END IF;
+  END LOOP;
+  body:=pg_temp.held_node(array_fill(laplace_text_id(U&'\72AC'),ARRAY[800])||ARRAY[first_line]);
+  d:=pg_temp.held_node(ARRAY[pg_temp.word('source'),body],ARRAY[meta,0]);
+  IF NOT EXISTS(SELECT FROM laplace_search_code(ARRAY[blake3_send(first_line)],NULL,10,0)
+                WHERE file=blake3_send(d) AND unit=blake3_send(body)
+                  AND octet_length(snippet)<=2048 AND right(snippet,6)='Lp9x7v') THEN
+    RAISE EXCEPTION 'Search clipped the matching term after a long Unicode prefix';
+  END IF;
+  BEGIN
+    PERFORM * FROM laplace_search_code(ARRAY(SELECT blake3_send(pg_temp.leaf(n)) FROM generate_series(1,65) n));
+    RAISE EXCEPTION 'File search silently discarded a distinct key';
+  EXCEPTION WHEN invalid_parameter_value THEN NULL;
+  END;
   -- the walk is bounded: past max_nodes it stops and says so
   IF NOT (SELECT bool_and(cut) FROM laplace_held_files(ARRAY[alpha,gamma],NULL,-1,3)) THEN
     RAISE EXCEPTION 'Native held files: max_nodes did not bound the walk';

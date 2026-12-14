@@ -387,6 +387,7 @@ typedef struct {
     uint64 epoch,required_epoch,saturated;Tuplestorestate *pending;MemoryContext owner;
     void (*emit_hit)(const PgHolderHit *hit,Datum mask,void *ctx);
     void *emit_ctx;
+    int64 *claim_counts;
 } HolderRead;
 static void holder_emit(HolderRead *read,size_t key,Datum *values,bool *nulls)
 {
@@ -636,6 +637,10 @@ static void run_holders_query(HolderRead *read,const lp_id *ids,int count,const 
             for(int i=0;i<count;i++){
                 int64 at=lp_idmap_find(read->wanted,ids+i);
                 const HolderKey *key=lp_idmap_at(read->wanted,(size_t)at);
+                if(read->claim_counts){
+                    read->claim_counts[i]=(int64)key->held[1];
+                    continue;
+                }
                 Datum idd=id_datum(ids+i);
                 Datum v[4]={Int64GetDatum((int64)i+1),idd,Int64GetDatum((int64)key->held[1]),Int64GetDatum((int64)key->held[0])};
                 bool n[4]={false,false,false,false};
@@ -716,6 +721,15 @@ Datum laplace_holders(PG_FUNCTION_ARGS)
     run_holders_query(&read,ids,count,required,nrequired);
     pfree(ids);pfree(required);PG_RETURN_NULL();
 }
+/* The same distinct, visible claim holders as laplace_holder_counts(..., kinds=>1).
+ * No standings lookup, sorting, or per-key fan limit for a page of counts. */
+void lp_pg_claim_holder_counts(const lp_id *ids,int count,int64 *claims)
+{
+    HolderRead read={.owner=CurrentMemoryContext,.per_part=true,.count_only=true,
+        .floor=-1,.cap=-1,.kinds=1,.bits=lp_pg_kind_mask("claim"),.claim_counts=claims};
+    run_holders_query(&read,ids,count,NULL,0);
+}
+
 PG_FUNCTION_INFO_V1(laplace_holder_counts);
 Datum laplace_holder_counts(PG_FUNCTION_ARGS)
 {

@@ -167,4 +167,101 @@ BEGIN
   END IF;
  END LOOP;
 END $$;
+-- The summary is directed. A long, repeated path can be stronger than a
+-- more frequently attested short path. A middle occurrence is not an endpoint.
+DO $$
+DECLARE x blake3:=pg_temp.leaf(-10); y blake3:=pg_temp.leaf(-11);
+        marker blake3:=laplace_cp_id(97); ids blake3[]; claim_id blake3;
+        summary record;
+BEGIN
+ FOR j IN 1..2 LOOP
+  ids:=CASE WHEN j=1 THEN ARRAY[x,laplace_cp_id(98),y]
+            ELSE ARRAY[x]||array_fill(marker,ARRAY[80])||ARRAY[y] END;
+  claim_id:=laplace_compose(ids);
+  INSERT INTO entity(id,coord,hilbert) VALUES (claim_id,laplace_coord('abc'),laplace_hilbert('abc'));
+  INSERT INTO physicality(entity,tier,path,mask)
+   VALUES (claim_id,1,laplace_path(ids),laplace_mask_slot('kind','claim'));
+  INSERT INTO consensus VALUES (claim_id,CASE WHEN j=1 THEN 1500 ELSE 1900 END,50,0.06,CASE WHEN j=1 THEN 1000 ELSE 5 END);
+ END LOOP;
+ SELECT * INTO STRICT summary FROM laplace_relation_summary(blake3_send(x),blake3_send(y));
+ IF summary.plane IS DISTINCT FROM 'relation' OR summary.matches IS DISTINCT FROM 5
+    OR summary.relation IS DISTINCT FROM 'a' THEN
+  RAISE EXCEPTION 'Summary lost strongest direct relationship or its predicate: %', summary;
+ END IF;
+ IF EXISTS (SELECT FROM (VALUES(y,x),(x,x),(x,marker),(x,pg_temp.leaf(-12))) v(lhs,rhs)
+   CROSS JOIN LATERAL laplace_relation_summary(blake3_send(lhs),blake3_send(rhs)) s
+   WHERE s.verdict IS DISTINCT FROM 'unattested' OR s.matches IS NOT NULL OR s.relation IS NOT NULL) THEN
+  RAISE EXCEPTION 'Summary invented a reverse, reflexive, middle or unrelated relationship';
+ END IF;
+END $$;
+-- An ISO homograph is not a language vote on a dependency edge. Two
+-- separately attested senses support the same two prompt occurrences.
+DO $$
+DECLARE word_id blake3:=laplace_text_id('qlangfixture'); lang blake3:=laplace_text_id('eng');
+        homograph blake3:=laplace_text_id('obl'); sense blake3; parts blake3[]; cid blake3;
+        predicate blake3:=laplace_text_id('lexical sense'); vote record;
+BEGIN
+ INSERT INTO entity(id,coord,hilbert)
+  SELECT laplace_text_id(t),laplace_coord(t),laplace_hilbert(t)
+  FROM (VALUES('eng'),('obl')) codes(t) ON CONFLICT DO NOTHING;
+ INSERT INTO physicality(entity,tier,path,mask)
+  SELECT laplace_text_id(t),1,laplace_path(laplace_parts(t)),0
+  FROM (VALUES('eng'),('obl')) codes(t) ON CONFLICT DO NOTHING;
+ FOR j IN 1..4 LOOP
+  parts:=ARRAY[CASE WHEN j=4 THEN pg_temp.leaf(-42) ELSE word_id END,lang,pg_temp.leaf(-20-j)];
+  sense:=laplace_compose(parts);
+  INSERT INTO entity(id,coord,hilbert) VALUES(sense,laplace_coord('xyz'),laplace_hilbert('xyz'));
+  INSERT INTO physicality(entity,tier,path,mask) VALUES(sense,2,laplace_path(parts),0);
+  parts:=ARRAY[word_id,CASE WHEN j=1 THEN homograph ELSE predicate END,sense];
+  cid:=laplace_compose(parts);
+  INSERT INTO entity(id,coord,hilbert) VALUES(cid,laplace_coord('xyz'),laplace_hilbert('xyz'));
+  INSERT INTO physicality(entity,tier,path,mask) VALUES(cid,3,laplace_path(parts),laplace_mask_slot('kind','claim'));
+  INSERT INTO consensus VALUES(cid,1600,50,0.06,10);
+  IF j=1 AND EXISTS (SELECT FROM laplace_prompt_languages('qlangfixture')) THEN
+   RAISE EXCEPTION 'An ISO homograph on an unrelated edge became language evidence';
+  END IF;
+ END LOOP;
+ SELECT * INTO STRICT vote FROM laplace_prompt_languages('qlangfixture');
+ IF vote.language IS DISTINCT FROM 'eng' OR vote.score IS DISTINCT FROM 1 THEN
+  RAISE EXCEPTION 'A single word was not counted as one occurrence: %',vote;
+ END IF;
+ -- The punctuation has a real language claim. Its segment must not
+ -- borrow Alphabetic from the following word or trailing storage.
+ parts:=ARRAY[laplace_text_id('.'),laplace_text_id('language'),lang];
+ cid:=laplace_compose(parts);
+ INSERT INTO entity(id,coord,hilbert) VALUES(cid,laplace_coord('xyz'),laplace_hilbert('xyz')) ON CONFLICT DO NOTHING;
+ INSERT INTO physicality(entity,tier,path,mask) VALUES(cid,2,laplace_path(parts),laplace_mask_slot('kind','claim')) ON CONFLICT DO NOTHING;
+ INSERT INTO consensus VALUES(cid,1600,50,0.06,10) ON CONFLICT DO NOTHING;
+ IF EXISTS (SELECT FROM laplace_prompt_languages(' .')) THEN
+  RAISE EXCEPTION 'Punctuation provided language evidence outside its segment';
+ END IF;
+ SELECT * INTO STRICT vote FROM laplace_prompt_languages('. qlangfixture.');
+ IF vote.language IS DISTINCT FROM 'eng' OR vote.score IS DISTINCT FROM 1 THEN
+  RAISE EXCEPTION 'Punctuation borrowed an adjacent letter: %',vote;
+ END IF;
+ SELECT * INTO STRICT vote FROM laplace_prompt_languages('qlangfixture qlangfixture');
+ IF vote.language IS DISTINCT FROM 'eng' OR vote.score IS DISTINCT FROM 2 THEN
+  RAISE EXCEPTION 'Incorrect supported occurrence count: %',vote;
+ END IF;
+END $$;
+-- A highway page counts distinct physical claims regardless of standing.
+-- A repeated slot in one row counts once. An observation is not a claim.
+DO $$
+DECLARE
+ slot blake3:=laplace_text_id('ADJ'); parts blake3[]; cid blake3; n bigint; baseline bigint;
+BEGIN
+ SELECT claim_count INTO STRICT baseline FROM laplace_highway_divisions('upos',1,0)
+ WHERE entity_id=blake3_send(slot);
+ INSERT INTO entity(id,coord,hilbert) VALUES(slot,laplace_coord('ADJ'),laplace_hilbert('ADJ'))
+ ON CONFLICT DO NOTHING;
+ FOR j IN 1..71 LOOP
+  parts:=ARRAY[pg_temp.leaf(-1000-j),slot,slot];
+  cid:=laplace_compose(parts);
+  INSERT INTO entity(id,coord,hilbert) VALUES(cid,laplace_coord('abc'),laplace_hilbert('abc'));
+  INSERT INTO physicality(entity,tier,path,mask)
+  VALUES(cid,2,laplace_path(parts),CASE WHEN j<=70 THEN laplace_mask_slot('kind','claim') ELSE 0 END);
+ END LOOP;
+ SELECT claim_count INTO STRICT n FROM laplace_highway_divisions('upos',2,0) WHERE entity_id=blake3_send(slot);
+ IF n IS DISTINCT FROM baseline+70 THEN RAISE EXCEPTION 'Incorrect highway count, expected %, received %',baseline+70,n; END IF;
+END $$;
 ROLLBACK;

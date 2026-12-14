@@ -435,6 +435,58 @@ static void entity_coord_visit(TupleTableSlot *slot, const PresenceKey *key, voi
     MemoryContextReset(read->tuple_context);
 }
 
+const lp_tier0_record *lp_pg_atom_point(const lp_tier0_record *floor, const lp_id *id, double point[4])
+{
+    const lp_tier0_record *atom = lp_tier0_find(floor, id);
+    if (atom) {
+        lp_coord coord;
+        memcpy(coord.m, atom->m, sizeof coord.m);
+        lp_coord_xyzm(&coord, point);
+    }
+    return atom;
+}
+
+size_t lp_pg_curve_points(lp_idmap *coords, const lp_id *ids, size_t count, double *points)
+{
+    for (size_t i = 0; i < count; i++) {
+        const PgCoord4 *point = lp_idmap_lookup(coords, &ids[i]);
+        /* Skipping a missing vertex would invent an adjacency across the gap. */
+        if (!point || !point->has) return 0;
+        memcpy(points + 4 * i, point->x, sizeof point->x);
+    }
+    return count;
+}
+
+static void collect_coord4(int64 ordinal, const lp_id *id, int16 tier, Datum coord, int64 hilbert, void *context)
+{
+    (void)ordinal; (void)tier; (void)hilbert;
+    if (!coord) return;
+    PgCoord4 *c = lp_idmap_lookup((lp_idmap *)context, id);
+    if (!c) return;
+    Geo g = geo_of(coord);
+    if (g.p.n >= 1) { memcpy(c->x, xyzm(&g), sizeof c->x); c->has = true; }
+}
+
+void lp_pg_coords_load(lp_idmap *at)
+{
+    size_t n = lp_idmap_count(at);
+    if (!n) return;
+    const lp_tier0_record *floor = lp_pg_tier0();
+    lp_id *rest = palloc(sizeof(lp_id) * n);
+    size_t nr = 0;
+    for (size_t i = 0; i < n; i++) {
+        PgCoord4 *c = lp_idmap_at(at, i);
+        if (c->has) continue;
+        if (lp_pg_atom_point(floor, lp_idmap_key(at, i), c->x)) {
+            c->has = true;
+        } else {
+            rest[nr++] = *lp_idmap_key(at, i);
+        }
+    }
+    if (nr) lp_pg_lookup_entity_coords(rest, nr, collect_coord4, at);
+    pfree(rest);
+}
+
 void lp_pg_lookup_entity_coords(const lp_id *ids, size_t count, lp_pg_entity_coord_visit visit, void *context)
 {
     if (!count) return;

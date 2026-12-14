@@ -595,38 +595,81 @@ Datum laplace_source_roster(PG_FUNCTION_ARGS)
 /* ---------------------------------------------------------------- laplace_prompt_languages */
 
 typedef struct {
-    lp_idmap *word_set;
-    lp_idmap *lang_counts;
-} QPromptLangCtx;
+    const uint8_t *text;
+    const lp_layout *layout;
+    const lp_field *alphabetic;
+    uint32_t yes;
+    lp_idmap *words;
+} PromptSegments;
 
-static void q_prompt_lang_holder_hit(const PgHolderHit *hit, void *ctx)
+static void prompt_word(void *sink, size_t offset, size_t length, const lp_ref *ref)
 {
-    QPromptLangCtx *c = (QPromptLangCtx *)ctx;
-    if (hit->hub || !hit->path) return;
-    Geo g = geo_of(hit->path);
-    lp_id pts[4];
-    if (lp_path_len(g.p) != 3 || lp_path_expand(g.p, pts, 4) != 3) return;
-    if (lp_idmap_find(c->word_set, &pts[0]) < 0) return;
-    (*(int32 *)lp_idmap_get(c->lang_counts, &pts[1], NULL))++;
+    PromptSegments *segments = sink;
+    size_t pos = 0;
+    uint32_t cp;
+    while (pos < length && lp_utf8_next(segments->text + offset, length, &pos, &cp)) {
+        if (lp_flags_get(segments->layout, cp, segments->alphabetic) == segments->yes) {
+            (*(int32 *)lp_idmap_get(segments->words, &ref->id, NULL))++;
+            break;
+        }
+    }
 }
 
-static bool q_is_iso_tag(const char *s, int len)
+/* A language slot alone is insufficient: an ISO identifier can also be a
+ * dependency relation (for example obl). Follow the typed, standing-bearing
+ * claim first. For a sense, the lexicalization must belong to this lemma. */
+static void prompt_language_evidence(lp_idmap *words, lp_idmap *counts)
 {
-    if (!s || len < 2 || len > 12) return false;
-    int alpha = 0, i = 0;
-    while (i < len && s[i] >= 'a' && s[i] <= 'z') { alpha++; i++; }
-    if (alpha < 2 || alpha > 3) return false;
-    if (i == len) return true;
-    if (s[i] != '-') return false;
-    i++;
-    int sub = 0;
-    while (i < len) {
-        char ch = s[i++];
-        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')))
-            return false;
-        sub++;
+    static const char *const predicates[] = { "lexical sense", "sense", "language" };
+    lp_id relations[lengthof(predicates)], language;
+    int n = lp_pg_q_text_ids_from_names(predicates, lengthof(predicates), relations);
+    if (n != lengthof(predicates) ||
+        !lp_text_id(lp_pg_text_context(), "language", 8, &language))
+        ereport(ERROR, (errmsg("Cannot resolve prompt language predicates")));
+    const lp_highway *hw = lp_pg_highway();
+    const lp_list *languages = lp_highway_list(hw, "language");
+    if (!languages) ereport(ERROR, (errmsg("The active highway lacks the language list")));
+
+    QClaimCollect claims = { 0 };
+    lp_idmap *senses = lp_idmap_sized(sizeof(QPath3));
+    lp_idmap *seen = lp_idmap_new();
+    PG_TRY();
+    {
+        lp_pg_claims_each_direct(lp_idmap_keys(words), (int)lp_idmap_count(words), -1,
+                                 lp_pg_kind_mask("claim"), NULL, 0, 1, relations, n, 3, NULL, 0,
+                                 lp_pg_q_claim_hit, &claims);
+        for (size_t i = 0; i < claims.rows.n; i++) {
+            const QClaimRow *row = &claims.rows.v[i];
+            if (!lp_id_eq(&row->rel, &language)) lp_idmap_put(senses, &row->obj, NULL);
+        }
+        if (lp_idmap_count(senses))
+            lp_pg_lookup_paths(lp_idmap_keys(senses), lp_idmap_count(senses), false, lp_pg_q_path3_visit, senses);
+        for (size_t i = 0; i < claims.rows.n; i++) {
+            const QClaimRow *row = &claims.rows.v[i];
+            lp_id lang = row->obj;
+            if (!lp_id_eq(&row->rel, &language)) {
+                const QPath3 *sense = lp_idmap_lookup(senses, &row->obj);
+                if (!sense || sense->nparts != 3 || !lp_id_eq(&sense->p0, &row->subj)) continue;
+                lang = sense->p1;
+            }
+            if (lp_highway_slot(hw, languages, &lang) < 0) continue;
+            /* One vote per supported occurrence in each language, irrespective
+             * of how many dictionary senses or aliases support the binding. */
+            lp_id pair[2] = { row->subj, lang }, key;
+            lp_id_compose(pair, 2, &key);
+            bool fresh;
+            lp_idmap_put(seen, &key, &fresh);
+            if (fresh)
+                *(int32 *)lp_idmap_get(counts, &lang, NULL) += *(int32 *)lp_idmap_lookup(words, &row->subj);
+        }
     }
-    return sub >= 2 && sub <= 8;
+    PG_FINALLY();
+    {
+        lp_vec_free(&claims.rows);
+        lp_idmap_free(seen);
+        lp_idmap_free(senses);
+    }
+    PG_END_TRY();
 }
 
 typedef struct {
@@ -658,61 +701,23 @@ Datum laplace_prompt_languages(PG_FUNCTION_ARGS)
     if (plen <= 0 || lim <= 0) PG_RETURN_NULL();
 
     MemoryContext pctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_prompt_languages", ALLOCSET_DEFAULT_SIZES);
-    lp_idmap *wset = lp_idmap_new();
+    lp_idmap *wset = lp_idmap_sized(sizeof(int32));
     lp_idmap *lcounts = lp_idmap_sized(sizeof(int32));
     lp_idmap *lmap = lp_idmap_sized(sizeof(PgLabelEntry));
 
     PG_TRY();
     {
-        /* Universal ICU UAX #29 segmentation via lp_text_parts (trunk_of) */
-        size_t nseg = 0;
-        trunk_of(t_prompt, NULL, 0, &nseg);
-        if (nseg > 0) {
-            lp_ref *refs = (lp_ref *)MemoryContextAlloc(pctx, sizeof(lp_ref) * nseg);
-            size_t got = 0;
-            trunk_of(t_prompt, refs, nseg, &got);
-            const lp_tier0_record *t0 = lp_pg_tier0();
-            const lp_layout *fl = lp_pg_flags();
-            const lp_field *ws_f = fl ? lp_flags_field(fl, "White_Space") : NULL;
-
-            QIdVec raw_segs = { 0 };
-            for (size_t i = 0; i < got && lp_idmap_count(wset) < 48; i++) {
-                int64_t cp = t0 ? lp_tier0_codepoint(t0, &refs[i].id) : -1;
-                if (cp >= 0 && ws_f && lp_flags_get(fl, (uint32_t)cp, ws_f)) continue;
-                if (cp >= 0 && cp < 128 && !isalpha((unsigned char)cp)) continue;
-                lp_idmap_put(wset, &refs[i].id, NULL);
-                lp_push(&raw_segs, refs[i].id);
-            }
-            /* Also add ASCII lowercase variant for capitalized words */
-            if (raw_segs.n > 0) {
-                lp_pg_realize_labels_map(raw_segs.v, raw_segs.n, 64, true, pctx, lmap);
-                lp_text *tx = lp_pg_text_context();
-                for (size_t i = 0; i < raw_segs.n && lp_idmap_count(wset) < 64; i++) {
-                    const PgLabelEntry *le = (const PgLabelEntry *)lp_idmap_lookup(lmap, &raw_segs.v[i]);
-                    if (!le || le->is_hex || le->len <= 0 || le->len > 63) continue;
-                    char low[64];
-                    bool changed = false;
-                    for (int k = 0; k < le->len; k++) {
-                        unsigned char ch = (unsigned char)le->text[k];
-                        if (ch >= 'A' && ch <= 'Z') { low[k] = (char)(ch + 32); changed = true; }
-                        else low[k] = (char)ch;
-                    }
-                    if (changed && tx) {
-                        lp_id lid;
-                        if (lp_text_id(tx, low, (size_t)le->len, &lid))
-                            lp_idmap_put(wset, &lid, NULL);
-                    }
-                }
-                lp_idmap_clear(lmap);
-            }
-            lp_vec_free(&raw_segs);
-        }
+        /* The children of a one-word prompt are its graphemes. Ask the
+         * decomposer for word occurrences at every structural height. */
+        const lp_layout *fl = lp_pg_flags();
+        const lp_field *alpha = lp_flags_field(fl, "Alphabetic");
+        int32 yes = alpha ? lp_flags_value(fl, alpha, "Yes") : -1;
+        if (yes < 0) ereport(ERROR, (errmsg("Missing Unicode Alphabetic property")));
+        PromptSegments segments = { (const uint8_t *)VARDATA_ANY(t_prompt), fl, alpha, (uint32_t)yes, wset };
+        lp_text_segments(lp_pg_text_context(), segments.text, (size_t)plen, prompt_word, &segments);
 
         if (lp_idmap_count(wset) > 0) {
-            QPromptLangCtx qlc = { wset, lcounts };
-            lp_pg_holders_direct(lp_idmap_keys(wset), (int)lp_idmap_count(wset),
-                                 NULL, 0, true, -1, 512, 3, 0, 0,
-                                 q_prompt_lang_holder_hit, &qlc);
+            prompt_language_evidence(wset, lcounts);
 
             size_t nlc = lp_idmap_count(lcounts);
             if (nlc > 0) {
@@ -722,7 +727,7 @@ Datum laplace_prompt_languages(PG_FUNCTION_ARGS)
                     const lp_id *lid = lp_idmap_key(lcounts, i);
                     int32 sc = *(const int32 *)lp_idmap_at(lcounts, i);
                     const PgLabelEntry *le = (const PgLabelEntry *)lp_idmap_lookup(lmap, lid);
-                    if (!le || le->is_hex || !q_is_iso_tag(le->text, le->len)) continue;
+                    if (!le || le->is_hex || !le->text || le->len <= 0) continue;
                     /* Merge identical tag strings if any */
                     bool merged = false;
                     for (size_t m = 0; m < scores.n; m++) {

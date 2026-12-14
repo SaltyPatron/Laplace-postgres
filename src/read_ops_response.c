@@ -2,40 +2,6 @@
  * (laplace_response_field). */
 #include "read_ops_internal.h"
 
-typedef struct { double x[4]; bool has; } RfCoord4;
-static void rf_coord_visit(int64 ordinal, const lp_id *id, int16 tier, Datum coord, int64 hilbert, void *context)
-{
-    (void)ordinal; (void)tier; (void)hilbert;
-    if (!coord) return;
-    RfCoord4 *c = lp_idmap_lookup((lp_idmap *)context, id);
-    if (!c) return;
-    Geo g = geo_of(coord);
-    if (g.p.n >= 1) { memcpy(c->x, xyzm(&g), 32); c->has = true; }
-}
-
-static void rf_coords_load(lp_idmap *at)
-{
-    size_t n = lp_idmap_count(at);
-    if (!n) return;
-    const lp_tier0_record *floor = lp_pg_tier0();
-    lp_id *rest = palloc(sizeof(lp_id) * n);
-    size_t nr = 0;
-    for (size_t i = 0; i < n; i++) {
-        RfCoord4 *c = lp_idmap_at(at, i);
-        const lp_tier0_record *atom = lp_tier0_find(floor, lp_idmap_key(at, i));
-        if (atom) {
-            lp_coord k;
-            memcpy(k.m, atom->m, sizeof k.m);
-            lp_coord_xyzm(&k, c->x);
-            c->has = true;
-        } else {
-            rest[nr++] = *lp_idmap_key(at, i);
-        }
-    }
-    if (nr) lp_pg_lookup_entity_coords(rest, nr, rf_coord_visit, at);
-    pfree(rest);
-}
-
 typedef struct { lp_id id; lp_id *v; int nv; double d; } RfCurve;
 typedef lp_vec(RfCurve) RfCurves;
 
@@ -380,14 +346,14 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
         if (nearest > 0 && nocc >= 2) {
             PgSalience *sal = palloc(sizeof(PgSalience) * (Size)nocc);
             lp_pg_salience(seeds, nocc, NULL, 0, sal);
-            lp_idmap *oc = lp_idmap_sized(sizeof(RfCoord4));
+            lp_idmap *oc = lp_idmap_sized(sizeof(PgCoord4));
             for (int i = 0; i < nocc; i++) lp_idmap_put(oc, &seeds[i], NULL);
-            rf_coords_load(oc);
+            lp_pg_coords_load(oc);
             double *pa = palloc(sizeof(double) * 4 * (Size)nocc);
             double cen[4] = { 0 }, wsum = 0.0;
             int npa = 0;
             for (int i = 0; i < nocc; i++) {
-                const RfCoord4 *c = lp_idmap_lookup(oc, &seeds[i]);
+                const PgCoord4 *c = lp_idmap_lookup(oc, &seeds[i]);
                 if (c && c->has) {
                     memcpy(pa + 4 * npa++, c->x, 32);
                     double w = sal[i].salience;
@@ -421,17 +387,13 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                 pfree(khits);
 
                 if (cv.n > 0) {
-                    lp_idmap *kc = lp_idmap_sized(sizeof(RfCoord4));
+                    lp_idmap *kc = lp_idmap_sized(sizeof(PgCoord4));
                     for (size_t i = 0; i < cv.n; i++)
                         for (int k = 0; k < cv.v[i].nv; k++) lp_idmap_put(kc, &cv.v[i].v[k], NULL);
-                    rf_coords_load(kc);
+                    lp_pg_coords_load(kc);
                     double *b = palloc(sizeof(double) * 4 * 1024);
                     for (size_t i = 0; i < cv.n; i++) {
-                        int nb = 0;
-                        for (int k = 0; k < cv.v[i].nv; k++) {
-                            const RfCoord4 *c = lp_idmap_lookup(kc, &cv.v[i].v[k]);
-                            if (c && c->has) memcpy(b + 4 * nb++, c->x, 32);
-                        }
+                        int nb = (int)lp_pg_curve_points(kc, cv.v[i].v, (size_t)cv.v[i].nv, b);
                         if (nb >= 2) {
                             size_t steps = 0;
                             double d = lp_dtw4(pa, (size_t)npa, b, (size_t)nb, &steps);

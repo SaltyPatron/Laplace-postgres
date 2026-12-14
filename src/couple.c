@@ -346,29 +346,6 @@ static void emit(Field *f, const lp_id *id, int occ, int route, const lp_rating 
     if (vert) o[10] = PointerGetDatum(id_array_of(f->el, vert, nvert)); else { nl[10] = true; o[10] = 0; }
     set_put(f->fcinfo, f->ts, f->td, o, nl);
 }
-/* Every ID's real coordinate: an atom's from the Tier-0 floor, every other one from its entity row in one direct read;
- * a map from ID to its four doubles, those with neither left out. */
-typedef struct { double x[4]; bool has; } Coord4;
-static void coord_visit(int64 ordinal, const lp_id *id, int16 tier, Datum coord, int64 hilbert, void *context){
-    (void)ordinal; (void)tier; (void)hilbert;
-    if (!coord) return;
-    Coord4 *c = lp_idmap_lookup((lp_idmap *)context, id);
-    if (!c) return;
-    Geo gg = geo_of(coord);
-    if (gg.p.n >= 1) { memcpy(c->x, xyzm(&gg), 32); c->has = true; }
-}
-static void coords_load(lp_idmap *at){
-    size_t n = lp_idmap_count(at); if (!n) return;
-    const lp_tier0_record *floor = lp_pg_tier0(); lp_id *rest = palloc(sizeof(lp_id) * n); size_t nr = 0;
-    for (size_t i = 0; i < n; i++) {
-        Coord4 *c = lp_idmap_at(at, i);
-        const lp_tier0_record *atom = lp_tier0_find(floor, lp_idmap_key(at, i));
-        if (atom) { lp_coord k; memcpy(k.m, atom->m, sizeof k.m); lp_coord_xyzm(&k, c->x); c->has = true; }
-        else rest[nr++] = *lp_idmap_key(at, i);
-    }
-    if (nr) lp_pg_lookup_entity_coords(rest, nr, coord_visit, at);
-    pfree(rest);
-}
 /* An observed curve: the entity, its constituents, and its distance from the observation's own. */
 typedef struct { lp_id id; lp_id *v; int nv; double d; } Curve;
 static int by_distance(const void *a, const void *b){ double x = ((const Curve *)a)->d, y = ((const Curve *)b)->d; return x < y ? -1 : x > y; }
@@ -525,10 +502,10 @@ Datum laplace_couple(PG_FUNCTION_ARGS){
         /* the observation's own curve, and its salience-weighted centroid for the GiST */
         PgSalience *sal = palloc(sizeof(PgSalience) * (size_t)nocc);
         lp_pg_salience(occ, nocc, has_scope ? witnesses : NULL, has_scope ? nwitnesses : 0, sal);
-        lp_idmap *oc = lp_idmap_sized(sizeof(Coord4)); for (int i = 0; i < nocc; i++) lp_idmap_put(oc, &occ[i], NULL); coords_load(oc);
+        lp_idmap *oc = lp_idmap_sized(sizeof(PgCoord4)); for (int i = 0; i < nocc; i++) lp_idmap_put(oc, &occ[i], NULL); lp_pg_coords_load(oc);
         double *pa = palloc(sizeof(double) * 4 * (size_t)nocc), cen[4] = { 0 }, wsum = 0.0; int npa = 0;
         for (int i = 0; i < nocc; i++) {
-            const Coord4 *c = lp_idmap_lookup(oc, &occ[i]);
+            const PgCoord4 *c = lp_idmap_lookup(oc, &occ[i]);
             if (c && c->has) {
                 memcpy(pa + 4 * npa++, c->x, 32);
                 double w = sal[i].salience;
@@ -571,11 +548,11 @@ Datum laplace_couple(PG_FUNCTION_ARGS){
                 pfree(hits);
             }
             /* every child's real coordinate, once; each curve realized and measured */
-            lp_idmap *kc = lp_idmap_sized(sizeof(Coord4)); for (size_t i = 0; i < cv.n; i++) for (int k = 0; k < cv.v[i].nv; k++) lp_idmap_put(kc, &cv.v[i].v[k], NULL);
-            coords_load(kc);
+            lp_idmap *kc = lp_idmap_sized(sizeof(PgCoord4)); for (size_t i = 0; i < cv.n; i++) for (int k = 0; k < cv.v[i].nv; k++) lp_idmap_put(kc, &cv.v[i].v[k], NULL);
+            lp_pg_coords_load(kc);
             double *b = palloc(sizeof(double) * 4 * 1024);
             for (size_t i = 0; i < cv.n; i++) { int nb = 0;
-                for (int k = 0; k < cv.v[i].nv; k++) { const Coord4 *c = lp_idmap_lookup(kc, &cv.v[i].v[k]); if (c && c->has) memcpy(b + 4 * nb++, c->x, 32); }
+                nb = (int)lp_pg_curve_points(kc, cv.v[i].v, (size_t)cv.v[i].nv, b);
                 cv.v[i].d = nb < 2 ? INFINITY : measure(shape, shape_n, pa, (size_t)npa, b, (size_t)nb); }
             pfree(b);
             lp_idmap_free(kc);
@@ -591,8 +568,8 @@ Datum laplace_couple(PG_FUNCTION_ARGS){
 
 /* ---------------------------------------------------------------- CURVES, the shape a trajectory realizes
  * laplace_curves(ids): each entity's realized curve, the LINESTRING ZM through its constituents' real coordinates in
- * path order, every repetition kept, as COUPLE realizes the curves it measures (2 to 1024 constituents; a constituent
- * with no coordinate is left out). The curve is what the shape measures (laplace_frechet4d, laplace_hausdorff4d,
+ * path order, every repetition kept, as COUPLE realizes the curves it measures (2 to 1024 constituents; a missing
+ * coordinate invalidates the curve). The curve is what the shape measures (laplace_frechet4d, laplace_hausdorff4d,
  * laplace_dtw4d, laplace_edr4d) are given; the packed path's carrier doubles are identity, never shape. One row an
  * input occurrence, in input order; curve_ewkb is null for an atom, an absent entity, or fewer than two realized
  * vertices. */
@@ -612,14 +589,14 @@ Datum laplace_curves(PG_FUNCTION_ARGS){
     CurveRead r = { lp_idmap_sized(sizeof(CurveSlot)), CurrentMemoryContext };
     for (int i = 0; i < n; i++) lp_idmap_put(r.slots, &ids[i], NULL);
     lp_pg_lookup_paths(lp_idmap_keys(r.slots), lp_idmap_count(r.slots), false, curve_path, &r);
-    lp_idmap *kc = lp_idmap_sized(sizeof(Coord4)); size_t most = 0;
+    lp_idmap *kc = lp_idmap_sized(sizeof(PgCoord4)); size_t most = 0;
     for (size_t s = 0; s < lp_idmap_count(r.slots); s++) { CurveSlot *c = lp_idmap_at(r.slots, s);
         for (int k = 0; k < c->nv; k++) lp_idmap_put(kc, &c->v[k], NULL); if ((size_t)c->nv > most) most = (size_t)c->nv; }
-    coords_load(kc);
+    lp_pg_coords_load(kc);
     double *b = palloc(sizeof(double) * 4 * (most ? most : 1));
     for (int i = 0; i < n; i++) {
         const CurveSlot *c = lp_idmap_lookup(r.slots, &ids[i]); int nb = 0;
-        for (int k = 0; c && k < c->nv; k++) { const Coord4 *x = lp_idmap_lookup(kc, &c->v[k]); if (x && x->has) memcpy(b + 4 * nb++, x->x, 32); }
+        if (c) nb = (int)lp_pg_curve_points(kc, c->v, (size_t)c->nv, b);
         Datum o[3]; bool nl[3] = { false, false, nb < 2 };
         o[0] = Int64GetDatum((int64)i + 1); o[1] = id_datum(&ids[i]); o[2] = (Datum)0;
         if (nb >= 2) { size_t need = lp_ewkb_line_zm(b, (size_t)nb, NULL, NULL, 0); bytea *e = palloc(VARHDRSZ + need); SET_VARSIZE(e, VARHDRSZ + need);
@@ -1107,16 +1084,16 @@ static void collect_continuations_native(const lp_id *ids, int n, int64 fan, boo
                 nominate(&sub_cv, sub_seen, &sh.v[r].entity, sh.v[r].path);
             lp_vec_free(&sh);
         }
-        lp_idmap *kc = lp_idmap_sized(sizeof(Coord4));
+        lp_idmap *kc = lp_idmap_sized(sizeof(PgCoord4));
         for (int i = 0; i < n; i++) lp_idmap_put(kc, &ids[i], NULL);
         for (size_t i = 0; i < sub_cv.n; i++)
             for (int k = 0; k < sub_cv.v[i].nv; k++) lp_idmap_put(kc, &sub_cv.v[i].v[k], NULL);
-        coords_load(kc);
+        lp_pg_coords_load(kc);
 
         double *qa = palloc(sizeof(double) * 4 * (size_t)n);
         int nqa = 0;
         for (int i = 0; i < n; i++) {
-            const Coord4 *c = lp_idmap_lookup(kc, &ids[i]);
+            const PgCoord4 *c = lp_idmap_lookup(kc, &ids[i]);
             if (c && c->has) memcpy(qa + 4 * nqa++, c->x, 32);
         }
         if (nqa >= 2 && sub_cv.n > 0) {
@@ -1125,7 +1102,7 @@ static void collect_continuations_native(const lp_id *ids, int n, int64 fan, boo
             for (size_t i = 0; i < sub_cv.n; i++) {
                 int ncb = 0;
                 for (int k = 0; k < sub_cv.v[i].nv && ncb < 1024; k++) {
-                    const Coord4 *c = lp_idmap_lookup(kc, &sub_cv.v[i].v[k]);
+                    const PgCoord4 *c = lp_idmap_lookup(kc, &sub_cv.v[i].v[k]);
                     if (c && c->has) { memcpy(cb + 4 * ncb, c->x, 32); cidx[ncb] = k; ncb++; }
                 }
                 if (ncb <= nqa) continue;
@@ -1449,14 +1426,14 @@ Datum laplace_spectral_anchors(PG_FUNCTION_ARGS){
 
     MemoryContext sctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_spectral_anchors", ALLOCSET_DEFAULT_SIZES);
     lp_idmap *idx_map = lp_idmap_sized(sizeof(int));
-    lp_idmap *cmap = lp_idmap_sized(sizeof(Coord4));
+    lp_idmap *cmap = lp_idmap_sized(sizeof(PgCoord4));
 
     PG_TRY(); {
         for (int i = 0; i < n; i++) {
             *(int *)lp_idmap_get(idx_map, &raw[i], NULL) = i;
             lp_idmap_put(cmap, &raw[i], NULL);
         }
-        coords_load(cmap);
+        lp_pg_coords_load(cmap);
 
         double *W = MemoryContextAllocZero(sctx, sizeof(double) * (size_t)n * (size_t)n);
         SpectralClaimCtx cctx = { idx_map, W, n };
@@ -1503,7 +1480,7 @@ Datum laplace_spectral_anchors(PG_FUNCTION_ARGS){
             double *A4 = MemoryContextAllocZero(sctx, sizeof(double) * (size_t)n * (size_t)d4);
             double *B4 = MemoryContextAllocZero(sctx, sizeof(double) * (size_t)n * (size_t)d4);
             for (int i = 0; i < n; i++) {
-                const Coord4 *c = lp_idmap_lookup(cmap, &raw[i]);
+                const PgCoord4 *c = lp_idmap_lookup(cmap, &raw[i]);
                 for (int d = 0; d < d4; d++) {
                     A4[(size_t)i * (size_t)d4 + (size_t)d] = Y[(size_t)i * (size_t)dims + (size_t)d];
                     B4[(size_t)i * (size_t)d4 + (size_t)d] = (c && c->has) ? c->x[d] : 0.0;

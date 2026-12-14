@@ -213,6 +213,12 @@ int lp_pg_canonical_partitions(const char *relname, const Oid **parts, const Oid
 int lp_pg_canonical_tier_bounds(const char *relname, const int16 **min_tiers, const int16 **max_tiers);
 typedef void (*lp_pg_entity_coord_visit)(int64 ordinal, const lp_id *id, int16 tier, Datum coord, int64 hilbert, void *context);
 void lp_pg_lookup_entity_coords(const lp_id *ids, size_t count, lp_pg_entity_coord_visit visit, void *context);
+/* Supply a PgCoord4 map keyed by the distinct entity IDs. Atoms come from
+ * the ID-sorted ROM. All other IDs are resolved in one indexed read. */
+typedef struct { double x[4]; bool has; } PgCoord4;
+void lp_pg_coords_load(lp_idmap *at);
+const lp_tier0_record *lp_pg_atom_point(const lp_tier0_record *floor, const lp_id *id, double point[4]);
+size_t lp_pg_curve_points(lp_idmap *coords, const lp_id *ids, size_t count, double *points);
 void lp_pg_lookup_entity_tiers(const lp_id *ids, size_t count, int16 *tiers);
 void lp_pg_read_attestation_pk(const lp_id *claims, int n, const lp_idmap *roots, PgAttrRows *out, lp_idmap *witnesses);
 
@@ -221,6 +227,7 @@ int lp_pg_knn4d(const double query[4], int k, bool angular, int16 min_tier, bool
 
 typedef struct { int64 ordinal; lp_id entity; Datum path; int16 tier; int16 kind; bool hub; } PgHolderHit;
 typedef void (*lp_pg_holder_visit)(const PgHolderHit *hit, void *context);
+void lp_pg_claim_holder_counts(const lp_id *ids, int count, int64 *claims);
 void lp_pg_holders_direct(const lp_id *ids, int count, const lp_id *required, int nrequired,
                           bool per_part, int16 floor, int64 cap, int16 kinds,
                           lp_mask bits, int16 endpoint, lp_pg_holder_visit visit, void *context);
@@ -298,6 +305,7 @@ typedef struct {
     int32 levels;
     bool cut;
     lp_id unit;
+    lp_id excerpt;  /* first matching expression within the shared unit */
     int64 unit_length;
     int64 total_hits;
     const uint64 *counts;
