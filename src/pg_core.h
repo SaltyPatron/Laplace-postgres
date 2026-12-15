@@ -48,6 +48,7 @@ char *lp_pg_sql(const char *sql);
  * indexes retain ascending ID order without sorting geometry in SQL. */
 typedef void (*lp_pg_path_visit)(const lp_id *id,Datum path,Datum mask,void *context);
 void lp_pg_lookup_paths(const lp_id *ids,size_t count,bool masks,lp_pg_path_visit visit,void *context);
+void lp_pg_lookup_paths_tiers(const lp_id *ids,size_t count,bool masks,int16 min_tier,int16 max_tier,lp_pg_path_visit visit,void *context);
 /* Witness metadata uses the same snapshot/ACL/primary-index owner. A missing
  * lineage is NULL; missing witness IDs produce no callback. */
 typedef void (*lp_pg_witness_visit)(const lp_id *id,const lp_id *lineage,double trust,void *context);
@@ -76,6 +77,7 @@ typedef struct { FunctionCallInfo fcinfo; Tuplestorestate *output; TupleDesc des
 typedef void (*NativeKeyVisit)(TupleTableSlot *slot,const PresenceKey *key,void *context);
 Oid lp_pg_enrichment_partition(Oid target, struct PartitionKeyData *key, struct PartitionDescData *partitions, Datum value);
 void lp_pg_indexed_keys(Relation parent,const char *column,PresenceKey *keys,size_t count,NativeKeyVisit visit,void *context);
+void lp_pg_indexed_keys_tiers(Relation parent,const char *column,PresenceKey *keys,size_t count,int16 min_tier,int16 max_tier,NativeKeyVisit visit,void *context);
 void lp_pg_acquired_rows(Relation parent,PresenceKey *keys,size_t count,lp_idmap *carriers,NativeKeyVisit visit,void *context,const bool *done);
 Relation lp_pg_read_parent(Oid target,const char **column,const char *const *selected,int columns);
 Relation lp_pg_presence_parent(Oid target,const char **column,int columns);

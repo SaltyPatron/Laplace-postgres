@@ -287,6 +287,7 @@ typedef struct {
     lp_idmap *own_seats;  /* seat_id -> uint8_t */
     lp_idmap *all_seats;  /* seat_id -> ChessSeat */
     int16 min_tier;
+    int16 max_tier;
 } Wave1SeatCtx;
 
 static void wave1_seat_hit(const PgHolderHit *hit, void *context)
@@ -311,8 +312,10 @@ static void wave1_seat_hit(const PgHolderHit *hit, void *context)
     if (fresh) {
         ChessSeat *st = (ChessSeat *)lp_idmap_get(c->all_seats, &hit->entity, NULL);
         decode_seat_ids(ids, n, &c->cp->dash, st);
-        if (hit->tier >= 0 && (c->min_tier < 0 || hit->tier < c->min_tier))
-            c->min_tier = hit->tier;
+        if (hit->tier >= 0) {
+            if (c->min_tier < 0 || hit->tier < c->min_tier) c->min_tier = hit->tier;
+            if (hit->tier > c->max_tier) c->max_tier = hit->tier;
+        }
     }
 }
 
@@ -322,6 +325,7 @@ typedef struct {
     lp_idmap *missing_seats;
     lp_idmap *pair_map; /* pair_id -> ChessPair */
     int16 min_tier;
+    int16 max_tier;
 } Wave2PairCtx;
 
 static void wave2_pair_hit(const PgHolderHit *hit, void *context)
@@ -345,8 +349,10 @@ static void wave2_pair_hit(const PgHolderHit *hit, void *context)
         pi->seat[0] = ids[0];
         pi->seat[1] = ids[1];
         pi->side_mask = mask;
-        if (hit->tier >= 0 && (c->min_tier < 0 || hit->tier < c->min_tier))
-            c->min_tier = hit->tier;
+        if (hit->tier >= 0) {
+            if (c->min_tier < 0 || hit->tier < c->min_tier) c->min_tier = hit->tier;
+            if (hit->tier > c->max_tier) c->max_tier = hit->tier;
+        }
         if (lp_idmap_find(c->all_seats, &ids[0]) < 0) lp_idmap_put(c->missing_seats, &ids[0], NULL);
         if (lp_idmap_find(c->all_seats, &ids[1]) < 0) lp_idmap_put(c->missing_seats, &ids[1], NULL);
     } else {
@@ -377,6 +383,7 @@ typedef struct {
     const lp_idmap *pair_map;
     lp_idmap *meta_map; /* meta_id -> ChessMeta */
     int16 min_tier;
+    int16 max_tier;
 } Wave3MetaCtx;
 
 static void wave3_meta_hit(const PgHolderHit *hit, void *context)
@@ -404,8 +411,10 @@ static void wave3_meta_hit(const PgHolderHit *hit, void *context)
         mi->has_event = !lp_id_eq(&ids[3], &c->cp->dash);
         mi->eco_id = ids[6];
         mi->has_eco = !lp_id_eq(&ids[6], &c->cp->dash);
-        if (hit->tier >= 0 && (c->min_tier < 0 || hit->tier < c->min_tier))
-            c->min_tier = hit->tier;
+        if (hit->tier >= 0) {
+            if (c->min_tier < 0 || hit->tier < c->min_tier) c->min_tier = hit->tier;
+            if (hit->tier > c->max_tier) c->max_tier = hit->tier;
+        }
     }
 }
 
@@ -625,7 +634,7 @@ Datum laplace_chess_player(PG_FUNCTION_ARGS)
             lp_idmap_put(probe_keys, &fide_node, NULL);
 
         TimestampTz t0 = GetCurrentTimestamp();
-        /* ---- Wave 1: Seats ([name, elo] or [fide, name, elo]) ---- */
+        /* ---- Wave 1: Seats ([name, elo] or [fide, name, elo], tiers 2..4) ---- */
         Wave1SeatCtx w1 = {
             .name_key_set = name_key_set,
             .has_fide_node = has_fide_node,
@@ -633,14 +642,15 @@ Datum laplace_chess_player(PG_FUNCTION_ARGS)
             .cp = &cp,
             .own_seats = own_seats,
             .all_seats = all_seats,
-            .min_tier = -1
+            .min_tier = -1,
+            .max_tier = -1
         };
-        lp_pg_holders_direct(lp_idmap_keys(probe_keys), (int)lp_idmap_count(probe_keys),
-                             NULL, 0, false, -1, -1, 2, tuple_bits, 0,
-                             wave1_seat_hit, &w1);
+        lp_pg_holders_bounded_direct(lp_idmap_keys(probe_keys), (int)lp_idmap_count(probe_keys),
+                                     NULL, 0, false, -1, 4, -1, 2, tuple_bits, 0,
+                                     wave1_seat_hit, &w1);
         TimestampTz t1 = GetCurrentTimestamp();
 
-        /* ---- Wave 2: Seat pairs ([seat_0, seat_1]) + batched opponent seats ---- */
+        /* ---- Wave 2: Seat pairs ([seat_0, seat_1]) + tier-bounded opponent seats ---- */
         Wave2PairCtx w2 = {
             .own_seats = own_seats,
             .all_seats = all_seats,
@@ -650,19 +660,19 @@ Datum laplace_chess_player(PG_FUNCTION_ARGS)
         };
         if (lp_idmap_count(own_seats) > 0) {
             int16 floor2 = (w1.min_tier >= 0 && w1.min_tier < 255) ? w1.min_tier : -1;
-            lp_pg_holders_direct(lp_idmap_keys(own_seats), (int)lp_idmap_count(own_seats),
-                                 NULL, 0, false, floor2, -1, 2, tuple_bits, 0,
-                                 wave2_pair_hit, &w2);
+            lp_pg_holders_bounded_direct(lp_idmap_keys(own_seats), (int)lp_idmap_count(own_seats),
+                                         NULL, 0, false, floor2, 5, -1, 2, tuple_bits, 0,
+                                         wave2_pair_hit, &w2);
         }
         TimestampTz t2 = GetCurrentTimestamp();
         if (lp_idmap_count(missing_seats) > 0) {
             OppSeatCtx octx = { .cp = &cp, .all_seats = all_seats };
-            lp_pg_lookup_paths(lp_idmap_keys(missing_seats), lp_idmap_count(missing_seats),
-                               false, opp_seat_visit, &octx);
+            lp_pg_lookup_paths_tiers(lp_idmap_keys(missing_seats), lp_idmap_count(missing_seats),
+                                     false, 2, 4, opp_seat_visit, &octx);
         }
         TimestampTz t2b = GetCurrentTimestamp();
 
-        /* ---- Wave 3: Meta 10-tuples ([seats, result, date, event, ..., eco, ...]) ---- */
+        /* ---- Wave 3: Meta 10-tuples ([seats, result, date, event, ..., eco, ...], tiers 4..6) ---- */
         Wave3MetaCtx w3 = {
             .cp = &cp,
             .pair_map = pair_map,
@@ -671,13 +681,13 @@ Datum laplace_chess_player(PG_FUNCTION_ARGS)
         };
         if (lp_idmap_count(pair_map) > 0) {
             int16 floor3 = (w2.min_tier >= 0 && w2.min_tier < 255) ? w2.min_tier : -1;
-            lp_pg_holders_direct(lp_idmap_keys(pair_map), (int)lp_idmap_count(pair_map),
-                                 NULL, 0, false, floor3, -1, 2, tuple_bits, 1,
-                                 wave3_meta_hit, &w3);
+            lp_pg_holders_bounded_direct(lp_idmap_keys(pair_map), (int)lp_idmap_count(pair_map),
+                                         NULL, 0, false, floor3, 6, -1, 2, tuple_bits, 1,
+                                         wave3_meta_hit, &w3);
         }
         TimestampTz t3 = GetCurrentTimestamp();
 
-        /* ---- Wave 4: Game records ([line, meta(, clocks, notes)] | [meta, raw]) ---- */
+        /* ---- Wave 4: Game records ([line, meta(, clocks, notes)] | [meta, raw], tiers 5..7) ---- */
         if (lp_idmap_count(meta_map) > 0) {
             int16 floor4 = (w3.min_tier >= 0 && w3.min_tier < 255) ? w3.min_tier : -1;
             Wave4GameCtx w4 = {
@@ -685,9 +695,9 @@ Datum laplace_chess_player(PG_FUNCTION_ARGS)
                 .meta_map = meta_map,
                 .games = &games
             };
-            lp_pg_holders_direct(lp_idmap_keys(meta_map), (int)lp_idmap_count(meta_map),
-                                 NULL, 0, false, floor4, -1, 2, 0, 0,
-                                 wave4_game_hit, &w4);
+            lp_pg_holders_bounded_direct(lp_idmap_keys(meta_map), (int)lp_idmap_count(meta_map),
+                                         NULL, 0, false, floor4, 7, -1, 2, 0, 0,
+                                         wave4_game_hit, &w4);
         }
         TimestampTz t4 = GetCurrentTimestamp();
         elog(DEBUG1,
@@ -768,7 +778,7 @@ Datum laplace_chess_player(PG_FUNCTION_ARGS)
         size_t ndates = lp_idmap_count(date_map);
         if (ndates > 0) {
             DatePathCtx dctx = { .date_map = date_map, .part_req = date_part_req };
-            lp_pg_lookup_paths(lp_idmap_keys(date_map), ndates, false, date_path_visit, &dctx);
+            lp_pg_lookup_paths_tiers(lp_idmap_keys(date_map), ndates, false, 1, 3, date_path_visit, &dctx);
 
             for (size_t i = 0; i < ndates; i++) {
                 const ChessDateInfo *di = (const ChessDateInfo *)lp_idmap_at(date_map, i);

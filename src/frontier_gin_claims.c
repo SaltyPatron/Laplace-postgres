@@ -14,12 +14,27 @@ typedef struct {
     bool each,done,has_scope;const lp_id *witnesses;int nwitnesses;Oid idarr;
     uint64 limit,sent,saturated,epoch;
     size_t window,pending,bytes_pending;
-    bool selecting;
-    int floor,endpoint;int64 arity;lp_mask bits;
+    bool selecting,defer_path;
+    int floor,single_floor,endpoint;int64 arity;lp_mask bits;
     AttrNumber id,path,tier,mask,standing[4];MemoryContext tuple_context;
     lp_pg_claim_visit visit;void *visit_context;
 } ClaimRead;
 static void rank_claim_window(ClaimRead *read,bool selecting);
+
+static void claim_fill_path(const lp_id *id,Datum path,Datum mask,void *context)
+{
+    (void)mask;
+    ClaimRead *read=context;
+    ClaimStanding *st=lp_idmap_lookup(read->parents,id);
+    if(!st || st->path || !path)return;
+    MemoryContext prev=MemoryContextSwitchTo(read->tuple_context);
+    bytea *detoasted=(bytea *)PG_DETOAST_DATUM(path);
+    Size sz=VARSIZE_ANY(detoasted);
+    bytea *copied=MemoryContextAlloc(read->tuple_context,sz);
+    memcpy(copied,detoasted,sz);
+    st->path=PointerGetDatum(copied);
+    MemoryContextSwitchTo(prev);
+}
 
 static bool claim_nominate(TupleTableSlot *slot,void *context)
 {
@@ -28,7 +43,26 @@ static bool claim_nominate(TupleTableSlot *slot,void *context)
     if((lp_pg_mask_native(value)&read->bits)!=read->bits)return true;
     value=slot_getattr(slot,read->tier,&missing);
     if(missing)ereport(ERROR,(errmsg("Native claim tier is null")));
-    int tier=DatumGetInt16(value);if(!read->each && tier<=read->floor)return true;
+    int tier=DatumGetInt16(value);
+    if(read->defer_path){
+        if(tier<=read->single_floor)return true;
+        value=slot_getattr(slot,read->id,&missing);
+        if(missing)ereport(ERROR,(errmsg("Native claim identity is null")));
+        bool fresh;size_t at=lp_idmap_put(read->parents,(const lp_id *)DatumGetPointer(value),&fresh);
+        ClaimStanding *standing=lp_idmap_at(read->parents,at);
+        if(fresh){
+            memset(standing,0,sizeof(*standing));
+            standing->tier=(int16)tier;
+        }
+        standing->carrier=(CarrierLocation){slot->tts_tableOid,slot->tts_tid};
+        if(fresh && read->limit<UINT64_MAX){
+            read->pending++;
+            if(read->pending>=read->window)
+                rank_claim_window(read,true);
+        }
+        return true;
+    }
+    if(!read->each && tier<=read->floor)return true;
     Datum path_datum=slot_getattr(slot,read->path,&missing);
     if(missing)ereport(ERROR,(errmsg("Native claim path is null")));
     bytea *detoasted=(bytea *)PG_DETOAST_DATUM(path_datum);
@@ -84,14 +118,16 @@ static void claim_emit_cached(ClaimRead *read,const PresenceKey *key)
     Datum path=standing->path;
     Datum values[]={0,PointerGetDatum(&key->id),path,Float8GetDatum(standing->rating),Float8GetDatum(standing->deviation),Float8GetDatum(standing->volatility),Int64GetDatum(standing->matches)};
     bool nulls[lengthof(values)]={false};
-    if(!read->each){
+    if(!read->each || read->defer_path){
         if(read->selecting)standing->selected=true;
-        else if(read->visit){
-            PgClaimHit hit={.i=0,.entity=key->id,.path=path,.rating=standing->rating,
-                .deviation=standing->deviation,.volatility=standing->volatility,.matches=standing->matches};
-            read->visit(&hit,read->visit_context);
-        }else{
-            set_put(read->output.fcinfo,read->output.output,read->output.descriptor,values+1,nulls+1);
+        else if(!read->each){
+            if(read->visit){
+                PgClaimHit hit={.i=0,.entity=key->id,.path=path,.rating=standing->rating,
+                    .deviation=standing->deviation,.volatility=standing->volatility,.matches=standing->matches};
+                read->visit(&hit,read->visit_context);
+            }else{
+                set_put(read->output.fcinfo,read->output.output,read->output.descriptor,values+1,nulls+1);
+            }
         }
         read->done=++read->sent>=read->limit;
     }else{
@@ -147,27 +183,38 @@ static void rank_claim_window(ClaimRead *read,bool selecting)
     const char *column;
     Oid target;
     PresenceKey *keys=palloc_extended((n?n:1)*sizeof(*keys),MCXT_ALLOC_HUGE);
-    for(size_t i=0;i<n;i++)keys[i]=(PresenceKey){.id=*lp_idmap_key(read->parents,i),.ordinal=(int64)i+1};
-    if(read->has_scope){
-        if(n>0&&read->nwitnesses>0){
-            lp_idmap *solved=lp_idmap_sized(sizeof(lp_standing));
-            PG_TRY();{
-                lp_pg_solve_scoped_standings(lp_idmap_keys(read->parents),(int)n,read->idarr,read->witnesses,read->nwitnesses,solved);
-                for(size_t i=0;i<n;i++){
-                    const lp_standing *st=lp_idmap_lookup(solved,&keys[i].id);
-                    if(!st)continue;
-                    ClaimStanding *standing=lp_idmap_at(read->parents,(size_t)keys[i].ordinal-1);
-                    standing->known=true;standing->rating=st->rating;standing->deviation=st->deviation;
-                    standing->volatility=st->volatility;standing->matches=(int64)st->matches;
-                }
-            }PG_FINALLY();{lp_idmap_free(solved);}PG_END_TRY();
-        }
-    }else{
-        const char *standing_columns[]={"claim","rating","deviation","volatility","matches"};target=lp_pg_relation("consensus");
-        Relation standings=lp_pg_read_parent(target,&column,standing_columns,lengthof(standing_columns));
-        for(int i=0;i<4;i++)read->standing[i]=get_attnum(target,standing_columns[i+1]);
-        lp_pg_indexed_keys(standings,column,keys,n,claim_standing,read);table_close(standings,NoLock);
+    PresenceKey *unknown_keys=palloc_extended((n?n:1)*sizeof(*unknown_keys),MCXT_ALLOC_HUGE);
+    size_t n_unknown=0;
+    for(size_t i=0;i<n;i++){
+        keys[i]=(PresenceKey){.id=*lp_idmap_key(read->parents,i),.ordinal=(int64)i+1};
+        const ClaimStanding *st=lp_idmap_at(read->parents,i);
+        if(!st->known)unknown_keys[n_unknown++]=keys[i];
     }
+    if(n_unknown>0){
+        if(read->has_scope){
+            if(read->nwitnesses>0){
+                lp_id *uids=palloc_extended(n_unknown*sizeof(*uids),MCXT_ALLOC_HUGE);
+                for(size_t i=0;i<n_unknown;i++)uids[i]=unknown_keys[i].id;
+                lp_idmap *solved=lp_idmap_sized(sizeof(lp_standing));
+                PG_TRY();{
+                    lp_pg_solve_scoped_standings(uids,(int)n_unknown,read->idarr,read->witnesses,read->nwitnesses,solved);
+                    for(size_t i=0;i<n_unknown;i++){
+                        const lp_standing *st=lp_idmap_lookup(solved,&unknown_keys[i].id);
+                        if(!st)continue;
+                        ClaimStanding *standing=lp_idmap_at(read->parents,(size_t)unknown_keys[i].ordinal-1);
+                        standing->known=true;standing->rating=st->rating;standing->deviation=st->deviation;
+                        standing->volatility=st->volatility;standing->matches=(int64)st->matches;
+                    }
+                }PG_FINALLY();{lp_idmap_free(solved);pfree(uids);}PG_END_TRY();
+            }
+        }else{
+            const char *standing_columns[]={"claim","rating","deviation","volatility","matches"};target=lp_pg_relation("consensus");
+            Relation standings=lp_pg_read_parent(target,&column,standing_columns,lengthof(standing_columns));
+            for(int i=0;i<4;i++)read->standing[i]=get_attnum(target,standing_columns[i+1]);
+            lp_pg_indexed_keys(standings,column,unknown_keys,n_unknown,claim_standing,read);table_close(standings,NoLock);
+        }
+    }
+    pfree(unknown_keys);
     /* Conflicts.md R2 / Web.md 15.5: emit bounded top-standing claims deterministically by (confidence DESC, claim_id ASC). */
     if(n>1){
         RankedClaimKey *ranked=palloc_extended(n*sizeof(*ranked),MCXT_ALLOC_HUGE);
@@ -194,7 +241,7 @@ static void rank_claim_window(ClaimRead *read,bool selecting)
         if(row->selected){
             row->selected=false;
             *(ClaimStanding *)lp_idmap_get(kept,lp_idmap_key(read->parents,i),NULL)=*row;
-        }else pfree(DatumGetPointer(row->path));
+        }else if(row->path) pfree(DatumGetPointer(row->path));
     }
     MemoryContextSwitchTo(previous);
     lp_idmap_free(read->parents);
@@ -242,10 +289,66 @@ static void run_claims_query(ClaimRead *read,const lp_id *ids,int count,const lp
          * temporary storage, never the prefix of heap locations examined. */
         read->window=Max((size_t)1,Min(frontier_window_ids(),
             (size_t)work_mem*1024/(sizeof(ClaimStanding)+sizeof(RankedClaimKey)+sizeof(PresenceKey))));
-        lp_pg_gin_scan_container_rows(paths,column,read->wanted,read->each?3:7,read->required,true,
-            read->endpoint,read->opposite,read->bits,false,0,gin_min_floor,-1,claim_nominate,read);
-        table_close(paths,NoLock);
-        rank_claim_window(read,false);
+        bool can_defer=(read->arity==0 && !read->opposite && read->nrefuse==0 &&
+                        !read->include && read->endpoint==0 && read->limit<UINT64_MAX);
+        if(can_defer && read->each && lp_idmap_count(read->wanted)==1){
+            /* Zero-detoast per-key top-fan path: GIN exact/recheck guarantees key membership
+             * without detoasting thousands of TOASTed paths; fetch paths ONLY for <= limit winners. */
+            lp_idmap *all_wanted=read->wanted;
+            size_t nwant=lp_idmap_count(all_wanted);
+            for(size_t u=0;u<nwant;u++){
+                CHECK_FOR_INTERRUPTS();
+                const lp_id *uk=lp_idmap_key(all_wanted,u);
+                const ClaimKey *up=(const ClaimKey *)lp_idmap_at(all_wanted,u);
+                lp_idmap *single=lp_idmap_sized(sizeof(ClaimKey));
+                bool fresh=false;
+                size_t sat=lp_idmap_put(single,uk,&fresh);
+                ClaimKey *sk=(ClaimKey *)lp_idmap_at(single,sat);
+                *sk=*up;
+                sk->sent[0]=sk->sent[1]=0;sk->epoch[0]=sk->epoch[1]=0;
+                read->wanted=single;
+                read->defer_path=true;
+                read->single_floor=up->floor;
+                read->sent=read->saturated=read->pending=read->bytes_pending=0;
+                read->done=false;
+                PG_TRY();{
+                    lp_pg_gin_scan_container_rows(paths,column,single,3,read->required,true,
+                        0,NULL,read->bits,false,0,(int16)up->floor,-1,claim_nominate,read);
+                    rank_claim_window(read,true);
+                    size_t nwin=lp_idmap_count(read->parents);
+                    if(nwin>0){
+                        lp_pg_lookup_paths(lp_idmap_keys(read->parents),nwin,false,claim_fill_path,read);
+                        read->defer_path=false;
+                        rank_claim_window(read,false);
+                    }
+                }PG_FINALLY();{
+                    read->wanted=all_wanted;
+                    read->defer_path=false;
+                    lp_idmap_free(single);
+                    lp_idmap_free(read->parents);
+                    read->parents=lp_idmap_sized(sizeof(ClaimStanding));
+                    MemoryContextReset(read->tuple_context);
+                }PG_END_TRY();
+            }
+            table_close(paths,NoLock);
+        }else if(can_defer && !read->each){
+            read->defer_path=true;
+            read->single_floor=read->floor;
+            lp_pg_gin_scan_container_rows(paths,column,read->wanted,7,read->required,true,
+                0,NULL,read->bits,false,0,gin_min_floor,-1,claim_nominate,read);
+            table_close(paths,NoLock);
+            rank_claim_window(read,true);
+            size_t nwin=lp_idmap_count(read->parents);
+            if(nwin>0)
+                lp_pg_lookup_paths(lp_idmap_keys(read->parents),nwin,false,claim_fill_path,read);
+            read->defer_path=false;
+            rank_claim_window(read,false);
+        }else{
+            lp_pg_gin_scan_container_rows(paths,column,read->wanted,read->each?3:7,read->required,true,
+                read->endpoint,read->opposite,read->bits,false,0,gin_min_floor,-1,claim_nominate,read);
+            table_close(paths,NoLock);
+            rank_claim_window(read,false);
+        }
         MemoryContextDelete(read->tuple_context);read->tuple_context=NULL;
     }PG_FINALLY();{if(read->tuple_context)MemoryContextDelete(read->tuple_context);lp_idmap_free(read->wanted);lp_idmap_free(read->parents);lp_idmap_free(read->required);lp_idmap_free(read->opposite);}PG_END_TRY();
     pfree(read->links);

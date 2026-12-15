@@ -101,7 +101,7 @@ static int partition_presence_order(const void *a, const void *b)
 }
 
 static void scan_one_partition_sorted_keys(Relation parent, const char *column, Oid part_oid, Oid pk_oid, Oid native_id,
-                                           PresenceKey *keys, size_t count, NativeKeyVisit visit, void *context)
+                                           PresenceKey *keys, size_t count, bool need_slot, NativeKeyVisit visit, void *context)
 {
     if (!count) return;
     typedef struct { size_t begin, end; } UniqueSpan;
@@ -127,7 +127,7 @@ static void scan_one_partition_sorted_keys(Relation parent, const char *column, 
     if (!OidIsValid(primary)) ereport(ERROR, (errmsg("Native ID reader: relation partition has no unique ID index")));
     Relation index = index_open(primary, AccessShareLock);
     Oid equality = get_opfamily_member(index->rd_opfamily[0], native_id, native_id, BTEqualStrategyNumber);
-    bool index_only = index_can_return(index, 1);
+    bool index_only = !need_slot && index_can_return(index, 1);
     TupleTableSlot *slot = table_slot_create(table, NULL);
     Buffer vmbuffer = InvalidBuffer;
 
@@ -263,11 +263,41 @@ void lp_pg_present_tiers(const lp_id *ids, const int16 *tiers, size_t count, boo
             while (end < at && keys[end].partition == keys[begin].partition) end++;
             Oid part_oid = keys[begin].partition, pk_oid = InvalidOid;
             for (int p = 0; p < nparts; p++) if (parts[p] == part_oid) { pk_oid = pks[p]; break; }
-            scan_one_partition_sorted_keys(parent, column, part_oid, pk_oid, native_id, keys + begin, end - begin, present_bitmap_row, present);
+            scan_one_partition_sorted_keys(parent, column, part_oid, pk_oid, native_id, keys + begin, end - begin, false, present_bitmap_row, present);
             begin = end;
         }
     }
     pfree(keys); table_close(parent, NoLock);
+}
+
+void lp_pg_indexed_keys_tiers(Relation parent, const char *column, PresenceKey *keys, size_t count,
+                              int16 min_tier, int16 max_tier, NativeKeyVisit visit, void *context)
+{
+    if (!count) return;
+    if (min_tier < 0 && max_tier < 0) {
+        lp_pg_indexed_keys(parent, column, keys, count, visit, context);
+        return;
+    }
+    const char *relname = RelationGetRelationName(parent);
+    const Oid *parts = NULL, *pks = NULL;
+    const int16 *min_t = NULL, *max_t = NULL;
+    int nparts = lp_pg_canonical_partitions(relname, &parts, &pks, NULL, NULL);
+    int nbounds = lp_pg_canonical_tier_bounds(relname, &min_t, &max_t);
+    if (nparts <= 0 || !parts || !pks || !min_t || !max_t || nbounds != nparts) {
+        lp_pg_indexed_keys(parent, column, keys, count, visit, context);
+        return;
+    }
+    Oid target = RelationGetRelid(parent);
+    Oid native_id = get_atttype(target, get_attnum(target, column));
+    lp_sort(keys, count, sizeof(*keys), lp_pg_fi_presence_order);
+    int16 eff_min = min_tier >= 0 ? min_tier : 0;
+    int16 eff_max = max_tier >= 0 ? max_tier : PG_INT16_MAX;
+    for (int p = 0; p < nparts; p++) {
+        CHECK_FOR_INTERRUPTS();
+        if (max_t[p] < eff_min || min_t[p] > eff_max) continue;
+        if (!OidIsValid(pks[p])) continue;
+        scan_one_partition_sorted_keys(parent, column, parts[p], pks[p], native_id, keys, count, true, visit, context);
+    }
 }
 
 PG_FUNCTION_INFO_V1(laplace_present_ids);
@@ -322,7 +352,7 @@ Datum laplace_present_ids_tier(PG_FUNCTION_ARGS)
                 Oid native_id = get_atttype(phys_target, get_attnum(phys_target, pcol));
                 lp_sort(keys, (size_t)count, sizeof(*keys), lp_pg_fi_presence_order);
                 PresenceOutput out = {fcinfo, output, descriptor};
-                scan_one_partition_sorted_keys(phys_parent, pcol, parts[match], pks[match], native_id, keys, (size_t)count, lp_pg_fi_presence_visit, &out);
+                scan_one_partition_sorted_keys(phys_parent, pcol, parts[match], pks[match], native_id, keys, (size_t)count, false, lp_pg_fi_presence_visit, &out);
             }
             table_close(phys_parent, NoLock);
         }
@@ -337,7 +367,7 @@ Datum laplace_present_ids_tier(PG_FUNCTION_ARGS)
             Oid native_id = get_atttype(target, get_attnum(target, column));
             lp_sort(keys, (size_t)count, sizeof(*keys), lp_pg_fi_presence_order);
             PresenceOutput out = {fcinfo, output, descriptor};
-            scan_one_partition_sorted_keys(parent, column, parts[match], pks[match], native_id, keys, (size_t)count, lp_pg_fi_presence_visit, &out);
+            scan_one_partition_sorted_keys(parent, column, parts[match], pks[match], native_id, keys, (size_t)count, false, lp_pg_fi_presence_visit, &out);
         }
     }
     pfree(keys); pfree(ids); table_close(parent, NoLock); PG_RETURN_NULL();

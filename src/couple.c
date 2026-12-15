@@ -84,6 +84,24 @@ static void forward_seg_hit(const PgHolderHit *hit, void *context){
     lp_push(c->dst, ((Held){ hit->entity, copied, hit->tier }));
     MemoryContextSwitchTo(old);
 }
+typedef struct {
+    Helds *dst;
+    const lp_id *seg;
+    int np;
+    MemoryContext keepctx;
+} ForwardHubClaimCtx;
+static void forward_hub_claim_hit(const PgClaimHit *hit, void *context){
+    ForwardHubClaimCtx *c = context;
+    if (!hit->path) return;
+    if (c->np > 1) {
+        Geo g = geo_of(hit->path);
+        if (!lp_path_holds(g.p, c->seg, (size_t)c->np, true)) return;
+    }
+    MemoryContext old = MemoryContextSwitchTo(c->keepctx);
+    Datum copied = PointerGetDatum(PG_DETOAST_DATUM_COPY(hit->path));
+    lp_push(c->dst, ((Held){ hit->entity, copied, 0 }));
+    MemoryContextSwitchTo(old);
+}
 static void filter_forward_held(Helds *groups, size_t ng, const lp_id *witnesses, int nwitnesses){
     size_t total = 0;
     for (size_t g = 0; g < ng; g++) total += groups[g].n;
@@ -211,8 +229,21 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
                 int probe = i; for (int k = i; k <= j; k++) if (tier[k] == floor) { probe = k; break; }
                 ForwardSegCtx sctx = { &held[next], false, keepctx };
                 lp_pg_holders_direct(ids + probe, 1, ids + i, np, true, (int16)floor, fan, 2, 0, 0, forward_seg_hit, &sctx);
-                if (has_scope && !sctx.is_hub) filter_forward_held(&held[next], 1, witnesses, nwitnesses);
-                have = !sctx.is_hub;
+                if (sctx.is_hub) {
+                    /* Deterministic standing-ranked fallback on mega-hubs (e.g. chess startpos P0)
+                     * instead of discarding all continuations and returning 0 rows. */
+                    held[next].n = 0;
+                    Oid idarr = get_fn_expr_argtype(fcinfo->flinfo, 0);
+                    ForwardHubClaimCtx hctx = { &held[next], ids + i, np, keepctx };
+                    lp_pg_claims_each_scoped_direct(ids + probe, 1, fan, UINT64_C(1),
+                                                    NULL, 0, 0, NULL, 0, 0, NULL, 0,
+                                                    has_scope, witnesses, nwitnesses, idarr,
+                                                    forward_hub_claim_hit, &hctx);
+                    have = (held[next].n > 0);
+                } else {
+                    if (has_scope) filter_forward_held(&held[next], 1, witnesses, nwitnesses);
+                    have = 1;
+                }
                 if (!have) { cur = next; continue; }
             } else {
                 for (size_t r = 0; r < held[cur].n; r++) {
@@ -459,9 +490,11 @@ Datum laplace_couple(PG_FUNCTION_ARGS){
     pfree(refuse);
     /* containment: what holds each occurrence, the paths kept as the shape's GIN nominations */
     lp_idmap *seen = lp_idmap_new(); Curves cv = { 0 };
+    int16 max_occ_tier = 0;
     if (nocc > 0 && fan >= 0) {
         int16 *occ_tier = palloc(sizeof(int16) * (size_t)nocc);
         lp_pg_lookup_entity_tiers(occ, (size_t)nocc, occ_tier);
+        for (int i = 0; i < nocc; i++) if (occ_tier[i] > max_occ_tier) max_occ_tier = occ_tier[i];
         bool *done = palloc0(sizeof(bool) * (size_t)nocc);
         lp_id *g_ids = palloc(sizeof(lp_id) * (size_t)nocc);
         int *g_orig = palloc(sizeof(int) * (size_t)nocc);
@@ -527,7 +560,10 @@ Datum laplace_couple(PG_FUNCTION_ARGS){
             if (fan > 0) {
                 int k = fan > PG_INT32_MAX ? PG_INT32_MAX : (int)fan;
                 PgKnnHit *hits = palloc(sizeof(PgKnnHit) * (size_t)k);
-                int nk = lp_pg_knn4d(cen, k, false, 3, false, 0, NULL, hits, CurrentMemoryContext);
+                int16 knn_min = max_occ_tier >= 3 ? max_occ_tier : 3;
+                bool knn_has_max = (max_occ_tier >= 3);
+                int16 knn_max = (int16)(max_occ_tier + 1);
+                int nk = lp_pg_knn4d(cen, k, false, knn_min, knn_has_max, knn_max, NULL, hits, CurrentMemoryContext);
                 if (nk > 0) {
                     lp_id *knn_ids = palloc(sizeof(lp_id) * (size_t)nk);
                     for (int i = 0; i < nk; i++) knn_ids[i] = hits[i].id;

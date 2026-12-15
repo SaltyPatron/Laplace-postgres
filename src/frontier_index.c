@@ -693,7 +693,8 @@ static void path_frontier_visit(TupleTableSlot *slot, const PresenceKey *key, vo
     MemoryContextSwitchTo(previous); MemoryContextReset(front->tuple_context);
 }
 
-void lp_pg_lookup_paths(const lp_id *ids, size_t count, bool masks, lp_pg_path_visit visit, void *context)
+void lp_pg_lookup_paths_tiers(const lp_id *ids, size_t count, bool masks, int16 min_tier, int16 max_tier,
+                              lp_pg_path_visit visit, void *context)
 {
     if (!count) return;
     const char *column; Oid target = lp_pg_relation("physicality");
@@ -704,6 +705,11 @@ void lp_pg_lookup_paths(const lp_id *ids, size_t count, bool masks, lp_pg_path_v
     for (size_t i = 0; i < count; i++) keys[i] = (PresenceKey){.id = ids[i], .ordinal = (int64)i + 1};
     PathFrontier front = {visit, context, get_attnum(target, "path"), masks ? get_attnum(target, "mask") : InvalidAttrNumber,
         AllocSetContextCreate(CurrentMemoryContext, "Native path frontier tuple", ALLOCSET_DEFAULT_SIZES)};
-    lp_pg_indexed_keys(parent, column, keys, count, path_frontier_visit, &front);
+    lp_pg_indexed_keys_tiers(parent, column, keys, count, min_tier, max_tier, path_frontier_visit, &front);
     MemoryContextDelete(front.tuple_context); pfree(keys); table_close(parent, NoLock);
+}
+
+void lp_pg_lookup_paths(const lp_id *ids, size_t count, bool masks, lp_pg_path_visit visit, void *context)
+{
+    lp_pg_lookup_paths_tiers(ids, count, masks, -1, -1, visit, context);
 }
