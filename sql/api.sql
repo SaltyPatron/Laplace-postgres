@@ -1104,6 +1104,38 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_prompt_languages(
     AS 'MODULE_PATHNAME', 'laplace_prompt_languages';
 
 -- Fixed-width 256-bit inline multi-bank carrier mask256 functions (type/casts/opclass live in laplace.sql.in).
+CREATE OR REPLACE FUNCTION @extschema@.mask256_from_int8(bigint) RETURNS @extschema@.mask256
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'mask256_from_int8';
+
+CREATE OR REPLACE FUNCTION @extschema@.mask256_to_int8(@extschema@.mask256) RETURNS bigint
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'mask256_to_int8';
+
+CREATE OR REPLACE FUNCTION @extschema@.mask256_eq(@extschema@.mask256, @extschema@.mask256) RETURNS boolean
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'mask256_eq';
+
+CREATE OR REPLACE FUNCTION @extschema@.mask256_ne(@extschema@.mask256, @extschema@.mask256) RETURNS boolean
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'mask256_ne';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_mask256_has(@extschema@.mask256, smallint) RETURNS boolean
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_mask256_has';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_mask256_has_all(@extschema@.mask256, smallint[]) RETURNS boolean
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_mask256_has_all';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_mask256_has_any(@extschema@.mask256, smallint[]) RETURNS boolean
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_mask256_has_any';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_mask256_extract_value(@extschema@.mask256, internal, internal) RETURNS internal
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_mask256_extract_value';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_mask256_slot(bank text, value text) RETURNS @extschema@.mask256
     LANGUAGE c STABLE STRICT PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_mask256_slot';

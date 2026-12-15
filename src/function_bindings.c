@@ -7,7 +7,9 @@
 #include "commands/extension.h"
 #include "lib/stringinfo.h"
 #include "catalog/pg_proc.h"
+#include "catalog/pg_type.h"
 #include "utils/syscache.h"
+#include "utils/lsyscache.h"
 #include "catalog/dependency.h"
 #include "catalog/namespace.h"
 #include "nodes/parsenodes.h"
@@ -21,11 +23,76 @@ typedef struct { const char *symbol; bool sql_scope; } FunctionBinding;
 #include "laplace_function_bindings.h"
 #include "laplace_current_api.h"
 
+static void ensure_mask256_type(const char *module, Oid extension)
+{
+    Oid ns = lp_pg_schema();
+    Oid mask_oid = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid,
+                                   CStringGetDatum("mask256"), ObjectIdGetDatum(ns));
+    if (OidIsValid(mask_oid) && get_typisdefined(mask_oid))
+        return;
+
+    const char *nsp = quote_identifier(get_namespace_name(ns));
+    char *literal = quote_literal_cstr(module);
+    StringInfoData ddl;
+    initStringInfo(&ddl);
+    if (!OidIsValid(mask_oid))
+        appendStringInfo(&ddl, "CREATE TYPE %s.mask256;\n", nsp);
+    appendStringInfo(&ddl,
+        "CREATE OR REPLACE FUNCTION %s.mask256_in(cstring) RETURNS %s.mask256 "
+        "LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE AS %s, 'mask256_in';\n"
+        "CREATE OR REPLACE FUNCTION %s.mask256_out(%s.mask256) RETURNS cstring "
+        "LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE AS %s, 'mask256_out';\n"
+        "CREATE OR REPLACE FUNCTION %s.mask256_recv(internal) RETURNS %s.mask256 "
+        "LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE AS %s, 'mask256_recv';\n"
+        "CREATE OR REPLACE FUNCTION %s.mask256_send(%s.mask256) RETURNS bytea "
+        "LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE AS %s, 'mask256_send';\n"
+        "CREATE TYPE %s.mask256 (INTERNALLENGTH = 32, INPUT = %s.mask256_in, "
+        "OUTPUT = %s.mask256_out, RECEIVE = %s.mask256_recv, SEND = %s.mask256_send, "
+        "ALIGNMENT = double, STORAGE = plain);\n",
+        nsp, nsp, literal,
+        nsp, nsp, literal,
+        nsp, nsp, literal,
+        nsp, nsp, literal,
+        nsp, nsp, nsp, nsp, nsp);
+    if (SPI_execute(ddl.data, false, 0) < 0)
+        elog(ERROR, "Native API mask256 type bootstrap failed");
+    pfree(ddl.data);
+    pfree(literal);
+
+    mask_oid = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid,
+                               CStringGetDatum("mask256"), ObjectIdGetDatum(ns));
+    if (OidIsValid(mask_oid) && getExtensionOfObject(TypeRelationId, mask_oid) != extension) {
+        char *add_type = psprintf("ALTER EXTENSION laplace ADD TYPE %s.mask256", nsp);
+        if (SPI_execute(add_type, false, 0) < 0)
+            elog(ERROR, "Native API mask256 type membership restoration failed");
+        pfree(add_type);
+    }
+
+    const struct { const char *name; Oid arg; } io_fns[4] = {
+        { "mask256_in",   CSTRINGOID },
+        { "mask256_out",  mask_oid   },
+        { "mask256_recv", INTERNALOID },
+        { "mask256_send", mask_oid   }
+    };
+    char *raw_ns = get_namespace_name(ns);
+    for (int i = 0; i < 4; i++) {
+        Oid arg = io_fns[i].arg;
+        Oid fn = LookupFuncName(list_make2(makeString(raw_ns), makeString((char *)io_fns[i].name)), 1, &arg, true);
+        if (OidIsValid(fn) && getExtensionOfObject(ProcedureRelationId, fn) != extension) {
+            char *add_fn = psprintf("ALTER EXTENSION laplace ADD FUNCTION %s", format_procedure_qualified(fn));
+            if (SPI_execute(add_fn, false, 0) < 0)
+                elog(ERROR, "Native API mask256 I/O membership restoration failed");
+            pfree(add_fn);
+        }
+    }
+}
+
 /* Native declarations are shared by cold install, version transition and
  * missing-object repair. PostgreSQL parses the signature; no name guessing,
  * body scraping, caller search_path or foreign-object adoption is involved. */
 static void restore_declared_api(const char *module,Oid extension)
 {
+    ensure_mask256_type(module,extension);
     char *bound=lp_pg_sql(current_api),*literal=quote_literal_cstr(module);
     const char *at=bound,*tag="'MODULE_PATHNAME'",*next;
     StringInfoData sql;initStringInfo(&sql);
