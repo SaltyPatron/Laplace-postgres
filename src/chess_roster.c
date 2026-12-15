@@ -7,6 +7,7 @@
  */
 #include "pg_core.h"
 #include "geo.h"
+#include "frontier_gin_internal.h"
 #include "catalog/pg_type.h"
 #include "lib/stringinfo.h"
 #include "utils/builtins.h"
@@ -1355,7 +1356,79 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
 }
 
 /* ---------------------------------------------------------------- laplace_chess_continuations
- * Game-altitude [P0..Pn] GIN trajectory continuation standings for legal moves P_parent -> P_child[i]. */
+ * Unbiased game-altitude [P0..Pn] GIN trajectory continuation standings for legal moves
+ * P_parent -> P_child[i] (tier 5..6, LP_KIND_CLAIM, GIN posting order — zero rating DESC bias). */
+
+typedef struct {
+    lp_id game_id;
+    int child_idx;
+} ChessContSample;
+
+typedef struct {
+    lp_id parent;
+    lp_id child;
+    int child_idx;
+    int32 cap;
+    int32 collected;
+    AttrNumber a_id, a_path, a_tier, a_mask;
+    lp_mask claim_bits;
+    ChessContSample *samples;
+    size_t nsamples, cap_samples;
+} ChessContScanCtx;
+
+static bool chess_cont_gin_visit(TupleTableSlot *slot, void *ctx)
+{
+    ChessContScanCtx *c = (ChessContScanCtx *)ctx;
+    if (c->collected >= c->cap) return false;
+
+    bool missing = true;
+    Datum dm = slot_getattr(slot, c->a_mask, &missing);
+    if (missing || (lp_pg_mask_native(dm) & c->claim_bits) != c->claim_bits) return true;
+
+    Datum dt = slot_getattr(slot, c->a_tier, &missing);
+    if (missing) return true;
+    int16 tier = DatumGetInt16(dt);
+    if (tier < 5 || tier > 6) return true;
+
+    Datum dp = slot_getattr(slot, c->a_path, &missing);
+    if (missing) return true;
+    bytea *det = (bytea *)PG_DETOAST_DATUM(dp);
+    Geo g = geo_of(PointerGetDatum(det));
+    bool adjacent = false;
+    if (g.p.n >= 2) {
+        lp_id prev = lp_path_id(g.p, 0);
+        if (lp_path_run(g.p, 0) > 1 && lp_id_eq(&prev, &c->parent) && lp_id_eq(&prev, &c->child)) {
+            adjacent = true;
+        } else {
+            for (size_t k = 1; k < g.p.n; k++) {
+                lp_id cur = lp_path_id(g.p, k);
+                if (lp_id_eq(&prev, &c->parent) && lp_id_eq(&cur, &c->child)) {
+                    adjacent = true;
+                    break;
+                }
+                if (lp_path_run(g.p, k) > 1 && lp_id_eq(&cur, &c->parent) && lp_id_eq(&cur, &c->child)) {
+                    adjacent = true;
+                    break;
+                }
+                prev = cur;
+            }
+        }
+    }
+    if ((Pointer)det != DatumGetPointer(dp)) pfree(det);
+    if (!adjacent) return true;
+
+    Datum di = slot_getattr(slot, c->a_id, &missing);
+    if (missing) return true;
+    if (c->nsamples == c->cap_samples) {
+        c->cap_samples = c->cap_samples ? c->cap_samples * 2 : 256;
+        c->samples = (ChessContSample *)repalloc(c->samples, c->cap_samples * sizeof(ChessContSample));
+    }
+    ChessContSample *s = &c->samples[c->nsamples++];
+    memcpy(s->game_id.b, DatumGetPointer(di), sizeof(lp_id));
+    s->child_idx = c->child_idx;
+    c->collected++;
+    return c->collected < c->cap;
+}
 
 typedef struct {
     int64 games;
@@ -1363,49 +1436,6 @@ typedef struct {
     double weighted_dev;
     double weight_sum;
 } ChessContAcc;
-
-typedef struct {
-    lp_id parent;
-    const lp_id *children;
-    int n_children;
-    ChessContAcc *acc;
-} ChessContCtx;
-
-static void chess_cont_claim_hit(const PgClaimHit *hit, void *ctx)
-{
-    ChessContCtx *c = (ChessContCtx *)ctx;
-    int idx = (int)hit->i - 1;
-    if (idx < 0 || idx >= c->n_children || !hit->path || hit->matches <= 0) return;
-    Geo g = geo_of(hit->path);
-    if (g.p.n < 2) return;
-
-    /* Check exact directed transition parent -> children[idx] in [P0..Pn] */
-    bool adjacent = false;
-    lp_id prev = lp_path_id(g.p, 0);
-    if (lp_path_run(g.p, 0) > 1 && lp_id_eq(&prev, &c->parent) && lp_id_eq(&prev, &c->children[idx])) {
-        adjacent = true;
-    } else {
-        for (size_t k = 1; k < g.p.n; k++) {
-            lp_id cur = lp_path_id(g.p, k);
-            if (lp_id_eq(&prev, &c->parent) && lp_id_eq(&cur, &c->children[idx])) {
-                adjacent = true;
-                break;
-            }
-            if (lp_path_run(g.p, k) > 1 && lp_id_eq(&cur, &c->parent) && lp_id_eq(&cur, &c->children[idx])) {
-                adjacent = true;
-                break;
-            }
-            prev = cur;
-        }
-    }
-    if (!adjacent) return;
-
-    double w = (double)hit->matches;
-    c->acc[idx].games += hit->matches;
-    c->acc[idx].weighted_rating += hit->rating * w;
-    c->acc[idx].weighted_dev += hit->deviation * w;
-    c->acc[idx].weight_sum += w;
-}
 
 PG_FUNCTION_INFO_V1(laplace_chess_continuations);
 Datum laplace_chess_continuations(PG_FUNCTION_ARGS)
@@ -1439,6 +1469,7 @@ Datum laplace_chess_continuations(PG_FUNCTION_ARGS)
     if (cap < 1)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_chess_continuations: cap must be >= 1")));
+    if (cap > 512) cap = 512;
 
     lp_id *children = (lp_id *)palloc(sizeof(lp_id) * (Size)n);
     for (int i = 0; i < n; i++) {
@@ -1458,13 +1489,64 @@ Datum laplace_chess_continuations(PG_FUNCTION_ARGS)
     pfree(elems);
     pfree(nulls);
 
-    ChessContAcc *acc = (ChessContAcc *)palloc0(sizeof(ChessContAcc) * (Size)n);
-    ChessContCtx cctx = { parent, children, n, acc };
-    const lp_mask claim_bits = UINT64_C(1) << LP_KIND_CLAIM;
+    const char *cols[4] = { "entity", "path", "tier", "mask" };
+    const char *id_col = NULL;
+    Relation phys = lp_pg_read_parent(lp_pg_relation("physicality"), &id_col, cols, 4);
+    ChessContScanCtx sctx;
+    memset(&sctx, 0, sizeof sctx);
+    sctx.parent = parent;
+    sctx.cap = cap;
+    sctx.a_id = get_attnum(RelationGetRelid(phys), "entity");
+    sctx.a_path = get_attnum(RelationGetRelid(phys), "path");
+    sctx.a_tier = get_attnum(RelationGetRelid(phys), "tier");
+    sctx.a_mask = get_attnum(RelationGetRelid(phys), "mask");
+    sctx.claim_bits = UINT64_C(1) << LP_KIND_CLAIM;
+    sctx.cap_samples = (size_t)n * 32u;
+    if (sctx.cap_samples < 256u) sctx.cap_samples = 256u;
+    sctx.samples = (ChessContSample *)palloc(sctx.cap_samples * sizeof(ChessContSample));
 
-    lp_pg_claims_each_direct(children, n, (int64)cap, claim_bits,
-                             NULL, 0, 0, NULL, 0, 0, NULL, 0,
-                             chess_cont_claim_hit, &cctx);
+    lp_idmap *req_map = lp_idmap_sized(sizeof(uint64));
+    bool fresh = false;
+    *(uint64 *)lp_idmap_at(req_map, lp_idmap_put(req_map, &parent, &fresh)) = 0;
+
+    PG_TRY(); {
+        for (int i = 0; i < n; i++) {
+            lp_idmap *want_map = lp_idmap_sized(sizeof(uint64));
+            *(uint64 *)lp_idmap_at(want_map, lp_idmap_put(want_map, &children[i], &fresh)) = 0;
+            sctx.child = children[i];
+            sctx.child_idx = i;
+            sctx.collected = 0;
+            lp_pg_gin_scan_container_rows(phys, id_col, want_map, LP_PG_GIN_EXACT_OVERLAPS,
+                                          req_map, false, 0, NULL, sctx.claim_bits, false,
+                                          0, 4, 6, chess_cont_gin_visit, &sctx);
+            lp_idmap_free(want_map);
+        }
+    } PG_FINALLY(); {
+        lp_idmap_free(req_map);
+        table_close(phys, AccessShareLock);
+    } PG_END_TRY();
+
+    ChessContAcc *acc = (ChessContAcc *)palloc0(sizeof(ChessContAcc) * (Size)n);
+    if (sctx.nsamples > 0) {
+        lp_idmap *uniq = lp_idmap_new();
+        for (size_t k = 0; k < sctx.nsamples; k++) lp_idmap_put(uniq, &sctx.samples[k].game_id, NULL);
+        size_t nu = lp_idmap_count(uniq);
+        lp_idmap *standings = lp_idmap_sized(sizeof(PgStandingEntry));
+        if (nu > 0) lp_pg_lookup_standings(lp_idmap_keys(uniq), nu, standings);
+        lp_idmap_free(uniq);
+
+        for (size_t k = 0; k < sctx.nsamples; k++) {
+            const PgStandingEntry *st = (const PgStandingEntry *)lp_idmap_lookup(standings, &sctx.samples[k].game_id);
+            if (!st || !st->present || st->matches <= 0) continue;
+            int idx = sctx.samples[k].child_idx;
+            double w = (double)st->matches;
+            acc[idx].games += st->matches;
+            acc[idx].weighted_rating += st->rating * w;
+            acc[idx].weighted_dev += st->deviation * w;
+            acc[idx].weight_sum += w;
+        }
+        lp_idmap_free(standings);
+    }
 
     for (int i = 0; i < n; i++) {
         if (acc[i].games <= 0 || acc[i].weight_sum <= 0.0) continue;
@@ -1487,6 +1569,7 @@ Datum laplace_chess_continuations(PG_FUNCTION_ARGS)
     }
 
     pfree(acc);
+    pfree(sctx.samples);
     pfree(children);
     PG_RETURN_NULL();
 }
