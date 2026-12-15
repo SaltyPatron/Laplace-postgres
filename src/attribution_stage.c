@@ -87,7 +87,7 @@ Datum laplace_replay_verify(PG_FUNCTION_ARGS)
             bool ne = false, np = false, nm = false;
             Datum de = slot_getattr(slot, ae, &ne);
             Datum dm = slot_getattr(slot, am, &nm);
-            if (!ne && !nm && (lp_pg_mask_native(dm) & claim_bit) != 0) {
+            if (!ne && !nm && (lp_pg_phys_mask_w0(dm) & claim_bit) != 0) {
                 Datum dp = slot_getattr(slot, ap, &np);
                 if (!np) {
                     MemoryContextSwitchTo(row_ctx);

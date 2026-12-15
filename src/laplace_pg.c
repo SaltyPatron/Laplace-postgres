@@ -1196,6 +1196,132 @@ Datum laplace_nonempty(PG_FUNCTION_ARGS)
     PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(BlessTupleDesc(desc), vals, nulls)));
 }
 
+/* Direct-AM exact consensus match aggregates + estimated attestation count (zero SPI). */
+PG_FUNCTION_INFO_V1(laplace_consensus_stats);
+Datum laplace_consensus_stats(PG_FUNCTION_ARGS)
+{
+    TupleDesc desc;
+    if (get_call_result_type(fcinfo, NULL, &desc) != TYPEFUNC_COMPOSITE)
+        ereport(ERROR, (errmsg("laplace_consensus_stats requires composite result")));
+    const char *acols[] = { "claim" }, *ccols[] = { "matches" }, *col = NULL;
+    Relation ap = lp_pg_read_parent(lp_pg_relation("attestation"), &col, acols, 1);
+    table_close(ap, NoLock);
+    Relation cp = lp_pg_read_parent(lp_pg_relation("consensus"), &col, ccols, 1);
+    table_close(cp, NoLock);
+
+    PartRelStats att_s;
+    collect_canonical_stats("attestation", false, NULL, &att_s);
+
+    const Oid *parts = NULL;
+    int nparts = lp_pg_canonical_partitions("consensus", &parts, NULL, NULL, NULL);
+    Snapshot snap = GetActiveSnapshot();
+    int64 con_rows = 0, max_m = 0, multi_rows = 0;
+    double sum_m = 0.0;
+    for (int p = 0; p < nparts; p++) {
+        CHECK_FOR_INTERRUPTS();
+        Relation part = table_open(parts[p], AccessShareLock);
+        AttrNumber a_matches = get_attnum(parts[p], "matches");
+        TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
+        TupleTableSlot *slot = table_slot_create(part, NULL);
+        while (table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
+            CHECK_FOR_INTERRUPTS();
+            bool isnull = false;
+            Datum dm = slot_getattr(slot, a_matches, &isnull);
+            if (isnull) continue;
+            int64 m = DatumGetInt64(dm);
+            if (m > 0) {
+                con_rows++;
+                sum_m += (double)m;
+                if (m > max_m) max_m = m;
+                if (m >= 2) multi_rows++;
+            }
+        }
+        ExecDropSingleTupleTableSlot(slot);
+        table_endscan(scan);
+        table_close(part, NoLock);
+    }
+
+    Datum vals[6];
+    bool nulls[6] = { false, false, true, true, true, false };
+    vals[0] = Int64GetDatum(att_s.rows);
+    vals[1] = Int64GetDatum(con_rows);
+    if (con_rows > 0) {
+        vals[2] = Float8GetDatum((double)att_s.rows / (double)con_rows);
+        nulls[2] = false;
+        vals[3] = Float8GetDatum(sum_m / (double)con_rows);
+        nulls[3] = false;
+        vals[4] = Int64GetDatum(max_m);
+        nulls[4] = false;
+    }
+    vals[5] = Int64GetDatum(multi_rows);
+    PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(BlessTupleDesc(desc), vals, nulls)));
+}
+
+/* Direct-AM early-exit highway registry & populated mask readiness check (zero SPI). */
+PG_FUNCTION_INFO_V1(laplace_highway_ready);
+Datum laplace_highway_ready(PG_FUNCTION_ARGS)
+{
+    TupleDesc desc;
+    if (get_call_result_type(fcinfo, NULL, &desc) != TYPEFUNC_COMPOSITE)
+        ereport(ERROR, (errmsg("laplace_highway_ready requires composite result")));
+    const char *ecols[] = { "mask" }, *pcols[] = { "mask" }, *col = NULL;
+    Relation ep = lp_pg_read_parent(lp_pg_relation("entity"), &col, ecols, 1);
+    table_close(ep, NoLock);
+    Relation pp = lp_pg_read_parent(lp_pg_relation("physicality"), &col, pcols, 1);
+    table_close(pp, NoLock);
+
+    const lp_highway *hw = lp_pg_highway();
+    bool reg_ready = (hw != NULL && hw->nbanks > 0);
+    bool has_mask = false;
+    Snapshot snap = GetActiveSnapshot();
+    const Oid *parts = NULL;
+    int nparts = lp_pg_canonical_partitions("entity", &parts, NULL, NULL, NULL);
+    for (int p = 0; p < nparts && !has_mask; p++) {
+        CHECK_FOR_INTERRUPTS();
+        Relation part = table_open(parts[p], AccessShareLock);
+        AttrNumber a_mask = get_attnum(parts[p], "mask");
+        TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
+        TupleTableSlot *slot = table_slot_create(part, NULL);
+        int checked = 0;
+        while (checked < 4096 && table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
+            checked++;
+            bool isnull = false;
+            Datum dm = slot_getattr(slot, a_mask, &isnull);
+            if (!isnull && lp_pg_entity_mask(dm) != 0) { has_mask = true; break; }
+        }
+        ExecDropSingleTupleTableSlot(slot);
+        table_endscan(scan);
+        table_close(part, NoLock);
+    }
+    if (!has_mask) {
+        int np = lp_pg_canonical_partitions("physicality", &parts, NULL, NULL, NULL);
+        for (int p = 0; p < np && !has_mask; p++) {
+            CHECK_FOR_INTERRUPTS();
+            Relation part = table_open(parts[p], AccessShareLock);
+            AttrNumber a_mask = get_attnum(parts[p], "mask");
+            TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
+            TupleTableSlot *slot = table_slot_create(part, NULL);
+            int checked = 0;
+            while (checked < 4096 && table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
+                checked++;
+                bool isnull = false;
+                Datum dm = slot_getattr(slot, a_mask, &isnull);
+                if (!isnull) {
+                    lp_mask256 m = lp_pg_phys_mask256(dm);
+                    if ((m.w[0] | m.w[1] | m.w[2] | m.w[3]) != 0) { has_mask = true; break; }
+                }
+            }
+            ExecDropSingleTupleTableSlot(slot);
+            table_endscan(scan);
+            table_close(part, NoLock);
+        }
+    }
+
+    Datum vals[2] = { BoolGetDatum(reg_ready), BoolGetDatum(has_mask) };
+    bool nulls[2] = { false, false };
+    PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(BlessTupleDesc(desc), vals, nulls)));
+}
+
 /* Direct-AM uniform partition-stride tier distribution sample for status reporting. */
 PG_FUNCTION_INFO_V1(laplace_entity_tier_sample);
 Datum laplace_entity_tier_sample(PG_FUNCTION_ARGS)

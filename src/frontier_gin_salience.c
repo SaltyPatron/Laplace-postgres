@@ -170,7 +170,7 @@ static bool sal_loss_visit(TupleTableSlot *slot, void *context)
     bool missing = false;
     if (lc->bits) {
         Datum mv = slot_getattr(slot, lc->mask_att, &missing);
-        if (missing || (lp_pg_mask_native(mv) & lc->bits) != lc->bits) return true;
+        if (missing || (lp_pg_phys_mask_w0(mv) & lc->bits) != lc->bits) return true;
     }
     Datum ev = slot_getattr(slot, lc->id_att, &missing);
     if (missing) return true;

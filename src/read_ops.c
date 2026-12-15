@@ -623,7 +623,7 @@ void lp_pg_ro_target_path_visit(const lp_id *id, Datum path, Datum mask, void *c
     bool fresh = false;
     RfTargetPath *tp = lp_idmap_get(c->map, id, &fresh);
     if (!fresh) return;
-    tp->mask = lp_pg_mask_native(mask);
+    tp->mask = lp_pg_phys_mask_w0(mask);
     tp->v = NULL;
     tp->nv = 0;
     if (!path) return;

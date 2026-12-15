@@ -40,7 +40,7 @@ static bool claim_nominate(TupleTableSlot *slot,void *context)
 {
     ClaimRead *read=context;bool missing;Datum value=slot_getattr(slot,read->mask,&missing);
     if(missing)ereport(ERROR,(errmsg("Native claim mask is null")));
-    if((lp_pg_mask_native(value)&read->bits)!=read->bits)return true;
+    if((lp_pg_phys_mask_w0(value)&read->bits)!=read->bits)return true;
     value=slot_getattr(slot,read->tier,&missing);
     if(missing)ereport(ERROR,(errmsg("Native claim tier is null")));
     int tier=DatumGetInt16(value);
@@ -519,7 +519,7 @@ void lp_pg_scan_claims_by_mask(lp_mask bits, lp_pg_path_visit visit, void *conte
                         MemoryContext previous = MemoryContextSwitchTo(scratch);
                         bool m_null = true;
                         Datum d_mask = slot_getattr(slot, a_mask, &m_null);
-                        if (!m_null && (lp_pg_mask_native(d_mask) & bits) == bits) {
+                        if (!m_null && (lp_pg_phys_mask_w0(d_mask) & bits) == bits) {
                             bool e_null = true, p_null = true;
                             Datum d_ent = slot_getattr(slot, a_ent, &e_null);
                             Datum d_path = slot_getattr(slot, a_path, &p_null);
@@ -545,7 +545,7 @@ void lp_pg_scan_claims_by_mask(lp_mask bits, lp_pg_path_visit visit, void *conte
                     MemoryContext previous = MemoryContextSwitchTo(scratch);
                     bool m_null = true;
                     Datum d_mask = slot_getattr(slot, a_mask, &m_null);
-                    if (!m_null && (lp_pg_mask_native(d_mask) & bits) == bits) {
+                    if (!m_null && (lp_pg_phys_mask_w0(d_mask) & bits) == bits) {
                         bool e_null = true, p_null = true;
                         Datum d_ent = slot_getattr(slot, a_ent, &e_null);
                         Datum d_path = slot_getattr(slot, a_path, &p_null);

@@ -402,6 +402,11 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_leaderboard: max_text must be >= 0 (got %d)", max_text)));
     }
+    if (has_target_tier && target_tier < 0) {
+        if (pref_lang_str) pfree(pref_lang_str);
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("laplace_leaderboard: target_tier must be >= 0 or NULL (got %d)", (int)target_tier)));
+    }
 
     int want_bands[5];
     int n_bands = 0;
@@ -519,13 +524,45 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
             }
         } else {
             if (want_band0) {
-                StandingRow sr;
-                size_t skipped = 0;
-                while (final_rows.n < (size_t)lim && lp_pg_ro_standing_merge_next(&merge, &sr)) {
-                    CHECK_FOR_INTERRUPTS();
-                    if (skipped < (size_t)off) { skipped++; continue; }
-                    LbFinalRow fr = { 0, "consensus", sr };
-                    lp_push(&final_rows, fr);
+                if (!has_target_tier && !sort_by_matches) {
+                    StandingRow sr;
+                    size_t skipped = 0;
+                    while (final_rows.n < (size_t)lim && lp_pg_ro_standing_merge_next(&merge, &sr)) {
+                        CHECK_FOR_INTERRUPTS();
+                        if (skipped < (size_t)off) { skipped++; continue; }
+                        LbFinalRow fr = { 0, "consensus", sr };
+                        lp_push(&final_rows, fr);
+                    }
+                } else {
+                    size_t pool_cap = Max((size_t)1024, need * 16);
+                    StandingRowVec pool = { 0 };
+                    StandingRow sr;
+                    while (pool.n < pool_cap && lp_pg_ro_standing_merge_next(&merge, &sr)) {
+                        CHECK_FOR_INTERRUPTS();
+                        lp_push(&pool, sr);
+                    }
+                    if (pool.n > 0) {
+                        if (has_target_tier) {
+                            lp_id *pids = palloc(sizeof(lp_id) * pool.n);
+                            for (size_t i = 0; i < pool.n; i++) pids[i] = pool.v[i].claim;
+                            lp_pg_lookup_entity_meta(pids, pool.n, meta_map);
+                            pfree(pids);
+                            size_t w = 0;
+                            for (size_t i = 0; i < pool.n; i++) {
+                                const PgEntityMeta *em = lp_idmap_lookup(meta_map, &pool.v[i].claim);
+                                int16 et = (em && em->present) ? em->tier : 0;
+                                if (et == target_tier) pool.v[w++] = pool.v[i];
+                            }
+                            pool.n = w;
+                        }
+                        if (sort_by_matches && pool.n > 1)
+                            lp_sort(pool.v, pool.n, sizeof(StandingRow), cmp_standing_row_matches_desc);
+                        for (size_t i = (size_t)off; i < pool.n && final_rows.n < (size_t)lim; i++) {
+                            LbFinalRow fr = { 0, "consensus", pool.v[i] };
+                            lp_push(&final_rows, fr);
+                        }
+                    }
+                    lp_vec_free(&pool);
                 }
                 lp_pg_ro_standing_merge_close(&merge);
                 lp_pg_ro_standing_merge_open(&merge, min_matches);
@@ -616,8 +653,22 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
                                          gin_fan, UINT64_C(1),
                                          NULL, 0, 0, NULL, 0, 0, NULL, 0,
                                          lb_band_gin_hit, &gc);
+                if (has_target_tier && band_rows[bi].n > 0) {
+                    lp_id *pids = palloc(sizeof(lp_id) * band_rows[bi].n);
+                    for (size_t i = 0; i < band_rows[bi].n; i++) pids[i] = band_rows[bi].v[i].claim;
+                    lp_pg_lookup_entity_meta(pids, band_rows[bi].n, meta_map);
+                    pfree(pids);
+                    size_t w = 0;
+                    for (size_t i = 0; i < band_rows[bi].n; i++) {
+                        const PgEntityMeta *em = lp_idmap_lookup(meta_map, &band_rows[bi].v[i].claim);
+                        int16 et = (em && em->present) ? em->tier : 0;
+                        if (et == target_tier) band_rows[bi].v[w++] = band_rows[bi].v[i];
+                    }
+                    band_rows[bi].n = w;
+                }
                 if (band_rows[bi].n > 1)
-                    lp_sort(band_rows[bi].v, band_rows[bi].n, sizeof(StandingRow), lp_pg_ro_cmp_standing_row_desc);
+                    lp_sort(band_rows[bi].v, band_rows[bi].n, sizeof(StandingRow),
+                            sort_by_matches ? cmp_standing_row_matches_desc : lp_pg_ro_cmp_standing_row_desc);
             }
 
             /* Collect [off, off + lim) per requested band. */

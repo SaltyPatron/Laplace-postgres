@@ -70,7 +70,7 @@ static bool held_first(TupleTableSlot *slot,void *context)
     HeldWalk *walk=context;bool missing;
     Datum mask=slot_getattr(slot,walk->mask,&missing);
     if(missing)ereport(ERROR,(errmsg("Native holder mask is null")));
-    int kind=(lp_pg_mask_native(mask)&UINT64_C(1))?1:0;
+    int kind=(lp_pg_phys_mask_w0(mask)&UINT64_C(1))?1:0;
     Datum id=slot_getattr(slot,walk->id,&missing);
     if(missing)ereport(ERROR,(errmsg("Native holder ID is null")));
     Datum path=slot_getattr(slot,walk->path,&missing);

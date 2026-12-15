@@ -303,7 +303,9 @@ uint64 lp_pg_enr_enrich_partition_rows(Oid partOid, Oid pkOid, Oid idtype, bool 
             Datum d_carrier_d = slot_getattr(old_slot, a_carrier, &d_null_c);
             Datum d_hilb_d = (a_hilbert != InvalidAttrNumber) ? slot_getattr(old_slot, a_hilbert, &d_null_h) : (Datum)0;
             int16 d_tier = (a_tier != InvalidAttrNumber && !d_null_t) ? DatumGetInt16(d_tier_d) : s->tier;
-            lp_mask d_mask = lp_pg_mask_native(d_mask_d);
+            lp_mask256 d_mask;
+            if (paths) d_mask = lp_pg_phys_mask256(d_mask_d);
+            else lp_mask256_from64(lp_pg_entity_mask(d_mask_d), &d_mask);
             int64 d_hilbert = d_null_h ? 0 : DatumGetInt64(d_hilb_d);
 
             if (check_compat)
@@ -329,9 +331,16 @@ uint64 lp_pg_enr_enrich_partition_rows(Oid partOid, Oid pkOid, Oid idtype, bool 
                 }
                 table_close(parent, NoLock);
             }
-            lp_mask merged_mask = 0;
-            if (!lp_mask_merge(hw, d_mask, s->mask, &merged_mask))
-                ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION), errmsg("laplace: conflicting enum values or reserved bits in carrier mask merge")));
+            lp_mask256 merged_mask; lp_mask256_zero(&merged_mask);
+            if (paths) {
+                if (!lp_mask256_merge(hw, &d_mask, &s->mask, &merged_mask))
+                    ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION), errmsg("laplace: conflicting enum values or reserved bits in carrier mask merge")));
+            } else {
+                lp_mask merged64 = 0;
+                if (!lp_mask_merge(hw, d_mask.w[0], s->mask.w[0], &merged64))
+                    ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION), errmsg("laplace: conflicting enum values or reserved bits in carrier mask merge")));
+                lp_mask256_from64(merged64, &merged_mask);
+            }
 
             Datum new_path = d_carrier_d;
             bool path_changed = false;
@@ -342,7 +351,8 @@ uint64 lp_pg_enr_enrich_partition_rows(Oid partOid, Oid pkOid, Oid idtype, bool 
                     path_changed = true;
                 }
             }
-            if (new_tier == d_tier && merged_mask == d_mask && !path_changed) continue;
+            bool mask_same = (memcmp(merged_mask.w, d_mask.w, sizeof(d_mask.w)) == 0);
+            if (new_tier == d_tier && mask_same && !path_changed) continue;
             if (path_changed && !path_acl_ok) {
                 const char *pcols[1] = {"path"};
                 lp_pg_enr_require_table_or_col_acl(parent_target, ACL_UPDATE, pcols, 1);
@@ -364,7 +374,9 @@ uint64 lp_pg_enr_enrich_partition_rows(Oid partOid, Oid pkOid, Oid idtype, bool 
                 new_slot->tts_values[a_tier - 1] = Int16GetDatum(new_tier);
                 new_slot->tts_isnull[a_tier - 1] = false;
             }
-            new_slot->tts_values[a_mask - 1] = lp_pg_mask_sql(merged_mask);
+            new_slot->tts_values[a_mask - 1] = paths
+                ? lp_pg_phys_mask256_datum(&merged_mask)
+                : lp_pg_entity_mask_sql(merged_mask.w[0]);
             new_slot->tts_isnull[a_mask - 1] = false;
             if (path_changed) {
                 new_slot->tts_values[a_carrier - 1] = new_path;
@@ -552,7 +564,8 @@ Datum laplace_enrich_stage(PG_FUNCTION_ARGS)
             r.tier = 0;
         }
         if (nm) ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION), errmsg("laplace_enrich_stage: null tier or mask")));
-        r.mask = lp_pg_mask_native(mask_d);
+        if (paths) r.mask = lp_pg_phys_mask256(mask_d);
+        else lp_mask256_from64(lp_pg_entity_mask(mask_d), &r.mask);
         r.hilbert_null = true;
         r.carrier_null = true;
         if ((has_proof || paths) && a_hilbert != InvalidAttrNumber) {
@@ -772,7 +785,7 @@ int64 lp_pg_enr_clean_partition_oid_list(const Oid *part_oids, int n)
             index_close(idx, NoLock);
         }
         list_free(idxs);
-        if (ngins > 1) qsort(gin_oids, (size_t)ngins, sizeof(Oid), lp_pg_enr_oid_cmp);
+        if (ngins > 1) lp_sort(gin_oids, (size_t)ngins, sizeof(Oid), lp_pg_enr_oid_cmp);
         for (int j = 0; j < ngins; j++)
             cleaned += clean_gin_index_oid(gin_oids[j], poid, parent_oid, uid);
         pfree(gin_oids);

@@ -256,7 +256,7 @@ static void cont_walk_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
     bool fresh = false;
     lp_idmap_put(c->seen, id, &fresh);
     if (!fresh) return;
-    ContItem ci = { *id, 0, lp_pg_mask_native(mask), c->cur_hop };
+    ContItem ci = { *id, 0, lp_pg_phys_mask_w0(mask), c->cur_hop };
     lp_push(c->items, ci);
     if (c->next) lp_push(c->next, *id);
 }
@@ -528,7 +528,21 @@ typedef struct {
     lp_id from, rel;
     double rating, deviation, volatility;
     int64 matches;
+    int64 df;
+    bool is_bank_type;
 } WebNodeInfo;
+
+typedef struct {
+    int64 df;
+    bool is_bank_type;
+} WebDfCache;
+
+typedef struct {
+    const lp_reached *at;
+    const WebClaim *cl;
+    lp_id target;
+    lp_id rel;
+} WebCandidate;
 
 PG_FUNCTION_INFO_V1(laplace_entity_web);
 Datum laplace_entity_web(PG_FUNCTION_ARGS)
@@ -552,12 +566,17 @@ Datum laplace_entity_web(PG_FUNCTION_ARGS)
                        errmsg("laplace_entity_web: invalid hops, fanout or node budget")));
     if (!maxhops || !fan || max_nodes <= 1) PG_RETURN_NULL();
 
+    const lp_highway *hw = lp_pg_highway();
     lp_id id_member = { { 0 } }, id_traj = { { 0 } };
     lp_text_id(lp_pg_text_context(), "member", 6, &id_member);
     lp_text_id(lp_pg_text_context(), "trajectory", 10, &id_traj);
+    const int64 total_df_budget = 262144;
+    int64 df_spent = 0;
+    int64 df_expand_cap = Max((int64)4096, total_df_budget / Max((int64)4, max_nodes / 4));
 
     lp_frontier *f = lp_frontier_new();
     lp_idmap *info = lp_idmap_sized(sizeof(WebNodeInfo));
+    lp_idmap *df_cache = lp_idmap_sized(sizeof(WebDfCache));
     lp_id *closed = (lp_id *)palloc(sizeof(lp_id) * (Size)(max_nodes + 4));
     int64 nclosed = 0;
 
@@ -582,6 +601,11 @@ Datum laplace_entity_web(PG_FUNCTION_ARGS)
             int who[64], m = 0;
             for (int i = 0; i < nb; i++) {
                 if ((int32)batch[i].hops < maxhops) {
+                    if (batch[i].hops >= 1) {
+                        const WebNodeInfo *ni = (const WebNodeInfo *)lp_idmap_lookup(info, &batch[i].id);
+                        if (ni && (ni->is_bank_type || ni->df > df_expand_cap || df_spent + ni->df > total_df_budget)) continue;
+                        if (ni) df_spent += ni->df;
+                    }
                     ids[m] = batch[i].id;
                     who[m++] = i;
                 }
@@ -595,6 +619,9 @@ Datum laplace_entity_web(PG_FUNCTION_ARGS)
             if (col.rows.n > 1)
                 lp_sort(col.rows.v, col.rows.n, sizeof(WebClaim), cmp_web_claim);
 
+            lp_vec(WebCandidate) cands = { 0 };
+            lp_vec(lp_id) uncached = { 0 };
+            lp_idmap *uncached_set = lp_idmap_new();
             int64 used[64] = { 0 };
             for (size_t j = 0; j < col.rows.n; j++) {
                 const WebClaim *cl = &col.rows.v[j];
@@ -621,17 +648,49 @@ Datum laplace_entity_web(PG_FUNCTION_ARGS)
                 }
 
                 used[e]++;
-                double cost = at->cost + lp_cost(&cl->r, 400.0, 0.25);
-                if (lp_frontier_reach(f, &target, &at->id, &cl->claim, cost, 0, at->hops + 1)) {
-                    WebNodeInfo *ni = (WebNodeInfo *)lp_idmap_get(info, &target, NULL);
-                    ni->from = at->id;
-                    ni->rel = rel;
-                    ni->rating = cl->r.rating;
-                    ni->deviation = cl->r.deviation;
-                    ni->volatility = cl->r.volatility;
-                    ni->matches = cl->matches > 0 ? cl->matches : 1;
+                WebCandidate cand = { at, cl, target, rel };
+                lp_push(&cands, cand);
+                if (!lp_idmap_lookup(df_cache, &target)) {
+                    bool fresh = false;
+                    lp_idmap_put(uncached_set, &target, &fresh);
+                    if (fresh) lp_push(&uncached, target);
                 }
             }
+            lp_idmap_free(uncached_set);
+
+            if (uncached.n > 0) {
+                PgSalience *sal = (PgSalience *)palloc0(sizeof(PgSalience) * uncached.n);
+                lp_pg_salience_df(uncached.v, (int)uncached.n, sal);
+                for (size_t k = 0; k < uncached.n; k++) {
+                    int32_t bit = -1;
+                    WebDfCache *dc = (WebDfCache *)lp_idmap_get(df_cache, &uncached.v[k], NULL);
+                    dc->df = sal[k].df;
+                    dc->is_bank_type = (hw != NULL && lp_highway_bank_of(hw, &uncached.v[k], &bit) != NULL);
+                }
+                pfree(sal);
+            }
+            lp_vec_free(&uncached);
+
+            for (size_t k = 0; k < cands.n; k++) {
+                const WebCandidate *cand = &cands.v[k];
+                const WebDfCache *dc = (const WebDfCache *)lp_idmap_lookup(df_cache, &cand->target);
+                int64 target_df = dc ? dc->df : 0;
+                bool is_bank = dc ? dc->is_bank_type : false;
+                double step_bits = log2((double)(target_df + 2));
+                double cost = cand->at->cost + lp_cost(&cand->cl->r, 400.0, 0.25) + step_bits;
+                if (lp_frontier_reach(f, &cand->target, &cand->at->id, &cand->cl->claim, cost, 0, cand->at->hops + 1)) {
+                    WebNodeInfo *ni = (WebNodeInfo *)lp_idmap_get(info, &cand->target, NULL);
+                    ni->from = cand->at->id;
+                    ni->rel = cand->rel;
+                    ni->rating = cand->cl->r.rating;
+                    ni->deviation = cand->cl->r.deviation;
+                    ni->volatility = cand->cl->r.volatility;
+                    ni->matches = cand->cl->matches > 0 ? cand->cl->matches : 1;
+                    ni->df = target_df;
+                    ni->is_bank_type = is_bank;
+                }
+            }
+            lp_vec_free(&cands);
             lp_vec_free(&col.rows);
         }
 
@@ -665,6 +724,7 @@ Datum laplace_entity_web(PG_FUNCTION_ARGS)
     }
     PG_FINALLY();
     {
+        lp_idmap_free(df_cache);
         lp_idmap_free(info);
         lp_frontier_free(f);
         pfree(closed);

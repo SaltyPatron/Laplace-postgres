@@ -523,6 +523,10 @@ CREATE FUNCTION @extschema@.laplace_mask_valid(mask bigint) RETURNS boolean
     LANGUAGE c STABLE STRICT PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_mask_valid';
 
+CREATE FUNCTION @extschema@.laplace_mask256_valid(mask @extschema@.mask256) RETURNS boolean
+    LANGUAGE c STABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_mask256_valid';
+
 CREATE FUNCTION @extschema@.laplace_mask_value(mask bigint, bank text) RETURNS smallint
     LANGUAGE c STABLE STRICT PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_mask_value';
@@ -1115,8 +1119,8 @@ CREATE TABLE @extschema@.physicality (
     entity @extschema@.blake3 NOT NULL,
     tier smallint NOT NULL,
     path @extschema:postgis@.geometry NOT NULL,
-    mask bigint DEFAULT 0 NOT NULL,
-    CONSTRAINT physicality_mask_valid CHECK (@extschema@.laplace_mask_valid(mask))
+    mask @extschema@.mask256 DEFAULT (0::bigint)::@extschema@.mask256 NOT NULL,
+    CONSTRAINT physicality_mask_valid CHECK (@extschema@.laplace_mask256_valid(mask))
 )
 PARTITION BY RANGE (tier);
 

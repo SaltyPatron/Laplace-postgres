@@ -16,7 +16,7 @@ static size_t tnode(lp_idmap *t, const lp_id *id){
 typedef struct { lp_idmap *nodes; const lp_idmap *inspect; MemoryContext keep; bool labels; lp_mask tuple,opaque,claim,file; size_t found; } TextFrontier;
 static void text_frontier_row(const lp_id *id,Datum path,Datum mask,void *context){
     TextFrontier *front=context;front->found++;
-    lp_mask carrier=front->labels?lp_pg_mask_native(mask):0;
+    lp_mask carrier=front->labels?lp_pg_phys_mask_w0(mask):0;
     bool tuple=(carrier&front->tuple)!=0,opaque=!tuple && (carrier&front->opaque)!=0;
     bool claim=(carrier&front->claim)!=0,file=(carrier&front->file)!=0;
     bool inspect=claim && front->inspect && lp_idmap_find(front->inspect,id)>=0;
@@ -542,7 +542,7 @@ Datum laplace_paths(PG_FUNCTION_ARGS){
 typedef struct { PathOutput output; int32 depth; lp_idmap *expanded; lp_vec(lp_id) next; } BelowOutput;
 static void constituent_rows(PathOutput *output,const lp_id *id,Datum path,Datum mask,BelowOutput *below){
     Geo geometry=geo_of(path);lp_path p=geometry.p;
-    bool is_tuple=(lp_pg_mask_native(mask)&lp_pg_kind_mask("tuple"))!=0;
+    bool is_tuple=(lp_pg_phys_mask_w0(mask)&lp_pg_kind_mask("tuple"))!=0;
     if(p.n>PG_INT32_MAX)ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("too many packed constituents")));
     for(size_t i=0;i<p.n;i++){
         CHECK_FOR_INTERRUPTS();lp_id child=lp_path_id(p,i);double m;

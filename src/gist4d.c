@@ -247,7 +247,7 @@ static Datum keys_split(GistEntryVector *v, GIST_SPLITVEC *s, size_t keysize){
         const Box4 *b = (const Box4 *)DatumGetPointer(v->vector[i].key);
         c[i - FirstOffsetNumber] = (Centre){ (b->lo[axis] + b->hi[axis]) / 2.0, i };
     }
-    qsort(c, (size_t)n, sizeof *c, centre_cmp);
+    lp_sort(c, (size_t)n, sizeof *c, centre_cmp);
     s->spl_left = palloc(sizeof(OffsetNumber) * (size_t)n); s->spl_right = palloc(sizeof(OffsetNumber) * (size_t)n);
     s->spl_nleft = s->spl_nright = 0;
     Box4 lb, rb, *l = &lb, *r = &rb;

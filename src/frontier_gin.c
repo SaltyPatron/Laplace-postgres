@@ -344,10 +344,11 @@ static void container_row(TupleTableSlot *slot,const PresenceKey *key,void *cont
     MemoryContext previous=MemoryContextSwitchTo(out->tuple_context);
     Datum mask=slot_getattr(slot,out->mask,&missing);
     if(missing)ereport(ERROR,(errcode(ERRCODE_DATA_EXCEPTION),errmsg("Native physicality mask is null")));
-    if(!out->bits || (lp_pg_mask_native(mask)&out->bits)==out->bits){
+    lp_mask mask_w0=lp_pg_phys_mask_w0(mask);
+    if(!out->bits || (mask_w0&out->bits)==out->bits){
         Datum path=slot_getattr(slot,out->path,&missing);
         if(missing)ereport(ERROR,(errcode(ERRCODE_DATA_EXCEPTION),errmsg("Native physicality path is null")));
-        Datum values[]={id_datum(&key->id),path,tier,mask};bool nulls[]={false,false,false,false};
+        Datum values[]={id_datum(&key->id),path,tier,lp_pg_entity_mask_sql(mask_w0)};bool nulls[]={false,false,false,false};
         set_put(out->output.fcinfo,out->output.output,out->output.descriptor,values,nulls);
     }
     MemoryContextSwitchTo(previous);MemoryContextReset(out->tuple_context);
@@ -504,7 +505,7 @@ static bool holder_row(TupleTableSlot *slot,void *context)
     if(tval<=read->floor || (read->ceil>0 && tval>read->ceil))return true;
     Datum mask=slot_getattr(slot,read->mask,&missing);
     if(missing)ereport(ERROR,(errmsg("Native holder mask is null")));
-    lp_mask native_mask=lp_pg_mask_native(mask);
+    lp_mask native_mask=lp_pg_phys_mask_w0(mask);
     if((native_mask&read->bits)!=read->bits)return true;
     int kind=(native_mask&UINT64_C(1))?1:0;
     if(!(eff_kinds&(kind?1:2)))return true;
@@ -514,7 +515,7 @@ static bool holder_row(TupleTableSlot *slot,void *context)
     if(lp_idmap_count(read->required) && !lp_pg_gin_container_matches(slot,read->path,read->required,true,&read->required_epoch))return true;
     Datum path=slot_getattr(slot,read->path,&missing);
     if(missing)ereport(ERROR,(errmsg("Native holder path is null")));
-    Datum values[]={Int64GetDatum(0),id,path,tier,mask,Int16GetDatum((int16)kind),BoolGetDatum(false)};
+    Datum values[]={Int64GetDatum(0),id,path,tier,lp_pg_entity_mask_sql(native_mask),Int16GetDatum((int16)kind),BoolGetDatum(false)};
     bool nulls[lengthof(values)]={false};
     if(!read->per_part && !read->count_only){holder_emit(read,0,values,nulls);return true;}
     Geo geometry=geo_of(path);
@@ -568,7 +569,7 @@ static void run_holders_query(HolderRead *read,const lp_id *ids,int count,const 
             TupleDescInitEntry(owned_desc,2,"entity",get_atttype(target,read->id),-1,0);
             TupleDescInitEntry(owned_desc,3,"path",get_atttype(target,read->path),-1,0);
             TupleDescInitEntry(owned_desc,4,"tier",INT2OID,-1,0);
-            TupleDescInitEntry(owned_desc,5,"mask",get_atttype(target,read->mask),-1,0);
+            TupleDescInitEntry(owned_desc,5,"mask",INT8OID,-1,0);
             TupleDescInitEntry(owned_desc,6,"kind",INT2OID,-1,0);
             TupleDescInitEntry(owned_desc,7,"hub",BOOLOID,-1,0);
             read->output.descriptor=owned_desc;

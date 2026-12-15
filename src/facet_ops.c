@@ -295,7 +295,7 @@ static void facet_path_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
     FacetPathCtx *c = (FacetPathCtx *)ctx;
     FacetPathEntry *pe = (FacetPathEntry *)lp_idmap_get(c->pmap, id, NULL);
     pe->has_path = true;
-    pe->mask = lp_pg_mask_native(mask);
+    pe->mask = lp_pg_phys_mask_w0(mask);
     if (path) {
         Geo g = geo_of(path);
         size_t plen = lp_path_len(g.p);
@@ -911,7 +911,7 @@ static void traj_vert_path_visit(const lp_id *id, Datum path, Datum mask, void *
     TrajVertCollect *c = (TrajVertCollect *)ctx;
     if (!path) return;
     Geo g = geo_of(path);
-    bool is_tuple = (lp_pg_mask_native(mask) & lp_pg_kind_mask("tuple")) != 0;
+    bool is_tuple = (lp_pg_phys_mask_w0(mask) & lp_pg_kind_mask("tuple")) != 0;
     for (size_t i = 0; i < g.p.n; i++) {
         TrajVertRaw tv = { 0 };
         tv.child = lp_path_id(g.p, i);

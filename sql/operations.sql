@@ -174,9 +174,16 @@ BEGIN
   IF pg_catalog.to_regclass('stage.entity') IS NOT NULL
      AND pg_catalog.to_regclass('stage.physicality') IS NOT NULL
      AND pg_catalog.to_regclass('stage.attestation') IS NOT NULL
-     AND EXISTS (SELECT FROM pg_catalog.pg_attribute WHERE attrelid = pg_catalog.to_regclass('stage.attestation') AND attname = 'tokens' AND NOT attisdropped) THEN RETURN; END IF;
+     AND EXISTS (SELECT FROM pg_catalog.pg_attribute WHERE attrelid = pg_catalog.to_regclass('stage.attestation') AND attname = 'tokens' AND NOT attisdropped)
+     AND (SELECT atttypid FROM pg_catalog.pg_attribute WHERE attrelid = pg_catalog.to_regclass('stage.physicality') AND attname = 'mask' AND NOT attisdropped)
+       = (SELECT atttypid FROM pg_catalog.pg_attribute WHERE attrelid = '@extschema@.physicality'::regclass AND attname = 'mask' AND NOT attisdropped) THEN RETURN; END IF;
   PERFORM pg_catalog.pg_advisory_xact_lock(1279348803, -1);
   CREATE SCHEMA IF NOT EXISTS stage;
+  IF pg_catalog.to_regclass('stage.physicality') IS NOT NULL
+     AND (SELECT atttypid FROM pg_catalog.pg_attribute WHERE attrelid = pg_catalog.to_regclass('stage.physicality') AND attname = 'mask' AND NOT attisdropped)
+       IS DISTINCT FROM (SELECT atttypid FROM pg_catalog.pg_attribute WHERE attrelid = '@extschema@.physicality'::regclass AND attname = 'mask' AND NOT attisdropped) THEN
+    DROP TABLE stage.physicality;
+  END IF;
   CREATE UNLOGGED TABLE IF NOT EXISTS stage.entity (LIKE @extschema@.entity INCLUDING DEFAULTS);
   CREATE UNLOGGED TABLE IF NOT EXISTS stage.physicality (LIKE @extschema@.physicality INCLUDING DEFAULTS);
   CREATE UNLOGGED TABLE IF NOT EXISTS stage.attestation (
@@ -227,7 +234,19 @@ BEGIN
   CREATE INDEX IF NOT EXISTS entity_hilbert ON @extschema@.entity (hilbert, id);
   CREATE INDEX IF NOT EXISTS entity_coord ON @extschema@.entity USING gist (coord @extschema@.laplace_point4d_ops);
   CREATE INDEX IF NOT EXISTS entity_mask ON @extschema@.entity USING gin (mask @extschema@.laplace_mask_ops) WITH (gin_pending_list_limit = 32768);
-  CREATE INDEX IF NOT EXISTS physicality_paths ON @extschema@.physicality USING gin (path @extschema@.laplace_path_ops, mask @extschema@.laplace_mask_ops) WITH (gin_pending_list_limit = 262144);
+  IF EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_index ix
+    JOIN pg_catalog.pg_class ic ON ic.oid = ix.indexrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = ic.relnamespace
+    JOIN pg_catalog.pg_opclass oc ON oc.oid = ix.indclass[1]
+    WHERE n.nspname = '@extschema@'
+      AND ic.relname = 'physicality_paths'
+      AND oc.opcname = 'laplace_mask_ops'
+  ) THEN
+    DROP INDEX @extschema@.physicality_paths;
+  END IF;
+  CREATE INDEX IF NOT EXISTS physicality_paths ON @extschema@.physicality USING gin (path @extschema@.laplace_path_ops, mask @extschema@.laplace_mask256_ops) WITH (gin_pending_list_limit = 262144);
   CREATE INDEX IF NOT EXISTS physicality_assertions ON @extschema@.physicality USING gin (path @extschema@.laplace_path_ops)
     WITH (gin_pending_list_limit = 262144) WHERE @extschema@.laplace_path_has_roles(path,6::smallint);
   CREATE UNIQUE INDEX IF NOT EXISTS attestation_witness_reg

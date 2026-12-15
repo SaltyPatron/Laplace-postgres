@@ -84,6 +84,43 @@ static bool roster_parse_uint(const char *s, int len, unsigned *out)
     return true;
 }
 
+static bool roster_ascii_lower(const char *s, size_t len, char *out)
+{
+    bool changed = false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= 'A' && c <= 'Z') { out[i] = (char)(c + 32); changed = true; }
+        else out[i] = (char)c;
+    }
+    out[len] = '\0';
+    return changed;
+}
+
+static bool roster_ascii_title(const char *s, size_t len, char *out)
+{
+    bool changed = false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (i == 0 && c >= 'a' && c <= 'z') { out[i] = (char)(c - 32); changed = true; }
+        else if (i > 0 && c >= 'A' && c <= 'Z') { out[i] = (char)(c + 32); changed = true; }
+        else out[i] = (char)c;
+    }
+    out[len] = '\0';
+    return changed;
+}
+
+static bool roster_ascii_upper(const char *s, size_t len, char *out)
+{
+    bool changed = false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= 'a' && c <= 'z') { out[i] = (char)(c - 32); changed = true; }
+        else out[i] = (char)c;
+    }
+    out[len] = '\0';
+    return changed;
+}
+
 static void roster_json_cstr(StringInfo out, const char *s, int len)
 {
     if (!s) {
@@ -695,6 +732,7 @@ typedef struct { int src; lp_id fnode; } PageFideCand;
 typedef lp_vec(PageFideCand) PageFideCandVec;
 typedef struct {
     const lp_id *names;
+    const int *src_map;
     int nnames;
     lp_id rel;
     PageFideCandVec *hits;
@@ -711,7 +749,8 @@ static void page_fide_cand_hit(const PgClaimHit *hit, void *ctx)
     if (roster_expand_small(g.p, ids, saids, 3) != 3) return;
     if ((saids[0] == 0 || saids[0] == LP_SAID_TUPLE) && saids[1] == 0 && saids[2] == 0 &&
         lp_id_eq(&ids[1], &c->rel) && lp_id_eq(&ids[2], &c->names[src])) {
-        PageFideCand pc = { src, ids[0] };
+        int out_src = c->src_map ? c->src_map[src] : src;
+        PageFideCand pc = { out_src, ids[0] };
         lp_push(c->hits, pc);
         lp_idmap_put(c->cand_seen, &ids[0], NULL);
     }
@@ -1020,11 +1059,36 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
             } else {
                 RosterIdVec values = { 0 };
                 lp_idmap *val_once = lp_idmap_new();
+                lp_id sids[4];
+                int nsids = 0;
+                sids[nsids++] = sid;
                 lp_idmap_put(val_once, &sid, NULL);
                 lp_push(&values, sid);
+                if (search_len <= 128) {
+                    char vbuf[129];
+                    lp_id vid;
+                    if (roster_ascii_lower(search, (size_t)search_len, vbuf) &&
+                        lp_text_id(lp_pg_text_context(), vbuf, (size_t)search_len, &vid)) {
+                        bool fr = false;
+                        lp_idmap_put(val_once, &vid, &fr);
+                        if (fr && nsids < 4) { sids[nsids++] = vid; lp_push(&values, vid); }
+                    }
+                    if (roster_ascii_title(search, (size_t)search_len, vbuf) &&
+                        lp_text_id(lp_pg_text_context(), vbuf, (size_t)search_len, &vid)) {
+                        bool fr = false;
+                        lp_idmap_put(val_once, &vid, &fr);
+                        if (fr && nsids < 4) { sids[nsids++] = vid; lp_push(&values, vid); }
+                    }
+                    if (search_len <= 16 && roster_ascii_upper(search, (size_t)search_len, vbuf) &&
+                        lp_text_id(lp_pg_text_context(), vbuf, (size_t)search_len, &vid)) {
+                        bool fr = false;
+                        lp_idmap_put(val_once, &vid, &fr);
+                        if (fr && nsids < 4) { sids[nsids++] = vid; lp_push(&values, vid); }
+                    }
+                }
 
                 SuperstringCollect sc = { val_once, &values };
-                lp_pg_holders_direct(&sid, 1, NULL, 0, true, -1, 20000, 2, 0, 0, superstring_holder_hit, &sc);
+                lp_pg_holders_direct(sids, nsids, NULL, 0, true, -1, 20000, 2, 0, 0, superstring_holder_hit, &sc);
 
                 RosterIdVec cand_fnodes = { 0 };
                 lp_idmap *cand_seen = lp_idmap_new();
@@ -1238,12 +1302,34 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
                 PageFideCandVec cand_hits = { 0 };
                 lp_idmap *cand_seen = lp_idmap_new();
                 const lp_id rels[3] = { rc.fide_name, rc.chesscom_user, rc.lichess_user };
+                RosterIdVec online_names = { 0 };
+                RosterIntVec online_src = { 0 };
+                for (size_t i = 0; i < nshown; i++) {
+                    lp_push(&online_names, shown.v[i]);
+                    lp_push(&online_src, (int)i);
+                    const PgLabelEntry *lbl = (const PgLabelEntry *)lp_idmap_lookup(name_labels, &shown.v[i]);
+                    if (lbl && lbl->text && lbl->len > 0 && lbl->len <= 128) {
+                        char low[129];
+                        lp_id low_id;
+                        if (roster_ascii_lower(lbl->text, (size_t)lbl->len, low) &&
+                            lp_text_id(lp_pg_text_context(), low, (size_t)lbl->len, &low_id) &&
+                            !lp_id_eq(&low_id, &shown.v[i])) {
+                            lp_push(&online_names, low_id);
+                            lp_push(&online_src, (int)i);
+                        }
+                    }
+                }
                 for (int r = 0; r < 3; r++) {
-                    PageFideCandCtx pfcc = { shown.v, (int)nshown, rels[r], &cand_hits, cand_seen };
-                    lp_pg_claims_each_direct(shown.v, (int)nshown, 64, claim_bits,
+                    const lp_id *qnames = (r == 0) ? shown.v : online_names.v;
+                    const int *qmap = (r == 0) ? NULL : online_src.v;
+                    int qn = (r == 0) ? (int)nshown : (int)online_names.n;
+                    PageFideCandCtx pfcc = { qnames, qmap, qn, rels[r], &cand_hits, cand_seen };
+                    lp_pg_claims_each_direct(qnames, qn, 64, claim_bits,
                                              NULL, 0, 2, &rels[r], 1, 3, NULL, 0,
                                              page_fide_cand_hit, &pfcc);
                 }
+                lp_vec_free(&online_names);
+                lp_vec_free(&online_src);
                 if (lp_idmap_count(cand_seen) > 0) {
                     lp_idmap *valid_fn = lp_idmap_sized(sizeof(lp_id));
                     VerifyFnodeCtx vfc = { rc.fide, valid_fn };
@@ -1383,7 +1469,7 @@ static bool chess_cont_gin_visit(TupleTableSlot *slot, void *ctx)
 
     bool missing = true;
     Datum dm = slot_getattr(slot, c->a_mask, &missing);
-    if (missing || (lp_pg_mask_native(dm) & c->claim_bits) != c->claim_bits) return true;
+    if (missing || (lp_pg_phys_mask_w0(dm) & c->claim_bits) != c->claim_bits) return true;
 
     Datum dt = slot_getattr(slot, c->a_tier, &missing);
     if (missing) return true;

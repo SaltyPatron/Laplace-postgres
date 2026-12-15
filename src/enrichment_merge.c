@@ -6,7 +6,7 @@ typedef struct {
     Oid partition;
     ItemPointerData tid;
     int16 tier;
-    lp_mask mask;
+    lp_mask256 mask;
     int64 hilbert;
     bool hilbert_null;
     bool carrier_null;
@@ -79,15 +79,16 @@ static bool stage_load_and_validate(Relation stage_e, Relation stage_p, Oid ent_
                 Datum dp = slot_getattr(slot, ea_pres, &np);
                 pres = !np && DatumGetBool(dp);
             }
-            lp_mask mask = nm ? 0 : lp_pg_mask_native(dm), dummy;
+            lp_mask mask = nm ? 0 : lp_pg_entity_mask(dm), dummy;
             if (ni || nm || !lp_mask_merge(hw, mask, 0, &dummy) ||
                 (!pres && (nc || nh))) {
                 invalid = true; ExecClearTuple(slot); break;
             }
             MergeRow row = {
-                .tier = -1, .mask = mask, .hilbert = nh ? 0 : DatumGetInt64(dh),
+                .tier = -1, .hilbert = nh ? 0 : DatumGetInt64(dh),
                 .hilbert_null = nh, .carrier_null = nc, .present = pres
             };
+            lp_mask256_from64(mask, &row.mask);
             memcpy(row.id.b, DatumGetPointer(di), sizeof(lp_id));
             if (!nc) {
                 bytea *raw = (bytea *)PG_DETOAST_DATUM(dc);
@@ -132,8 +133,10 @@ static bool stage_load_and_validate(Relation stage_e, Relation stage_p, Oid ent_
                 pres = !np && DatumGetBool(dp);
             }
             int16 tier = nt ? -1 : DatumGetInt16(dt);
-            lp_mask mask = nm ? 0 : lp_pg_mask_native(dm), dummy;
-            if (ni || nt || nm || tier < 1 || tier > 255 || !lp_mask_merge(hw, mask, 0, &dummy) ||
+            lp_mask256 mask, z, dummy;
+            lp_mask256_zero(&z);
+            if (nm) lp_mask256_zero(&mask); else mask = lp_pg_phys_mask256(dm);
+            if (ni || nt || nm || tier < 1 || tier > 255 || !lp_mask256_merge(hw, &mask, &z, &dummy) ||
                 (!pres && nc)) {
                 invalid = true; ExecClearTuple(pslot); break;
             }
@@ -251,7 +254,7 @@ static uint64 merge_insert_table(Relation parent, const char *relname, bool is_p
                         if (a_tier != InvalidAttrNumber) s->tts_values[a_tier - 1] = Int16GetDatum(r->tier);
                         s->tts_values[a_carrier - 1] = r->carrier;
                         if (!is_paths) s->tts_values[a_hilb - 1] = Int64GetDatum(r->hilbert);
-                        s->tts_values[a_mask - 1] = lp_pg_mask_sql(r->mask);
+                        s->tts_values[a_mask - 1] = is_paths ? PointerGetDatum(&r->mask) : lp_pg_entity_mask_sql(r->mask.w[0]);
                         ExecStoreVirtualTuple(s);
                     }
                     table_multi_insert(part, slots, nbatch, cid, 0, bistate);
@@ -309,14 +312,14 @@ static uint64 merge_insert_table(Relation parent, const char *relname, bool is_p
                         for (size_t k = 0; k < npart; k++) {
                             CHECK_FOR_INTERRUPTS();
                             const MergeRow *r = pass[k];
-                            if (is_entity_mask_gin && r->mask == 0) continue;
+                            if (is_entity_mask_gin && r->mask.w[0] == 0) continue;
                             ExecClearTuple(s);
                             memset(s->tts_isnull, 0, (size_t)natts * sizeof(bool));
                             s->tts_values[a_id - 1] = PointerGetDatum(&r->id);
                             if (a_tier != InvalidAttrNumber) s->tts_values[a_tier - 1] = Int16GetDatum(r->tier);
                             s->tts_values[a_carrier - 1] = r->carrier;
                             if (!is_paths) s->tts_values[a_hilb - 1] = Int64GetDatum(r->hilbert);
-                            s->tts_values[a_mask - 1] = lp_pg_mask_sql(r->mask);
+                            s->tts_values[a_mask - 1] = is_paths ? PointerGetDatum(&r->mask) : lp_pg_entity_mask_sql(r->mask.w[0]);
                             s->tts_tid = r->tid;
                             ExecStoreVirtualTuple(s);
                             ResetExprContext(econtext);
@@ -358,7 +361,7 @@ static uint64 merge_insert_table(Relation parent, const char *relname, bool is_p
                     if (a_tier != InvalidAttrNumber) slot->tts_values[a_tier - 1] = Int16GetDatum(r->tier);
                     slot->tts_values[a_carrier - 1] = r->carrier;
                     if (!is_paths) slot->tts_values[a_hilb - 1] = Int64GetDatum(r->hilbert);
-                    slot->tts_values[a_mask - 1] = lp_pg_mask_sql(r->mask);
+                    slot->tts_values[a_mask - 1] = is_paths ? PointerGetDatum(&r->mask) : lp_pg_entity_mask_sql(r->mask.w[0]);
                     ExecStoreVirtualTuple(slot);
 
                     ItemPointerData conflictTid;
@@ -596,7 +599,7 @@ Datum laplace_merge_stage(PG_FUNCTION_ARGS)
     Oid *po;
     while ((po = hash_seq_search(&hseq))) pending_oids[pi++] = *po;
     hash_destroy(touched_parts);
-    if (pi > 1) qsort(pending_oids, (size_t)pi, sizeof(Oid), lp_pg_enr_oid_cmp);
+    if (pi > 1) lp_sort(pending_oids, (size_t)pi, sizeof(Oid), lp_pg_enr_oid_cmp);
 
     ArrayType *pending_arr = NULL;
     if (defer_index && pi > 0) {

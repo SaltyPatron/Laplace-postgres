@@ -71,7 +71,7 @@ static bool lib_page_next(LibPagePartScan *sc, lp_mask file_mask, MemoryContext 
         Datum dt = slot_getattr(sc->slot, sc->a_tier, &nt);
         Datum dp = slot_getattr(sc->slot, sc->a_path, &np);
         Datum dm = slot_getattr(sc->slot, sc->a_mask, &nm);
-        if (!ne && !nt && !np && !nm && (lp_pg_mask_native(dm) & file_mask) != 0) {
+        if (!ne && !nt && !np && !nm && (lp_pg_phys_mask_w0(dm) & file_mask) != 0) {
             MemoryContext old = MemoryContextSwitchTo(row_ctx);
             memcpy(sc->cur_id.b, DatumGetPointer(de), sizeof(lp_id));
             sc->cur_tier = dt;
@@ -218,7 +218,7 @@ Datum laplace_library_page(PG_FUNCTION_ARGS)
                 Datum dt = slot_getattr(slot, get_attnum(parts[p], "tier"), &nt);
                 Datum dp = slot_getattr(slot, get_attnum(parts[p], "path"), &np);
                 Datum dm = slot_getattr(slot, get_attnum(parts[p], "mask"), &nm);
-                if (!ne && !nt && !np && !nm && (lp_pg_mask_native(dm) & file_mask) != 0) {
+                if (!ne && !nt && !np && !nm && (lp_pg_phys_mask_w0(dm) & file_mask) != 0) {
                     MemoryContextSwitchTo(row_ctx);
                     Datum v[4] = { de, dt, dp, dm };
                     bool nl[4] = { false, false, false, false };

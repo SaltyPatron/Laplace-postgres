@@ -127,7 +127,7 @@ static void pg_tally_under(const PgDag *d, PgDown *walk, size_t found, lp_strmap
     size_t ne = 0;
     for (size_t i = 0; i < found; i++)
         for (size_t k = walk->head[walk->reach[i]]; k != PG_NONE; k = d->e.v[k].next) if (d->e.v[k].claim) walk->edges[ne++] = k;
-    qsort(walk->edges, ne, sizeof *walk->edges, by_edge);
+    lp_sort(walk->edges, ne, sizeof *walk->edges, by_edge);
     const double *cnt = walk->counts;
     for (size_t j = 0; j < ne; j++) {
         size_t k = walk->edges[j];
@@ -163,7 +163,7 @@ void lp_pg_claim_bind(PgClaimBinding *binding)
 }
 static bool pg_claim_carrier(PgClaimBinding *binding,Datum path,Datum mask,const Geo *decoded)
 {
-    if(!(lp_pg_mask_native(mask)&binding->claim))return false;
+    if(!(lp_pg_phys_mask_w0(mask)&binding->claim))return false;
     Geo geometry;if(!decoded){geometry=geo_of(path);decoded=&geometry;}
     size_t length=lp_path_len(decoded->p);
     if(length>PG_INT64_MAX)
@@ -697,7 +697,7 @@ Datum laplace_replay_export(PG_FUNCTION_ARGS)
                 bool ne = false, np = false, nm = false;
                 Datum de = slot_getattr(slot, ae, &ne);
                 Datum dm = slot_getattr(slot, am, &nm);
-                if (!ne && !nm && (lp_pg_mask_native(dm) & claim_bit) != 0) {
+                if (!ne && !nm && (lp_pg_phys_mask_w0(dm) & claim_bit) != 0) {
                     Datum dp = slot_getattr(slot, apath, &np);
                     if (!np) {
                         MemoryContextSwitchTo(row_ctx);

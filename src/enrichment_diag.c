@@ -112,7 +112,7 @@ Datum laplace_stage_own(PG_FUNCTION_ARGS)
     }
     pfree(elems);
     pfree(nulls);
-    qsort(oids, (size_t)n, sizeof(Oid), lp_pg_enr_oid_cmp);
+    lp_sort(oids, (size_t)n, sizeof(Oid), lp_pg_enr_oid_cmp);
     int uniq = 0;
     for (int i = 0; i < n; i++)
         if (uniq == 0 || oids[uniq - 1] != oids[i]) oids[uniq++] = oids[i];
@@ -192,7 +192,7 @@ Datum laplace_stage_retire(PG_FUNCTION_ARGS)
     table_endscan(scan);
     table_close(drel, AccessShareLock);
 
-    if (list.n > 1) qsort(list.v, list.n, sizeof(AbandonedLeaseRow), abandoned_cmp);
+    if (list.n > 1) lp_sort(list.v, list.n, sizeof(AbandonedLeaseRow), abandoned_cmp);
 
     for (size_t i = 0; i < list.n;) {
         size_t j = i + 1;
@@ -235,7 +235,7 @@ Datum laplace_stage_retire(PG_FUNCTION_ARGS)
 typedef struct {
     lp_id id;
     int16 tier;
-    lp_mask mask;
+    lp_mask256 mask;
     int64 hilbert;
     bool tier_null, mask_null, hilbert_null, carrier_null, present;
     Datum carrier, mask_datum;
@@ -377,11 +377,13 @@ static void diag_scan_stage_rows(Relation rel, bool is_paths, MemoryContext ctx,
         MemoryContext old = MemoryContextSwitchTo(ctx);
         DiagStageRow row = {
             .tier = nt ? -1 : DatumGetInt16(dt),
-            .mask = nm ? 0 : lp_pg_mask_native(dm),
             .hilbert = nh ? 0 : DatumGetInt64(dh),
             .tier_null = nt, .mask_null = nm, .hilbert_null = nh,
             .carrier_null = nc, .present = pres
         };
+        if (nm) lp_mask256_zero(&row.mask);
+        else if (is_paths) row.mask = lp_pg_phys_mask256(dm);
+        else lp_mask256_from64(lp_pg_entity_mask(dm), &row.mask);
         memcpy(row.id.b, DatumGetPointer(di), sizeof(lp_id));
         if (!nc) {
             bytea *raw = (bytea *)PG_DETOAST_DATUM(dc);
@@ -476,8 +478,8 @@ Datum laplace_merge_diagnostics(PG_FUNCTION_ARGS)
             const DiagStageRow *r = &erows.v[i];
             lp_mask dummy = 0;
             bool bad_tier = stage_e_has_tier && (r->tier_null || r->tier < 1 || r->tier > 255);
-            if (bad_tier || r->mask_null || !lp_mask_merge(hw, r->mask, 0, &dummy)) {
-                char *ms = r->mask_null ? "NULL" : psprintf("0x%016llx", (unsigned long long)r->mask);
+            if (bad_tier || r->mask_null || !lp_mask_merge(hw, r->mask.w[0], 0, &dummy)) {
+                char *ms = r->mask_null ? "NULL" : psprintf("0x%016llx", (unsigned long long)r->mask.w[0]);
                 char *ts = r->tier_null ? "NULL" : psprintf("%d", (int)r->tier);
                 lp_push(&hits, ((DiagHit){.reason = "invalid entity carrier/tier", .id = r->id, .detail = psprintf("tier=%s mask=%s", ts, ms)}));
             }
@@ -485,9 +487,12 @@ Datum laplace_merge_diagnostics(PG_FUNCTION_ARGS)
         /* 4. invalid path carrier/tier */
         for (size_t i = 0; i < prows.n; i++) {
             const DiagStageRow *r = &prows.v[i];
-            lp_mask dummy = 0;
-            if (r->tier_null || r->mask_null || r->tier < 1 || r->tier > 255 || !lp_mask_merge(hw, r->mask, 0, &dummy)) {
-                char *ms = r->mask_null ? "NULL" : psprintf("0x%016llx", (unsigned long long)r->mask);
+            lp_mask256 z, dummy;
+            lp_mask256_zero(&z);
+            if (r->tier_null || r->mask_null || r->tier < 1 || r->tier > 255 || !lp_mask256_merge(hw, &r->mask, &z, &dummy)) {
+                char *ms = r->mask_null ? "NULL" : psprintf("0x%016llx%016llx%016llx%016llx",
+                    (unsigned long long)r->mask.w[3], (unsigned long long)r->mask.w[2],
+                    (unsigned long long)r->mask.w[1], (unsigned long long)r->mask.w[0]);
                 char *ts = r->tier_null ? "NULL" : psprintf("%d", (int)r->tier);
                 lp_push(&hits, ((DiagHit){.reason = "invalid path carrier/tier", .id = r->id, .detail = psprintf("tier=%s mask=%s", ts, ms)}));
             }

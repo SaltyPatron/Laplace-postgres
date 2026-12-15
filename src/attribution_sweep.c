@@ -591,7 +591,7 @@ static void forget_bfs_visit(const lp_id *id, Datum path, Datum mask, void *cont
     }
     if (keys) pfree(keys);
 
-    if ((lp_pg_mask_native(mask) & c->claim_bit) != 0 && lp_path_len(geo_of(path).p) >= 2)
+    if ((lp_pg_phys_mask_w0(mask) & c->claim_bit) != 0 && lp_path_len(geo_of(path).p) >= 2)
         lp_idmap_put(c->claims, id, NULL);
 }
 

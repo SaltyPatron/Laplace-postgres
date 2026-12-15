@@ -135,6 +135,8 @@ laplace_merge_diagnostics	false
 laplace_merge_stage	false
 laplace_middle_any	false
 laplace_nonempty	false
+laplace_consensus_stats	false
+laplace_highway_ready	false
 laplace_ordered_pair_counts	false
 laplace_parts	false
 laplace_path_contains	false

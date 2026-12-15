@@ -24,9 +24,18 @@ const lp_layout *lp_pg_flags(void);
 const lp_highway *lp_pg_highway(void);
 /* The chess perf-cache laplace.chess names; required: an error rather than NULL when none is configured or there. */
 const lp_perfcache *lp_pg_chess(bool required);
-static inline lp_mask lp_pg_mask_native(Datum mask){ return (lp_mask)DatumGetInt64(mask); }
+/* Typed mask accessors: entity.mask is pass-by-value bigint (64-bit),
+ * physicality.mask is pass-by-reference mask256 (32-byte plain). */
+static inline lp_mask lp_pg_entity_mask(Datum mask){ return (lp_mask)DatumGetInt64(mask); }
+static inline Datum lp_pg_entity_mask_sql(lp_mask value){ return Int64GetDatum((int64)value); }
+static inline lp_mask256 lp_pg_phys_mask256(Datum mask){ return *(const lp_mask256 *)DatumGetPointer(mask); }
+static inline lp_mask lp_pg_phys_mask_w0(Datum mask){ return ((const lp_mask256 *)DatumGetPointer(mask))->w[0]; }
+static inline Datum lp_pg_phys_mask256_datum(const lp_mask256 *value){
+    lp_mask256 *m = (lp_mask256 *)palloc(sizeof(lp_mask256));
+    memcpy(m, value, sizeof(lp_mask256));
+    return PointerGetDatum(m);
+}
 lp_mask lp_pg_kind_mask(const char *role);
-static inline Datum lp_pg_mask_sql(lp_mask value){ return Int64GetDatum((int64)value); }
 bytea *lp_pg_path_export(Datum geometry);
 bytea *lp_pg_path_ewkb(Datum geometry);
 Datum lp_pg_geom_from_ewkb(const uint8 *ewkb, size_t len, int32 srid);

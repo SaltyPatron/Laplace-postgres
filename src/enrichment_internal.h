@@ -56,7 +56,7 @@ typedef struct {
     lp_id id;
     Oid partition;
     int16 tier;
-    lp_mask mask;
+    lp_mask256 mask;
     bool carrier_null, hilbert_null;
     Datum carrier;
     int64 hilbert;

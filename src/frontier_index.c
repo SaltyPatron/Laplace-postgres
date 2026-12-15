@@ -582,7 +582,7 @@ Relation lp_pg_presence_parent(Oid target, const char **column, int columns)
  * IDs have no row. Tier-0 cache entries remain virtual until admitted. */
 typedef struct {
     PresenceOutput output; AttrNumber attributes[6]; int columns;
-    const int16 *synth_tiers; bool synthesize_tier;
+    const int16 *synth_tiers; bool synthesize_tier; bool mask_is_256;
 } StoredRows;
 
 static void stored_row(TupleTableSlot *slot, const PresenceKey *key, void *context)
@@ -599,6 +599,8 @@ static void stored_row(TupleTableSlot *slot, const PresenceKey *key, void *conte
         values[5] = slot_getattr(slot, out->attributes[3], &nulls[5]);
     } else {
         for (int i = 0; i < out->columns; i++) values[i + 1] = slot_getattr(slot, out->attributes[i], &nulls[i + 1]);
+        if (out->mask_is_256 && !nulls[4])
+            values[4] = lp_pg_entity_mask_sql(lp_pg_phys_mask_w0(values[4]));
     }
     set_put(out->output.fcinfo, out->output.output, out->output.descriptor, values, nulls);
 }
@@ -627,6 +629,8 @@ static Datum stored_rows(FunctionCallInfo fcinfo, int kind)
     }
     Relation parent = lp_pg_read_parent(target, &column, selected, out.columns);
     for (int i = 0; i < out.columns; i++) out.attributes[i] = get_attnum(target, selected[i]);
+    if (kind == 1 && get_atttype(target, out.attributes[3]) != INT8OID)
+        out.mask_is_256 = true;
     PresenceKey *keys = palloc_extended((Size)count * sizeof(*keys), MCXT_ALLOC_HUGE);
     for (int i = 0; i < count; i++) keys[i] = (PresenceKey){.id = ids[i], .ordinal = (int64)i + 1};
     lp_pg_indexed_keys(parent, column, keys, (size_t)count, stored_row, &out);

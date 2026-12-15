@@ -278,6 +278,18 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_nonempty(
     LANGUAGE c STABLE PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_nonempty';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_consensus_stats(
+    OUT attestations bigint, OUT consensus bigint, OUT dedup_ratio double precision,
+    OUT avg_matches double precision, OUT max_matches bigint,
+    OUT multi_match_claims bigint) RETURNS record
+    LANGUAGE c STABLE PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_consensus_stats';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_highway_ready(
+    OUT registry_ready boolean, OUT has_matching_mask boolean) RETURNS record
+    LANGUAGE c STABLE PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_highway_ready';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_tier_sample(
     OUT tier smallint, OUT estimated bigint) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 16 PARALLEL SAFE
