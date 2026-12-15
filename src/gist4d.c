@@ -645,6 +645,8 @@ typedef struct {
     IndexScanDesc scan;
     TupleTableSlot *slot;
     AttrNumber a_tier;
+    AttrNumber a_mask;
+    Oid mask_type;
     Oid ent_type;
     RegProcedure eq_proc;
     Oid eq_coll;
@@ -703,6 +705,8 @@ static bool tier_probes_open(int16 min_tier, bool has_max_tier, int16 max_tier, 
             pr->part = part;
             pr->idx = idx;
             pr->a_tier = get_attnum(p_parts[i], "tier");
+            pr->a_mask = get_attnum(p_parts[i], "mask");
+            pr->mask_type = (pr->a_mask != InvalidAttrNumber) ? get_atttype(p_parts[i], pr->a_mask) : InvalidOid;
             pr->ent_type = ent_type;
             pr->eq_proc = get_opcode(eq_op);
             pr->eq_coll = idx->rd_indcollation[0];
@@ -718,9 +722,12 @@ static bool tier_probes_open(int16 min_tier, bool has_max_tier, int16 max_tier, 
     return true;
 }
 
-static bool tier_probes_match(TierPartProbe *probes, int nprobes, const lp_id *cid,
-                              int16 min_tier, bool has_max_tier, int16 max_tier, int16 *out_tier){
+static bool tier_probes_match_masked(TierPartProbe *probes, int nprobes, const lp_id *cid,
+                                     int16 min_tier, bool has_max_tier, int16 max_tier,
+                                     bool has_mask_filter, const lp_mask256 *req_mask, const lp_mask256 *forbid_mask,
+                                     int16 *out_tier){
     if (lp_tier0_codepoint(lp_pg_tier0(), cid) >= 0) {
+        if (has_mask_filter) return false;
         if (out_tier) *out_tier = 0;
         return 0 >= min_tier && (!has_max_tier || 0 <= max_tier);
     }
@@ -734,8 +741,25 @@ static bool tier_probes_match(TierPartProbe *probes, int nprobes, const lp_id *c
             bool isnull = true;
             Datum dt = slot_getattr(pr->slot, pr->a_tier, &isnull);
             int16 t = isnull ? -1 : DatumGetInt16(dt);
+            bool mask_ok = true;
+            if (has_mask_filter && pr->a_mask != InvalidAttrNumber) {
+                bool mnull = true;
+                Datum dm = slot_getattr(pr->slot, pr->a_mask, &mnull);
+                lp_mask256 row_m; lp_mask256_zero(&row_m);
+                if (!mnull) {
+                    if (pr->mask_type == INT8OID) lp_mask256_from64((lp_mask)DatumGetInt64(dm), &row_m);
+                    else memcpy(&row_m, DatumGetPointer(dm), sizeof(lp_mask256));
+                }
+                for (int w = 0; w < LP_MASK256_WORDS; w++) {
+                    if ((row_m.w[w] & req_mask->w[w]) != req_mask->w[w] ||
+                        (row_m.w[w] & forbid_mask->w[w]) != 0) {
+                        mask_ok = false;
+                        break;
+                    }
+                }
+            }
             ExecClearTuple(pr->slot);
-            if (t >= min_tier && (!has_max_tier || t <= max_tier)) {
+            if (mask_ok && t >= min_tier && (!has_max_tier || t <= max_tier)) {
                 if (out_tier) *out_tier = t;
                 return true;
             }
@@ -744,9 +768,16 @@ static bool tier_probes_match(TierPartProbe *probes, int nprobes, const lp_id *c
     return false;
 }
 
+static bool tier_probes_match(TierPartProbe *probes, int nprobes, const lp_id *cid,
+                              int16 min_tier, bool has_max_tier, int16 max_tier, int16 *out_tier){
+    return tier_probes_match_masked(probes, nprobes, cid, min_tier, has_max_tier, max_tier,
+                                    false, NULL, NULL, out_tier);
+}
+
 static void knn_advance_partition(KnnPartScan *sc, const double query[4], const double uquery[4],
                                   bool angular, int16 min_tier, bool has_max_tier, int16 max_tier,
                                   TierPartProbe *tprobes, int ntprobes, bool use_tprobes,
+                                  bool has_mask_filter, const lp_mask256 *req_mask, const lp_mask256 *forbid_mask,
                                   const lp_id *exclude_id, KnnCand *top, int *count, int k){
     while (index_getnext_slot(sc->scan, ForwardScanDirection, sc->slot)) {
         CHECK_FOR_INTERRUPTS();
@@ -771,19 +802,20 @@ static void knn_advance_partition(KnnPartScan *sc, const double query[4], const 
         bool id_ok = !exclude_id || memcmp(id_bytes, exclude_id->b, sizeof(lp_id)) != 0;
         bool competitive = !(*count >= k && !isnan(dist) && dist > top[k - 1].distance);
         bool tier_ok = true;
-        if (id_ok && competitive && !isnan(dist) && (min_tier > 0 || has_max_tier)) {
+        if (id_ok && competitive && !isnan(dist) && (min_tier > 0 || has_max_tier || has_mask_filter)) {
             lp_id cid;
             memcpy(cid.b, id_bytes, sizeof(lp_id));
             if (use_tprobes) {
-                tier_ok = tier_probes_match(tprobes, ntprobes, &cid, min_tier, has_max_tier, max_tier, &tier);
+                tier_ok = tier_probes_match_masked(tprobes, ntprobes, &cid, min_tier, has_max_tier, max_tier,
+                                                   has_mask_filter, req_mask, forbid_mask, &tier);
             } else if (lp_tier0_codepoint(lp_pg_tier0(), &cid) >= 0) {
                 tier = 0;
-                tier_ok = tier >= min_tier && (!has_max_tier || tier <= max_tier);
+                tier_ok = !has_mask_filter && tier >= min_tier && (!has_max_tier || tier <= max_tier);
             } else {
                 int16 pt = -1;
                 lp_pg_lookup_entity_tiers(&cid, 1, &pt);
                 tier = pt >= 0 ? pt : 0;
-                tier_ok = tier >= min_tier && (!has_max_tier || tier <= max_tier);
+                tier_ok = !has_mask_filter && tier >= min_tier && (!has_max_tier || tier <= max_tier);
             }
         }
         if (tier_ok && id_ok && competitive && !isnan(dist)) {
@@ -810,8 +842,9 @@ static void knn_advance_partition(KnnPartScan *sc, const double query[4], const 
     sc->active = false;
 }
 
-int lp_pg_knn4d(const double query[4], int k, bool angular, int16 min_tier, bool has_max_tier, int16 max_tier,
-                const lp_id *exclude_id, PgKnnHit *out, MemoryContext result_ctx){
+static int lp_pg_knn4d_impl(const double query[4], int k, bool angular, int16 min_tier, bool has_max_tier, int16 max_tier,
+                            bool has_mask_filter, const lp_mask256 *req_mask, const lp_mask256 *forbid_mask,
+                            const lp_id *exclude_id, PgKnnHit *out, MemoryContext result_ctx){
     if (k <= 0 || (has_max_tier && min_tier > max_tier)) return 0;
     Oid target = lp_pg_relation("entity");
     const char *selected[] = {"id", "coord"};
@@ -839,8 +872,8 @@ int lp_pg_knn4d(const double query[4], int k, bool angular, int16 min_tier, bool
     bool use_tprobes = false;
 
     PG_TRY(); {
-        if (min_tier > 0)
-            use_tprobes = tier_probes_open(min_tier, has_max_tier, max_tier, snap, &tprobes, &ntprobes);
+        if (min_tier > 0 || has_mask_filter)
+            use_tprobes = tier_probes_open(min_tier > 0 ? min_tier : 1, has_max_tier, max_tier, snap, &tprobes, &ntprobes);
         for (int p = 0; p < nparts; p++) {
             KnnPartScan *sc = &scans[p];
             Oid gist_oid = aux[p];
@@ -861,7 +894,8 @@ int lp_pg_knn4d(const double query[4], int k, bool angular, int16 min_tier, bool
             sc->scan = index_beginscan(sc->part, sc->idx, snap, NULL, 0, 1);
             index_rescan(sc->scan, NULL, 0, &okey, 1);
             knn_advance_partition(sc, query, uquery, angular, min_tier, has_max_tier, max_tier,
-                                  tprobes, ntprobes, use_tprobes, exclude_id, top, &found, k);
+                                  tprobes, ntprobes, use_tprobes, has_mask_filter, req_mask, forbid_mask,
+                                  exclude_id, top, &found, k);
             if (sc->active) active_count++;
         }
 
@@ -877,7 +911,8 @@ int lp_pg_knn4d(const double query[4], int k, bool angular, int16 min_tier, bool
             if (found >= k && (isnan(scans[best_p].bound) || scans[best_p].bound > top[k - 1].distance))
                 break;
             knn_advance_partition(&scans[best_p], query, uquery, angular, min_tier, has_max_tier, max_tier,
-                                  tprobes, ntprobes, use_tprobes, exclude_id, top, &found, k);
+                                  tprobes, ntprobes, use_tprobes, has_mask_filter, req_mask, forbid_mask,
+                                  exclude_id, top, &found, k);
             if (!scans[best_p].active) active_count--;
         }
     } PG_FINALLY(); {
@@ -912,6 +947,64 @@ int lp_pg_knn4d(const double query[4], int k, bool angular, int16 min_tier, bool
     MemoryContextSwitchTo(old);
     pfree(top);
     return found;
+}
+
+int lp_pg_knn4d(const double query[4], int k, bool angular, int16 min_tier, bool has_max_tier, int16 max_tier,
+                const lp_id *exclude_id, PgKnnHit *out, MemoryContext result_ctx){
+    return lp_pg_knn4d_impl(query, k, angular, min_tier, has_max_tier, max_tier, false, NULL, NULL, exclude_id, out, result_ctx);
+}
+
+static bool bits_array_to_mask256(ArrayType *a, lp_mask256 *out){
+    lp_mask256_zero(out);
+    if (!a) return false;
+    Datum *v; bool *nulls; int c;
+    deconstruct_array(a, INT2OID, 2, true, TYPALIGN_SHORT, &v, &nulls, &c);
+    bool any = false;
+    for (int i = 0; i < c; i++) {
+        if (nulls[i]) ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED), errmsg("laplace_knn4d_masked: bit array cannot contain nulls")));
+        int16 b = DatumGetInt16(v[i]);
+        if (b < 0 || b >= LP_MASK256_BITS)
+            ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("laplace_knn4d_masked: bit %d out of range 0..255", (int)b)));
+        lp_mask256_set_bit(out, (uint32)b);
+        any = true;
+    }
+    return any;
+}
+
+PG_FUNCTION_INFO_V1(laplace_knn4d_masked);
+Datum laplace_knn4d_masked(PG_FUNCTION_ARGS){
+    TupleDesc descriptor;
+    Tuplestorestate *output = set_begin(fcinfo, "laplace_knn4d_masked", &descriptor);
+    if (PG_ARGISNULL(0)) return (Datum)0;
+    const double *q = point_of(PG_GETARG_DATUM(0));
+    int32 k = PG_ARGISNULL(1) ? 16 : PG_GETARG_INT32(1);
+    bool angular = PG_ARGISNULL(2) ? false : PG_GETARG_BOOL(2);
+    int16 min_tier = PG_ARGISNULL(3) ? 1 : PG_GETARG_INT16(3);
+    bool has_max_tier = (PG_NARGS() > 4 && !PG_ARGISNULL(4));
+    int16 max_tier = has_max_tier ? PG_GETARG_INT16(4) : 0;
+    lp_mask256 req_m, forbid_m;
+    bool has_req = (PG_NARGS() > 5 && !PG_ARGISNULL(5)) ? bits_array_to_mask256(PG_GETARG_ARRAYTYPE_P(5), &req_m) : (lp_mask256_zero(&req_m), false);
+    bool has_forbid = (PG_NARGS() > 6 && !PG_ARGISNULL(6)) ? bits_array_to_mask256(PG_GETARG_ARRAYTYPE_P(6), &forbid_m) : (lp_mask256_zero(&forbid_m), false);
+    if (k < 0) ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("laplace_knn4d_masked: k must be non-negative")));
+    if (k == 0 || (has_max_tier && min_tier > max_tier)) return (Datum)0;
+    PgKnnHit *hits = palloc((Size)k * sizeof(*hits));
+    int found = lp_pg_knn4d_impl(q, k, angular, min_tier, has_max_tier, max_tier,
+                                 has_req || has_forbid, &req_m, &forbid_m, NULL, hits, CurrentMemoryContext);
+    for (int i = 0; i < found; i++) {
+        Datum v[5] = {
+            Int64GetDatum((int64)i + 1),
+            id_datum(&hits[i].id),
+            Int16GetDatum(hits[i].tier),
+            hits[i].coord,
+            Float8GetDatum(hits[i].distance)
+        };
+        bool nl[5] = {false, false, false, false, false};
+        set_put(fcinfo, output, descriptor, v, nl);
+        pfree(DatumGetPointer(v[1]));
+        pfree(DatumGetPointer(v[3]));
+    }
+    pfree(hits);
+    return (Datum)0;
 }
 
 PG_FUNCTION_INFO_V1(laplace_knn4d);

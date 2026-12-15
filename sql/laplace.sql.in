@@ -41,6 +41,69 @@ CREATE TYPE @extschema@.blake3 (
 CREATE CAST (bytea AS @extschema@.blake3) WITH FUNCTION @extschema@.blake3_from_bytea(bytea) AS ASSIGNMENT;
 CREATE CAST (@extschema@.blake3 AS bytea) WITH FUNCTION @extschema@.blake3_send(@extschema@.blake3) AS ASSIGNMENT;
 
+CREATE TYPE @extschema@.mask256;
+
+CREATE FUNCTION @extschema@.mask256_in(cstring) RETURNS @extschema@.mask256
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'mask256_in';
+
+CREATE FUNCTION @extschema@.mask256_out(@extschema@.mask256) RETURNS cstring
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'mask256_out';
+
+CREATE FUNCTION @extschema@.mask256_recv(internal) RETURNS @extschema@.mask256
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'mask256_recv';
+
+CREATE FUNCTION @extschema@.mask256_send(@extschema@.mask256) RETURNS bytea
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'mask256_send';
+
+CREATE TYPE @extschema@.mask256 (
+    INTERNALLENGTH = 32,
+    INPUT = @extschema@.mask256_in,
+    OUTPUT = @extschema@.mask256_out,
+    RECEIVE = @extschema@.mask256_recv,
+    SEND = @extschema@.mask256_send,
+    ALIGNMENT = double,
+    STORAGE = plain
+);
+
+CREATE FUNCTION @extschema@.mask256_from_int8(bigint) RETURNS @extschema@.mask256
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'mask256_from_int8';
+
+CREATE FUNCTION @extschema@.mask256_to_int8(@extschema@.mask256) RETURNS bigint
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'mask256_to_int8';
+
+CREATE FUNCTION @extschema@.mask256_eq(@extschema@.mask256, @extschema@.mask256) RETURNS boolean
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'mask256_eq';
+
+CREATE FUNCTION @extschema@.mask256_ne(@extschema@.mask256, @extschema@.mask256) RETURNS boolean
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'mask256_ne';
+
+CREATE FUNCTION @extschema@.laplace_mask256_has(@extschema@.mask256, smallint) RETURNS boolean
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_mask256_has';
+
+CREATE FUNCTION @extschema@.laplace_mask256_has_all(@extschema@.mask256, smallint[]) RETURNS boolean
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_mask256_has_all';
+
+CREATE FUNCTION @extschema@.laplace_mask256_has_any(@extschema@.mask256, smallint[]) RETURNS boolean
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_mask256_has_any';
+
+CREATE FUNCTION @extschema@.laplace_mask256_extract_value(@extschema@.mask256, internal, internal) RETURNS internal
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_mask256_extract_value';
+
+CREATE CAST (bigint AS @extschema@.mask256) WITH FUNCTION @extschema@.mask256_from_int8(bigint) AS ASSIGNMENT;
+CREATE CAST (@extschema@.mask256 AS bigint) WITH FUNCTION @extschema@.mask256_to_int8(@extschema@.mask256) AS ASSIGNMENT;
+
 CREATE TYPE @extschema@.laplace_box4d;
 
 CREATE FUNCTION @extschema@.laplace_box4d_in(cstring) RETURNS @extschema@.laplace_box4d
@@ -909,6 +972,65 @@ CREATE OPERATOR CLASS @extschema@.laplace_mask_ops
     STORAGE smallint ,
     FUNCTION 2 (bigint, bigint) @extschema@.laplace_mask_extract_value(bigint,internal,internal) ,
     FUNCTION 3 (bigint, bigint) @extschema@.laplace_mask_extract_query(internal,internal,smallint,internal,internal,internal,internal);
+
+CREATE OPERATOR @extschema@.= (
+    LEFTARG = @extschema@.mask256,
+    RIGHTARG = @extschema@.mask256,
+    FUNCTION = @extschema@.mask256_eq,
+    COMMUTATOR = OPERATOR(@extschema@.=),
+    NEGATOR = OPERATOR(@extschema@.<>),
+    RESTRICT = eqsel,
+    JOIN = eqjoinsel
+);
+
+CREATE OPERATOR @extschema@.<> (
+    LEFTARG = @extschema@.mask256,
+    RIGHTARG = @extschema@.mask256,
+    FUNCTION = @extschema@.mask256_ne,
+    COMMUTATOR = OPERATOR(@extschema@.<>),
+    NEGATOR = OPERATOR(@extschema@.=),
+    RESTRICT = neqsel,
+    JOIN = neqjoinsel
+);
+
+CREATE OPERATOR @extschema@.? (
+    LEFTARG = @extschema@.mask256,
+    RIGHTARG = smallint,
+    FUNCTION = @extschema@.laplace_mask256_has,
+    RESTRICT = @extschema@.laplace_mask_sel,
+    JOIN = @extschema@.laplace_mask_joinsel
+);
+
+CREATE OPERATOR @extschema@.?& (
+    LEFTARG = @extschema@.mask256,
+    RIGHTARG = smallint[],
+    FUNCTION = @extschema@.laplace_mask256_has_all,
+    RESTRICT = @extschema@.laplace_mask_sel,
+    JOIN = @extschema@.laplace_mask_joinsel
+);
+
+CREATE OPERATOR @extschema@.?| (
+    LEFTARG = @extschema@.mask256,
+    RIGHTARG = smallint[],
+    FUNCTION = @extschema@.laplace_mask256_has_any,
+    RESTRICT = @extschema@.laplace_mask_sel,
+    JOIN = @extschema@.laplace_mask_joinsel
+);
+
+CREATE OPERATOR FAMILY @extschema@.laplace_mask256_ops USING gin;
+ALTER OPERATOR FAMILY @extschema@.laplace_mask256_ops USING gin ADD
+    OPERATOR 1 @extschema@.?( @extschema@.mask256, smallint ) ,
+    OPERATOR 2 @extschema@.?&( @extschema@.mask256, smallint[] ) ,
+    OPERATOR 3 @extschema@.?|( @extschema@.mask256, smallint[] ) ,
+    FUNCTION 1 (@extschema@.mask256, @extschema@.mask256) pg_catalog.btint2cmp(smallint, smallint) ,
+    FUNCTION 4 (@extschema@.mask256, @extschema@.mask256) @extschema@.laplace_mask_consistent(internal, smallint, internal, integer, internal, internal, internal, internal) ,
+    FUNCTION 6 (@extschema@.mask256, @extschema@.mask256) @extschema@.laplace_mask_triconsistent(internal, smallint, internal, integer, internal, internal, internal);
+
+CREATE OPERATOR CLASS @extschema@.laplace_mask256_ops
+    FOR TYPE @extschema@.mask256 USING gin FAMILY @extschema@.laplace_mask256_ops AS
+    STORAGE smallint ,
+    FUNCTION 2 (@extschema@.mask256, @extschema@.mask256) @extschema@.laplace_mask256_extract_value(@extschema@.mask256, internal, internal) ,
+    FUNCTION 3 (@extschema@.mask256, @extschema@.mask256) @extschema@.laplace_mask_extract_query(internal, internal, smallint, internal, internal, internal, internal);
 
 CREATE OPERATOR FAMILY @extschema@.laplace_path4d_ops USING gist;
 ALTER OPERATOR FAMILY @extschema@.laplace_path4d_ops USING gist ADD

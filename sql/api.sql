@@ -1090,3 +1090,52 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_prompt_languages(
     OUT score integer) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 10 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_prompt_languages';
+
+-- Fixed-width 256-bit inline multi-bank carrier mask256 functions (type/casts/opclass live in laplace.sql.in).
+CREATE OR REPLACE FUNCTION @extschema@.laplace_mask256_slot(bank text, value text) RETURNS @extschema@.mask256
+    LANGUAGE c STABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_mask256_slot';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_mask256_field(bank text) RETURNS @extschema@.mask256
+    LANGUAGE c STABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_mask256_field';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_mask256_value(mask @extschema@.mask256, bank text) RETURNS smallint
+    LANGUAGE c STABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_mask256_value';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_mask256_has_value(mask @extschema@.mask256, bank text, value text) RETURNS boolean
+    LANGUAGE c STABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_mask256_has_value';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_mask256_valid(mask @extschema@.mask256) RETURNS boolean
+    LANGUAGE c STABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_mask256_valid';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_mask256_merge(a @extschema@.mask256, b @extschema@.mask256) RETURNS @extschema@.mask256
+    LANGUAGE c STABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_mask256_merge';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_mask256_and(a @extschema@.mask256, b @extschema@.mask256) RETURNS @extschema@.mask256
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_mask256_and';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_mask256_or(a @extschema@.mask256, b @extschema@.mask256) RETURNS @extschema@.mask256
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_mask256_or';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_knn4d_masked(
+    query @extschema:postgis@.geometry,
+    k integer DEFAULT 16,
+    angular boolean DEFAULT false,
+    min_tier smallint DEFAULT 1,
+    max_tier smallint DEFAULT NULL,
+    req_bits smallint[] DEFAULT NULL,
+    forbid_bits smallint[] DEFAULT NULL,
+    OUT ordinal bigint,
+    OUT id @extschema@.blake3,
+    OUT tier smallint,
+    OUT coord @extschema:postgis@.geometry,
+    OUT distance double precision) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_knn4d_masked';

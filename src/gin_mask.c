@@ -239,3 +239,213 @@ Datum laplace_mask_joinsel(PG_FUNCTION_ARGS)
     (void)fcinfo;
     PG_RETURN_FLOAT8(0.01);
 }
+
+/* ---------------------------------------------------------------- Fixed-width 256-bit inline mask256 (STORAGE = plain, 32 bytes) */
+static int hex_nibble(char c){
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static lp_mask256 *mask256_alloc(const lp_mask256 *src){
+    lp_mask256 *out = (lp_mask256 *)palloc(sizeof(lp_mask256));
+    if (src) *out = *src;
+    else lp_mask256_zero(out);
+    return out;
+}
+
+PG_FUNCTION_INFO_V1(mask256_in);
+Datum mask256_in(PG_FUNCTION_ARGS){
+    const char *s = PG_GETARG_CSTRING(0);
+    while (*s == ' ' || *s == '\t') s++;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) len--;
+    if (len == 0 || len > 64)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+                        errmsg("invalid input syntax for type mask256: \"%s\"", PG_GETARG_CSTRING(0))));
+    lp_mask256 *m = mask256_alloc(NULL);
+    for (size_t i = 0; i < len; i++) {
+        int nib = hex_nibble(s[len - 1 - i]);
+        if (nib < 0)
+            ereport(ERROR, (errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+                            errmsg("invalid hex character in mask256: \"%s\"", PG_GETARG_CSTRING(0))));
+        uint32 bit = (uint32)(i * 4u);
+        m->w[bit >> 6] |= ((uint64)nib) << (bit & 63u);
+    }
+    PG_RETURN_POINTER(m);
+}
+
+PG_FUNCTION_INFO_V1(mask256_out);
+Datum mask256_out(PG_FUNCTION_ARGS){
+    const lp_mask256 *m = (const lp_mask256 *)PG_GETARG_POINTER(0);
+    char *out = (char *)palloc(65);
+    snprintf(out, 65, "%016llx%016llx%016llx%016llx",
+             (unsigned long long)m->w[3], (unsigned long long)m->w[2],
+             (unsigned long long)m->w[1], (unsigned long long)m->w[0]);
+    PG_RETURN_CSTRING(out);
+}
+
+PG_FUNCTION_INFO_V1(mask256_recv);
+Datum mask256_recv(PG_FUNCTION_ARGS){
+    StringInfo buf = (StringInfo)PG_GETARG_POINTER(0);
+    lp_mask256 *m = mask256_alloc(NULL);
+    if (buf->len - buf->cursor != 32)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                        errmsg("mask256_recv: expected 32 bytes")));
+    memcpy(m->w, buf->data + buf->cursor, 32);
+    buf->cursor += 32;
+    PG_RETURN_POINTER(m);
+}
+
+PG_FUNCTION_INFO_V1(mask256_send);
+Datum mask256_send(PG_FUNCTION_ARGS){
+    const lp_mask256 *m = (const lp_mask256 *)PG_GETARG_POINTER(0);
+    bytea *b = bytes_datum((const uint8 *)m->w, 32);
+    PG_RETURN_BYTEA_P(b);
+}
+
+PG_FUNCTION_INFO_V1(mask256_from_int8);
+Datum mask256_from_int8(PG_FUNCTION_ARGS){
+    lp_mask256 *m = mask256_alloc(NULL);
+    lp_mask256_from64((lp_mask)PG_GETARG_INT64(0), m);
+    PG_RETURN_POINTER(m);
+}
+
+PG_FUNCTION_INFO_V1(mask256_to_int8);
+Datum mask256_to_int8(PG_FUNCTION_ARGS){
+    const lp_mask256 *m = (const lp_mask256 *)PG_GETARG_POINTER(0);
+    PG_RETURN_INT64((int64)m->w[0]);
+}
+
+PG_FUNCTION_INFO_V1(mask256_eq);
+Datum mask256_eq(PG_FUNCTION_ARGS){
+    const lp_mask256 *a = (const lp_mask256 *)PG_GETARG_POINTER(0);
+    const lp_mask256 *b = (const lp_mask256 *)PG_GETARG_POINTER(1);
+    PG_RETURN_BOOL(memcmp(a->w, b->w, 32) == 0);
+}
+
+PG_FUNCTION_INFO_V1(mask256_ne);
+Datum mask256_ne(PG_FUNCTION_ARGS){
+    const lp_mask256 *a = (const lp_mask256 *)PG_GETARG_POINTER(0);
+    const lp_mask256 *b = (const lp_mask256 *)PG_GETARG_POINTER(1);
+    PG_RETURN_BOOL(memcmp(a->w, b->w, 32) != 0);
+}
+
+PG_FUNCTION_INFO_V1(laplace_mask256_slot);
+Datum laplace_mask256_slot(PG_FUNCTION_ARGS){
+    MaskBinding *binding = mask_binding(fcinfo, 0, 1);
+    lp_mask256 value; lp_mask256_zero(&value);
+    if (binding->slot < 0 || !lp_mask256_put(&value, binding->bank, (uint32)binding->slot)) PG_RETURN_NULL();
+    PG_RETURN_POINTER(mask256_alloc(&value));
+}
+
+PG_FUNCTION_INFO_V1(laplace_mask256_field);
+Datum laplace_mask256_field(PG_FUNCTION_ARGS){
+    const lp_bank *bank = mask_binding(fcinfo, 0, -1)->bank;
+    lp_mask256 value; lp_mask256_zero(&value);
+    uint32 w = lp_bank_word(bank);
+    if (w < LP_MASK256_WORDS) value.w[w] = lp_bank_word_field(bank);
+    PG_RETURN_POINTER(mask256_alloc(&value));
+}
+
+PG_FUNCTION_INFO_V1(laplace_mask256_value);
+Datum laplace_mask256_value(PG_FUNCTION_ARGS){
+    const lp_mask256 *m = (const lp_mask256 *)PG_GETARG_POINTER(0);
+    PG_RETURN_INT16((int16)lp_mask256_get(m, mask_binding(fcinfo, 1, -1)->bank));
+}
+
+PG_FUNCTION_INFO_V1(laplace_mask256_has_value);
+Datum laplace_mask256_has_value(PG_FUNCTION_ARGS){
+    const lp_mask256 *m = (const lp_mask256 *)PG_GETARG_POINTER(0);
+    MaskBinding *binding = mask_binding(fcinfo, 1, 2);
+    PG_RETURN_BOOL(binding->slot >= 0 && lp_mask256_has(m, binding->bank, (uint32)binding->slot));
+}
+
+PG_FUNCTION_INFO_V1(laplace_mask256_valid);
+Datum laplace_mask256_valid(PG_FUNCTION_ARGS){
+    const lp_mask256 *m = (const lp_mask256 *)PG_GETARG_POINTER(0);
+    lp_mask256 z, merged; lp_mask256_zero(&z);
+    PG_RETURN_BOOL(lp_mask256_merge(lp_pg_highway(), m, &z, &merged));
+}
+
+PG_FUNCTION_INFO_V1(laplace_mask256_merge);
+Datum laplace_mask256_merge(PG_FUNCTION_ARGS){
+    const lp_mask256 *a = (const lp_mask256 *)PG_GETARG_POINTER(0);
+    const lp_mask256 *b = (const lp_mask256 *)PG_GETARG_POINTER(1);
+    lp_mask256 merged;
+    if (!lp_mask256_merge(lp_pg_highway(), a, b, &merged))
+        ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
+                        errmsg("laplace: conflicting enum values or reserved bits in mask256 merge")));
+    PG_RETURN_POINTER(mask256_alloc(&merged));
+}
+
+PG_FUNCTION_INFO_V1(laplace_mask256_and);
+Datum laplace_mask256_and(PG_FUNCTION_ARGS){
+    const lp_mask256 *a = (const lp_mask256 *)PG_GETARG_POINTER(0);
+    const lp_mask256 *b = (const lp_mask256 *)PG_GETARG_POINTER(1);
+    lp_mask256 *out = mask256_alloc(NULL);
+    for (int i = 0; i < LP_MASK256_WORDS; i++) out->w[i] = a->w[i] & b->w[i];
+    PG_RETURN_POINTER(out);
+}
+
+PG_FUNCTION_INFO_V1(laplace_mask256_or);
+Datum laplace_mask256_or(PG_FUNCTION_ARGS){
+    const lp_mask256 *a = (const lp_mask256 *)PG_GETARG_POINTER(0);
+    const lp_mask256 *b = (const lp_mask256 *)PG_GETARG_POINTER(1);
+    lp_mask256 *out = mask256_alloc(NULL);
+    for (int i = 0; i < LP_MASK256_WORDS; i++) out->w[i] = a->w[i] | b->w[i];
+    PG_RETURN_POINTER(out);
+}
+
+PG_FUNCTION_INFO_V1(laplace_mask256_extract_value);
+Datum laplace_mask256_extract_value(PG_FUNCTION_ARGS){
+    const lp_mask256 *m = (const lp_mask256 *)PG_GETARG_POINTER(0);
+    int32 *n = (int32 *)PG_GETARG_POINTER(1);
+    int total = 0;
+    for (int w = 0; w < LP_MASK256_WORDS; w++) total += __builtin_popcountll(m->w[w]);
+    Datum *k = palloc(sizeof(Datum) * (total ? total : 1));
+    int c = 0;
+    for (int w = 0; w < LP_MASK256_WORDS; w++) {
+        uint64 v = m->w[w];
+        while (v) {
+            int bit = __builtin_ctzll(v);
+            k[c++] = Int16GetDatum((int16)(w * 64 + bit));
+            v &= v - 1u;
+        }
+    }
+    *n = c;
+    PG_RETURN_POINTER(k);
+}
+
+PG_FUNCTION_INFO_V1(laplace_mask256_has);
+Datum laplace_mask256_has(PG_FUNCTION_ARGS){
+    const lp_mask256 *m = (const lp_mask256 *)PG_GETARG_POINTER(0);
+    int16 bit = PG_GETARG_INT16(1);
+    PG_RETURN_BOOL(bit >= 0 && lp_mask256_has_bit(m, (uint32)bit));
+}
+
+static bool mask256_has_array(const lp_mask256 *m, ArrayType *a, bool all){
+    Datum *v; bool *nulls; int c;
+    deconstruct_array(a, INT2OID, 2, true, TYPALIGN_SHORT, &v, &nulls, &c);
+    for (int i = 0; i < c; i++)
+        if (nulls[i]) ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED), errmsg("laplace: mask bit arrays cannot contain nulls")));
+    for (int i = 0; i < c; i++) {
+        int16 bit = DatumGetInt16(v[i]);
+        bool has = (bit >= 0 && lp_mask256_has_bit(m, (uint32)bit));
+        if (all && !has) return false;
+        if (!all && has) return true;
+    }
+    return all;
+}
+
+PG_FUNCTION_INFO_V1(laplace_mask256_has_all);
+Datum laplace_mask256_has_all(PG_FUNCTION_ARGS){
+    PG_RETURN_BOOL(mask256_has_array((const lp_mask256 *)PG_GETARG_POINTER(0), PG_GETARG_ARRAYTYPE_P(1), true));
+}
+
+PG_FUNCTION_INFO_V1(laplace_mask256_has_any);
+Datum laplace_mask256_has_any(PG_FUNCTION_ARGS){
+    PG_RETURN_BOOL(mask256_has_array((const lp_mask256 *)PG_GETARG_POINTER(0), PG_GETARG_ARRAYTYPE_P(1), false));
+}
