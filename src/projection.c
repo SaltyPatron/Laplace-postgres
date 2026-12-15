@@ -623,7 +623,7 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
 
     char *hw_hex = NULL;
     const char *hw_opt = GetConfigOption("laplace.highway", true, false);
-    if ((hw_opt && *hw_opt) || getenv("LAPLACE_HIGHWAY")) {
+    if (hw_opt && *hw_opt) {
         uint8 hw_fp[32];
         lp_highway_fingerprint(lp_pg_highway(), hw_fp);
         hw_hex = hex32_str(hw_fp);
