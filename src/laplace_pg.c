@@ -1225,23 +1225,73 @@ Datum laplace_consensus_stats(PG_FUNCTION_ARGS)
         CHECK_FOR_INTERRUPTS();
         Relation part = table_open(parts[p], AccessShareLock);
         AttrNumber a_matches = get_attnum(parts[p], "matches");
-        TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
-        TupleTableSlot *slot = table_slot_create(part, NULL);
-        while (table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
-            CHECK_FOR_INTERRUPTS();
-            bool isnull = false;
-            Datum dm = slot_getattr(slot, a_matches, &isnull);
-            if (isnull) continue;
-            int64 m = DatumGetInt64(dm);
-            if (m > 0) {
-                con_rows++;
-                sum_m += (double)m;
-                if (m > max_m) max_m = m;
-                if (m >= 2) multi_rows++;
+        Oid st_idx = InvalidOid;
+        List *idxs = RelationGetIndexList(part);
+        ListCell *lc;
+        foreach(lc, idxs) {
+            Oid ioid = lfirst_oid(lc);
+            Relation cand = index_open(ioid, AccessShareLock);
+            /* consensus_standing is partial (WHERE matches > 0) with matches as key 2. */
+            if (cand->rd_rel->relam == BTREE_AM_OID && cand->rd_index &&
+                cand->rd_index->indisvalid && cand->rd_index->indisready && cand->rd_index->indislive &&
+                cand->rd_indpred != NIL && cand->rd_index->indnkeyatts >= 2 &&
+                cand->rd_index->indkey.values[1] == a_matches &&
+                index_can_return(cand, 2)) {
+                st_idx = ioid;
+                index_close(cand, NoLock);
+                break;
             }
+            index_close(cand, NoLock);
+        }
+        list_free(idxs);
+
+        TupleTableSlot *slot = table_slot_create(part, NULL);
+        if (OidIsValid(st_idx)) {
+            Relation idx = index_open(st_idx, AccessShareLock);
+            IndexScanDesc iscan = index_beginscan(part, idx, snap, NULL, 0, 0);
+            iscan->xs_want_itup = true;
+            index_rescan(iscan, NULL, 0, NULL, 0);
+            Buffer vmbuf = InvalidBuffer;
+            ItemPointer tid;
+            while ((tid = index_getnext_tid(iscan, ForwardScanDirection)) != NULL) {
+                CHECK_FOR_INTERRUPTS();
+                if (!VM_ALL_VISIBLE(part, ItemPointerGetBlockNumber(tid), &vmbuf)) {
+                    if (!index_fetch_heap(iscan, slot)) continue;
+                    ExecClearTuple(slot);
+                }
+                bool isnull = false;
+                Datum dm = index_getattr(iscan->xs_itup, 2, iscan->xs_itupdesc, &isnull);
+                if (isnull) continue;
+                int64 m = DatumGetInt64(dm);
+                if (m > 0) {
+                    con_rows++;
+                    sum_m += (double)m;
+                    if (m > max_m) max_m = m;
+                    if (m >= 2) multi_rows++;
+                }
+            }
+            if (vmbuf != InvalidBuffer) ReleaseBuffer(vmbuf);
+            index_endscan(iscan);
+            index_close(idx, NoLock);
+        } else {
+            TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
+            while (table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
+                CHECK_FOR_INTERRUPTS();
+                bool isnull = false;
+                Datum dm = slot_getattr(slot, a_matches, &isnull);
+                if (isnull) continue;
+                int64 m = DatumGetInt64(dm);
+                if (m > 0) {
+                    con_rows++;
+                    sum_m += (double)m;
+                    if (m > max_m) max_m = m;
+                    if (m >= 2) multi_rows++;
+                }
+                ExecClearTuple(slot);
+            }
+            table_endscan(scan);
         }
         ExecDropSingleTupleTableSlot(slot);
-        table_endscan(scan);
         table_close(part, NoLock);
     }
 
