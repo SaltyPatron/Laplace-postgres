@@ -454,7 +454,7 @@ void lp_pg_scan_claims_by_mask(lp_mask bits, lp_pg_path_visit visit, void *conte
     int nparts = lp_pg_canonical_partitions("physicality", &parts, NULL, NULL, NULL);
     Snapshot snapshot = GetActiveSnapshot();
     MemoryContext scratch = AllocSetContextCreate(CurrentMemoryContext, "Native mask scan tuple", ALLOCSET_SMALL_SIZES);
-    Size bm_mem = Max((Size)work_mem * 1024, (Size)64 * 1024 * 1024);
+    Size bm_mem = Min((Size)work_mem * 1024, (Size)32 * 1024 * 1024);
 
     PG_TRY();
     {

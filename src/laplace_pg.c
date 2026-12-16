@@ -11,6 +11,7 @@
 #include "fmgr.h"
 #include "funcapi.h"
 #include "access/htup_details.h"
+#include "access/visibilitymap.h"
 #include "catalog/pg_type.h"
 #include "catalog/namespace.h"
 #include "commands/extension.h"
@@ -1043,7 +1044,40 @@ Datum laplace_estate_summary(PG_FUNCTION_ARGS) {
     PG_RETURN_JSONB_P(JsonbValueToJsonb(root));
 }
 
-/* Planner SupportRequestRows hook so small ID arrays or page limits do not default to prorows=1000. */
+/* Planner SupportRequestRows hook so small ID arrays or page limits do not default to prorows=1000.
+ * Unrecognized functions return NULL so PostgreSQL honors their declared pg_proc.prorows. */
+static bool srf_const_int32(const List *args, int index, double *out)
+{
+    if (list_length(args) <= index) return false;
+    Node *arg = (Node *)list_nth(args, index);
+    if (IsA(arg, Const) && !((Const *)arg)->constisnull && ((Const *)arg)->consttype == INT4OID) {
+        *out = (double)DatumGetInt32(((Const *)arg)->constvalue);
+        return true;
+    }
+    return false;
+}
+
+static bool srf_arg0_array_len(const List *args, double *out)
+{
+    if (list_length(args) < 1) return false;
+    Node *arg0 = (Node *)linitial(args);
+    if (IsA(arg0, Const)) {
+        Const *c = (Const *)arg0;
+        if (c->constisnull) { *out = 1.0; return true; }
+        if (get_element_type(c->consttype) != InvalidOid) {
+            ArrayType *a = DatumGetArrayTypeP(c->constvalue);
+            double n = (double)ArrayGetNItems(ARR_NDIM(a), ARR_DIMS(a));
+            *out = n < 1.0 ? 1.0 : n;
+            return true;
+        }
+    } else if (IsA(arg0, ArrayExpr)) {
+        double n = (double)list_length(((ArrayExpr *)arg0)->elements);
+        *out = n < 1.0 ? 1.0 : n;
+        return true;
+    }
+    return false;
+}
+
 PG_FUNCTION_INFO_V1(laplace_srf_support);
 Datum laplace_srf_support(PG_FUNCTION_ARGS) {
     Node *rawreq = (Node *)PG_GETARG_POINTER(0);
@@ -1052,104 +1086,74 @@ Datum laplace_srf_support(PG_FUNCTION_ARGS) {
         SupportRequestRows *req = (SupportRequestRows *)rawreq;
         if (req->node && IsA(req->node, FuncExpr)) {
             FuncExpr *fe = (FuncExpr *)req->node;
-            if (list_length(fe->args) >= 1) {
-                Node *arg0 = (Node *)linitial(fe->args);
-                double est = 16.0;
-                if (IsA(arg0, Const)) {
-                    Const *c = (Const *)arg0;
-                    if (c->constisnull) est = 1.0;
-                    else if (c->consttype == TEXTOID) est = 8.0;
-                    else if (get_element_type(c->consttype) != InvalidOid) {
-                        ArrayType *a = DatumGetArrayTypeP(c->constvalue);
-                        est = (double)ArrayGetNItems(ARR_NDIM(a), ARR_DIMS(a));
-                        if (est < 1.0) est = 1.0;
-                    }
-                } else if (IsA(arg0, ArrayExpr)) {
-                    est = (double)list_length(((ArrayExpr *)arg0)->elements);
+            const char *fn = get_func_name(req->funcid);
+            if (fn && list_length(fe->args) >= 1) {
+                double est = 0.0;
+                bool matched = false;
+                double arr_n = 0.0;
+                bool has_arr = srf_arg0_array_len(fe->args, &arr_n);
+
+                if (strcmp(fn, "laplace_library_page") == 0) {
+                    est = srf_const_int32(fe->args, 1, &est) ? est : 64.0;
+                    matched = true;
+                } else if (strcmp(fn, "laplace_knn4d") == 0 || strcmp(fn, "laplace_knn4d_masked") == 0) {
+                    est = srf_const_int32(fe->args, 1, &est) ? est : 16.0;
+                    matched = true;
+                } else if (strcmp(fn, "laplace_hilbert_neighbors") == 0) {
+                    est = srf_const_int32(fe->args, 2, &est) ? (2.0 * est) : 32.0;
+                    matched = true;
+                } else if (strcmp(fn, "laplace_constellation_sample") == 0) {
+                    est = srf_const_int32(fe->args, 0, &est) ? est : 64.0;
+                    matched = true;
+                } else if (strcmp(fn, "laplace_leaderboard") == 0) {
+                    est = srf_const_int32(fe->args, 1, &est) ? est : 50.0;
+                    matched = true;
+                } else if (strcmp(fn, "laplace_browse_entities") == 0) {
+                    est = srf_const_int32(fe->args, 3, &est) ? est : 50.0;
+                    matched = true;
+                } else if (strcmp(fn, "laplace_lexical_resolve") == 0 || strcmp(fn, "laplace_named_entities") == 0) {
+                    est = srf_const_int32(fe->args, 2, &est) ? est : 20.0;
+                    matched = true;
+                } else if (strcmp(fn, "laplace_taxonomy_tree") == 0 || strcmp(fn, "laplace_search_code") == 0) {
+                    est = srf_const_int32(fe->args, 4, &est) ? est : 64.0;
+                    matched = true;
+                } else if (strcmp(fn, "laplace_entity_claims") == 0) {
+                    est = srf_const_int32(fe->args, 3, &est) ? est : 64.0;
+                    matched = true;
+                } else if (strcmp(fn, "laplace_walk_trace") == 0) {
+                    est = srf_const_int32(fe->args, 2, &est) ? est : 64.0;
+                    matched = true;
+                } else if (strcmp(fn, "laplace_replay_export") == 0) {
+                    est = 10000.0;
+                    matched = true;
+                } else if (strcmp(fn, "laplace_response_field") == 0) {
+                    double k = 32.0;
+                    (void)srf_const_int32(fe->args, 1, &k);
+                    est = (has_arr ? arr_n : 8.0) * k * 2.0;
+                    matched = true;
+                } else if (has_arr && (strcmp(fn, "laplace_below") == 0 || strcmp(fn, "laplace_containers") == 0 ||
+                                       strcmp(fn, "laplace_paths") == 0 || strcmp(fn, "laplace_contained") == 0)) {
+                    est = arr_n * 16.0;
+                    matched = true;
+                } else if (has_arr && (strcmp(fn, "laplace_forward") == 0 || strcmp(fn, "laplace_forward_suffix") == 0 ||
+                                       strcmp(fn, "laplace_claims_each") == 0 || strcmp(fn, "laplace_fills") == 0)) {
+                    est = arr_n * 8.0;
+                    matched = true;
+                } else if (has_arr && (strcmp(fn, "laplace_text") == 0 || strcmp(fn, "laplace_physicalities") == 0 ||
+                                       strcmp(fn, "laplace_standings") == 0 || strcmp(fn, "laplace_labels") == 0 ||
+                                       strcmp(fn, "laplace_entity_coords") == 0 || strcmp(fn, "laplace_present_trunks") == 0 ||
+                                       strcmp(fn, "laplace_path_endpoints") == 0 || strcmp(fn, "laplace_holder_counts") == 0 ||
+                                       strcmp(fn, "laplace_witness_trust") == 0)) {
+                    est = arr_n;
+                    matched = true;
+                }
+
+                if (matched) {
                     if (est < 1.0) est = 1.0;
+                    if (est > 1e7) est = 1e7;
+                    req->rows = est;
+                    ret = (Node *)req;
                 }
-                const char *fn = get_func_name(req->funcid);
-                if (fn) {
-                    if (strcmp(fn, "laplace_library_page") == 0 && list_length(fe->args) >= 2) {
-                        Node *arg1 = (Node *)lsecond(fe->args);
-                        if (IsA(arg1, Const) && !((Const *)arg1)->constisnull)
-                            est = (double)DatumGetInt32(((Const *)arg1)->constvalue);
-                        else
-                            est = 64.0;
-                    } else if (strcmp(fn, "laplace_below") == 0 || strcmp(fn, "laplace_containers") == 0 ||
-                               strcmp(fn, "laplace_paths") == 0 || strcmp(fn, "laplace_contained") == 0) {
-                        est *= 16.0;
-                    } else if (strcmp(fn, "laplace_forward") == 0 || strcmp(fn, "laplace_forward_suffix") == 0 ||
-                               strcmp(fn, "laplace_claims_each") == 0 || strcmp(fn, "laplace_fills") == 0) {
-                        est *= 8.0;
-                    } else if (strcmp(fn, "laplace_replay_export") == 0) {
-                        est = 10000.0;
-                    } else if (strcmp(fn, "laplace_hilbert_neighbors") == 0 && list_length(fe->args) >= 3) {
-                        Node *arg2 = (Node *)lthird(fe->args);
-                        if (IsA(arg2, Const) && !((Const *)arg2)->constisnull)
-                            est = 2.0 * (double)DatumGetInt32(((Const *)arg2)->constvalue);
-                        else
-                            est = 32.0;
-                    } else if (strcmp(fn, "laplace_constellation_sample") == 0) {
-                        Node *a0 = (Node *)linitial(fe->args);
-                        if (IsA(a0, Const) && !((Const *)a0)->constisnull)
-                            est = (double)DatumGetInt32(((Const *)a0)->constvalue);
-                        else
-                            est = 64.0;
-                    } else if (strcmp(fn, "laplace_leaderboard") == 0) {
-                        if (list_length(fe->args) >= 2) {
-                            Node *a1 = (Node *)lsecond(fe->args);
-                            if (IsA(a1, Const) && !((Const *)a1)->constisnull)
-                                est = (double)DatumGetInt32(((Const *)a1)->constvalue);
-                            else
-                                est = 50.0;
-                        } else {
-                            est = 50.0;
-                        }
-                    } else if (strcmp(fn, "laplace_browse_entities") == 0) {
-                        if (list_length(fe->args) >= 4) {
-                            Node *a3 = (Node *)lfourth(fe->args);
-                            if (IsA(a3, Const) && !((Const *)a3)->constisnull)
-                                est = (double)DatumGetInt32(((Const *)a3)->constvalue);
-                            else
-                                est = 50.0;
-                        } else {
-                            est = 50.0;
-                        }
-                    } else if (strcmp(fn, "laplace_response_field") == 0) {
-                        double k = 32.0;
-                        if (list_length(fe->args) >= 2) {
-                            Node *a1 = (Node *)lsecond(fe->args);
-                            if (IsA(a1, Const) && !((Const *)a1)->constisnull)
-                                k = (double)DatumGetInt32(((Const *)a1)->constvalue);
-                        }
-                        est = est * k * 2.0;
-                    } else if (strcmp(fn, "laplace_lexical_resolve") == 0) {
-                        if (list_length(fe->args) >= 3) {
-                            Node *a2 = (Node *)lthird(fe->args);
-                            if (IsA(a2, Const) && !((Const *)a2)->constisnull)
-                                est = (double)DatumGetInt32(((Const *)a2)->constvalue);
-                            else
-                                est = 20.0;
-                        } else {
-                            est = 20.0;
-                        }
-                    } else if (strcmp(fn, "laplace_taxonomy_tree") == 0) {
-                        if (list_length(fe->args) >= 5) {
-                            Node *a4 = (Node *)list_nth(fe->args, 4);
-                            if (IsA(a4, Const) && !((Const *)a4)->constisnull)
-                                est = (double)DatumGetInt32(((Const *)a4)->constvalue);
-                            else
-                                est = 64.0;
-                        } else {
-                            est = 64.0;
-                        }
-                    }
-                }
-                if (est < 1.0) est = 1.0;
-                if (est > 1e7) est = 1e7;
-                req->rows = est;
-                ret = (Node *)req;
             }
         }
     }
@@ -1332,7 +1336,6 @@ Datum laplace_entity_tier_sample(PG_FUNCTION_ARGS)
     Oid target = lp_pg_relation(relname);
     const char *cols[] = { "tier" }, *col = NULL;
     Relation ep = lp_pg_read_parent(target, &col, cols, 1);
-    AttrNumber a_tier = get_attnum(target, "tier");
     table_close(ep, NoLock);
 
     const Oid *parts = NULL;
@@ -1369,12 +1372,13 @@ Datum laplace_entity_tier_sample(PG_FUNCTION_ARGS)
                 continue;
             }
             Relation part = table_open(parts[p], AccessShareLock);
+            AttrNumber p_tier = get_attnum(parts[p], "tier");
             TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
             TupleTableSlot *slot = table_slot_create(part, NULL);
             while (table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
                 CHECK_FOR_INTERRUPTS();
                 bool isnull = true;
-                Datum dt = slot_getattr(slot, a_tier, &isnull);
+                Datum dt = slot_getattr(slot, p_tier, &isnull);
                 if (!isnull) {
                     int16 tier = DatumGetInt16(dt);
                     if (tier >= 0 && tier <= 255) counts[tier]++;
@@ -1392,12 +1396,13 @@ Datum laplace_entity_tier_sample(PG_FUNCTION_ARGS)
             CHECK_FOR_INTERRUPTS();
             sampled++;
             Relation part = table_open(parts[p], AccessShareLock);
+            AttrNumber p_tier = get_attnum(parts[p], "tier");
             TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
             TupleTableSlot *slot = table_slot_create(part, NULL);
             while (table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
                 CHECK_FOR_INTERRUPTS();
                 bool isnull = true;
-                Datum dt = slot_getattr(slot, a_tier, &isnull);
+                Datum dt = slot_getattr(slot, p_tier, &isnull);
                 if (!isnull) {
                     int16 tier = DatumGetInt16(dt);
                     if (tier >= 0 && tier <= 255) counts[tier]++;
@@ -1451,7 +1456,6 @@ Datum laplace_entity_tier_count(PG_FUNCTION_ARGS)
     Oid target = lp_pg_relation(relname);
     const char *cols[] = { "tier" }, *col = NULL;
     Relation ep = lp_pg_read_parent(target, &col, cols, 1);
-    AttrNumber a_tier = get_attnum(target, "tier");
     table_close(ep, NoLock);
 
     const Oid *parts = NULL;
@@ -1470,10 +1474,44 @@ Datum laplace_entity_tier_count(PG_FUNCTION_ARGS)
             table_close(part, NoLock);
             continue;
         }
+        bool single_tier = (min_t && max_t && min_t[p] == max_t[p] && min_t[p] == target_tier);
         AttrNumber p_tier = get_attnum(parts[p], "tier");
-        Oid idx_oid = find_tier_btree_index(part, p_tier);
+        Oid idx_oid = single_tier ? InvalidOid : find_tier_btree_index(part, p_tier);
         TupleTableSlot *slot = table_slot_create(part, NULL);
-        if (OidIsValid(idx_oid)) {
+        if (single_tier) {
+            /* Every live tuple in a single-tier partition matches target_tier.
+             * Prefer an index-only scan on the PK with VM visibility checks to avoid
+             * reading wide path heap pages when pages are all-visible. */
+            Oid pk_oid = RelationGetPrimaryKeyIndex(part, false);
+            Relation idx = OidIsValid(pk_oid) ? index_open(pk_oid, AccessShareLock) : NULL;
+            if (idx && index_can_return(idx, 1)) {
+                IndexScanDesc scan = index_beginscan(part, idx, snap, NULL, 0, 0);
+                scan->xs_want_itup = true;
+                index_rescan(scan, NULL, 0, NULL, 0);
+                Buffer vmbuf = InvalidBuffer;
+                ItemPointer tid;
+                while ((tid = index_getnext_tid(scan, ForwardScanDirection)) != NULL) {
+                    CHECK_FOR_INTERRUPTS();
+                    if (!VM_ALL_VISIBLE(part, ItemPointerGetBlockNumber(tid), &vmbuf)) {
+                        if (!index_fetch_heap(scan, slot)) continue;
+                        ExecClearTuple(slot);
+                    }
+                    total++;
+                }
+                if (vmbuf != InvalidBuffer) ReleaseBuffer(vmbuf);
+                index_endscan(scan);
+                index_close(idx, NoLock);
+            } else {
+                if (idx) index_close(idx, NoLock);
+                TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
+                while (table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
+                    CHECK_FOR_INTERRUPTS();
+                    total++;
+                    ExecClearTuple(slot);
+                }
+                table_endscan(scan);
+            }
+        } else if (OidIsValid(idx_oid)) {
             Relation idx = index_open(idx_oid, AccessShareLock);
             ScanKeyData sk;
             ScanKeyEntryInitialize(&sk, 0, 1, BTEqualStrategyNumber, INT2OID,
@@ -1492,7 +1530,7 @@ Datum laplace_entity_tier_count(PG_FUNCTION_ARGS)
             while (table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
                 CHECK_FOR_INTERRUPTS();
                 bool isnull = true;
-                Datum dt = slot_getattr(slot, a_tier, &isnull);
+                Datum dt = slot_getattr(slot, p_tier, &isnull);
                 if (!isnull && DatumGetInt16(dt) == target_tier) total++;
                 ExecClearTuple(slot);
             }

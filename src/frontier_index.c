@@ -266,6 +266,7 @@ void lp_pg_fi_indexed_keys_until(Relation parent, const char *column, PresenceKe
         }
 
         size_t remaining = nu;
+        Snapshot snap = GetActiveSnapshot();
         PG_TRY(); {
             if (nu >= 512 && nparts > 1) {
                 enum { NSAMP = 32 };
@@ -289,7 +290,7 @@ void lp_pg_fi_indexed_keys_until(Relation parent, const char *column, PresenceKe
                         ScanKeyData ssk;
                         ScanKeyEntryInitialize(&ssk, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
                             sidx->rd_indcollation[0], get_opcode(seq), PointerGetDatum(samp_arr));
-                        IndexScanDesc sscan = index_beginscan(stbl, sidx, GetActiveSnapshot(), NULL, 1, 0);
+                        IndexScanDesc sscan = index_beginscan(stbl, sidx, snap, NULL, 1, 0);
                         if (sio) sscan->xs_want_itup = true;
                         index_rescan(sscan, &ssk, 1, NULL, 0);
                         if (sio) {
@@ -335,6 +336,8 @@ void lp_pg_fi_indexed_keys_until(Relation parent, const char *column, PresenceKe
                 bool index_only = presence_only && index_can_return(index, 1);
                 TupleTableSlot *slot = table_slot_create(table, NULL);
                 Buffer vmbuffer = InvalidBuffer;
+                IndexScanDesc scan = index_beginscan(table, index, snap, NULL, 1, 0);
+                if (index_only) scan->xs_want_itup = true;
 
                 for (size_t c0 = 0; c0 < remaining && (!done || !*done);) {
                     size_t c1 = Min(remaining, c0 + array_ids);
@@ -345,8 +348,6 @@ void lp_pg_fi_indexed_keys_until(Relation parent, const char *column, PresenceKe
                     ScanKeyData scan_key;
                     ScanKeyEntryInitialize(&scan_key, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
                         index->rd_indcollation[0], get_opcode(equality), PointerGetDatum(wanted));
-                    IndexScanDesc scan = index_beginscan(table, index, GetActiveSnapshot(), NULL, 1, 0);
-                    if (index_only) scan->xs_want_itup = true;
                     index_rescan(scan, &scan_key, 1, NULL, 0);
                     size_t at = c0;
                     if (index_only) {
@@ -387,10 +388,11 @@ void lp_pg_fi_indexed_keys_until(Relation parent, const char *column, PresenceKe
                             ExecClearTuple(slot);
                         }
                     }
-                    index_endscan(scan);
                     pfree(wanted);
                     c0 = c1;
                 }
+
+                index_endscan(scan);
 
                 if (vmbuffer != InvalidBuffer) ReleaseBuffer(vmbuffer);
                 ExecDropSingleTupleTableSlot(slot);
@@ -417,69 +419,76 @@ void lp_pg_fi_indexed_keys_until(Relation parent, const char *column, PresenceKe
     PartitionDesc partitions = key ? RelationGetPartitionDesc(parent, true) : NULL;
     for (size_t i = 0; i < count; i++) keys[i].partition = lp_pg_enrichment_partition(target, key, partitions, PointerGetDatum(&keys[i].id));
     lp_sort(keys, (size_t)count, sizeof(*keys), lp_pg_fi_presence_order);
-    for (size_t begin = 0; begin < count && (!done || !*done);) {
-        CHECK_FOR_INTERRUPTS(); size_t end = begin + 1;
-        while (end < count && keys[end].partition == keys[begin].partition) end++;
-        /* The PostgreSQL array representation bounds one index search, not
-         * the admitted frontier. Continue with the remaining IDs if needed. */
-        if (end - begin > array_ids) end = begin + array_ids;
-        Relation table = table_open(keys[begin].partition, AccessShareLock);
+    Snapshot snap = GetActiveSnapshot();
+    for (size_t p_begin = 0; p_begin < count && (!done || !*done);) {
+        CHECK_FOR_INTERRUPTS(); size_t p_end = p_begin + 1;
+        while (p_end < count && keys[p_end].partition == keys[p_begin].partition) p_end++;
+        Relation table = table_open(keys[p_begin].partition, AccessShareLock);
         AttrNumber stored_attribute = get_attnum(RelationGetRelid(table), column);
         TupleConversionMap *conversion = lp_pg_tuple_conversion(RelationGetDescr(table), RelationGetDescr(parent));
         TupleTableSlot *projected = conversion ? MakeSingleTupleTableSlot(RelationGetDescr(parent), &TTSOpsVirtual) : NULL;
         Oid primary = RelationGetPrimaryKeyIndex(table, false);
         if (!OidIsValid(primary)) ereport(ERROR, (errmsg("Native ID reader: relation has no primary index")));
         Relation index = index_open(primary, AccessShareLock);
-        Datum *values = palloc((Size)(end - begin) * sizeof(Datum));
-        for (size_t i = begin; i < end; i++) values[i - begin] = PointerGetDatum(&keys[i].id);
-        ArrayType *wanted = construct_array(values, (int)(end - begin), native_id, sizeof(lp_id), false, TYPALIGN_CHAR);
-        pfree(values);
         Oid equality = get_opfamily_member(index->rd_opfamily[0], native_id, native_id, BTEqualStrategyNumber);
         bool index_only = presence_only && index_can_return(index, 1);
-        ScanKeyData scan_key;
-        ScanKeyEntryInitialize(&scan_key, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
-            index->rd_indcollation[0], get_opcode(equality), PointerGetDatum(wanted));
-        IndexScanDesc scan = index_beginscan(table, index, GetActiveSnapshot(), NULL, 1, 0);
+        IndexScanDesc scan = index_beginscan(table, index, snap, NULL, 1, 0);
         if (index_only) scan->xs_want_itup = true;
-        index_rescan(scan, &scan_key, 1, NULL, 0);
-        TupleTableSlot *slot = table_slot_create(table, NULL); size_t at = begin;
+        TupleTableSlot *slot = table_slot_create(table, NULL);
         Buffer vmbuffer = InvalidBuffer;
-        if (index_only) {
-            ItemPointer tid;
-            while ((!done || !*done) && (tid = index_getnext_tid(scan, ForwardScanDirection)) != NULL) {
-                CHECK_FOR_INTERRUPTS();
-                if (!VM_ALL_VISIBLE(table, ItemPointerGetBlockNumber(tid), &vmbuffer)) {
-                    if (!index_fetch_heap(scan, slot)) continue;
+        /* The PostgreSQL array representation bounds one index search, not
+         * the admitted frontier. Rescan the open partition handle in chunks. */
+        for (size_t begin = p_begin; begin < p_end && (!done || !*done);) {
+            CHECK_FOR_INTERRUPTS();
+            size_t end = Min(p_end, begin + array_ids);
+            Datum *values = palloc((Size)(end - begin) * sizeof(Datum));
+            for (size_t i = begin; i < end; i++) values[i - begin] = PointerGetDatum(&keys[i].id);
+            ArrayType *wanted = construct_array(values, (int)(end - begin), native_id, sizeof(lp_id), false, TYPALIGN_CHAR);
+            pfree(values);
+            ScanKeyData scan_key;
+            ScanKeyEntryInitialize(&scan_key, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
+                index->rd_indcollation[0], get_opcode(equality), PointerGetDatum(wanted));
+            index_rescan(scan, &scan_key, 1, NULL, 0);
+            size_t at = begin;
+            if (index_only) {
+                ItemPointer tid;
+                while ((!done || !*done) && (tid = index_getnext_tid(scan, ForwardScanDirection)) != NULL) {
+                    CHECK_FOR_INTERRUPTS();
+                    if (!VM_ALL_VISIBLE(table, ItemPointerGetBlockNumber(tid), &vmbuffer)) {
+                        if (!index_fetch_heap(scan, slot)) continue;
+                        ExecClearTuple(slot);
+                    }
+                    bool missing = false;
+                    Datum found = index_getattr(scan->xs_itup, 1, scan->xs_itupdesc, &missing);
+                    if (missing) ereport(ERROR, (errmsg("Native ID reader: null primary ID")));
+                    const lp_id *id = (const lp_id *)DatumGetPointer(found);
+                    while (at < end && memcmp(keys[at].id.b, id->b, sizeof(lp_id)) < 0) at++;
+                    while (at < end && lp_id_eq(&keys[at].id, id)) {
+                        visit(NULL, &keys[at++], context);
+                    }
+                }
+            } else {
+                while ((!done || !*done) && index_getnext_slot(scan, ForwardScanDirection, slot)) {
+                    CHECK_FOR_INTERRUPTS(); bool missing;
+                    Datum found = slot_getattr(slot, stored_attribute, &missing);
+                    if (missing) ereport(ERROR, (errmsg("Native ID reader: null primary ID")));
+                    const lp_id *id = (const lp_id *)DatumGetPointer(found);
+                    TupleTableSlot *row = conversion ? execute_attr_map_slot(conversion->attrMap, slot, projected) : slot;
+                    while (at < end && memcmp(keys[at].id.b, id->b, sizeof(lp_id)) < 0) at++;
+                    while (at < end && lp_id_eq(&keys[at].id, id)) {
+                        visit(row, &keys[at++], context);
+                    }
+                    if (projected) ExecClearTuple(projected);
                     ExecClearTuple(slot);
                 }
-                bool missing = false;
-                Datum found = index_getattr(scan->xs_itup, 1, scan->xs_itupdesc, &missing);
-                if (missing) ereport(ERROR, (errmsg("Native ID reader: null primary ID")));
-                const lp_id *id = (const lp_id *)DatumGetPointer(found);
-                while (at < end && memcmp(keys[at].id.b, id->b, sizeof(lp_id)) < 0) at++;
-                while (at < end && lp_id_eq(&keys[at].id, id)) {
-                    visit(NULL, &keys[at++], context);
-                }
             }
-        } else {
-            while ((!done || !*done) && index_getnext_slot(scan, ForwardScanDirection, slot)) {
-                CHECK_FOR_INTERRUPTS(); bool missing;
-                Datum found = slot_getattr(slot, stored_attribute, &missing);
-                if (missing) ereport(ERROR, (errmsg("Native ID reader: null primary ID")));
-                const lp_id *id = (const lp_id *)DatumGetPointer(found);
-                TupleTableSlot *row = conversion ? execute_attr_map_slot(conversion->attrMap, slot, projected) : slot;
-                while (at < end && memcmp(keys[at].id.b, id->b, sizeof(lp_id)) < 0) at++;
-                while (at < end && lp_id_eq(&keys[at].id, id)) {
-                    visit(row, &keys[at++], context);
-                }
-                if (projected) ExecClearTuple(projected);
-                ExecClearTuple(slot);
-            }
+            pfree(wanted);
+            begin = end;
         }
         if (vmbuffer != InvalidBuffer) ReleaseBuffer(vmbuffer);
-        ExecDropSingleTupleTableSlot(slot); index_endscan(scan); pfree(wanted);
+        ExecDropSingleTupleTableSlot(slot); index_endscan(scan);
         if (projected) { ExecDropSingleTupleTableSlot(projected); free_conversion_map(conversion); }
-        index_close(index, NoLock); table_close(table, NoLock); begin = end;
+        index_close(index, NoLock); table_close(table, NoLock); p_begin = p_end;
     }
 }
 

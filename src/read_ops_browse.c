@@ -752,7 +752,7 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                                         BrowseCand bc = {
                                             .id = id,
                                             .tier = tier,
-                                            .mask = nm ? 0 : DatumGetInt64(dm),
+                                            .mask = nm ? 0 : (use_phys_for_tier ? (int64)lp_pg_phys_mask_w0(dm) : DatumGetInt64(dm)),
                                             .match_kind = BROWSE_KIND_ENTITY
                                         };
                                         lp_push(&page, bc);
@@ -786,7 +786,7 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                                         BrowseCand bc = {
                                             .id = id,
                                             .tier = tier,
-                                            .mask = nm ? 0 : DatumGetInt64(dm),
+                                            .mask = nm ? 0 : (use_phys_for_tier ? (int64)lp_pg_phys_mask_w0(dm) : DatumGetInt64(dm)),
                                             .match_kind = BROWSE_KIND_ENTITY
                                         };
                                         lp_push(&page, bc);

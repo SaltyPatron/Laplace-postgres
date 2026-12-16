@@ -93,7 +93,7 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_merge_stage(entities regclass, pa
 
 CREATE OR REPLACE FUNCTION @extschema@.laplace_merge_diagnostics(entities regclass, paths regclass,
     OUT reason text, OUT id @extschema@.blake3, OUT detail text, OUT recorded_ewkb bytea) RETURNS SETOF record
-    LANGUAGE c STABLE STRICT ROWS 8
+    LANGUAGE c STABLE STRICT ROWS 8 PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_merge_diagnostics';
 
 CREATE OR REPLACE FUNCTION @extschema@.laplace_recoordinate(apply boolean DEFAULT false,
@@ -190,7 +190,7 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_library_page(after_id @extschema@
 
 CREATE OR REPLACE FUNCTION @extschema@.laplace_knn4d(query @extschema:postgis@.geometry, k integer DEFAULT 16, angular boolean DEFAULT false, min_tier smallint DEFAULT 0, max_tier smallint DEFAULT NULL, exclude_id @extschema@.blake3 DEFAULT NULL,
     OUT ordinal bigint, OUT id @extschema@.blake3, OUT tier smallint, OUT coord @extschema:postgis@.geometry, OUT distance double precision) RETURNS SETOF record
-    LANGUAGE c STABLE ROWS 16 PARALLEL SAFE
+    LANGUAGE c STABLE ROWS 16 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_knn4d';
 
 CREATE OR REPLACE FUNCTION @extschema@.laplace_witnesses_named(

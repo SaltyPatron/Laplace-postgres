@@ -647,23 +647,43 @@ Datum laplace_curves(PG_FUNCTION_ARGS){
 /* ---------------------------------------------------------------- batched pair roles (pull_degrees.c roles_of) */
 typedef struct { lp_id entity; Datum path; } RoleHit;
 typedef lp_vec(RoleHit) RoleHitVec;
-typedef struct { size_t start, count; } RoleSpan;
+typedef struct { lp_id a, b; bool solved; } UniqueRolePair;
 typedef struct {
-    RoleHitVec *hits;
-    lp_idmap *seen;
+    RoleHitVec *pair_hits;
+    const size_t *slot_u;
+    lp_idmap **slot_seen;
+    int nslots;
     MemoryContext ctx;
-} RolePairCollect;
+} RoleBatchCollect;
 
-static void role_pair_hit(const PgHolderHit *hit, void *context){
-    RolePairCollect *c = context;
+static void role_batch_hit(const PgHolderHit *hit, void *context){
+    RoleBatchCollect *c = context;
     if (hit->hub || !hit->path) return;
+    if (hit->ordinal < 1 || hit->ordinal > (int64)c->nslots) return;
+    int slot = (int)(hit->ordinal - 1);
+    if (!c->slot_seen[slot]) c->slot_seen[slot] = lp_idmap_new();
     bool fresh;
-    lp_idmap_get(c->seen, &hit->entity, &fresh);
+    lp_idmap_get(c->slot_seen[slot], &hit->entity, &fresh);
     if (!fresh) return;
     MemoryContext old = MemoryContextSwitchTo(c->ctx);
     RoleHit rh = { hit->entity, PointerGetDatum(PG_DETOAST_DATUM_COPY(hit->path)) };
-    lp_push(c->hits, rh);
+    lp_push(&c->pair_hits[c->slot_u[slot]], rh);
     MemoryContextSwitchTo(old);
+}
+
+static void role_run_batch(const lp_id *partners, const size_t *slot_u, int nslots,
+                           const lp_id *anchor, int nanchor, int64 fan, int16 kinds,
+                           RoleHitVec *pair_hits, MemoryContext pairctx)
+{
+    lp_idmap **slot_seen = palloc0(sizeof(lp_idmap *) * (size_t)nslots);
+    RoleBatchCollect c = { pair_hits, slot_u, slot_seen, nslots, pairctx };
+    PG_TRY(); {
+        lp_pg_holders_direct(partners, nslots, anchor, nanchor, true, -1, fan, kinds, 0, 0, role_batch_hit, &c);
+    } PG_FINALLY(); {
+        for (int i = 0; i < nslots; i++)
+            if (slot_seen[i]) lp_idmap_free(slot_seen[i]);
+        pfree(slot_seen);
+    } PG_END_TRY();
 }
 
 PG_FUNCTION_INFO_V1(laplace_roles_of);
@@ -687,29 +707,88 @@ Datum laplace_roles_of(PG_FUNCTION_ARGS){
     if (nl_count <= 0) { pfree(left); pfree(right); PG_RETURN_NULL(); }
 
     MemoryContext pairctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_roles_of", ALLOCSET_DEFAULT_SIZES);
-    lp_strmap *cache = lp_strmap_sized(sizeof(RoleSpan));
-    RoleHitVec hits = { 0 };
-    lp_idmap *seen = lp_idmap_new();
+    lp_strmap *pair_map = lp_strmap_sized(sizeof(size_t));
+    size_t *input_to_u = palloc(sizeof(size_t) * (size_t)nl_count);
+    UniqueRolePair *upairs = palloc(sizeof(UniqueRolePair) * (size_t)nl_count);
+    size_t nu = 0;
+    for (int k = 0; k < nl_count; k++) {
+        lp_id pair[2] = { left[k], right[k] };
+        if (lp_id_cmp(&pair[0], &pair[1]) > 0) { lp_id tmp = pair[0]; pair[0] = pair[1]; pair[1] = tmp; }
+        bool fresh;
+        size_t *slot = lp_strmap_get(pair_map, pair, sizeof pair, &fresh);
+        if (fresh) {
+            *slot = nu;
+            upairs[nu].a = pair[0];
+            upairs[nu].b = pair[1];
+            upairs[nu].solved = false;
+            nu++;
+        }
+        input_to_u[k] = *slot;
+    }
+    lp_strmap_free(pair_map);
+
+    RoleHitVec *pair_hits = palloc0(sizeof(RoleHitVec) * nu);
+    lp_id *batch_ids = palloc(sizeof(lp_id) * nu);
+    size_t *batch_u = palloc(sizeof(size_t) * nu);
+    lp_idmap *deg_map = lp_idmap_sized(sizeof(int32));
 
     PG_TRY(); {
-        for (int k = 0; k < nl_count; k++) {
-            CHECK_FOR_INTERRUPTS();
-            lp_id pair[2] = { left[k], right[k] };
-            if (lp_id_cmp(&pair[0], &pair[1]) > 0) { lp_id tmp = pair[0]; pair[0] = pair[1]; pair[1] = tmp; }
-            bool fresh;
-            RoleSpan *span = lp_strmap_get(cache, pair, sizeof pair, &fresh);
-            if (fresh) {
-                span->start = hits.n;
-                lp_idmap_clear(seen);
-                RolePairCollect c = { &hits, seen, pairctx };
-                if (lp_id_eq(&pair[0], &pair[1]))
-                    lp_pg_holders_direct(&pair[0], 1, NULL, 0, true, -1, fan, kinds, 0, 0, role_pair_hit, &c);
-                else
-                    lp_pg_holders_direct(&pair[0], 1, &pair[1], 1, true, -1, fan, kinds, 0, 0, role_pair_hit, &c);
-                span->count = hits.n - span->start;
+        /* Pass 1: batch all self-pairs (a == b) into a single GIN scan. */
+        int ns = 0;
+        size_t remaining = 0;
+        for (size_t u = 0; u < nu; u++) {
+            if (lp_id_eq(&upairs[u].a, &upairs[u].b)) {
+                batch_ids[ns] = upairs[u].a;
+                batch_u[ns] = u;
+                upairs[u].solved = true;
+                ns++;
+            } else {
+                remaining++;
             }
-            for (size_t i = 0; i < span->count; i++) {
-                const RoleHit *rh = &hits.v[span->start + i];
+        }
+        if (ns > 0)
+            role_run_batch(batch_ids, batch_u, ns, NULL, 0, fan, kinds, pair_hits, pairctx);
+
+        /* Pass 2: greedily group remaining distinct pairs by shared anchor so each
+         * anchor's partners are resolved in a single GIN intersection scan. */
+        while (remaining > 0) {
+            CHECK_FOR_INTERRUPTS();
+            lp_idmap_clear(deg_map);
+            lp_id best_anchor = upairs[0].a;
+            int32 best_deg = 0;
+            for (size_t u = 0; u < nu; u++) {
+                if (upairs[u].solved) continue;
+                bool fresh;
+                int32 *da = lp_idmap_get(deg_map, &upairs[u].a, &fresh);
+                *da = fresh ? 1 : (*da + 1);
+                if (*da > best_deg) { best_deg = *da; best_anchor = upairs[u].a; }
+                int32 *db = lp_idmap_get(deg_map, &upairs[u].b, &fresh);
+                *db = fresh ? 1 : (*db + 1);
+                if (*db > best_deg) { best_deg = *db; best_anchor = upairs[u].b; }
+            }
+            int m = 0;
+            for (size_t u = 0; u < nu; u++) {
+                if (upairs[u].solved) continue;
+                if (lp_id_eq(&upairs[u].a, &best_anchor)) {
+                    batch_ids[m] = upairs[u].b;
+                    batch_u[m] = u;
+                    upairs[u].solved = true;
+                    m++;
+                } else if (lp_id_eq(&upairs[u].b, &best_anchor)) {
+                    batch_ids[m] = upairs[u].a;
+                    batch_u[m] = u;
+                    upairs[u].solved = true;
+                    m++;
+                }
+            }
+            remaining -= (size_t)m;
+            role_run_batch(batch_ids, batch_u, m, &best_anchor, 1, fan, kinds, pair_hits, pairctx);
+        }
+
+        for (int k = 0; k < nl_count; k++) {
+            const RoleHitVec *hv = &pair_hits[input_to_u[k]];
+            for (size_t i = 0; i < hv->n; i++) {
+                const RoleHit *rh = &hv->v[i];
                 Datum o[3] = { Int64GetDatum((int64)k + 1), id_datum(&rh->entity), rh->path };
                 bool nl[3] = { false, false, false };
                 set_put(fcinfo, ts, td, o, nl);
@@ -717,9 +796,13 @@ Datum laplace_roles_of(PG_FUNCTION_ARGS){
             }
         }
     } PG_FINALLY(); {
-        lp_strmap_free(cache);
-        lp_idmap_free(seen);
-        lp_vec_free(&hits);
+        for (size_t u = 0; u < nu; u++) lp_vec_free(&pair_hits[u]);
+        pfree(pair_hits);
+        pfree(batch_ids);
+        pfree(batch_u);
+        pfree(upairs);
+        pfree(input_to_u);
+        lp_idmap_free(deg_map);
         MemoryContextDelete(pairctx);
         pfree(left); pfree(right);
     } PG_END_TRY();

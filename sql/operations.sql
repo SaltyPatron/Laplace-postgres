@@ -141,7 +141,7 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_pull(seeds @extschema@.blake3[], 
     OUT claim @extschema@.blake3, OUT relation @extschema@.blake3, OUT rating double precision,
     OUT deviation double precision, OUT cost double precision, OUT hops integer, OUT hub boolean,
     OUT goal boolean, OUT chain @extschema@.blake3[], OUT claims @extschema@.blake3[]) RETURNS SETOF record
-    LANGUAGE c STABLE ROWS 256 SUPPORT @extschema@.laplace_srf_support
+    LANGUAGE c STABLE ROWS 256 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_pull';
 CREATE OR REPLACE FUNCTION @extschema@.laplace_pull(seeds @extschema@.blake3[], goals @extschema@.blake3[],
     hops integer, fan bigint, nodes bigint,
@@ -151,7 +151,7 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_pull(seeds @extschema@.blake3[], 
     OUT claim @extschema@.blake3, OUT relation @extschema@.blake3, OUT rating double precision,
     OUT deviation double precision, OUT cost double precision, OUT hops integer, OUT hub boolean,
     OUT goal boolean, OUT chain @extschema@.blake3[], OUT claims @extschema@.blake3[]) RETURNS SETOF record
-    LANGUAGE c STABLE ROWS 256 SUPPORT @extschema@.laplace_srf_support
+    LANGUAGE c STABLE ROWS 256 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_pull';
 COMMENT ON FUNCTION @extschema@.laplace_pull(@extschema@.blake3[], @extschema@.blake3[], integer, bigint, bigint, @extschema@.blake3[], @extschema@.blake3[], double precision, double precision)
     IS 'Best-first search over rated claims (Native lp_frontier, crossing cost lp_cost(rating, k, per_hop)), the law of the Engine''s pull: seeds open at cost 0; open entities of least cost close in batches; each closed short of hops is read through its claims of three constituents (laplace_claims_each, either end, middle qualified by middle, refusals out) at most fan an entity, crossing from one end to the other. An entity holding more than fan claims is a hub, reached and not crossed; a seed is crossed through its fan lowest-ID claims. Stops when nothing is open, nodes entities are closed, or every goal is closed. One row a closed entity in close order with its seed, the entity and claim it was reached through, that claim''s middle and standing, the chain cost, hops, and the chain of entities and claims from its seed.';
@@ -160,7 +160,7 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_chains(roots @extschema@.blake3[]
     OUT root integer, OUT program integer, OUT path bigint, OUT depth integer, OUT claim @extschema@.blake3,
     OUT entity @extschema@.blake3, OUT relation @extschema@.blake3, OUT rating double precision,
     OUT deviation double precision, OUT matches bigint) RETURNS SETOF record
-    LANGUAGE c STABLE ROWS 256 SUPPORT @extschema@.laplace_srf_support
+    LANGUAGE c STABLE ROWS 256 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_chains';
 COMMENT ON FUNCTION @extschema@.laplace_chains(@extschema@.blake3[], @extschema@.blake3[], integer[], integer[], boolean[], bigint)
     IS 'Declared paths over rated claims: every root walks every program, one claim of three constituents a depth. Step i allows middle steps[i] at 0-based depth depths[i] of 1-based program programs[i], read from the subject (the path starts with the node) or, inverse, from the object. One set read a depth for the whole frontier; only complete paths are returned, one row a step with a per-call path index. A frontier or a depth''s reading larger than cap is an error and returns nothing partial.';
@@ -197,7 +197,7 @@ BEGIN
 END $$;
 
 CREATE OR REPLACE FUNCTION @extschema@.laplace_stage_partitions(paths regclass) RETURNS oid[]
-    AS 'MODULE_PATHNAME','laplace_stage_partitions' LANGUAGE C STRICT;
+    AS 'MODULE_PATHNAME','laplace_stage_partitions' LANGUAGE C STABLE STRICT PARALLEL SAFE;
 CREATE OR REPLACE FUNCTION @extschema@.laplace_clean_partitions(partitions oid[]) RETURNS bigint
     AS 'MODULE_PATHNAME','laplace_clean_partitions' LANGUAGE C STRICT;
 

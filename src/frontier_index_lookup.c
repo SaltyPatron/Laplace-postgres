@@ -130,6 +130,9 @@ static void scan_one_partition_sorted_keys(Relation parent, const char *column, 
     bool index_only = !need_slot && index_can_return(index, 1);
     TupleTableSlot *slot = table_slot_create(table, NULL);
     Buffer vmbuffer = InvalidBuffer;
+    Snapshot snap = GetActiveSnapshot();
+    IndexScanDesc scan = index_beginscan(table, index, snap, NULL, 1, 0);
+    if (index_only) scan->xs_want_itup = true;
 
     PG_TRY(); {
         for (size_t c0 = 0; c0 < nu;) {
@@ -142,8 +145,6 @@ static void scan_one_partition_sorted_keys(Relation parent, const char *column, 
             ScanKeyData scan_key;
             ScanKeyEntryInitialize(&scan_key, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
                 index->rd_indcollation[0], get_opcode(equality), PointerGetDatum(wanted));
-            IndexScanDesc scan = index_beginscan(table, index, GetActiveSnapshot(), NULL, 1, 0);
-            if (index_only) scan->xs_want_itup = true;
             index_rescan(scan, &scan_key, 1, NULL, 0);
             size_t at = c0;
             if (index_only) {
@@ -180,11 +181,11 @@ static void scan_one_partition_sorted_keys(Relation parent, const char *column, 
                     ExecClearTuple(slot);
                 }
             }
-            index_endscan(scan);
             pfree(wanted);
             c0 = c1;
         }
     } PG_FINALLY(); {
+        index_endscan(scan);
         if (vmbuffer != InvalidBuffer) ReleaseBuffer(vmbuffer);
         ExecDropSingleTupleTableSlot(slot);
         if (projected) { ExecDropSingleTupleTableSlot(projected); free_conversion_map(conversion); }

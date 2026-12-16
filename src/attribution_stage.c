@@ -9,6 +9,24 @@ typedef struct {
     bool seen_after;
 } ReplayBeforeEntry;
 
+typedef struct {
+    lp_idmap *valid_claims;
+    MemoryContext old_ctx;
+    MemoryContext row_ctx;
+} ReplayVerifyMaskCtx;
+
+static void replay_verify_collect_claim(const lp_id *id, Datum path, Datum mask, void *context)
+{
+    ReplayVerifyMaskCtx *ctx = (ReplayVerifyMaskCtx *)context;
+    (void)mask;
+    if (!id || path == (Datum)0) return;
+    MemoryContextSwitchTo(ctx->row_ctx);
+    size_t len = lp_path_len(geo_of(path).p);
+    MemoryContextSwitchTo(ctx->old_ctx);
+    MemoryContextReset(ctx->row_ctx);
+    if (len >= 2) lp_idmap_put(ctx->valid_claims, id, NULL);
+}
+
 PG_FUNCTION_INFO_V1(laplace_replay_verify);
 Datum laplace_replay_verify(PG_FUNCTION_ARGS)
 {
@@ -70,43 +88,10 @@ Datum laplace_replay_verify(PG_FUNCTION_ARGS)
     }
 
     lp_idmap *valid_claims = lp_idmap_new();
-    const Oid *path_parts = NULL;
-    int n_path = lp_pg_canonical_partitions("physicality", &path_parts, NULL, NULL, NULL);
     MemoryContext old_ctx = CurrentMemoryContext;
     MemoryContext row_ctx = AllocSetContextCreate(old_ctx, "laplace_replay_row", ALLOCSET_DEFAULT_SIZES);
-    for (int p = 0; p < n_path; p++) {
-        CHECK_FOR_INTERRUPTS();
-        Relation part = table_open(path_parts[p], AccessShareLock);
-        AttrNumber ae = get_attnum(path_parts[p], "entity");
-        AttrNumber ap = get_attnum(path_parts[p], "path");
-        AttrNumber am = get_attnum(path_parts[p], "mask");
-        TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
-        TupleTableSlot *slot = table_slot_create(part, NULL);
-        while (table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
-            CHECK_FOR_INTERRUPTS();
-            bool ne = false, np = false, nm = false;
-            Datum de = slot_getattr(slot, ae, &ne);
-            Datum dm = slot_getattr(slot, am, &nm);
-            if (!ne && !nm && (lp_pg_phys_mask_w0(dm) & claim_bit) != 0) {
-                Datum dp = slot_getattr(slot, ap, &np);
-                if (!np) {
-                    MemoryContextSwitchTo(row_ctx);
-                    size_t len = lp_path_len(geo_of(dp).p);
-                    MemoryContextSwitchTo(old_ctx);
-                    MemoryContextReset(row_ctx);
-                    if (len >= 2) {
-                        lp_id cid;
-                        memcpy(cid.b, DatumGetPointer(de), sizeof(lp_id));
-                        lp_idmap_put(valid_claims, &cid, NULL);
-                    }
-                }
-            }
-            ExecClearTuple(slot);
-        }
-        ExecDropSingleTupleTableSlot(slot);
-        table_endscan(scan);
-        table_close(part, NoLock);
-    }
+    ReplayVerifyMaskCtx mctx = { valid_claims, old_ctx, row_ctx };
+    lp_pg_scan_claims_by_mask(claim_bit, replay_verify_collect_claim, &mctx);
     MemoryContextDelete(row_ctx);
 
     PgEvaluatedSeries eval = {0};

@@ -637,6 +637,24 @@ static int by_export_row(const void *a, const void *b)
     return memcmp(x->trunk.b, y->trunk.b, sizeof(lp_id));
 }
 
+typedef struct {
+    lp_idmap *claim_set;
+    MemoryContext old_ctx;
+    MemoryContext row_ctx;
+} ReplayExportMaskCtx;
+
+static void replay_export_collect_claim(const lp_id *id, Datum path, Datum mask, void *context)
+{
+    ReplayExportMaskCtx *ctx = (ReplayExportMaskCtx *)context;
+    (void)mask;
+    if (!id || path == (Datum)0) return;
+    MemoryContextSwitchTo(ctx->row_ctx);
+    size_t len = lp_path_len(geo_of(path).p);
+    MemoryContextSwitchTo(ctx->old_ctx);
+    MemoryContextReset(ctx->row_ctx);
+    if (len >= 2) lp_idmap_put(ctx->claim_set, id, NULL);
+}
+
 /* Direct-AM full-estate attestation replay export streamed in sorted claim windows. */
 PG_FUNCTION_INFO_V1(laplace_replay_export);
 Datum laplace_replay_export(PG_FUNCTION_ARGS)
@@ -663,7 +681,7 @@ Datum laplace_replay_export(PG_FUNCTION_ARGS)
 
     PG_TRY();
     {
-        const Oid *con_parts = NULL, *path_parts = NULL;
+        const Oid *con_parts = NULL;
         int n_con = lp_pg_canonical_partitions("consensus", &con_parts, NULL, NULL, NULL);
         for (int p = 0; p < n_con; p++) {
             CHECK_FOR_INTERRUPTS();
@@ -683,36 +701,8 @@ Datum laplace_replay_export(PG_FUNCTION_ARGS)
             table_close(part, NoLock);
         }
 
-        int n_path = lp_pg_canonical_partitions("physicality", &path_parts, NULL, NULL, NULL);
-        for (int p = 0; p < n_path; p++) {
-            CHECK_FOR_INTERRUPTS();
-            Relation part = table_open(path_parts[p], AccessShareLock);
-            AttrNumber ae = get_attnum(path_parts[p], "entity");
-            AttrNumber apath = get_attnum(path_parts[p], "path");
-            AttrNumber am = get_attnum(path_parts[p], "mask");
-            TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
-            TupleTableSlot *slot = table_slot_create(part, NULL);
-            while (table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
-                CHECK_FOR_INTERRUPTS();
-                bool ne = false, np = false, nm = false;
-                Datum de = slot_getattr(slot, ae, &ne);
-                Datum dm = slot_getattr(slot, am, &nm);
-                if (!ne && !nm && (lp_pg_phys_mask_w0(dm) & claim_bit) != 0) {
-                    Datum dp = slot_getattr(slot, apath, &np);
-                    if (!np) {
-                        MemoryContextSwitchTo(row_ctx);
-                        size_t len = lp_path_len(geo_of(dp).p);
-                        MemoryContextSwitchTo(old_ctx);
-                        MemoryContextReset(row_ctx);
-                        if (len >= 2) lp_idmap_put(claim_set, (const lp_id *)DatumGetPointer(de), NULL);
-                    }
-                }
-                ExecClearTuple(slot);
-            }
-            ExecDropSingleTupleTableSlot(slot);
-            table_endscan(scan);
-            table_close(part, NoLock);
-        }
+        ReplayExportMaskCtx mctx = { claim_set, old_ctx, row_ctx };
+        lp_pg_scan_claims_by_mask(claim_bit, replay_export_collect_claim, &mctx);
 
         size_t nclaims = lp_idmap_count(claim_set);
         if (nclaims > 0) {
