@@ -26,6 +26,7 @@ static int64 delete_part_matching_ids(Oid partOid, Oid pkOid, const char *relnam
     RegProcedure eq_proc = get_opcode(eq_op);
 
     lp_vec(ItemPointerData) tids = {0};
+    IndexScanDesc scan = index_beginscan(w.rel, idx, w.snap, NULL, 1, 0);
     for (size_t c0 = begin; c0 < end;) {
         CHECK_FOR_INTERRUPTS();
         size_t c1 = Min(end, c0 + array_ids);
@@ -38,17 +39,16 @@ static int64 delete_part_matching_ids(Oid partOid, Oid pkOid, const char *relnam
         ScanKeyData sk;
         ScanKeyEntryInitialize(&sk, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
                                idx->rd_indcollation[0], eq_proc, PointerGetDatum(wanted));
-        IndexScanDesc scan = index_beginscan(w.rel, idx, w.snap, NULL, 1, 0);
         index_rescan(scan, &sk, 1, NULL, 0);
         while (index_getnext_slot(scan, ForwardScanDirection, w.old_slot)) {
             CHECK_FOR_INTERRUPTS();
             lp_push(&tids, w.old_slot->tts_tid);
             ExecClearTuple(w.old_slot);
         }
-        index_endscan(scan);
         pfree(wanted);
         c0 = c1;
     }
+    index_endscan(scan);
     index_close(idx, NoLock);
 
     int64 deleted = 0;
@@ -909,16 +909,64 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
                 PgRelWriter w;
                 lp_pg_attr_writer_open(&w, att_parts[p], false);
                 AttrNumber aw = get_attnum(att_parts[p], "witness");
-                lp_vec(ItemPointerData) tids = {0};
-                TableScanDesc scan = table_beginscan(w.rel, w.snap, 0, NULL);
-                while (table_scan_getnextslot(scan, ForwardScanDirection, w.old_slot)) {
-                    bool nw = false;
-                    Datum dw = slot_getattr(w.old_slot, aw, &nw);
-                    if (!nw && lp_idmap_find(root_map, (const lp_id *)DatumGetPointer(dw)) >= 0)
-                        lp_push(&tids, w.old_slot->tts_tid);
-                    ExecClearTuple(w.old_slot);
+                Oid widx_oid = InvalidOid;
+                List *idxs = RelationGetIndexList(w.rel);
+                ListCell *lc;
+                foreach(lc, idxs) {
+                    Oid ioid = lfirst_oid(lc);
+                    Relation cand = index_open(ioid, AccessShareLock);
+                    if (cand->rd_rel->relam == BTREE_AM_OID && cand->rd_index &&
+                        cand->rd_index->indisvalid && cand->rd_index->indisready && cand->rd_index->indislive &&
+                        cand->rd_indpred == NIL && cand->rd_index->indnkeyatts >= 1 &&
+                        cand->rd_index->indkey.values[0] == aw) {
+                        widx_oid = ioid;
+                        index_close(cand, NoLock);
+                        break;
+                    }
+                    index_close(cand, NoLock);
                 }
-                table_endscan(scan);
+                list_free(idxs);
+
+                lp_vec(ItemPointerData) tids = {0};
+                if (OidIsValid(widx_oid) && root_list.n > 0) {
+                    Relation idx = index_open(widx_oid, AccessShareLock);
+                    Oid eq_op = get_opfamily_member(idx->rd_opfamily[0], native_id, native_id, BTEqualStrategyNumber);
+                    RegProcedure eq_proc = get_opcode(eq_op);
+                    IndexScanDesc scan = index_beginscan(w.rel, idx, w.snap, NULL, 1, 0);
+                    const size_t array_ids = 4096;
+                    for (size_t c0 = 0; c0 < root_list.n;) {
+                        CHECK_FOR_INTERRUPTS();
+                        size_t c1 = Min(root_list.n, c0 + array_ids);
+                        size_t len = c1 - c0;
+                        Datum *vals = palloc(sizeof(Datum) * len);
+                        for (size_t k = 0; k < len; k++) vals[k] = PointerGetDatum(&root_list.v[c0 + k]);
+                        ArrayType *wanted = construct_array(vals, (int)len, native_id, sizeof(lp_id), false, TYPALIGN_CHAR);
+                        pfree(vals);
+                        ScanKeyData sk;
+                        ScanKeyEntryInitialize(&sk, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
+                                               idx->rd_indcollation[0], eq_proc, PointerGetDatum(wanted));
+                        index_rescan(scan, &sk, 1, NULL, 0);
+                        while (index_getnext_slot(scan, ForwardScanDirection, w.old_slot)) {
+                            CHECK_FOR_INTERRUPTS();
+                            lp_push(&tids, w.old_slot->tts_tid);
+                            ExecClearTuple(w.old_slot);
+                        }
+                        pfree(wanted);
+                        c0 = c1;
+                    }
+                    index_endscan(scan);
+                    index_close(idx, NoLock);
+                } else {
+                    TableScanDesc scan = table_beginscan(w.rel, w.snap, 0, NULL);
+                    while (table_scan_getnextslot(scan, ForwardScanDirection, w.old_slot)) {
+                        bool nw = false;
+                        Datum dw = slot_getattr(w.old_slot, aw, &nw);
+                        if (!nw && lp_idmap_find(root_map, (const lp_id *)DatumGetPointer(dw)) >= 0)
+                            lp_push(&tids, w.old_slot->tts_tid);
+                        ExecClearTuple(w.old_slot);
+                    }
+                    table_endscan(scan);
+                }
                 for (size_t k = 0; k < tids.n; k++) {
                     CHECK_FOR_INTERRUPTS();
                     lp_pg_attr_writer_delete_tid(&w, &tids.v[k]);

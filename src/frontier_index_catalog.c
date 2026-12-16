@@ -483,6 +483,7 @@ Datum laplace_attestation_count(PG_FUNCTION_ARGS)
 
     lp_id witness;
     memcpy(witness.b, PG_GETARG_POINTER(0), sizeof(lp_id));
+    Oid native_id = get_atttype(target, get_attnum(target, "witness"));
     lp_idmap *claims = lp_idmap_new();
     PG_TRY();
     {
@@ -491,21 +492,80 @@ Datum laplace_attestation_count(PG_FUNCTION_ARGS)
             Relation part = table_open(parts[p], AccessShareLock);
             AttrNumber ac = get_attnum(parts[p], "claim");
             AttrNumber aw = get_attnum(parts[p], "witness");
-            TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
-            TupleTableSlot *slot = table_slot_create(part, NULL);
-            while (table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
-                CHECK_FOR_INTERRUPTS();
-                bool nc = true, nw = true;
-                Datum dw = slot_getattr(slot, aw, &nw);
-                if (!nw && lp_id_eq((const lp_id *)DatumGetPointer(dw), &witness)) {
-                    Datum dc = slot_getattr(slot, ac, &nc);
-                    if (!nc && !lp_id_eq((const lp_id *)DatumGetPointer(dc), &witness))
-                        lp_idmap_put(claims, (const lp_id *)DatumGetPointer(dc), NULL);
+            Oid widx_oid = InvalidOid;
+            List *idxs = RelationGetIndexList(part);
+            ListCell *lc;
+            foreach(lc, idxs) {
+                Oid ioid = lfirst_oid(lc);
+                Relation cand = index_open(ioid, AccessShareLock);
+                if (cand->rd_rel->relam == BTREE_AM_OID && cand->rd_index &&
+                    cand->rd_index->indisvalid && cand->rd_index->indisready && cand->rd_index->indislive &&
+                    cand->rd_indpred == NIL && cand->rd_index->indnkeyatts >= 1 &&
+                    cand->rd_index->indkey.values[0] == aw) {
+                    widx_oid = ioid;
+                    index_close(cand, NoLock);
+                    break;
                 }
-                ExecClearTuple(slot);
+                index_close(cand, NoLock);
+            }
+            list_free(idxs);
+
+            TupleTableSlot *slot = table_slot_create(part, NULL);
+            if (OidIsValid(widx_oid)) {
+                Relation idx = index_open(widx_oid, AccessShareLock);
+                Oid eq_op = get_opfamily_member(idx->rd_opfamily[0], native_id, native_id, BTEqualStrategyNumber);
+                ScanKeyData sk;
+                ScanKeyEntryInitialize(&sk, 0, 1, BTEqualStrategyNumber, native_id,
+                                       idx->rd_indcollation[0], get_opcode(eq_op), PointerGetDatum(witness.b));
+                bool index_only = (idx->rd_index->indnkeyatts >= 2 &&
+                                   idx->rd_index->indkey.values[1] == ac &&
+                                   index_can_return(idx, 2));
+                IndexScanDesc scan = index_beginscan(part, idx, snap, NULL, 1, 0);
+                if (index_only) scan->xs_want_itup = true;
+                index_rescan(scan, &sk, 1, NULL, 0);
+                if (index_only) {
+                    Buffer vmbuf = InvalidBuffer;
+                    ItemPointer tid;
+                    while ((tid = index_getnext_tid(scan, ForwardScanDirection)) != NULL) {
+                        CHECK_FOR_INTERRUPTS();
+                        if (!VM_ALL_VISIBLE(part, ItemPointerGetBlockNumber(tid), &vmbuf)) {
+                            if (!index_fetch_heap(scan, slot)) continue;
+                            ExecClearTuple(slot);
+                        }
+                        bool nc = true;
+                        Datum dc = index_getattr(scan->xs_itup, 2, scan->xs_itupdesc, &nc);
+                        if (!nc && !lp_id_eq((const lp_id *)DatumGetPointer(dc), &witness))
+                            lp_idmap_put(claims, (const lp_id *)DatumGetPointer(dc), NULL);
+                    }
+                    if (vmbuf != InvalidBuffer) ReleaseBuffer(vmbuf);
+                } else {
+                    while (index_getnext_slot(scan, ForwardScanDirection, slot)) {
+                        CHECK_FOR_INTERRUPTS();
+                        bool nc = true;
+                        Datum dc = slot_getattr(slot, ac, &nc);
+                        if (!nc && !lp_id_eq((const lp_id *)DatumGetPointer(dc), &witness))
+                            lp_idmap_put(claims, (const lp_id *)DatumGetPointer(dc), NULL);
+                        ExecClearTuple(slot);
+                    }
+                }
+                index_endscan(scan);
+                index_close(idx, NoLock);
+            } else {
+                TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
+                while (table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
+                    CHECK_FOR_INTERRUPTS();
+                    bool nc = true, nw = true;
+                    Datum dw = slot_getattr(slot, aw, &nw);
+                    if (!nw && lp_id_eq((const lp_id *)DatumGetPointer(dw), &witness)) {
+                        Datum dc = slot_getattr(slot, ac, &nc);
+                        if (!nc && !lp_id_eq((const lp_id *)DatumGetPointer(dc), &witness))
+                            lp_idmap_put(claims, (const lp_id *)DatumGetPointer(dc), NULL);
+                    }
+                    ExecClearTuple(slot);
+                }
+                table_endscan(scan);
             }
             ExecDropSingleTupleTableSlot(slot);
-            table_endscan(scan);
             table_close(part, NoLock);
         }
         total = (int64)lp_idmap_count(claims);
