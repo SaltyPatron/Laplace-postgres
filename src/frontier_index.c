@@ -442,8 +442,12 @@ void lp_pg_fi_indexed_keys_until(Relation parent, const char *column, PresenceKe
             CHECK_FOR_INTERRUPTS();
             size_t end = Min(p_end, begin + array_ids);
             Datum *values = palloc((Size)(end - begin) * sizeof(Datum));
-            for (size_t i = begin; i < end; i++) values[i - begin] = PointerGetDatum(&keys[i].id);
-            ArrayType *wanted = construct_array(values, (int)(end - begin), native_id, sizeof(lp_id), false, TYPALIGN_CHAR);
+            int nvals = 0;
+            for (size_t i = begin; i < end; i++) {
+                if (i == begin || !lp_id_eq(&keys[i].id, &keys[i - 1].id))
+                    values[nvals++] = PointerGetDatum(&keys[i].id);
+            }
+            ArrayType *wanted = construct_array(values, nvals, native_id, sizeof(lp_id), false, TYPALIGN_CHAR);
             pfree(values);
             ScanKeyData scan_key;
             ScanKeyEntryInitialize(&scan_key, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
