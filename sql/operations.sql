@@ -269,13 +269,13 @@ AS 'MODULE_PATHNAME','laplace_restore_function_bindings' LANGUAGE C VOLATILE PAR
 
 -- Identity-space reference preparation shared by every API adapter.
 CREATE OR REPLACE FUNCTION @extschema@.laplace_resolve_refs(ids bytea[],labels text[],OUT ordinal bigint,OUT id bytea,OUT label text,OUT present boolean)
-RETURNS SETOF record AS 'MODULE_PATHNAME','laplace_resolve_refs' LANGUAGE C STABLE SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE;
+RETURNS SETOF record AS 'MODULE_PATHNAME','laplace_resolve_refs' LANGUAGE C STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE;
 CREATE OR REPLACE FUNCTION @extschema@.laplace_resolve_ref(reference text) RETURNS bytea
 AS 'MODULE_PATHNAME','laplace_resolve_ref' LANGUAGE C STABLE STRICT PARALLEL SAFE;
 
 CREATE OR REPLACE FUNCTION @extschema@.laplace_claim_preview(ids @extschema@.blake3[],OUT i bigint,OUT entity @extschema@.blake3,
  OUT predicate @extschema@.blake3,OUT object @extschema@.blake3,OUT type_label text,OUT fact text)
-RETURNS SETOF record AS 'MODULE_PATHNAME','laplace_claim_preview' LANGUAGE C STABLE STRICT SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE;
+RETURNS SETOF record AS 'MODULE_PATHNAME','laplace_claim_preview' LANGUAGE C STABLE STRICT ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE;
 
 -- Ordered structure is projected from the canonical registered DAG at every tier.
 CREATE OR REPLACE FUNCTION @extschema@.laplace_separator_ids() RETURNS @extschema@.blake3[]
@@ -283,7 +283,7 @@ AS 'MODULE_PATHNAME','laplace_separator_ids' LANGUAGE C IMMUTABLE PARALLEL SAFE;
 CREATE OR REPLACE FUNCTION @extschema@.laplace_ordered_pair_counts(vocab @extschema@.blake3[],lo integer,hi integer,
  roots @extschema@.blake3[] DEFAULT NULL,separators @extschema@.blake3[] DEFAULT @extschema@.laplace_separator_ids(),
  OUT container @extschema@.blake3,OUT gap integer,OUT subject @extschema@.blake3,OUT object @extschema@.blake3,OUT occurrences bigint)
-RETURNS SETOF record AS 'MODULE_PATHNAME','laplace_ordered_pair_counts' LANGUAGE C STABLE SUPPORT @extschema@.laplace_srf_support PARALLEL RESTRICTED;
+RETURNS SETOF record AS 'MODULE_PATHNAME','laplace_ordered_pair_counts' LANGUAGE C STABLE ROWS 256 SUPPORT @extschema@.laplace_srf_support PARALLEL RESTRICTED;
 
 -- Recover missing operational measurements from stored testimony. This never
 -- registers another witness, changes a claim, or runs the standing solver.

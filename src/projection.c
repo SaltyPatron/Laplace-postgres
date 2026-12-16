@@ -2,9 +2,13 @@
  * child-coordinate sets; Native owns IDs, run weights, centroids and Hilbert. */
 #include "pg_core.h"
 #include "geo.h"
+#include "access/genam.h"
 #include "access/htup_details.h"
+#include "access/itup.h"
 #include "access/table.h"
 #include "access/tableam.h"
+#include "access/visibilitymap.h"
+#include "storage/bufmgr.h"
 #include "access/xact.h"
 #include "executor/executor.h"
 #include "storage/lmgr.h"
@@ -730,26 +734,67 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
         for (int p = 0; p < n_path; p++) {
             CHECK_FOR_INTERRUPTS();
             Relation part = table_open(path_parts[p], AccessShareLock);
-            TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
+            AttrNumber p_ent = get_attnum(path_parts[p], "entity");
+            AttrNumber p_tier = get_attnum(path_parts[p], "tier");
+            Oid pk_oid = RelationGetPrimaryKeyIndex(part, false);
+            Relation idx = OidIsValid(pk_oid) ? index_open(pk_oid, AccessShareLock) : NULL;
+            bool idx_only = (idx && idx->rd_index &&
+                             idx->rd_index->indnkeyatts >= 2 &&
+                             idx->rd_index->indkey.values[0] == p_ent &&
+                             idx->rd_index->indkey.values[1] == p_tier &&
+                             index_can_return(idx, 1) && index_can_return(idx, 2));
             TupleTableSlot *slot = table_slot_create(part, NULL);
-            while (table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
-                CHECK_FOR_INTERRUPTS();
-                bool ne = true, nt = true;
-                Datum de = slot_getattr(slot, a_pent, &ne);
-                Datum dt = slot_getattr(slot, a_ptier, &nt);
-                if (!ne && !nt) {
-                    const lp_id *pid = (const lp_id *)DatumGetPointer(de);
-                    int16 ptier = DatumGetInt16(dt);
-                    AuditEntity *hit = audit_find_entity_mut(buckets, pid);
-                    if (hit) {
-                        hit->tier = ptier;
-                        if (ptier > max_tier) max_tier = ptier;
-                        if (ptier >= 0 && ptier <= 255) tier_counts[ptier]++;
+            if (idx_only) {
+                IndexScanDesc iscan = index_beginscan(part, idx, snap, NULL, 0, 0);
+                iscan->xs_want_itup = true;
+                index_rescan(iscan, NULL, 0, NULL, 0);
+                Buffer vmbuf = InvalidBuffer;
+                ItemPointer tid;
+                while ((tid = index_getnext_tid(iscan, ForwardScanDirection)) != NULL) {
+                    CHECK_FOR_INTERRUPTS();
+                    if (!VM_ALL_VISIBLE(part, ItemPointerGetBlockNumber(tid), &vmbuf)) {
+                        if (!index_fetch_heap(iscan, slot)) continue;
+                        ExecClearTuple(slot);
+                    }
+                    bool ne = true, nt = true;
+                    Datum de = index_getattr(iscan->xs_itup, 1, iscan->xs_itupdesc, &ne);
+                    Datum dt = index_getattr(iscan->xs_itup, 2, iscan->xs_itupdesc, &nt);
+                    if (!ne && !nt) {
+                        const lp_id *pid = (const lp_id *)DatumGetPointer(de);
+                        int16 ptier = DatumGetInt16(dt);
+                        AuditEntity *hit = audit_find_entity_mut(buckets, pid);
+                        if (hit) {
+                            hit->tier = ptier;
+                            if (ptier > max_tier) max_tier = ptier;
+                            if (ptier >= 0 && ptier <= 255) tier_counts[ptier]++;
+                        }
                     }
                 }
-                ExecClearTuple(slot);
+                if (vmbuf != InvalidBuffer) ReleaseBuffer(vmbuf);
+                index_endscan(iscan);
+                index_close(idx, NoLock);
+            } else {
+                if (idx) index_close(idx, NoLock);
+                TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
+                while (table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
+                    CHECK_FOR_INTERRUPTS();
+                    bool ne = true, nt = true;
+                    Datum de = slot_getattr(slot, p_ent, &ne);
+                    Datum dt = slot_getattr(slot, p_tier, &nt);
+                    if (!ne && !nt) {
+                        const lp_id *pid = (const lp_id *)DatumGetPointer(de);
+                        int16 ptier = DatumGetInt16(dt);
+                        AuditEntity *hit = audit_find_entity_mut(buckets, pid);
+                        if (hit) {
+                            hit->tier = ptier;
+                            if (ptier > max_tier) max_tier = ptier;
+                            if (ptier >= 0 && ptier <= 255) tier_counts[ptier]++;
+                        }
+                    }
+                    ExecClearTuple(slot);
+                }
+                table_endscan(scan);
             }
-            table_endscan(scan);
             ExecDropSingleTupleTableSlot(slot);
             table_close(part, NoLock);
         }
