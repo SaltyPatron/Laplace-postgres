@@ -8,6 +8,7 @@ gin_path
 gist4d
 text_id
 segments
+reading_scope
 realization_depth
 projection
 curves

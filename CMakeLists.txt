@@ -82,10 +82,14 @@ add_library(laplace_pg MODULE
   src/read_ops_browse.c
   src/read_ops_leaderboard.c
   src/lexical_ops.c
+  src/predications.c
+  src/aligned_readings.c
   src/chess_read.c
   src/chess_roster.c
   src/facet_ops.c
   src/explore_ops.c
+  src/explore_graph.c
+  src/walk_overlap.c
   src/query_ops.c
   src/query_ops_converse.c
   src/query_ops_trace.c
@@ -94,6 +98,7 @@ add_library(laplace_pg MODULE
 )
 target_compile_definitions(laplace_pg PRIVATE LP_PG_VERSION_MAJOR=${PROJECT_VERSION_MAJOR} LP_PG_VERSION_MINOR=${PROJECT_VERSION_MINOR})
 target_include_directories(laplace_pg PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_include_directories(laplace_pg SYSTEM PRIVATE "${LAPLACE_ICU_DIR}/include")
 set_target_properties(laplace_pg PROPERTIES OUTPUT_NAME laplace PREFIX "" C_VISIBILITY_PRESET hidden
                                             BUILD_RPATH "${LAPLACE_ICU_DIR}/lib" INSTALL_RPATH "${LAPLACE_ICU_DIR}/lib")
 target_link_libraries(laplace_pg PRIVATE Laplace::text Laplace::laplace_static BLAKE3::blake3 laplace_pg_executor)

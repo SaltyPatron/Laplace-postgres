@@ -54,3 +54,4 @@ void lp_pg_gin_scan_container_rows(Relation parent, const char *column,
                                    ContainerVisit visit, void *context);
 bool lp_pg_gin_read_mask_bits(ArrayType *array, lp_mask *mask);
 int64 lp_pg_gin_part_rows(Relation table, Oid relid, Oid pk_oid, int64 pending, Snapshot snap);
+void lp_pg_preview_fallback(const lp_id *ids,int count,int64 cap,lp_pg_holder_visit visit,void *context);

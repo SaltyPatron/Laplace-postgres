@@ -41,6 +41,7 @@ bytea *lp_pg_path_ewkb(Datum geometry);
 Datum lp_pg_geom_from_ewkb(const uint8 *ewkb, size_t len, int32 srid);
 Datum lp_pg_path_enrich_datum(Datum recorded, Datum incoming);
 lp_id *lp_pg_path_keys(bytea *ewkb, int *n);
+lp_id *lp_pg_ordered_parts(Datum path, int *count);
 
 typedef struct { lp_id first, last; bool found; } lp_pg_path_ends;
 bool lp_pg_path_end_span(void *context, const lp_ewkb_span *span);
@@ -107,6 +108,9 @@ void lp_pg_claim_bind(PgClaimBinding *binding);
 void lp_pg_claim_frontier_row(const lp_id *id, Datum path, Datum mask, void *context);
 void lp_pg_witness_metadata(const lp_id *id, const lp_id *lineage, double trust, void *context);
 void lp_pg_rollup_sources(PgAttrRows *rows);
+typedef void (*lp_pg_context_visit)(const lp_id *claim, const lp_id *record, void *context);
+void lp_pg_positive_contexts(const lp_id *claims, int n, lp_idmap *sources,
+                             lp_pg_context_visit visit, void *context);
 void lp_pg_compute_attested_registry(const lp_id *claims, int n, Oid idarr, int witnessed_only,
                                      int include_files, const lp_idmap *roots,
                                      const lp_idmap *known_witnesses, PgAttrRows *out, lp_idmap **registry,
@@ -240,6 +244,7 @@ int lp_pg_knn4d(const double query[4], int k, bool angular, int16 min_tier, bool
 
 typedef struct { int64 ordinal; lp_id entity; Datum path; int16 tier; int16 kind; bool hub; } PgHolderHit;
 typedef void (*lp_pg_holder_visit)(const PgHolderHit *hit, void *context);
+void lp_pg_preview_holders(const lp_id *ids,int count,int64 cap,lp_pg_holder_visit visit,void *context);
 void lp_pg_claim_holder_counts(const lp_id *ids, int count, int64 *claims);
 void lp_pg_holders_direct(const lp_id *ids, int count, const lp_id *required, int nrequired,
                           bool per_part, int16 floor, int64 cap, int16 kinds,

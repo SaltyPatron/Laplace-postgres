@@ -34,6 +34,42 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_testimony(claims @extschema@.blak
     LANGUAGE c STABLE ROWS 256 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_testimony';
 
+-- One disposition per ICU sentence. The requested source licenses syntax only.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_predications(text, @extschema@.blake3,
+    OUT sentence int, OUT passage text, OUT subject text, OUT predicate text, OUT object_text text,
+    OUT relation @extschema@.blake3, OUT context @extschema@.blake3, OUT evidence @extschema@.blake3[],
+    OUT disposition text) RETURNS SETOF record
+    LANGUAGE c STABLE STRICT ROWS 8 PARALLEL RESTRICTED
+    AS 'MODULE_PATHNAME', 'laplace_predications';
+
+-- Declared manuscript names stay separate from witnessed grammatical claims.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_named_predications(text, @extschema@.blake3, text[],
+    OUT sentence int, OUT passage text, OUT subject text, OUT predicate text, OUT object_text text,
+    OUT relation @extschema@.blake3, OUT context @extschema@.blake3, OUT evidence @extschema@.blake3[],
+    OUT disposition text, OUT declared_names text[]) RETURNS SETOF record
+    LANGUAGE c STABLE STRICT ROWS 8 PARALLEL RESTRICTED
+    AS 'MODULE_PATHNAME', 'laplace_named_predications';
+
+-- Follow the witnessed edition, chronology and receipts. Resolved is the
+-- inferred handle and is never added to testimony by this operation.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_aligned_readings(@extschema@.blake3, @extschema@.blake3,
+    OUT cut_name @extschema@.blake3, OUT scene_name @extschema@.blake3, OUT beat integer,
+    OUT account @extschema@.blake3, OUT person @extschema@.blake3, OUT reader @extschema@.blake3,
+    OUT slot integer, OUT mark @extschema@.blake3, OUT term @extschema@.blake3,
+    OUT example @extschema@.blake3, OUT lesson @extschema@.blake3, OUT disputed boolean,
+    OUT resolved @extschema@.blake3) RETURNS SETOF record
+    LANGUAGE c STABLE STRICT ROWS 64 PARALLEL RESTRICTED
+    AS 'MODULE_PATHNAME', 'laplace_aligned_readings';
+
+-- Reconstruct what each participant could receive at each occurrence.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_perceptions(@extschema@.blake3, @extschema@.blake3,
+    OUT cut_name @extschema@.blake3, OUT scene_name @extschema@.blake3, OUT beat integer,
+    OUT occurrence @extschema@.blake3, OUT person @extschema@.blake3, OUT reader @extschema@.blake3,
+    OUT age bigint, OUT medium text, OUT reception text, OUT words @extschema@.blake3,
+    OUT speech_act @extschema@.blake3, OUT relation @extschema@.blake3, OUT life_stage @extschema@.blake3)
+    RETURNS SETOF record LANGUAGE c STABLE STRICT ROWS 128 PARALLEL RESTRICTED
+    AS 'MODULE_PATHNAME', 'laplace_perceptions';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_path_enrich(recorded @extschema:postgis@.geometry, incoming @extschema:postgis@.geometry) RETURNS @extschema:postgis@.geometry
     LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_path_enrich';
@@ -877,6 +913,35 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_containers(
     OUT source_label text) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 32 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_entity_containers';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_witness_overlap(
+    first_roots @extschema@.blake3[], second_roots @extschema@.blake3[],
+    comparison_roots @extschema@.blake3[],
+    OUT in_first boolean, OUT in_second boolean, OUT in_comparison boolean,
+    OUT compositions bigint, OUT leaves bigint) RETURNS SETOF record
+    LANGUAGE c STABLE STRICT ROWS 7 PARALLEL RESTRICTED
+    AS 'MODULE_PATHNAME', 'laplace_witness_overlap';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_witness_intersections(
+    first_roots @extschema@.blake3[], second_roots @extschema@.blake3[],
+    comparison_roots @extschema@.blake3[],
+    OUT id @extschema@.blake3, OUT in_first boolean, OUT in_second boolean,
+    OUT in_comparison boolean, OUT has_path boolean) RETURNS SETOF record
+    LANGUAGE c STABLE STRICT PARALLEL RESTRICTED
+    AS 'MODULE_PATHNAME', 'laplace_witness_intersections';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_graph_walk(
+    seed @extschema@.blake3, hops integer, fanout integer, max_nodes integer,
+    OUT source_id @extschema@.blake3, OUT target_id @extschema@.blake3,
+    OUT source_hop integer, OUT target_hop integer, OUT kind text,
+    OUT ordinal bigint, OUT run_length bigint, OUT said integer,
+    OUT claim_id @extschema@.blake3, OUT predicate_id @extschema@.blake3,
+    OUT rating double precision, OUT deviation double precision,
+    OUT volatility double precision, OUT matches bigint, OUT witnesses bigint,
+    OUT confidence double precision, OUT complete_weight double precision,
+    OUT refuted boolean, OUT truncated boolean) RETURNS SETOF record
+    LANGUAGE c STABLE STRICT ROWS 256 PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_graph_walk';
 
 CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_web(
     seed bytea,

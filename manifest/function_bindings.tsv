@@ -172,6 +172,10 @@ laplace_point4d_gist_same	false
 laplace_point4d_gist_sortsupport	false
 laplace_point4d_gist_union	false
 laplace_precedes	false
+laplace_predications	false
+laplace_named_predications	false
+laplace_aligned_readings	false
+laplace_perceptions	false
 laplace_present_ids	false
 laplace_present_ids_tier	false
 laplace_present_mask	false
@@ -247,6 +251,9 @@ laplace_entity_facets	false
 laplace_entity_mesh	false
 laplace_entity_record	false
 laplace_entity_web	false
+laplace_graph_walk	false
+laplace_witness_overlap	false
+laplace_witness_intersections	false
 laplace_highway_divisions	false
 laplace_induced_edges	false
 laplace_matchup_contrast	false

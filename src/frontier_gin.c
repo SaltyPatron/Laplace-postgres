@@ -389,6 +389,7 @@ typedef struct {
     void (*emit_hit)(const PgHolderHit *hit,Datum mask,void *ctx);
     void *emit_ctx;
     int64 *claim_counts;
+    bool preview;
 } HolderRead;
 static void holder_emit(HolderRead *read,size_t key,Datum *values,bool *nulls)
 {
@@ -542,6 +543,9 @@ static bool holder_row(TupleTableSlot *slot,void *context)
             if(sub_at>=0)((HolderKey *)lp_idmap_at(read->active_wanted,(size_t)sub_at))->held[kind]=cur;
         }
         if(cur>(uint64)read->cap){read->saturated++;continue;}
+        /* The graph displays a partial neighborhood, including hubs. Keep the
+         * ordinary all-or-hub semantics for every evidence/scoring caller. */
+        if(read->preview){holder_emit(read,(size_t)at,values,nulls);continue;}
         values[0]=Int64GetDatum(at+1);
         MemoryContext previous=MemoryContextSwitchTo(read->owner);
         tuplestore_putvalues(read->pending,read->output.descriptor,values,nulls);
@@ -562,7 +566,7 @@ static void run_holders_query(HolderRead *read,const lp_id *ids,int count,const 
     read->links=palloc_extended((Size)count*sizeof(*read->links),MCXT_ALLOC_HUGE);
     read->wanted=lp_idmap_sized(sizeof(HolderKey));read->required=lp_idmap_sized(sizeof(uint64));read->seen=lp_idmap_new();
     TupleDesc owned_desc=NULL;
-    if(!read->count_only && read->cap>=0){
+    if(!read->count_only && !read->preview && read->cap>=0){
         if(!read->output.descriptor){
             owned_desc=CreateTemplateTupleDesc(7);
             TupleDescInitEntry(owned_desc,1,"ordinal",INT8OID,-1,0);
@@ -584,7 +588,7 @@ static void run_holders_query(HolderRead *read,const lp_id *ids,int count,const 
         }
         for(int i=0;i<nrequired;i++){bool fresh;size_t at=lp_idmap_put(read->required,required+i,&fresh);if(fresh)*(uint64 *)lp_idmap_at(read->required,at)=0;}
         size_t nu=lp_idmap_count(read->wanted);
-        bool split_passes=!read->count_only && read->cap>=0 && read->per_part && !nrequired && read->endpoint==0 && (nu>1 || read->kinds==3);
+        bool split_passes=!read->count_only && !read->preview && read->cap>=0 && read->per_part && !nrequired && read->endpoint==0 && (nu>1 || read->kinds==3);
         if(split_passes){
             int64 *est_df=palloc(sizeof(int64)*nu);
             estimate_holders_gin_df(parent,(int16)read->floor,lp_idmap_keys(read->wanted),(int)nu,est_df);
@@ -678,6 +682,14 @@ static void direct_holder_visit(const PgHolderHit *hit,Datum mask,void *ctx)
     typedef struct { lp_pg_holder_visit visit; void *context; } DirectHolderCtx;
     DirectHolderCtx *d=ctx; (void)mask;
     d->visit(hit,d->context);
+}
+void lp_pg_preview_fallback(const lp_id *ids,int count,int64 cap,lp_pg_holder_visit visit,void *context)
+{
+    if(count<=0||cap<=0)return;
+    struct { lp_pg_holder_visit visit; void *context; } cb={visit,context};
+    HolderRead read={.owner=CurrentMemoryContext,.per_part=true,.floor=-1,.ceil=-1,
+        .cap=cap,.kinds=3,.preview=true,.emit_hit=direct_holder_visit,.emit_ctx=&cb};
+    run_holders_query(&read,ids,count,NULL,0);
 }
 void lp_pg_holders_bounded_direct(const lp_id *ids,int count,const lp_id *required,int nrequired,
                                   bool per_part,int16 floor,int16 ceil,int64 cap,int16 kinds,

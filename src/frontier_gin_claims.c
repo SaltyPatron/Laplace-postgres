@@ -860,8 +860,14 @@ static int cmp_holder_probe_key(const void *a, const void *b)
     return c ? c : (x->orig > y->orig) - (x->orig < y->orig);
 }
 
-void lp_pg_mark_holders_exist(const lp_id *ids, const int16 *tiers, size_t count,
-                              bool *has_holder, bool *needs_fallback)
+typedef struct {
+    int64 cap, *found;
+    lp_pg_holder_visit visit;
+    void *ctx;
+} Preview;
+
+static void probe_holders(const lp_id *ids,const int16 *tiers,size_t count,
+                          bool *has_holder,bool *needs_fallback,Preview *preview)
 {
     if (!count) return;
     Oid phys_oid = lp_pg_relation("physicality");
@@ -950,13 +956,27 @@ void lp_pg_mark_holders_exist(const lp_id *ids, const int16 *tiers, size_t count
             pfree(DatumGetPointer(kdatum));
 
             if (items && nitems > 0) {
-                int check = is_tree ? Min(nitems, 32) : nitems;
+                int check = is_tree && !preview ? Min(nitems, 32) : nitems;
                 for (int k = 0; k < check; k++) {
                     ItemPointerData tid = items[k];
                     if (table_tuple_fetch_row_version(table, &tid, snap, slot)) {
                         bool ne = true;
                         Datum de = slot_getattr(slot, a_ent, &ne);
                         if (!ne && !lp_id_eq((const lp_id *)DatumGetPointer(de), &ids[i])) {
+                            if (preview) {
+                                bool missing;
+                                Datum path = slot_getattr(slot,a_path,&missing);
+                                if (missing) elog(ERROR,"Missing holder path");
+                                Geo geo=geo_of(path);
+                                if (!lp_path_holds(geo.p,&ids[i],1,true)) { ExecClearTuple(slot); continue; }
+                                Datum mask = slot_getattr(slot,get_attnum(part_oid,"mask"),&missing);
+                                if (missing) elog(ERROR,"Missing holder mask");
+                                int16 tier = DatumGetInt16(slot_getattr(slot,get_attnum(part_oid,"tier"),&missing));
+                                PgHolderHit hit={.ordinal=(int64)i+1,.entity=*(const lp_id *)DatumGetPointer(de),
+                                    .path=path,.tier=tier,.kind=(int16)(lp_pg_phys_mask_w0(mask)&1)};
+                                preview->visit(&hit,preview->ctx);
+                                if (++preview->found[i]<preview->cap) { ExecClearTuple(slot); continue; }
+                            }
                             has_holder[i] = true;
                             ExecClearTuple(slot);
                             break;
@@ -967,6 +987,7 @@ void lp_pg_mark_holders_exist(const lp_id *ids, const int16 *tiers, size_t count
                 if (!has_holder[i] && is_tree) needs_fallback[i] = true;
             }
             if (items) pfree(items);
+            if (preview && is_tree && !has_holder[i]) needs_fallback[i] = true;
             if (!has_holder[i] && has_pending) needs_fallback[i] = true;
         }
 
@@ -975,4 +996,42 @@ void lp_pg_mark_holders_exist(const lp_id *ids, const int16 *tiers, size_t count
         table_close(table, NoLock);
     }
     pfree(order);
+}
+
+void lp_pg_mark_holders_exist(const lp_id *ids, const int16 *tiers, size_t count,
+                              bool *has_holder, bool *needs_fallback)
+{
+    probe_holders(ids,tiers,count,has_holder,needs_fallback,NULL);
+}
+
+typedef struct { int *origin; lp_pg_holder_visit visit; void *ctx; } Remainder;
+static void preview_remainder(const PgHolderHit *hit,void *ctx)
+{
+    Remainder *r=ctx;
+    PgHolderHit mapped=*hit;
+    mapped.ordinal=1+r->origin[hit->ordinal-1];
+    r->visit(&mapped,r->ctx);
+}
+
+/* A high-frequency key can have millions of postings. A graph preview may
+ * finish on its first leaf. Sparse keys with pending entries and incomplete
+ * posting trees still need one grouped GIN scan to cover the remainder. */
+void lp_pg_preview_holders(const lp_id *ids,int count,int64 cap,lp_pg_holder_visit visit,void *ctx)
+{
+    if (count<=0 || cap<=0) return;
+    const char *selected[]={"entity","path","tier","mask"},*column;
+    Relation parent=lp_pg_read_parent(lp_pg_relation("physicality"),&column,selected,lengthof(selected));
+    bool *done=palloc0_array(bool,count),*fallback=palloc0_array(bool,count);
+    Preview preview={.cap=cap,.found=palloc0_array(int64,count),.visit=visit,.ctx=ctx};
+    probe_holders(ids,NULL,(size_t)count,done,fallback,&preview);
+    Remainder r={.origin=palloc_array(int,count),.visit=visit,.ctx=ctx};
+    lp_id *remaining=palloc_array(lp_id,count);
+    int n=0;
+    for(int i=0;i<count;i++) if(!done[i] && fallback[i]) {
+        r.origin[n]=i;
+        remaining[n++]=ids[i];
+    }
+    if(n) lp_pg_preview_fallback(remaining,n,cap,preview_remainder,&r);
+    pfree(remaining);pfree(r.origin);pfree(preview.found);pfree(done);pfree(fallback);
+    table_close(parent,NoLock);
 }

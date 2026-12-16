@@ -758,6 +758,7 @@ Datum laplace_replay_export(PG_FUNCTION_ARGS)
 typedef struct {
     FunctionCallInfo call;Tuplestorestate *rows;TupleDesc descriptor;
     lp_idmap *sources;lp_id calculation;
+    lp_pg_context_visit visit; void *context;
 } PgTestimony;
 
 static uint64_t pg_testimony_product(uint64_t a,uint64_t b)
@@ -783,6 +784,11 @@ static void pg_testimony_root(const void *dag_ptr,const void *walk_ptr,const uin
     for(size_t k=0;k<d->e.n;k++){
         if(!(k&4095))CHECK_FOR_INTERRUPTS();
         const PgEdge *e=d->e.v+k;if(!e->claim || !counts[e->p])continue;
+          if(out->visit){
+              if(lp_outcome_score(e->outcome,e->spare)==1.0 && (!e->has_dependence || e->dependence_trust>0))
+                  out->visit(&d->n.v[e->c].id,&d->n.v[e->p].id,out->context);
+              continue;
+          }
         if(ordinals[k]>(uint64_t)PG_INT64_MAX)
             ereport(ERROR,(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),errmsg("Native testimony ordinal exceeds bigint")));
         uint64_t tokens=pg_testimony_product(counts[e->p],e->times);
@@ -800,6 +806,14 @@ static void pg_testimony_root(const void *dag_ptr,const void *walk_ptr,const uin
         set_put(out->call,out->rows,out->descriptor,values,nulls);
     }
     pfree(counts);
+}
+
+void lp_pg_positive_contexts(const lp_id *claims, int n, lp_idmap *sources,
+                             lp_pg_context_visit visit, void *context)
+{
+    PgTestimony out={.sources=sources,.visit=visit,.context=context};
+    if(n && sources && lp_idmap_count(sources))
+        lp_pg_compute_attested_registry(claims,n,InvalidOid,1,0,NULL,NULL,NULL,NULL,pg_testimony_root,&out);
 }
 
 PG_FUNCTION_INFO_V1(laplace_testimony);

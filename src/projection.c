@@ -511,6 +511,7 @@ Datum laplace_recoordinate(PG_FUNCTION_ARGS)
 typedef struct {
     lp_id id;
     int16 tier;
+    uint8 occupied;
 } AuditEntity;
 
 typedef struct {
@@ -519,14 +520,45 @@ typedef struct {
     size_t cap;
 } AuditBucket;
 
-static int cmp_audit_entity(const void *a, const void *b)
+static inline size_t audit_hash_slot(const lp_id *id, size_t mask)
 {
-    return memcmp(((const AuditEntity *)a)->id.b, ((const AuditEntity *)b)->id.b, sizeof(lp_id));
+    uint64 h;
+    memcpy(&h, id->b + 1, sizeof h);
+    return (size_t)h & mask;
 }
 
-static int cmp_audit_key(const void *key, const void *elem)
+static void audit_bucket_grow(AuditBucket *bk)
 {
-    return memcmp(((const lp_id *)key)->b, ((const AuditEntity *)elem)->id.b, sizeof(lp_id));
+    size_t ncap = bk->cap ? bk->cap * 2 : 1024;
+    size_t nmask = ncap - 1;
+    AuditEntity *nv = palloc_extended(ncap * sizeof(AuditEntity), MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
+    if (bk->v) {
+        for (size_t i = 0; i < bk->cap; i++) {
+            if (!bk->v[i].occupied) continue;
+            size_t pos = audit_hash_slot(&bk->v[i].id, nmask);
+            while (nv[pos].occupied)
+                pos = (pos + 1) & nmask;
+            nv[pos] = bk->v[i];
+        }
+        pfree(bk->v);
+    }
+    bk->v = nv;
+    bk->cap = ncap;
+}
+
+static void audit_bucket_insert(AuditBucket *bk, const lp_id *id)
+{
+    if (!bk->cap || (bk->n + 1) * 10 > bk->cap * 7)
+        audit_bucket_grow(bk);
+    size_t mask = bk->cap - 1;
+    size_t pos = audit_hash_slot(id, mask);
+    while (bk->v[pos].occupied) {
+        if (memcmp(bk->v[pos].id.b, id->b, sizeof(lp_id)) == 0)
+            return;
+        pos = (pos + 1) & mask;
+    }
+    bk->v[pos] = (AuditEntity){ *id, -1, 1 };
+    bk->n++;
 }
 
 static void audit_jb_key(JsonbParseState **st, const char *k)
@@ -599,20 +631,104 @@ static char *hex32_str(const uint8 fp[32])
 
 static AuditEntity *audit_find_entity_mut(AuditBucket buckets[256], const lp_id *id)
 {
-    int b = (int)id->b[0];
-    AuditBucket *bk = &buckets[b];
+    AuditBucket *bk = &buckets[(int)id->b[0]];
     if (!bk->n) return NULL;
-    return bsearch(id, bk->v, bk->n, sizeof(AuditEntity), cmp_audit_key);
+    size_t mask = bk->cap - 1;
+    size_t pos = audit_hash_slot(id, mask);
+    while (bk->v[pos].occupied) {
+        if (memcmp(bk->v[pos].id.b, id->b, sizeof(lp_id)) == 0)
+            return &bk->v[pos];
+        pos = (pos + 1) & mask;
+    }
+    return NULL;
 }
 
 static int16 audit_find_entity_tier(const AuditBucket buckets[256], int nparts, const lp_id *id)
 {
     (void)nparts;
-    int b = (int)id->b[0];
-    const AuditBucket *bk = &buckets[b];
+    const AuditBucket *bk = &buckets[(int)id->b[0]];
     if (!bk->n) return -1;
-    const AuditEntity *hit = bsearch(id, bk->v, bk->n, sizeof(AuditEntity), cmp_audit_key);
-    return hit ? hit->tier : -1;
+    size_t mask = bk->cap - 1;
+    size_t pos = audit_hash_slot(id, mask);
+    while (bk->v[pos].occupied) {
+        if (memcmp(bk->v[pos].id.b, id->b, sizeof(lp_id)) == 0)
+            return bk->v[pos].tier;
+        pos = (pos + 1) & mask;
+    }
+    return -1;
+}
+
+typedef struct {
+    const AuditBucket *buckets;
+    int n_ent;
+    int16 ptier;
+    int64 *total_edges;
+    int64 *height_violations;
+    lp_idmap *missing_ids;
+} AuditPathCtx;
+
+static inline void audit_visit_vertex(AuditPathCtx *ctx, const double vertex[4])
+{
+    lp_id vid;
+    lp_xyz_to_id(vertex, &vid);
+    int16 ctier = audit_find_entity_tier(ctx->buckets, ctx->n_ent, &vid);
+    if (ctx->ptier > 0) {
+        (*ctx->total_edges)++;
+        if (ctier >= 0 && ctier >= ctx->ptier) (*ctx->height_violations)++;
+    }
+    if (ctier < 0)
+        lp_idmap_put(ctx->missing_ids, &vid, NULL);
+}
+
+static bool audit_path_span(void *context, const lp_ewkb_span *span)
+{
+    AuditPathCtx *ctx = context;
+    for (size_t i = 0; i < span->count; i++) {
+        double vertex[4];
+        lp_ewkb_vertex(span, i, vertex);
+        audit_visit_vertex(ctx, vertex);
+    }
+    return true;
+}
+
+/* Zero-copy fast path for standard PostGIS GSERIALIZED POINT ZM / LINESTRING ZM
+ * datums (avoids 300M+ OidFunctionCall1(st_asewkb) round-trips). Any non-simple
+ * or extended/geodetic geometry falls back cleanly to lp_pg_path_export + lp_ewkb_visit. */
+static bool audit_try_gserialized_fast(Datum dp, AuditPathCtx *ctx)
+{
+    struct varlena *raw = PG_DETOAST_DATUM_PACKED(dp);
+    const uint8 *data = (const uint8 *)VARDATA_ANY(raw);
+    size_t len = VARSIZE_ANY_EXHDR(raw);
+    bool handled = false;
+
+    if (len >= 12u) {
+        uint8 gflags = data[3];
+        /* Require Z (0x01) + M (0x02), allow BBOX (0x04) and GSERIALIZED v2 (0x40),
+         * reject GEODETIC (0x08), EXTENDED (0x10), or any other flag bits. */
+        if ((gflags & ~(uint8)(0x04u | 0x40u)) == 0x03u) {
+            size_t off = 4u + ((gflags & 0x04u) ? 32u : 0u);
+            if (off + 8u <= len) {
+                uint32 gtype = 0, npts = 0;
+                memcpy(&gtype, data + off, 4u);
+                memcpy(&npts, data + off + 4u, 4u);
+                if ((gtype == 1u || gtype == 2u) &&
+                    npts <= (len - off - 8u) / 32u &&
+                    off + 8u + (size_t)npts * 32u == len) {
+                    const uint8 *pts = data + off + 8u;
+                    for (uint32 i = 0; i < npts; i++) {
+                        double vertex[4];
+                        memcpy(vertex, pts + (size_t)i * 32u, 32u);
+                        audit_visit_vertex(ctx, vertex);
+                    }
+                    handled = true;
+                }
+            }
+        }
+    }
+
+    if ((Pointer)raw != DatumGetPointer(dp))
+        pfree(raw);
+    return handled;
 }
 
 PG_FUNCTION_INFO_V1(laplace_audit_admitted);
@@ -708,15 +824,7 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
                 Datum di = slot_getattr(slot, a_eid, &ni);
                 if (!ni) {
                     const lp_id *id = (const lp_id *)DatumGetPointer(di);
-                    int b = (int)id->b[0];
-                    AuditBucket *bk = &buckets[b];
-                    if (bk->n == bk->cap) {
-                        size_t ncap = bk->cap ? bk->cap * 2 : 1024;
-                        bk->v = bk->v ? repalloc_huge(bk->v, ncap * sizeof(AuditEntity))
-                                      : palloc_extended(ncap * sizeof(AuditEntity), MCXT_ALLOC_HUGE);
-                        bk->cap = ncap;
-                    }
-                    bk->v[bk->n++] = (AuditEntity){ *id, -1 };
+                    audit_bucket_insert(&buckets[(int)id->b[0]], id);
                     entities++;
                 }
                 ExecClearTuple(slot);
@@ -724,11 +832,6 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
             table_endscan(scan);
             ExecDropSingleTupleTableSlot(slot);
             table_close(part, NoLock);
-        }
-
-        for (int b = 0; b < 256; b++) {
-            if (buckets[b].n > 1)
-                lp_sort(buckets[b].v, buckets[b].n, sizeof(AuditEntity), cmp_audit_entity);
         }
 
         for (int p = 0; p < n_path; p++) {
@@ -799,8 +902,9 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
             table_close(part, NoLock);
         }
         for (int b = 0; b < 256; b++) {
-            for (size_t i = 0; i < buckets[b].n; i++) {
-                if (buckets[b].v[i].tier < 0 && lp_tier0_codepoint(t0, &buckets[b].v[i].id) >= 0) {
+            for (size_t i = 0; i < buckets[b].cap; i++) {
+                if (buckets[b].v[i].occupied && buckets[b].v[i].tier < 0 &&
+                    lp_tier0_codepoint(t0, &buckets[b].v[i].id) >= 0) {
                     buckets[b].v[i].tier = 0;
                     if (0 > max_tier) max_tier = 0;
                     tier_counts[0]++;
@@ -828,20 +932,24 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
                     if (etier < 0) paths_without_entity++;
                     else if (ptier != etier) path_height_mismatches++;
 
-                    MemoryContextSwitchTo(row_ctx);
-                    int nv = 0;
-                    lp_id *vids = lp_pg_path_keys(lp_pg_path_ewkb(dp), &nv);
-                    for (int i = 0; i < nv; i++) {
-                        int16 ctier = audit_find_entity_tier(buckets, n_ent, &vids[i]);
-                        if (ptier > 0) {
-                            total_edges++;
-                            if (ctier >= 0 && ctier >= ptier) height_violations++;
-                        }
-                        if (ctier < 0)
-                            lp_idmap_put(missing_ids, &vids[i], NULL);
+                    AuditPathCtx pctx = {
+                        .buckets = buckets,
+                        .n_ent = n_ent,
+                        .ptier = ptier,
+                        .total_edges = &total_edges,
+                        .height_violations = &height_violations,
+                        .missing_ids = missing_ids
+                    };
+                    if (!audit_try_gserialized_fast(dp, &pctx)) {
+                        MemoryContextSwitchTo(row_ctx);
+                        bytea *ewkb = lp_pg_path_export(dp);
+                        if (!lp_ewkb_visit((const uint8 *)VARDATA_ANY(ewkb), VARSIZE_ANY_EXHDR(ewkb),
+                                           audit_path_span, &pctx, NULL))
+                            ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                                            errmsg("laplace: expected a complete ZM geometry")));
+                        MemoryContextSwitchTo(audit_ctx);
+                        MemoryContextReset(row_ctx);
                     }
-                    MemoryContextSwitchTo(audit_ctx);
-                    MemoryContextReset(row_ctx);
                 }
                 ExecClearTuple(slot);
             }
