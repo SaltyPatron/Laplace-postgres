@@ -593,7 +593,7 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
 
             /* Phase 1: stream consensus_standing in batches until every requested band is full
              * or the bounded streaming scan budget is reached. */
-            size_t scan_budget = Max((size_t)8192, need * 64);
+            size_t scan_budget = Max((size_t)32768, need * 128);
             size_t scanned = 0;
             const size_t BATCH = 256;
             StandingRow *batch = palloc(sizeof(StandingRow) * BATCH);
@@ -640,7 +640,7 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
             /* Phase 2: targeted GIN fallback for any sparse band still short of off + lim. */
             for (int bi = 0; bi < n_bands; bi++) {
                 if (band_rows[bi].n >= need || band_pred_ids[bi].n == 0) continue;
-                int64 gin_fan = Max((int64)need * 8, (int64)256);
+                int64 gin_fan = Max((int64)need * 4, (int64)64);
                 LbBandGinCollect gc = {
                     .pred_set = band_pred_sets[bi],
                     .min_matches = min_matches,

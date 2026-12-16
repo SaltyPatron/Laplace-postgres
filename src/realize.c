@@ -1033,6 +1033,15 @@ static void code_search_hit(const PgHeldFileHit *hit, void *context){
     lp_push(v, c);
 }
 
+static int cmp_code_cand_score(const void *pa, const void *pb){
+    const CodeSearchCand *a = pa, *b = pb;
+    if (a->matched_key_count != b->matched_key_count)
+        return a->matched_key_count > b->matched_key_count ? -1 : 1;
+    if (a->total_hits != b->total_hits)
+        return a->total_hits > b->total_hits ? -1 : 1;
+    return 0;
+}
+
 static int cmp_code_cand_final(const void *pa, const void *pb){
     const CodeSearchCand *a = pa, *b = pb;
     if (a->matched_key_count != b->matched_key_count)
@@ -1130,8 +1139,24 @@ Datum laplace_search_code(PG_FUNCTION_ARGS){
         if (cut) ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
                                 errmsg("laplace_search_code: containment walk exceeded index capacity")));
         if (cands.n > 0) {
-            /* The path is both a filter and part of the final order. Resolve it
-             * for the full candidate set before applying offset and limit. */
+            /* When no path filter is active, primary ordering is strictly
+             * (matched_key_count DESC, total_hits DESC) with file_path only
+             * breaking ties. Trim below the tie group straddling (off + lim)
+             * before running the 8-depth AST path walk and text realization. */
+            if (!filter_ptr) {
+                size_t need = (size_t)off + (size_t)lim;
+                if (cands.n > need) {
+                    lp_sort(cands.v, cands.n, sizeof(CodeSearchCand), cmp_code_cand_score);
+                    size_t cut_end = need;
+                    int32 cut_mkc = cands.v[need - 1].matched_key_count;
+                    int64 cut_hits = cands.v[need - 1].total_hits;
+                    while (cut_end < cands.n &&
+                           cands.v[cut_end].matched_key_count == cut_mkc &&
+                           cands.v[cut_end].total_hits == cut_hits)
+                        cut_end++;
+                    cands.n = cut_end;
+                }
+            }
 
             /* Bounded metadata walk (depth <= 8) to resolve pathname/filename for each candidate file */
             RealizeIdVec meta_heads = {0}, meta_kids = {0}, path_nodes = {0};

@@ -70,7 +70,8 @@ Datum laplace_walk_trace(PG_FUNCTION_ARGS)
 
     PG_TRY();
     {
-        lp_pg_q_run_frontier_pull(&seed, 1, NULL, 0, depth, breadth, 512,
+        int64 max_nodes = Min((int64)512, Max((int64)lim * 2, (int64)16));
+        lp_pg_q_run_frontier_pull(&seed, 1, NULL, 0, depth, breadth, max_nodes,
                                   nmids > 0 ? &mid_id : NULL, nmids, false,
                                   &f, &meta, &closed, &nclosed);
         if (nclosed > 0) {
