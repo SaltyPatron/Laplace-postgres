@@ -121,27 +121,29 @@ static bool geom_fast_equal(bool is_paths, Datum a, Datum b)
     return memcmp(ga.p.v, gb.p.v, ga.p.n * (size_t)32) == 0;
 }
 
-static void check_carrier_compatible(bool is_paths, const lp_id *did, const lp_id *sid,
+static bool check_carrier_compatible(bool is_paths, const lp_id *did, const lp_id *sid,
                                      Datum d_carrier, Datum s_carrier, bool s_carrier_null,
                                      int64 d_hilbert, bool d_hilbert_null,
                                      int64 s_hilbert, bool s_hilbert_null)
 {
-    if (!lp_id_eq(did, sid)) return;
+    if (!lp_id_eq(did, sid)) return true;
     if (!s_hilbert_null && (d_hilbert_null || d_hilbert != s_hilbert))
         ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION), errmsg("laplace_merge_stage: conflicting identity Hilbert key")));
-    if (s_carrier_null) return;
-    if (geom_fast_equal(is_paths, d_carrier, s_carrier)) return;
+    if (s_carrier_null) return true;
+    if (geom_fast_equal(is_paths, d_carrier, s_carrier)) return true;
     if (!is_paths)
         ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION), errmsg("laplace_merge_stage: conflicting identity data or incompatible path annotations")));
     bytea *a = lp_pg_path_export(d_carrier), *b = lp_pg_path_export(s_carrier);
-    bool valid = (VARSIZE_ANY_EXHDR(a) == VARSIZE_ANY_EXHDR(b) &&
-                  !memcmp(VARDATA_ANY(a), VARDATA_ANY(b), VARSIZE_ANY_EXHDR(a))) ||
+    bool equal = (VARSIZE_ANY_EXHDR(a) == VARSIZE_ANY_EXHDR(b) &&
+                  !memcmp(VARDATA_ANY(a), VARDATA_ANY(b), VARSIZE_ANY_EXHDR(a)));
+    bool valid = equal ||
                  lp_ewkb_enrich_path(lp_path_of((const uint8 *)VARDATA_ANY(a), VARSIZE_ANY_EXHDR(a)),
                                      lp_path_of((const uint8 *)VARDATA_ANY(b), VARSIZE_ANY_EXHDR(b)), NULL, 0);
     pfree(a);
     pfree(b);
     if (!valid)
         ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION), errmsg("laplace_merge_stage: conflicting identity data or incompatible path annotations")));
+    return equal;
 }
 
 PG_FUNCTION_INFO_V1(laplace_stage_compatible);
@@ -259,8 +261,12 @@ uint64 lp_pg_enr_enrich_partition_rows(Oid partOid, Oid pkOid, Oid idtype, bool 
     AttrNumber a_carrier = get_attnum(partOid, paths ? "path" : "coord");
 
     Datum *vals = palloc((Size)n * sizeof(Datum));
-    for (size_t i = 0; i < n; i++) vals[i] = PointerGetDatum(&rows[i].id);
-    ArrayType *wanted = construct_array(vals, (int)n, idtype, sizeof(lp_id), false, TYPALIGN_CHAR);
+    int nvals = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (i == 0 || !lp_id_eq(&rows[i].id, &rows[i - 1].id))
+            vals[nvals++] = PointerGetDatum(&rows[i].id);
+    }
+    ArrayType *wanted = construct_array(vals, nvals, idtype, sizeof(lp_id), false, TYPALIGN_CHAR);
     pfree(vals);
 
     Oid eq_op = get_opfamily_member(idx->rd_opfamily[0], idtype, idtype, BTEqualStrategyNumber);
@@ -308,9 +314,10 @@ uint64 lp_pg_enr_enrich_partition_rows(Oid partOid, Oid pkOid, Oid idtype, bool 
             else lp_mask256_from64(lp_pg_entity_mask(d_mask_d), &d_mask);
             int64 d_hilbert = d_null_h ? 0 : DatumGetInt64(d_hilb_d);
 
+            bool carriers_equal = false;
             if (check_compat)
-                check_carrier_compatible(paths, did, &s->id, d_carrier_d, s->carrier, s->carrier_null,
-                                         d_hilbert, d_null_h, s->hilbert, paths || s->hilbert_null);
+                carriers_equal = check_carrier_compatible(paths, did, &s->id, d_carrier_d, s->carrier, s->carrier_null,
+                                                          d_hilbert, d_null_h, s->hilbert, paths || s->hilbert_null);
 
             int16 new_tier = (a_tier != InvalidAttrNumber) ? Min(d_tier, s->tier) : d_tier;
             if (new_tier != d_tier) {
@@ -344,7 +351,8 @@ uint64 lp_pg_enr_enrich_partition_rows(Oid partOid, Oid pkOid, Oid idtype, bool 
 
             Datum new_path = d_carrier_d;
             bool path_changed = false;
-            if (paths && !s->carrier_null && !geom_fast_equal(true, d_carrier_d, s->carrier)) {
+            if (paths && !s->carrier_null && !carriers_equal &&
+                (check_compat || !geom_fast_equal(true, d_carrier_d, s->carrier))) {
                 Datum cand = lp_pg_path_enrich_datum(d_carrier_d, s->carrier);
                 if (cand && !geom_fast_equal(true, d_carrier_d, cand)) {
                     new_path = cand;
