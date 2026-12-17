@@ -513,7 +513,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                     if (rf_is_mega_hub(sal)) continue;
                     double sal_w = (sal && isfinite(sal->salience) && sal->salience > 0.0) ? sal->salience : 1e-6;
                     sc.salience = sal_w;
-                    sc.weighted = Max(sc.best_conf, 1.0) * sal_w;
+                    sc.weighted = Max(sc.best_conf, 1e-6) * sal_w;
                     arr[nkeep_cands++] = sc;
                 }
                 if (nkeep_cands > 1) lp_sort(arr, nkeep_cands, sizeof(RfSeedCand), cmp_rf_seed_cand);
