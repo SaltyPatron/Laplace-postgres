@@ -54,6 +54,14 @@ BEGIN
       VALUES (key_id,laplace_coord(word),laplace_hilbert(word));
     INSERT INTO stage.check_merge_paths (entity,tier,path)
       VALUES (key_id,laplace_tier(word),CASE step WHEN 1 THEN original WHEN 4 THEN moved ELSE expected END);
+    IF step=4 THEN
+      IF NOT EXISTS (SELECT FROM laplace_merge_diagnostics('stage.check_merge_entities','stage.check_merge_paths')
+                     WHERE id=key_id AND reason='path identity conflict' AND recorded_ewkb=ST_AsEWKB(expected)) THEN
+        RAISE EXCEPTION 'diagnostics missed the changed member boundary or lost the recorded path';
+      END IF;
+    ELSIF EXISTS (SELECT FROM laplace_merge_diagnostics('stage.check_merge_entities','stage.check_merge_paths')) THEN
+      RAISE EXCEPTION 'diagnostics rejected valid multipart stage at step %',step;
+    END IF;
     BEGIN
       SELECT * INTO result FROM laplace_merge_stage('stage.check_merge_entities','stage.check_merge_paths');
       IF step=4 THEN RAISE EXCEPTION 'moved member boundary accepted on replay'; END IF;

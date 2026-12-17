@@ -295,12 +295,8 @@ static void diag_entity_rec_cb(int64 ordinal, const lp_id *id, int16 tier, Datum
     if (at < 0) return;
     DiagRecEntry *e = lp_idmap_at(c->map, (size_t)at);
     MemoryContext old = MemoryContextSwitchTo(c->ctx);
-    bytea *raw = (bytea *)PG_DETOAST_DATUM(coord);
-    Size sz = VARSIZE_ANY(raw);
-    bytea *cp = palloc(sz);
-    memcpy(cp, raw, sz);
-    e->carrier = PointerGetDatum(cp);
-    e->ewkb = lp_pg_path_ewkb(coord);
+    e->carrier = PointerGetDatum(PG_DETOAST_DATUM_COPY(coord));
+    e->ewkb = lp_pg_path_ewkb(e->carrier);
     e->hilbert = hilbert;
     e->found = true;
     MemoryContextSwitchTo(old);
@@ -317,11 +313,8 @@ static void diag_path_rec_cb(TupleTableSlot *slot, const PresenceKey *key, void 
     if (np) ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION), errmsg("laplace_merge_diagnostics: null canonical path carrier")));
     DiagRecEntry *e = lp_idmap_at(c->map, (size_t)at);
     MemoryContext old = MemoryContextSwitchTo(c->ctx);
-    bytea *raw = (bytea *)PG_DETOAST_DATUM(dp);
-    Size sz = VARSIZE_ANY(raw);
-    bytea *cp = palloc(sz);
-    memcpy(cp, raw, sz);
-    e->carrier = PointerGetDatum(cp);
+    /* The comparison consumes EWKB directly. Do not retain an additional
+     * detoasted copy of every recorded path in the batch. */
     e->ewkb = lp_pg_path_ewkb(dp);
     e->found = true;
     MemoryContextSwitchTo(old);
@@ -385,13 +378,7 @@ static void diag_scan_stage_rows(Relation rel, bool is_paths, MemoryContext ctx,
         else if (is_paths) row.mask = lp_pg_phys_mask256(dm);
         else lp_mask256_from64(lp_pg_entity_mask(dm), &row.mask);
         memcpy(row.id.b, DatumGetPointer(di), sizeof(lp_id));
-        if (!nc) {
-            bytea *raw = (bytea *)PG_DETOAST_DATUM(dc);
-            Size sz = VARSIZE_ANY(raw);
-            bytea *cp = palloc(sz);
-            memcpy(cp, raw, sz);
-            row.carrier = PointerGetDatum(cp);
-        }
+        if (!nc) row.carrier = PointerGetDatum(PG_DETOAST_DATUM_COPY(dc));
         bool fresh = false;
         size_t pos = lp_idmap_put(counts, &row.id, &fresh);
         DiagCountEntry *ce = lp_idmap_at(counts, pos);
