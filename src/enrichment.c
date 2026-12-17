@@ -336,12 +336,26 @@ uint64 lp_pg_enr_enrich_partition_rows(Oid partOid, Oid pkOid, Oid idtype, bool 
             }
             lp_mask256 merged_mask; lp_mask256_zero(&merged_mask);
             if (paths) {
-                if (!lp_mask256_merge(hw, &d_mask, &s->mask, &merged_mask))
-                    ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION), errmsg("laplace: conflicting enum values or reserved bits in carrier mask merge")));
+                if (!lp_mask256_merge(hw, &d_mask, &s->mask, &merged_mask)) {
+                    char hex[33]; lp_id_hex(&s->id, hex);
+                    ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
+                                    errmsg("laplace: conflicting enum values or reserved bits in carrier mask merge"),
+                                    errdetail("physicality entity=%s tier=%d existing=[%016llx,%016llx,%016llx,%016llx] incoming=[%016llx,%016llx,%016llx,%016llx]",
+                                              hex, (int)d_tier,
+                                              (unsigned long long)d_mask.w[0], (unsigned long long)d_mask.w[1],
+                                              (unsigned long long)d_mask.w[2], (unsigned long long)d_mask.w[3],
+                                              (unsigned long long)s->mask.w[0], (unsigned long long)s->mask.w[1],
+                                              (unsigned long long)s->mask.w[2], (unsigned long long)s->mask.w[3])));
+                }
             } else {
                 lp_mask merged64 = 0;
-                if (!lp_mask_merge(hw, d_mask.w[0], s->mask.w[0], &merged64))
-                    ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION), errmsg("laplace: conflicting enum values or reserved bits in carrier mask merge")));
+                if (!lp_mask_merge(hw, d_mask.w[0], s->mask.w[0], &merged64)) {
+                    char hex[33]; lp_id_hex(&s->id, hex);
+                    ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
+                                    errmsg("laplace: conflicting enum values or reserved bits in carrier mask merge"),
+                                    errdetail("entity=%s existing=%016llx incoming=%016llx",
+                                              hex, (unsigned long long)d_mask.w[0], (unsigned long long)s->mask.w[0])));
+                }
                 lp_mask256_from64(merged64, &merged_mask);
             }
 
