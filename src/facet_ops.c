@@ -18,66 +18,18 @@
 
 static void facet_json_str(StringInfo out, const char *s, int len)
 {
-    if (!s) {
-        appendStringInfoString(out, "null");
-        return;
-    }
-    appendStringInfoChar(out, '"');
-    for (int i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)s[i];
-        switch (c) {
-            case '"':  appendStringInfoString(out, "\\\""); break;
-            case '\\': appendStringInfoString(out, "\\\\"); break;
-            case '\b': appendStringInfoString(out, "\\b"); break;
-            case '\f': appendStringInfoString(out, "\\f"); break;
-            case '\n': appendStringInfoString(out, "\\n"); break;
-            case '\r': appendStringInfoString(out, "\\r"); break;
-            case '\t': appendStringInfoString(out, "\\t"); break;
-            default:
-                if (c < 0x20u) appendStringInfo(out, "\\u%04x", (unsigned)c);
-                else appendStringInfoChar(out, (char)c);
-                break;
-        }
-    }
-    appendStringInfoChar(out, '"');
+    lp_pg_append_json_escaped(out, s, len);
 }
 
 static int facet_utf8_trunc(const char *s, int len, int32 max_bytes)
 {
     if (max_bytes <= 0 || len <= max_bytes) return len;
-    int cut = (int)max_bytes;
-    while (cut > 0 && (((unsigned char)s[cut] & 0xC0u) == 0x80u)) cut--;
-    return cut;
+    return (int)lp_utf8_truncate(s, (size_t)len, (size_t)max_bytes);
 }
 
 static lp_id *facet_parse_bytea_ids(ArrayType *arr, int *out_n, const char *fn)
 {
-    if (ARR_NDIM(arr) > 1)
-        ereport(ERROR, (errcode(ERRCODE_ARRAY_SUBSCRIPT_ERROR),
-                        errmsg("%s: ids must be 1-D bytea[]", fn)));
-    Datum *elems = NULL;
-    bool *nulls = NULL;
-    int n = 0;
-    deconstruct_array(arr, BYTEAOID, -1, false, TYPALIGN_INT, &elems, &nulls, &n);
-    lp_id *ids = (lp_id *)palloc(sizeof(lp_id) * (Size)(n > 0 ? n : 1));
-    int w = 0;
-    for (int i = 0; i < n; i++) {
-        if (nulls[i]) continue;
-        bytea *b = DatumGetByteaPP(elems[i]);
-        size_t len = (size_t)VARSIZE_ANY_EXHDR(b);
-        if (len != sizeof(lp_id)) {
-            pfree(ids);
-            if (elems) pfree(elems);
-            if (nulls) pfree(nulls);
-            ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                            errmsg("%s: ID at index %d must be 16 bytes (got %zu)", fn, i + 1, len)));
-        }
-        memcpy(ids[w++].b, VARDATA_ANY(b), sizeof(lp_id));
-    }
-    if (elems) pfree(elems);
-    if (nulls) pfree(nulls);
-    *out_n = w;
-    return ids;
+    return lp_pg_parse_bytea_ids(arr, out_n, fn, true, true);
 }
 
 /* Shared entity classifier: decodes manifest/banks.tsv 64-bit mask + highway.bin list membership */
@@ -278,9 +230,11 @@ static void facet_coord_visit(int64 ordinal, const lp_id *id, int16 tier, Datum 
 
 typedef struct {
     bool has_path;
+    bool has_claim;
     lp_mask mask;
     int32 path_len;
     int32 nparts;
+    lp_claim_parts claim;
     lp_id part_id[16];
     uint32 part_run[16];
     uint32 part_said[16];
@@ -300,6 +254,7 @@ static void facet_path_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
         Geo g = geo_of(path);
         size_t plen = lp_path_len(g.p);
         pe->path_len = plen > (size_t)PG_INT32_MAX ? PG_INT32_MAX : (int32)plen;
+        pe->has_claim = lp_claim_decode(g.p, &pe->claim);
         size_t n = g.p.n < 16 ? g.p.n : 16;
         pe->nparts = (int32)n;
         for (size_t i = 0; i < n; i++) {
@@ -307,6 +262,7 @@ static void facet_path_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
             pe->part_run[i] = lp_path_run(g.p, i);
             pe->part_said[i] = lp_path_said(g.p, i);
         }
+        geo_free(&g);
     }
 }
 
@@ -1024,14 +980,10 @@ static void ent_rec_claim_hit(const PgClaimHit *hit, void *ctx)
     EntRecAcc *a = (EntRecAcc *)ctx;
     if (hit->matches < 2) {
         a->thin++;
-    } else if (hit->rating < 1480.0) {
-        a->refuted++;
-    } else if (hit->rating <= 1510.0) {
-        a->contested++;
     } else {
-        lp_rating hr_tmp = { hit->rating, hit->deviation, hit->volatility };
-        double conf = lp_confidence(&hr_tmp, 2.0);
-        if (conf >= 0.52) a->confirmed++;
+        lp_verdict v = lp_claim_verdict(hit->rating, hit->deviation, (uint64_t)hit->matches);
+        if (v == LP_VERDICT_REFUTED) a->refuted++;
+        else if (v == LP_VERDICT_CONFIRMED) a->confirmed++;
         else a->contested++;
     }
 }
@@ -1348,11 +1300,11 @@ Datum laplace_claim_testimony_labeled(PG_FUNCTION_ARGS)
                 r.ord = i + 1;
                 r.claim = ids[i];
                 const FacetPathEntry *pe = (const FacetPathEntry *)lp_idmap_lookup(pmap, &ids[i]);
-                if (pe && pe->nparts >= 2) {
-                    r.subj = pe->part_id[0];
-                    r.rel = (pe->nparts >= 3) ? pe->part_id[1] : col.id_member;
-                    r.obj = pe->part_id[pe->nparts - 1];
-                    r.nparts = pe->nparts;
+                if (pe && pe->has_claim) {
+                    r.subj = pe->claim.subj;
+                    r.rel = pe->claim.has_relation ? pe->claim.rel : col.id_member;
+                    r.obj = pe->claim.obj;
+                    r.nparts = (int32)pe->claim.arity;
                 } else {
                     r.subj = ids[i]; r.rel = col.id_member; r.obj = ids[i]; r.nparts = 1;
                 }

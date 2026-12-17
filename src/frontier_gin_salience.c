@@ -9,20 +9,11 @@ static bool sal_is_glue(const lp_tier0_record *t0, const lp_layout *flags,
                         const lp_field *gc, const lp_field *ws, int32 ws_yes,
                         bool has_crlf, const lp_id *crlf, const lp_id *id)
 {
+    (void)gc; (void)ws; (void)ws_yes;
     if (has_crlf && lp_id_eq(id, crlf)) return true;
     int64_t cp = lp_tier0_codepoint(t0, id);
     if (cp < 0) return false;
-    if (cp == '\r' || cp == '\n') return true;
-    if (flags && ws && ws_yes >= 0 && lp_flags_get(flags, (uint32)cp, ws) == (uint32)ws_yes)
-        return true;
-    if (flags && gc) {
-        uint32 v = lp_flags_get(flags, (uint32)cp, gc);
-        if (v < gc->nvalues) {
-            const char *nm = flags->value[gc->first + v].name;
-            if (nm[0] == 'P' || nm[0] == 'Z' || nm[0] == 'C') return true;
-        }
-    }
-    return false;
+    return lp_is_separator_cp(flags, (uint32_t)cp);
 }
 
 static int64 sal_tbm_consume_count(TIDBitmap *tmp)
@@ -119,23 +110,8 @@ static void sal_t1_path_visit(const lp_id *id, Datum path, Datum mask, void *con
             if (lcp != (uint32)cp) changed = true;
             if (!lp_tier0_at(ctx->t0, lcp)) { all_t0 = false; break; }
             size_t run = verts[i].run ? (size_t)verts[i].run : 1;
-            for (size_t r = 0; r < run; r++) {
-                if (lcp < 0x80u) {
-                    utf8_buf[utf8_len++] = (uint8_t)lcp;
-                } else if (lcp < 0x800u) {
-                    utf8_buf[utf8_len++] = (uint8_t)(0xC0u | (lcp >> 6));
-                    utf8_buf[utf8_len++] = (uint8_t)(0x80u | (lcp & 0x3Fu));
-                } else if (lcp < 0x10000u) {
-                    utf8_buf[utf8_len++] = (uint8_t)(0xE0u | (lcp >> 12));
-                    utf8_buf[utf8_len++] = (uint8_t)(0x80u | ((lcp >> 6) & 0x3Fu));
-                    utf8_buf[utf8_len++] = (uint8_t)(0x80u | (lcp & 0x3Fu));
-                } else {
-                    utf8_buf[utf8_len++] = (uint8_t)(0xF0u | (lcp >> 18));
-                    utf8_buf[utf8_len++] = (uint8_t)(0x80u | ((lcp >> 12) & 0x3Fu));
-                    utf8_buf[utf8_len++] = (uint8_t)(0x80u | ((lcp >> 6) & 0x3Fu));
-                    utf8_buf[utf8_len++] = (uint8_t)(0x80u | (lcp & 0x3Fu));
-                }
-            }
+            for (size_t r = 0; r < run; r++)
+                utf8_len += lp_utf8_put(lcp, utf8_buf + utf8_len);
         }
         if (all_t0 && changed && utf8_len > 0) {
             lp_ref lref = lp_text_decompose(lp_pg_text_context(), utf8_buf, utf8_len, NULL, NULL);
@@ -343,21 +319,6 @@ void lp_pg_salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope, 
     (void)lp_pg_canonical_tier_bounds("physicality", &min_t, &max_t);
     int nparts = n_canon > 0 ? n_canon : 1;
 
-    static Oid cached_sal_parent = InvalidOid, cached_sal_idx[256];
-    static int cached_sal_col[256];
-    static uint64 cached_sal_gen = 0;
-    if (cached_sal_gen != lp_pg_binding_generation()) {
-        memset(cached_sal_idx, 0, sizeof(cached_sal_idx));
-        memset(cached_sal_col, 0, sizeof(cached_sal_col));
-        cached_sal_parent = InvalidOid;
-        cached_sal_gen = lp_pg_binding_generation();
-    }
-    if (cached_sal_parent != phys_oid) {
-        memset(cached_sal_idx, 0, sizeof(cached_sal_idx));
-        memset(cached_sal_col, 0, sizeof(cached_sal_col));
-        cached_sal_parent = phys_oid;
-    }
-
     Snapshot snap = GetActiveSnapshot();
     Size bm_mem = Min((Size)work_mem * 1024, (Size)4 * 1024 * 1024);
     TIDBitmap **part_bms = palloc0(sizeof(TIDBitmap *) * (size_t)nu);
@@ -380,9 +341,7 @@ void lp_pg_salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope, 
             AttrNumber path_att = get_attnum(part_oid, "path");
             int index_col = 0;
             Oid operation = InvalidOid;
-            Oid *slot_id = (p < 256) ? &cached_sal_idx[p] : NULL;
-            int *slot_col = (p < 256) ? &cached_sal_col[p] : NULL;
-            Relation index = lp_pg_gin_container_index(table, path_att, array_type, 7, NIL, &index_col, &operation, slot_id, slot_col);
+            Relation index = lp_pg_gin_part_index(phys_oid, table, path_att, array_type, 7, NIL, false, p, &index_col, &operation);
 
             bool has_pending = false;
             int64 pending_tups = 0;

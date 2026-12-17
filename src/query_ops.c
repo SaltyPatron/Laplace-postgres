@@ -31,29 +31,11 @@ bool lp_pg_q_is_meta_rel(const char *s, int len)
 
 lp_id *lp_pg_q_parse_bytea_ids(ArrayType *arr, int *out_n, const char *fn)
 {
-    if (ARR_NDIM(arr) > 1)
-        ereport(ERROR, (errcode(ERRCODE_ARRAY_SUBSCRIPT_ERROR),
-                        errmsg("%s: expected 1-D bytea[]", fn)));
-    Datum *elems = NULL; bool *nulls = NULL; int n = 0;
-    deconstruct_array(arr, BYTEAOID, -1, false, TYPALIGN_INT, &elems, &nulls, &n);
-    if (n <= 0) {
-        if (elems) pfree(elems);
-        if (nulls) pfree(nulls);
-        *out_n = 0;
+    lp_id *ids = lp_pg_parse_bytea_ids(arr, out_n, fn, true, true);
+    if (*out_n <= 0) {
+        pfree(ids);
         return NULL;
     }
-    lp_id *ids = (lp_id *)palloc(sizeof(lp_id) * (Size)n);
-    int kept = 0;
-    for (int i = 0; i < n; i++) {
-        if (nulls[i]) continue;
-        bytea *b = DatumGetByteaPP(elems[i]);
-        if (VARSIZE_ANY_EXHDR(b) != sizeof(lp_id))
-            ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                            errmsg("%s: ID must be 16 bytes", fn)));
-        memcpy(ids[kept++].b, VARDATA_ANY(b), sizeof(lp_id));
-    }
-    pfree(elems); pfree(nulls);
-    *out_n = kept;
     return ids;
 }
 

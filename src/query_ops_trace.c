@@ -287,7 +287,7 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
             }
             ep->exact_channels++;
             ep->rel_families++;
-            if (cr->rating < 1450.0) ep->opposed_cnt++;
+            if (lp_claim_verdict(cr->rating, cr->deviation, (uint64_t)Max(cr->matches, (int64)1)) == LP_VERDICT_REFUTED) ep->opposed_cnt++;
             if (!ep->has_via || cr->conf > ep->best_conf) {
                 ep->best_conf = cr->conf;
                 ep->top_via = cr->claim;
@@ -334,12 +334,7 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
         lp_idmap *st_map = lp_idmap_sized(sizeof(PgStandingEntry));
         if (lp_idmap_count(all_claims) > 0) {
             lp_pg_lookup_standings(lp_idmap_keys(all_claims), lp_idmap_count(all_claims), st_map);
-            PgAttrRows att = { 0 };
-            lp_pg_read_attestation_rows(lp_idmap_keys(all_claims), (int)lp_idmap_count(all_claims),
-                                        NULL, &att, NULL);
-            for (size_t i = 0; i < att.n; i++)
-                (*(int32 *)lp_idmap_get(src_cnt_map, &att.v[i].claim, NULL))++;
-            lp_vec_free(&att);
+            lp_pg_claim_witness_counts(lp_idmap_keys(all_claims), (int)lp_idmap_count(all_claims), src_cnt_map);
         }
 
         if (lp_idmap_count(req_labels) > 0)
@@ -388,7 +383,7 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
             v[9]  = Int64GetDatum(total_seq_occ);
             v[10] = Int32GetDatum(total_cov_occ);
             v[11] = Int32GetDatum(1);
-            v[12] = Int32GetDatum(pm->rating < 1450.0 ? 1 : 0);
+            v[12] = Int32GetDatum(lp_claim_verdict(pm->rating, pm->deviation, (uint64_t)Max(pm->matches, (int64)1)) == LP_VERDICT_REFUTED ? 1 : 0);
             v[13] = PointerGetDatum(cstring_to_text_with_len(vhx, 32));
             v[14] = PointerGetDatum(cstring_to_text_with_len(vlbl, vlen));
             v[15] = PointerGetDatum(cstring_to_text_with_len(rhx, 32));

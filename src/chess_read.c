@@ -55,20 +55,8 @@ static inline const char *chess_result_str(uint32_t res_cp)
  * Returns expanded vertex count, or (cap + 1) immediately on overflow. */
 static size_t expand_small_path(lp_path p, lp_id *ids, uint32 *saids, size_t cap)
 {
-    size_t total = 0;
-    for (size_t i = 0; i < p.n; i++) {
-        uint32 run = lp_path_run(p, i);
-        if (run == 0) run = 1;
-        if (total + (size_t)run > cap) return cap + 1;
-        lp_id id = lp_path_id(p, i);
-        uint32 said = saids ? lp_path_said(p, i) : 0;
-        for (uint32 k = 0; k < run; k++) {
-            ids[total] = id;
-            if (saids) saids[total] = said;
-            total++;
-        }
-    }
-    return total;
+    size_t n = lp_path_expand_saids(p, ids, saids, cap);
+    return n > cap ? cap + 1 : n;
 }
 
 static bool parse_uint_slice(const char *s, int len, unsigned *out)
@@ -85,67 +73,12 @@ static bool parse_uint_slice(const char *s, int len, unsigned *out)
 
 static lp_id *parse_chess_name_ids(ArrayType *arr, int *out_n)
 {
-    if (ARR_NDIM(arr) > 1)
-        ereport(ERROR, (errcode(ERRCODE_ARRAY_SUBSCRIPT_ERROR),
-                        errmsg("laplace_chess_player: name_ids must be a 1-D bytea[]")));
-    Datum *elems = NULL;
-    bool *nulls = NULL;
-    int n = 0;
-    deconstruct_array(arr, BYTEAOID, -1, false, TYPALIGN_INT, &elems, &nulls, &n);
-    if (n <= 0) {
-        if (elems) pfree(elems);
-        if (nulls) pfree(nulls);
-        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                        errmsg("laplace_chess_player: name_ids must contain at least one 16-byte ID")));
-    }
-    lp_id *ids = palloc(sizeof(lp_id) * (Size)n);
-    for (int i = 0; i < n; i++) {
-        if (nulls[i]) {
-            pfree(ids); pfree(elems); pfree(nulls);
-            ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-                            errmsg("laplace_chess_player: name_ids cannot contain NULL elements")));
-        }
-        bytea *b = DatumGetByteaPP(elems[i]);
-        size_t len = (size_t)VARSIZE_ANY_EXHDR(b);
-        if (len != sizeof(lp_id)) {
-            pfree(ids); pfree(elems); pfree(nulls);
-            ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                            errmsg("laplace_chess_player: each name_id must be 16 bytes (got %zu)", len)));
-        }
-        memcpy(ids[i].b, VARDATA_ANY(b), sizeof(lp_id));
-    }
-    if (elems) pfree(elems);
-    if (nulls) pfree(nulls);
-    *out_n = n;
-    return ids;
+    return lp_pg_parse_bytea_ids(arr, out_n, "laplace_chess_player", false, false);
 }
 
 static void json_append_cstr_len(StringInfo out, const char *s, int len)
 {
-    if (!s) {
-        appendStringInfoString(out, "null");
-        return;
-    }
-    appendStringInfoChar(out, '"');
-    for (int i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)s[i];
-        switch (c) {
-            case '"':  appendStringInfoString(out, "\\\""); break;
-            case '\\': appendStringInfoString(out, "\\\\"); break;
-            case '\b': appendStringInfoString(out, "\\b"); break;
-            case '\f': appendStringInfoString(out, "\\f"); break;
-            case '\n': appendStringInfoString(out, "\\n"); break;
-            case '\r': appendStringInfoString(out, "\\r"); break;
-            case '\t': appendStringInfoString(out, "\\t"); break;
-            default:
-                if (c < 0x20u)
-                    appendStringInfo(out, "\\u%04x", (unsigned)c);
-                else
-                    appendStringInfoChar(out, (char)c);
-                break;
-        }
-    }
-    appendStringInfoChar(out, '"');
+    lp_pg_append_json_escaped(out, s, len);
 }
 
 static void json_append_cstr(StringInfo out, const char *s)

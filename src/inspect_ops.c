@@ -1,4 +1,7 @@
-/* Read file metadata through indexed physical paths without expanding source content. */
+/* Zero-SPI native inspection operators:
+ *   - laplace_file_metadata:     unwrap file -> metadata -> packaging -> pathname/filename/syntax
+ *   - laplace_slot_variations:   sibling container slot variation analysis around shared anchors
+ *   - laplace_witness_role_diff: structural membership and role-mask diff between two witnesses */
 #include "pg_core.h"
 #include "geo.h"
 #include "utils/builtins.h"
@@ -285,6 +288,295 @@ Datum laplace_file_metadata(PG_FUNCTION_ARGS)
         lp_idmap_free(headers);
         MemoryContextDelete(fctx);
         pfree(ids);
+    }
+    PG_END_TRY();
+    PG_RETURN_NULL();
+}
+
+/* ---------------------------------------------------------------- 2. laplace_slot_variations */
+
+typedef struct {
+    lp_id entity;
+    lp_id parts[64];
+    int32 nparts;
+} SlotContainer;
+
+typedef struct {
+    lp_vec(SlotContainer) items;
+    lp_idmap *seen;
+    int32 cap;
+} SlotHoldCtx;
+
+static void slot_holder_visit(const PgHolderHit *hit, void *ctx)
+{
+    SlotHoldCtx *c = (SlotHoldCtx *)ctx;
+    if (!hit->path || (int32)c->items.n >= c->cap) return;
+    bool fresh = false;
+    lp_idmap_put(c->seen, &hit->entity, &fresh);
+    if (!fresh) return;
+    Geo g = geo_of(hit->path);
+    size_t len = lp_path_len(g.p);
+    if (len >= 2 && len <= 64) {
+        SlotContainer sc;
+        sc.entity = hit->entity;
+        sc.nparts = (int32)lp_path_expand_saids(g.p, sc.parts, NULL, 64);
+        if (sc.nparts >= 2 && sc.nparts <= 64)
+            lp_push(&c->items, sc);
+    }
+    geo_free(&g);
+}
+
+typedef struct {
+    lp_id anchor;
+    lp_id sample_container;
+    lp_id variant;
+    int32 slot_index;
+    int64 count;
+} SlotVarRow;
+
+static int cmp_slot_var_row(const void *a, const void *b)
+{
+    const SlotVarRow *x = (const SlotVarRow *)a, *y = (const SlotVarRow *)b;
+    if (x->count != y->count) return x->count > y->count ? -1 : 1;
+    if (x->slot_index != y->slot_index) return x->slot_index < y->slot_index ? -1 : 1;
+    return lp_id_cmp(&x->variant, &y->variant);
+}
+
+PG_FUNCTION_INFO_V1(laplace_slot_variations);
+Datum laplace_slot_variations(PG_FUNCTION_ARGS)
+{
+    TupleDesc td;
+    Tuplestorestate *ts = set_begin(fcinfo, "laplace_slot_variations", &td);
+    if (PG_ARGISNULL(0)) PG_RETURN_NULL();
+
+    ArrayType *arr = PG_GETARG_ARRAYTYPE_P(0);
+    if (ARR_NDIM(arr) > 1)
+        ereport(ERROR, (errcode(ERRCODE_ARRAY_SUBSCRIPT_ERROR),
+                        errmsg("laplace_slot_variations: anchors must be a 1-D array")));
+    int na = 0;
+    lp_id *anchors = ids_of(arr, &na);
+    int32 max_res = (PG_NARGS() > 1 && !PG_ARGISNULL(1)) ? PG_GETARG_INT32(1) : 64;
+    if (na <= 0 || max_res <= 0) {
+        pfree(anchors);
+        PG_RETURN_NULL();
+    }
+    if (max_res > 4096) max_res = 4096;
+
+    SlotHoldCtx hctx = { { 0 }, lp_idmap_new(), 256 };
+    lp_idmap *anchor_set = lp_idmap_new();
+    lp_strmap *var_map = lp_strmap_sized(sizeof(SlotVarRow));
+
+    PG_TRY();
+    {
+        for (int i = 0; i < na; i++) lp_idmap_put(anchor_set, &anchors[i], NULL);
+
+        /* Nominate containers holding all anchors (if >1) or the single anchor. */
+        if (na == 1) {
+            lp_pg_holders_direct(anchors, 1, NULL, 0, true, -1, 256, 3, 0, 0, slot_holder_visit, &hctx);
+        } else {
+            lp_pg_holders_direct(&anchors[0], 1, anchors + 1, na - 1, true, -1, 256, 3, 0, 0, slot_holder_visit, &hctx);
+        }
+
+        /* Group non-anchor slot occupants by (slot_index, variant) across nominated sibling containers. */
+        for (size_t ci = 0; ci < hctx.items.n; ci++) {
+            const SlotContainer *sc = &hctx.items.v[ci];
+            /* Find primary anchor in this container. */
+            lp_id primary = anchors[0];
+            for (int32 s = 0; s < sc->nparts; s++) {
+                if (lp_idmap_find(anchor_set, &sc->parts[s]) >= 0) {
+                    primary = sc->parts[s];
+                    break;
+                }
+            }
+            for (int32 s = 0; s < sc->nparts; s++) {
+                if (lp_idmap_find(anchor_set, &sc->parts[s]) >= 0) continue;
+                uint8 key[4 + 16];
+                memcpy(key, &s, 4);
+                memcpy(key + 4, sc->parts[s].b, 16);
+                bool fresh = false;
+                SlotVarRow *row = (SlotVarRow *)lp_strmap_get(var_map, key, sizeof(key), &fresh);
+                if (fresh) {
+                    row->anchor = primary;
+                    row->sample_container = sc->entity;
+                    row->variant = sc->parts[s];
+                    row->slot_index = s;
+                    row->count = 1;
+                } else {
+                    row->count++;
+                }
+            }
+        }
+
+        size_t nv = lp_strmap_count(var_map);
+        if (nv > 0) {
+            SlotVarRow *rows = (SlotVarRow *)palloc(sizeof(SlotVarRow) * nv);
+            for (size_t i = 0; i < nv; i++) rows[i] = *(const SlotVarRow *)lp_strmap_at(var_map, i);
+            if (nv > 1) lp_sort(rows, nv, sizeof(SlotVarRow), cmp_slot_var_row);
+            size_t emit = nv < (size_t)max_res ? nv : (size_t)max_res;
+            for (size_t i = 0; i < emit; i++) {
+                Datum v[5] = {
+                    id_datum(&rows[i].anchor),
+                    id_datum(&rows[i].sample_container),
+                    Int32GetDatum(rows[i].slot_index),
+                    id_datum(&rows[i].variant),
+                    Int64GetDatum(rows[i].count)
+                };
+                bool nl[5] = { false, false, false, false, false };
+                set_put(fcinfo, ts, td, v, nl);
+                pfree(DatumGetPointer(v[0]));
+                pfree(DatumGetPointer(v[1]));
+                pfree(DatumGetPointer(v[3]));
+            }
+            pfree(rows);
+        }
+    }
+    PG_FINALLY();
+    {
+        lp_strmap_free(var_map);
+        lp_idmap_free(anchor_set);
+        lp_idmap_free(hctx.seen);
+        lp_vec_free(&hctx.items);
+        pfree(anchors);
+    }
+    PG_END_TRY();
+    PG_RETURN_NULL();
+}
+
+/* ---------------------------------------------------------------- 3. laplace_witness_role_diff */
+
+typedef struct {
+    uint8 present_mask; /* bit 0 = A, bit 1 = B */
+    lp_mask mask_a;
+    lp_mask mask_b;
+} RoleDiffEntry;
+
+typedef lp_vec(lp_id) RoleIdVec;
+
+typedef struct {
+    lp_idmap *diff;
+    RoleIdVec next_wave;
+    uint8 side_bit;
+    size_t node_limit;
+} RoleWalkCtx;
+
+static void role_walk_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
+{
+    RoleWalkCtx *c = (RoleWalkCtx *)ctx;
+    lp_mask m0 = lp_pg_phys_mask_w0(mask);
+    RoleDiffEntry *e = (RoleDiffEntry *)lp_idmap_get(c->diff, id, NULL);
+    e->present_mask |= c->side_bit;
+    if (c->side_bit == 1u) e->mask_a |= m0;
+    else e->mask_b |= m0;
+
+    if (!path || lp_idmap_count(c->diff) >= c->node_limit) return;
+    Geo g = geo_of(path);
+    for (size_t i = 0; i < g.p.n; i++) {
+        lp_id ch = lp_path_id(g.p, i);
+        bool fresh = false;
+        RoleDiffEntry *ce = (RoleDiffEntry *)lp_idmap_get(c->diff, &ch, &fresh);
+        uint8 had = ce->present_mask;
+        ce->present_mask |= c->side_bit;
+        if ((had & c->side_bit) == 0 && lp_idmap_count(c->diff) < c->node_limit)
+            lp_push(&c->next_wave, ch);
+    }
+    geo_free(&g);
+}
+
+typedef struct {
+    lp_id entity;
+    bool in_a, in_b;
+    lp_mask mask_a, mask_b;
+} RoleDiffRow;
+
+static int cmp_role_diff_row(const void *a, const void *b)
+{
+    const RoleDiffRow *x = (const RoleDiffRow *)a, *y = (const RoleDiffRow *)b;
+    int sx = (x->in_a && x->in_b) ? 1 : 0;
+    int sy = (y->in_a && y->in_b) ? 1 : 0;
+    if (sx != sy) return sy - sx;
+    return lp_id_cmp(&x->entity, &y->entity);
+}
+
+typedef struct { int found; } WitValidCtx;
+static void wit_valid_visit(const lp_id *id, const lp_id *lineage, double trust, void *ctx)
+{
+    (void)id; (void)lineage; (void)trust;
+    ((WitValidCtx *)ctx)->found++;
+}
+
+PG_FUNCTION_INFO_V1(laplace_witness_role_diff);
+Datum laplace_witness_role_diff(PG_FUNCTION_ARGS)
+{
+    TupleDesc td;
+    Tuplestorestate *ts = set_begin(fcinfo, "laplace_witness_role_diff", &td);
+    if (PG_ARGISNULL(0) || PG_ARGISNULL(1)) PG_RETURN_NULL();
+
+    lp_id wa = *(const lp_id *)PG_GETARG_POINTER(0);
+    lp_id wb = *(const lp_id *)PG_GETARG_POINTER(1);
+    int32 max_rows = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 256;
+    if (max_rows <= 0) PG_RETURN_NULL();
+    if (max_rows > 16384) max_rows = 16384;
+
+    lp_id roots[2] = { wa, wb };
+    WitValidCtx vc = { 0 };
+    lp_pg_lookup_witnesses(roots, lp_id_eq(&wa, &wb) ? 1u : 2u, false, wit_valid_visit, &vc);
+    if (vc.found != (lp_id_eq(&wa, &wb) ? 1 : 2))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("laplace_witness_role_diff: both arguments must be registered witness IDs")));
+
+    lp_idmap *diff = lp_idmap_sized(sizeof(RoleDiffEntry));
+    RoleIdVec wave = { 0 };
+
+    PG_TRY();
+    {
+        for (int side = 0; side < 2; side++) {
+            uint8 bit = (uint8)(1u << side);
+            wave.n = 0;
+            lp_push(&wave, roots[side]);
+            RoleDiffEntry *re = (RoleDiffEntry *)lp_idmap_get(diff, &roots[side], NULL);
+            re->present_mask |= bit;
+
+            for (int depth = 0; depth < 32 && wave.n > 0; depth++) {
+                CHECK_FOR_INTERRUPTS();
+                size_t nw = lp_ids_unique(wave.v, wave.n);
+                RoleWalkCtx wctx = { diff, { 0 }, bit, 200000u };
+                lp_pg_lookup_paths(wave.v, nw, true, role_walk_visit, &wctx);
+                lp_vec_free(&wave);
+                wave = wctx.next_wave;
+            }
+            lp_vec_free(&wave);
+        }
+
+        lp_vec(RoleDiffRow) out = { 0 };
+        size_t total = lp_idmap_count(diff);
+        for (size_t i = 0; i < total; i++) {
+            const RoleDiffEntry *e = (const RoleDiffEntry *)lp_idmap_at(diff, i);
+            bool in_a = (e->present_mask & 1u) != 0;
+            bool in_b = (e->present_mask & 2u) != 0;
+            if (in_a == in_b && e->mask_a == e->mask_b) continue;
+            RoleDiffRow r = { *lp_idmap_key(diff, i), in_a, in_b, e->mask_a, e->mask_b };
+            lp_push(&out, r);
+        }
+        if (out.n > 1) lp_sort(out.v, out.n, sizeof(RoleDiffRow), cmp_role_diff_row);
+        size_t emit = out.n < (size_t)max_rows ? out.n : (size_t)max_rows;
+        for (size_t i = 0; i < emit; i++) {
+            Datum v[5] = {
+                id_datum(&out.v[i].entity),
+                BoolGetDatum(out.v[i].in_a),
+                BoolGetDatum(out.v[i].in_b),
+                Int64GetDatum((int64)out.v[i].mask_a),
+                Int64GetDatum((int64)out.v[i].mask_b)
+            };
+            bool nl[5] = { false, false, false, false, false };
+            set_put(fcinfo, ts, td, v, nl);
+            pfree(DatumGetPointer(v[0]));
+        }
+        lp_vec_free(&out);
+    }
+    PG_FINALLY();
+    {
+        lp_vec_free(&wave);
+        lp_idmap_free(diff);
     }
     PG_END_TRY();
     PG_RETURN_NULL();

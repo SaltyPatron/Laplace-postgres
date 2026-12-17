@@ -1258,3 +1258,26 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_file_metadata(
     OUT is_file boolean) RETURNS SETOF record
     LANGUAGE c STABLE STRICT ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_file_metadata';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_slot_variations(
+    anchors @extschema@.blake3[],
+    max_results integer DEFAULT 64,
+    OUT anchor @extschema@.blake3,
+    OUT container @extschema@.blake3,
+    OUT slot_index integer,
+    OUT variant @extschema@.blake3,
+    OUT variant_count bigint) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_slot_variations';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_witness_role_diff(
+    witness_a @extschema@.blake3,
+    witness_b @extschema@.blake3,
+    max_rows integer DEFAULT 256,
+    OUT entity @extschema@.blake3,
+    OUT in_a boolean,
+    OUT in_b boolean,
+    OUT mask_a bigint,
+    OUT mask_b bigint) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 256 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_witness_role_diff';

@@ -646,21 +646,6 @@ void lp_pg_salience_df(const lp_id *ids, int count, PgSalience *out)
     (void)lp_pg_canonical_tier_bounds("physicality", &min_t, &max_t);
     int nparts = n_canon > 0 ? n_canon : 1;
 
-    static Oid cached_df_parent = InvalidOid, cached_df_idx[256];
-    static int cached_df_col[256];
-    static uint64 cached_df_gen = 0;
-    if (cached_df_gen != lp_pg_binding_generation()) {
-        memset(cached_df_idx, 0, sizeof(cached_df_idx));
-        memset(cached_df_col, 0, sizeof(cached_df_col));
-        cached_df_parent = InvalidOid;
-        cached_df_gen = lp_pg_binding_generation();
-    }
-    if (cached_df_parent != phys_oid) {
-        memset(cached_df_idx, 0, sizeof(cached_df_idx));
-        memset(cached_df_col, 0, sizeof(cached_df_col));
-        cached_df_parent = phys_oid;
-    }
-
     Snapshot snap = GetActiveSnapshot();
     for (int p = 0; p < nparts; p++) {
         CHECK_FOR_INTERRUPTS();
@@ -677,9 +662,7 @@ void lp_pg_salience_df(const lp_id *ids, int count, PgSalience *out)
         AttrNumber path_att = get_attnum(part_oid, "path");
         int index_col = 0;
         Oid operation = InvalidOid;
-        Oid *slot_id = (p < 256) ? &cached_df_idx[p] : NULL;
-        int *slot_col = (p < 256) ? &cached_df_col[p] : NULL;
-        Relation index = lp_pg_gin_container_index(table, path_att, array_type, 7, NIL, &index_col, &operation, slot_id, slot_col);
+        Relation index = lp_pg_gin_part_index(phys_oid, table, path_att, array_type, 7, NIL, false, p, &index_col, &operation);
 
         bool has_pending = false;
         int64 pending_tups = 0;

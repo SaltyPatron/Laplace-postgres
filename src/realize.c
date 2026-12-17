@@ -123,9 +123,7 @@ static void render_label(lp_realizer *walk,lp_idmap *t,const lp_id *id,StringInf
 static int utf8_truncate_bytes(const char *s, int len, int32 max_bytes)
 {
     if (max_bytes <= 0 || len <= max_bytes) return len;
-    int cut = (int)max_bytes;
-    while (cut > 0 && (((unsigned char)s[cut] & 0xC0u) == 0x80u)) cut--;
-    return cut;
+    return (int)lp_utf8_truncate(s, (size_t)len, (size_t)max_bytes);
 }
 
 void lp_pg_realize_labels_map(const lp_id *ids, size_t count, int32 max_text,

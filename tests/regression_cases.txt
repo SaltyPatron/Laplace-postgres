@@ -25,3 +25,4 @@ salience
 read_ops
 walks
 chess
+standardization_ops

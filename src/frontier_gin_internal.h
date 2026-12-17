@@ -43,6 +43,10 @@ Relation lp_pg_gin_container_index(Relation table, AttrNumber path, Oid array_ty
                                    StrategyNumber strategy, List *predicate,
                                    int *column, Oid *operation,
                                    Oid *cached_id, int *cached_col);
+/* Shared generation-invalidated per-partition GIN path index cache across all frontier_gin*.c probes. */
+Relation lp_pg_gin_part_index(Oid parent_oid, Relation table, AttrNumber path, Oid array_type,
+                              StrategyNumber strategy, List *predicate, bool assertions,
+                              int part_idx, int *column, Oid *operation);
 bool lp_pg_gin_container_matches(TupleTableSlot *slot, AttrNumber path,
                                  lp_idmap *wanted, bool all, uint64 *epoch);
 void lp_pg_gin_scan_container_rows(Relation parent, const char *column,

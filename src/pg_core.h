@@ -10,12 +10,14 @@
 #include "utils/memutils.h"
 #include "executor/tuptable.h"
 #include "access/tupconvert.h"
+#include "lib/stringinfo.h"
 #include "laplace/laplace.h"
 #include "laplace/tier0.h"
 #include "laplace/highway.h"
 #include "laplace/perfcache.h"
 #include "laplace/geometry.h"
 #include "laplace/consensus.h"
+#include "laplace/json.h"
 #include "varatt.h"
 
 const lp_tier0_record *lp_pg_tier0(void);
@@ -29,7 +31,10 @@ const lp_perfcache *lp_pg_chess(bool required);
 static inline lp_mask lp_pg_entity_mask(Datum mask){ return (lp_mask)DatumGetInt64(mask); }
 static inline Datum lp_pg_entity_mask_sql(lp_mask value){ return Int64GetDatum((int64)value); }
 static inline lp_mask256 lp_pg_phys_mask256(Datum mask){ return *(const lp_mask256 *)DatumGetPointer(mask); }
-static inline lp_mask lp_pg_phys_mask_w0(Datum mask){ return ((const lp_mask256 *)DatumGetPointer(mask))->w[0]; }
+static inline lp_mask lp_pg_phys_mask_w0(Datum mask){
+    const lp_mask256 *m = (const lp_mask256 *)DatumGetPointer(mask);
+    return m ? m->w[0] : 0;
+}
 static inline Datum lp_pg_phys_mask256_datum(const lp_mask256 *value){
     lp_mask256 *m = (lp_mask256 *)palloc(sizeof(lp_mask256));
     memcpy(m, value, sizeof(lp_mask256));
@@ -230,6 +235,7 @@ int lp_pg_canonical_partitions(const char *relname, const Oid **parts, const Oid
 int lp_pg_canonical_tier_bounds(const char *relname, const int16 **min_tiers, const int16 **max_tiers);
 typedef void (*lp_pg_entity_coord_visit)(int64 ordinal, const lp_id *id, int16 tier, Datum coord, int64 hilbert, void *context);
 void lp_pg_lookup_entity_coords(const lp_id *ids, size_t count, lp_pg_entity_coord_visit visit, void *context);
+void lp_pg_lookup_entity_coords_ex(const lp_id *ids, size_t count, bool want_tier, lp_pg_entity_coord_visit visit, void *context);
 /* Supply a PgCoord4 map keyed by the distinct entity IDs. Atoms come from
  * the ID-sorted ROM. All other IDs are resolved in one indexed read. */
 typedef struct { double x[4]; bool has; } PgCoord4;
@@ -379,4 +385,9 @@ typedef struct {
 } PgCompAcc;
 void lp_pg_collect_continuations(const lp_id *ids, int n, int64 fan, bool include_coupled,
                                  MemoryContext work_ctx, lp_idmap *acc);
+
+/* Shared extension helpers replacing per-file wheels (JSON escaper, bytea[] unpacker, distinct witness counts). */
+void lp_pg_append_json_escaped(StringInfo out, const char *s, int len);
+lp_id *lp_pg_parse_bytea_ids(ArrayType *arr, int *out_n, const char *fn_name, bool allow_empty, bool skip_nulls);
+void lp_pg_claim_witness_counts(const lp_id *claims, int nclaims, lp_idmap *out_counts);
 #endif

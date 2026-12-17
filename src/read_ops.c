@@ -4,33 +4,7 @@
 
 lp_id *lp_pg_ro_bytea_array_to_ids(ArrayType *arr, const char *fn_name, int *out_n)
 {
-    if (ARR_NDIM(arr) > 1)
-        ereport(ERROR, (errcode(ERRCODE_ARRAY_SUBSCRIPT_ERROR),
-                        errmsg("%s: expected 1-D bytea[]", fn_name)));
-    Datum *elems = NULL;
-    bool *nulls = NULL;
-    int n = 0;
-    deconstruct_array(arr, BYTEAOID, -1, false, TYPALIGN_INT, &elems, &nulls, &n);
-    lp_id *ids = palloc(sizeof(lp_id) * (Size)(n > 0 ? n : 1));
-    for (int i = 0; i < n; i++) {
-        if (nulls[i]) {
-            pfree(ids); pfree(elems); pfree(nulls);
-            ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-                            errmsg("%s: seed IDs cannot be null", fn_name)));
-        }
-        bytea *b = DatumGetByteaPP(elems[i]);
-        if (VARSIZE_ANY_EXHDR(b) != sizeof(lp_id)) {
-            size_t got = (size_t)VARSIZE_ANY_EXHDR(b);
-            pfree(ids); pfree(elems); pfree(nulls);
-            ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                            errmsg("%s: each ID must be 16 bytes (got %zu)", fn_name, got)));
-        }
-        memcpy(ids[i].b, VARDATA_ANY(b), sizeof(lp_id));
-    }
-    if (elems) pfree(elems);
-    if (nulls) pfree(nulls);
-    *out_n = n;
-    return ids;
+    return lp_pg_parse_bytea_ids(arr, out_n, fn_name, true, false);
 }
 
 ArrayType *lp_pg_ro_int32_vec_to_array(const int32 *vals, size_t n)
@@ -56,26 +30,7 @@ ArrayType *lp_pg_ro_id_vec_to_bytea_array(const lp_id *ids, size_t n)
 
 void lp_pg_ro_json_append_escaped(StringInfo out, const char *s, int len)
 {
-    appendStringInfoChar(out, '"');
-    for (int i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)s[i];
-        switch (c) {
-            case '"':  appendStringInfoString(out, "\\\""); break;
-            case '\\': appendStringInfoString(out, "\\\\"); break;
-            case '\b': appendStringInfoString(out, "\\b"); break;
-            case '\f': appendStringInfoString(out, "\\f"); break;
-            case '\n': appendStringInfoString(out, "\\n"); break;
-            case '\r': appendStringInfoString(out, "\\r"); break;
-            case '\t': appendStringInfoString(out, "\\t"); break;
-            default:
-                if (c < 0x20u)
-                    appendStringInfo(out, "\\u%04x", (unsigned)c);
-                else
-                    appendStringInfoChar(out, (char)c);
-                break;
-        }
-    }
-    appendStringInfoChar(out, '"');
+    lp_pg_append_json_escaped(out, s, len);
 }
 
 /* ---------------------------------------------------------------- consensus_standing 16-way merge */
@@ -317,9 +272,7 @@ int lp_pg_ro_cmp_att_pair(const void *a, const void *b)
 int lp_pg_ro_utf8_trunc(const char *s, int len, int32 max_bytes)
 {
     if (max_bytes <= 0 || len <= max_bytes) return len;
-    int cut = (int)max_bytes;
-    while (cut > 0 && (((unsigned char)s[cut] & 0xC0u) == 0x80u)) cut--;
-    return cut;
+    return (int)lp_utf8_truncate(s, (size_t)len, (size_t)max_bytes);
 }
 
 bool lp_pg_ro_is_iso_lang_code(const char *s, int len)
@@ -470,7 +423,7 @@ void lp_pg_ro_pref_lang_init(RfPrefLang *pl, const char *raw_tag, int raw_len, M
     }
     if (sep > 0 && sep <= 16) {
         char sub[17];
-        for (int i = 0; i < sep; i++) sub[i] = (char)tolower((unsigned char)tag[i]);
+        for (int i = 0; i < sep; i++) sub[i] = (char)pg_tolower((unsigned char)tag[i]);
         sub[sep] = '\0';
         lp_id sub_id;
         if (lp_text_id(tx, sub, (size_t)sep, &sub_id)) {
@@ -484,7 +437,7 @@ void lp_pg_ro_pref_lang_init(RfPrefLang *pl, const char *raw_tag, int raw_len, M
         /* Also seed lowercase (for 2..3-char codes like "EN") or Titlecase (for names like "japanese"). */
         char vbuf[33];
         if (len <= 3) {
-            for (int i = 0; i < len; i++) vbuf[i] = (char)tolower((unsigned char)tag[i]);
+            for (int i = 0; i < len; i++) vbuf[i] = (char)pg_tolower((unsigned char)tag[i]);
             vbuf[len] = '\0';
             lp_id lid;
             if (lp_text_id(tx, vbuf, (size_t)len, &lid)) {
@@ -495,7 +448,7 @@ void lp_pg_ro_pref_lang_init(RfPrefLang *pl, const char *raw_tag, int raw_len, M
             }
         } else {
             for (int i = 0; i < len; i++)
-                vbuf[i] = (char)(i == 0 ? toupper((unsigned char)tag[i]) : tolower((unsigned char)tag[i]));
+                vbuf[i] = (char)(i == 0 ? pg_toupper((unsigned char)tag[i]) : pg_tolower((unsigned char)tag[i]));
             vbuf[len] = '\0';
             lp_id tid;
             if (lp_text_id(tx, vbuf, (size_t)len, &tid)) {

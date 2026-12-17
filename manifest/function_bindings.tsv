@@ -288,3 +288,6 @@ laplace_mask256_has_all	false
 laplace_mask256_has_any	false
 laplace_mask256_extract_value	false
 laplace_knn4d_masked	false
+laplace_file_metadata	false
+laplace_slot_variations	false
+laplace_witness_role_diff	false

@@ -514,17 +514,17 @@ void lp_pg_coords_load(lp_idmap *at)
             rest[nr++] = *lp_idmap_key(at, i);
         }
     }
-    if (nr) lp_pg_lookup_entity_coords(rest, nr, collect_coord4, at);
+    if (nr) lp_pg_lookup_entity_coords_ex(rest, nr, false, collect_coord4, at);
     pfree(rest);
 }
 
-void lp_pg_lookup_entity_coords(const lp_id *ids, size_t count, lp_pg_entity_coord_visit visit, void *context)
+void lp_pg_lookup_entity_coords_ex(const lp_id *ids, size_t count, bool want_tier, lp_pg_entity_coord_visit visit, void *context)
 {
     if (!count) return;
     if (count > MaxAllocHugeSize / sizeof(PresenceKey))
         ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("Native entity coord lookup exceeds addressable memory")));
     Oid target = lp_pg_relation("entity");
-    AttrNumber a_tier = get_attnum(target, "tier");
+    AttrNumber a_tier = want_tier ? get_attnum(target, "tier") : InvalidAttrNumber;
     const char *selected_with_tier[] = {"id", "tier", "coord", "hilbert"};
     const char *selected_no_tier[] = {"id", "coord", "hilbert"};
     const char *column;
@@ -532,7 +532,7 @@ void lp_pg_lookup_entity_coords(const lp_id *ids, size_t count, lp_pg_entity_coo
         a_tier != InvalidAttrNumber ? selected_with_tier : selected_no_tier,
         a_tier != InvalidAttrNumber ? 4 : 3);
     int16 *synth_tiers = NULL;
-    if (a_tier == InvalidAttrNumber) {
+    if (want_tier && a_tier == InvalidAttrNumber) {
         synth_tiers = palloc_extended(count * sizeof(int16), MCXT_ALLOC_HUGE);
         lp_pg_lookup_entity_tiers(ids, count, synth_tiers);
     }
@@ -546,6 +546,11 @@ void lp_pg_lookup_entity_coords(const lp_id *ids, size_t count, lp_pg_entity_coo
     };
     lp_pg_indexed_keys(parent, column, keys, count, entity_coord_visit, &read);
     MemoryContextDelete(read.tuple_context); if (synth_tiers) pfree(synth_tiers); pfree(keys); table_close(parent, NoLock);
+}
+
+void lp_pg_lookup_entity_coords(const lp_id *ids, size_t count, lp_pg_entity_coord_visit visit, void *context)
+{
+    lp_pg_lookup_entity_coords_ex(ids, count, true, visit, context);
 }
 
 static void entity_tier_visit(TupleTableSlot *slot, const PresenceKey *key, void *context)

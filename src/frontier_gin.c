@@ -35,8 +35,34 @@ Relation lp_pg_gin_container_index(Relation table,AttrNumber path,Oid array_type
     list_free(indexes);
     if(!found)ereport(ERROR,(errcode(ERRCODE_UNDEFINED_OBJECT),
         errmsg("Native containment requires a complete %sGIN path index on %s",predicate?"assertion ":"",RelationGetRelationName(table))));
-    if(cached_id){*cached_id=RelationGetRelid(found);*cached_col=*column;}
+    if (cached_id) { *cached_id = RelationGetRelid(found); *cached_col = *column; }
     return found;
+}
+
+Relation lp_pg_gin_part_index(Oid parent_oid, Relation table, AttrNumber path, Oid array_type,
+                              StrategyNumber strategy, List *predicate, bool assertions,
+                              int part_idx, int *column, Oid *operation)
+{
+    static Oid cached_parent[2] = { InvalidOid, InvalidOid };
+    static Oid cached_idx[2][256];
+    static int cached_col[2][256];
+    static uint64 cached_gen = 0;
+    int a_slot = assertions ? 1 : 0;
+    uint64 gen = lp_pg_binding_generation();
+    if (cached_gen != gen) {
+        memset(cached_idx, 0, sizeof(cached_idx));
+        memset(cached_col, 0, sizeof(cached_col));
+        cached_parent[0] = cached_parent[1] = InvalidOid;
+        cached_gen = gen;
+    }
+    if (cached_parent[a_slot] != parent_oid) {
+        memset(cached_idx[a_slot], 0, sizeof(cached_idx[a_slot]));
+        memset(cached_col[a_slot], 0, sizeof(cached_col[a_slot]));
+        cached_parent[a_slot] = parent_oid;
+    }
+    Oid *slot_id = (part_idx >= 0 && part_idx < 256) ? &cached_idx[a_slot][part_idx] : NULL;
+    int *slot_col = (part_idx >= 0 && part_idx < 256) ? &cached_col[a_slot][part_idx] : NULL;
+    return lp_pg_gin_container_index(table, path, array_type, strategy, predicate, column, operation, slot_id, slot_col);
 }
 
 bool lp_pg_gin_container_matches(TupleTableSlot *slot,AttrNumber path,lp_idmap *wanted,bool all,uint64 *epoch)
@@ -132,10 +158,6 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
     TIDBitmap *bitmap=tbm_create(bm_mem,NULL);
     AttrNumber parent_path=get_attnum(RelationGetRelid(parent),"path");
     List *parent_predicate=NIL;
-    static Oid cached_parent[2],cached_idx[2][256];static int cached_col[2][256];static uint64 cached_gen;
-    int a_slot=assertions?1:0;
-    if(cached_gen!=lp_pg_binding_generation()){memset(cached_idx,0,sizeof(cached_idx));memset(cached_parent,0,sizeof(cached_parent));cached_gen=lp_pg_binding_generation();}
-    if(cached_parent[a_slot]!=RelationGetRelid(parent)){memset(cached_idx[a_slot],0,sizeof(cached_idx[a_slot]));cached_parent[a_slot]=RelationGetRelid(parent);}
     for(int p_idx=0;p_idx<nparts;p_idx++){
         Oid relation_id=partdesc?partdesc->oids[p_idx]:RelationGetRelid(parent);
         if(prune_tier && canon_parts[p_idx]==relation_id &&
@@ -148,10 +170,8 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
         int index_column;Oid operation;
         Oid operand=endpoint?element:array_type;
         StrategyNumber nomination=endpoint?((endpoint&1)?8:9):strategy;
-        Oid *slot_id=(p_idx<256 && path==parent_path)?&cached_idx[a_slot][p_idx]:NULL;
-        int *slot_col=(p_idx<256 && path==parent_path)?&cached_col[a_slot][p_idx]:NULL;
         List *predicate=NIL;
-        if(assertions && (!slot_id || !OidIsValid(*slot_id))){
+        if(assertions){
             if(!parent_predicate){
                 Expr *roles=(Expr *)makeConst(INT2OID,-1,InvalidOid,sizeof(int16),Int16GetDatum((1u<<LP_SAID_CLAIM)|(1u<<LP_SAID_RECORD)),false,true);
                 parent_predicate=list_make1(makeFuncExpr(assertion_function,BOOLOID,
@@ -164,7 +184,7 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
                     list_make2(makeVar(1,path,get_atttype(relation_id,path),-1,InvalidOid,0),roles),InvalidOid,InvalidOid,COERCE_EXPLICIT_CALL));
             }
         }
-        Relation index=lp_pg_gin_container_index(table,path,operand,nomination,predicate,&index_column,&operation,slot_id,slot_col);
+        Relation index=lp_pg_gin_part_index(RelationGetRelid(parent),table,path,operand,nomination,predicate,assertions,(path==parent_path)?p_idx:-1,&index_column,&operation);
         size_t window=budget;
         if(chunked_or){
             /* PostgreSQL GIN keyGetItem() scans O(nentries) per TID; chunking sorted OR keys
@@ -430,20 +450,6 @@ static void estimate_holders_gin_df(Relation phys_parent,int16 floor,const lp_id
     int n_canon=lp_pg_canonical_partitions("physicality",&canon_parts,NULL,NULL,NULL);
     (void)lp_pg_canonical_tier_bounds("physicality",&min_t,&max_t);
     int nparts=n_canon>0?n_canon:1;
-    static Oid cached_hdr_parent=InvalidOid,cached_hdr_idx[256];
-    static int cached_hdr_col[256];
-    static uint64 cached_hdr_gen=0;
-    if(cached_hdr_gen!=lp_pg_binding_generation()){
-        memset(cached_hdr_idx,0,sizeof(cached_hdr_idx));
-        memset(cached_hdr_col,0,sizeof(cached_hdr_col));
-        cached_hdr_parent=InvalidOid;
-        cached_hdr_gen=lp_pg_binding_generation();
-    }
-    if(cached_hdr_parent!=phys_oid){
-        memset(cached_hdr_idx,0,sizeof(cached_hdr_idx));
-        memset(cached_hdr_col,0,sizeof(cached_hdr_col));
-        cached_hdr_parent=phys_oid;
-    }
     for(int p=0;p<nparts;p++){
         CHECK_FOR_INTERRUPTS();
         Oid part_oid=n_canon>0?canon_parts[p]:phys_oid;
@@ -454,9 +460,7 @@ static void estimate_holders_gin_df(Relation phys_parent,int16 floor,const lp_id
         }
         AttrNumber path_att=get_attnum(part_oid,"path");
         int index_col=0;Oid operation=InvalidOid;
-        Oid *slot_id=(p<256)?&cached_hdr_idx[p]:NULL;
-        int *slot_col=(p<256)?&cached_hdr_col[p]:NULL;
-        Relation index=lp_pg_gin_container_index(table,path_att,array_type,7,NIL,&index_col,&operation,slot_id,slot_col);
+        Relation index=lp_pg_gin_part_index(phys_oid,table,path_att,array_type,7,NIL,false,p,&index_col,&operation);
         GinState ginstate;
         initGinState(&ginstate,index);
         for(int u=0;u<nu;u++){

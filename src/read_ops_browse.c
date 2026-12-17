@@ -123,7 +123,7 @@ static bool str_starts_with_ci(const char *hay, int hay_len, const char *needle,
     for (int i = 0; i < needle_len; i++) {
         unsigned char a = (unsigned char)hay[i];
         unsigned char b = (unsigned char)needle[i];
-        if (tolower(a) != tolower(b)) return false;
+        if (pg_tolower(a) != pg_tolower(b)) return false;
     }
     return true;
 }
@@ -330,9 +330,9 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                 for (int mode = 0; mode < 3; mode++) {
                     for (int i = 0; i < prefix_len; i++) {
                         unsigned char c = (unsigned char)prefix[i];
-                        if (mode == 0) vbuf[i] = (char)tolower(c);
-                        else if (mode == 1) vbuf[i] = (char)(i == 0 ? toupper(c) : tolower(c));
-                        else vbuf[i] = (char)toupper(c);
+                        if (mode == 0) vbuf[i] = (char)pg_tolower(c);
+                        else if (mode == 1) vbuf[i] = (char)(i == 0 ? pg_toupper(c) : pg_tolower(c));
+                        else vbuf[i] = (char)pg_toupper(c);
                     }
                     vbuf[prefix_len] = '\0';
                     lp_id vid;

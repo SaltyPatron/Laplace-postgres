@@ -291,6 +291,44 @@ Geo lp_pg_geo_general_zm(Datum d, uint32 root_type){
     return r;
 }
 
+bool lp_pg_geo_visit(Datum d, lp_ewkb_span_fn visit, void *ctx){
+    if (!visit) return false;
+    bytea *g = (bytea *)PG_DETOAST_DATUM(d);
+    const uint8 *p = (const uint8 *)g;
+    size_t total = (size_t)VARSIZE(g);
+    bool handled = false, ok = false;
+    if (total >= 8u) {
+        uint8 flags = p[7];
+        if ((flags & G2_VERSION) && (flags & G2_Z) && (flags & G2_M)) {
+            size_t off = 8;
+            if (flags & G2_EXTENDED) off += 8;
+            if (flags & G2_BBOX) off += (flags & G2_GEODETIC) ? 6 * sizeof(float) : 2 * 4 * sizeof(float);
+            if (off + 8u <= total) {
+                uint32 gtype = 0, n = 0;
+                memcpy(&gtype, p + off, 4);
+                memcpy(&n, p + off + 4, 4);
+                if ((gtype == 1u || gtype == 2u) && (size_t)n <= (total - off - 8u) / 32u) {
+                    const uint16_t endian = 1;
+                    lp_ewkb_span span = {
+                        .data = p + off + 8,
+                        .count = (size_t)n,
+                        .little_endian = (*(const uint8_t *)&endian != 0)
+                    };
+                    ok = (n == 0) ? true : visit(ctx, &span);
+                    handled = true;
+                }
+            }
+        }
+    }
+    if (!handled) {
+        bytea *ewkb = lp_pg_path_export(PointerGetDatum(g));
+        ok = lp_ewkb_visit((const uint8 *)VARDATA_ANY(ewkb), VARSIZE_ANY_EXHDR(ewkb), visit, ctx, NULL);
+        pfree(ewkb);
+    }
+    if ((Pointer)g != DatumGetPointer(d)) pfree(g);
+    return ok;
+}
+
 /* PostGIS exports both inputs in server byte order. Keep the complete
  * container (including empty members, SRID, rings and member sizes) and
  * enrich each corresponding vertex under the same Native annotation law.
@@ -383,6 +421,7 @@ Datum laplace_path_enrich(PG_FUNCTION_ARGS){
 }
 bool lp_pg_path_end_span(void *context, const lp_ewkb_span *span){
     lp_pg_path_ends *ends = context; double vertex[4];
+    if (!span || span->count == 0) return true;
     if (!ends->found) { lp_ewkb_vertex(span, 0, vertex); lp_xyz_to_id(vertex, &ends->first); }
     lp_ewkb_vertex(span, span->count - 1, vertex); lp_xyz_to_id(vertex, &ends->last); ends->found = true;
     return true;
@@ -399,17 +438,115 @@ Datum laplace_vertex_ids(PG_FUNCTION_ARGS){ bytea *ewkb = lp_pg_path_ewkb(PG_GET
 PG_FUNCTION_INFO_V1(laplace_path_length);
 Datum laplace_path_length(PG_FUNCTION_ARGS){
     Geo g = geo_of(PG_GETARG_DATUM(0)); size_t n = lp_path_len(g.p);
+    geo_free(&g);
     if (n > PG_INT64_MAX) ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE), errmsg("laplace_path_length: run count exceeds bigint")));
     PG_RETURN_INT64((int64)n);
 }
 lp_id *lp_pg_ordered_parts(Datum path,int *count){
     Geo g=geo_of(path);size_t n=lp_path_len(g.p);
-    if(n>INT_MAX || n>MaxAllocSize/sizeof(lp_id))
+    if(n>INT_MAX || n>MaxAllocSize/sizeof(lp_id)){
+        geo_free(&g);
         ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("laplace_parts: expanded path exceeds array capacity")));
+    }
     lp_id *ids=palloc(sizeof(*ids)*Max(n,(size_t)1));
-    if(lp_path_expand(g.p,ids,n)!=n)ereport(ERROR,(errmsg("laplace_parts: incomplete path expansion")));
+    if(lp_path_expand(g.p,ids,n)!=n){geo_free(&g);ereport(ERROR,(errmsg("laplace_parts: incomplete path expansion")));}
+    geo_free(&g);
     *count=(int)n;
     return ids;
+}
+
+void lp_pg_append_json_escaped(StringInfo out, const char *s, int len)
+{
+    if (!s) {
+        appendStringInfoString(out, "null");
+        return;
+    }
+    if (len < 0) len = (int)strlen(s);
+    size_t need = lp_json_escape_buf(NULL, 0, s, (size_t)len);
+    appendStringInfoChar(out, '"');
+    if (need > 0) {
+        char stack[512];
+        char *buf = (need < sizeof(stack)) ? stack : (char *)palloc(need + 1);
+        lp_json_escape_buf(buf, need + 1, s, (size_t)len);
+        appendBinaryStringInfo(out, buf, (int)need);
+        if (buf != stack) pfree(buf);
+    }
+    appendStringInfoChar(out, '"');
+}
+
+lp_id *lp_pg_parse_bytea_ids(ArrayType *arr, int *out_n, const char *fn_name, bool allow_empty, bool skip_nulls)
+{
+    if (ARR_NDIM(arr) > 1)
+        ereport(ERROR, (errcode(ERRCODE_ARRAY_SUBSCRIPT_ERROR),
+                        errmsg("%s: expected 1-D bytea[]", fn_name)));
+    Datum *elems = NULL;
+    bool *nulls = NULL;
+    int n = 0;
+    deconstruct_array(arr, BYTEAOID, -1, false, TYPALIGN_INT, &elems, &nulls, &n);
+    if (n <= 0 && !allow_empty) {
+        if (elems) pfree(elems);
+        if (nulls) pfree(nulls);
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("%s: expected at least one 16-byte ID", fn_name)));
+    }
+    lp_id *ids = (lp_id *)palloc(sizeof(lp_id) * (Size)(n > 0 ? n : 1));
+    int w = 0;
+    for (int i = 0; i < n; i++) {
+        if (nulls[i]) {
+            if (skip_nulls) continue;
+            pfree(ids); pfree(elems); pfree(nulls);
+            ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+                            errmsg("%s: IDs cannot contain NULL elements", fn_name)));
+        }
+        bytea *b = DatumGetByteaPP(elems[i]);
+        size_t len = (size_t)VARSIZE_ANY_EXHDR(b);
+        if (len != sizeof(lp_id)) {
+            pfree(ids); pfree(elems); pfree(nulls);
+            ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                            errmsg("%s: each ID must be 16 bytes (got %zu)", fn_name, len)));
+        }
+        memcpy(ids[w++].b, VARDATA_ANY(b), sizeof(lp_id));
+    }
+    if (elems) pfree(elems);
+    if (nulls) pfree(nulls);
+    if (w == 0 && !allow_empty) {
+        pfree(ids);
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("%s: expected at least one 16-byte ID", fn_name)));
+    }
+    *out_n = w;
+    return ids;
+}
+
+typedef struct { lp_id claim, trunk; } PgClaimWitPair;
+static int cmp_claim_wit_pair(const void *a, const void *b)
+{
+    const PgClaimWitPair *x = (const PgClaimWitPair *)a, *y = (const PgClaimWitPair *)b;
+    int c = lp_id_cmp(&x->claim, &y->claim);
+    return c ? c : lp_id_cmp(&x->trunk, &y->trunk);
+}
+
+void lp_pg_claim_witness_counts(const lp_id *claims, int nclaims, lp_idmap *out_counts)
+{
+    if (!claims || nclaims <= 0 || !out_counts) return;
+    PgAttrRows att = { 0 };
+    lp_pg_read_attestation_rows(claims, nclaims, NULL, &att, NULL);
+    if (att.n > 0) {
+        PgClaimWitPair *pairs = (PgClaimWitPair *)palloc(sizeof(PgClaimWitPair) * att.n);
+        for (size_t i = 0; i < att.n; i++) {
+            pairs[i].claim = att.v[i].claim;
+            pairs[i].trunk = att.v[i].trunk;
+        }
+        if (att.n > 1) lp_sort(pairs, att.n, sizeof(PgClaimWitPair), cmp_claim_wit_pair);
+        for (size_t i = 0; i < att.n; i++) {
+            if (i > 0 && lp_id_eq(&pairs[i].claim, &pairs[i - 1].claim) &&
+                lp_id_eq(&pairs[i].trunk, &pairs[i - 1].trunk))
+                continue;
+            (*(int32 *)lp_idmap_get(out_counts, &pairs[i].claim, NULL))++;
+        }
+        pfree(pairs);
+    }
+    lp_vec_free(&att);
 }
 PG_FUNCTION_INFO_V1(laplace_path_parts);
 Datum laplace_path_parts(PG_FUNCTION_ARGS){

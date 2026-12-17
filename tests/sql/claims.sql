@@ -205,13 +205,13 @@ BEGIN
   SELECT laplace_text_id(t),laplace_coord(t),laplace_hilbert(t)
   FROM (VALUES('eng'),('obl')) codes(t) ON CONFLICT DO NOTHING;
  INSERT INTO physicality(entity,tier,path,mask)
-  SELECT laplace_text_id(t),1,laplace_path(laplace_parts(t)),0
+  SELECT laplace_text_id(t),1,laplace_path(laplace_parts(t)),0::bigint
   FROM (VALUES('eng'),('obl')) codes(t) ON CONFLICT DO NOTHING;
  FOR j IN 1..4 LOOP
   parts:=ARRAY[CASE WHEN j=4 THEN pg_temp.leaf(-42) ELSE word_id END,lang,pg_temp.leaf(-20-j)];
   sense:=laplace_compose(parts);
   INSERT INTO entity(id,coord,hilbert) VALUES(sense,laplace_coord('xyz'),laplace_hilbert('xyz'));
-  INSERT INTO physicality(entity,tier,path,mask) VALUES(sense,2,laplace_path(parts),0);
+  INSERT INTO physicality(entity,tier,path,mask) VALUES(sense,2,laplace_path(parts),0::bigint);
   parts:=ARRAY[word_id,CASE WHEN j=1 THEN homograph ELSE predicate END,sense];
   cid:=laplace_compose(parts);
   INSERT INTO entity(id,coord,hilbert) VALUES(cid,laplace_coord('xyz'),laplace_hilbert('xyz'));

@@ -27,6 +27,7 @@ static inline void geo_free(Geo *g){
 }
 
 Geo lp_pg_geo_general_zm(Datum d, uint32 root_type);
+bool lp_pg_geo_visit(Datum d, lp_ewkb_span_fn visit, void *ctx);
 
 static inline Geo geo_of(Datum d){
     bytea *g = (bytea *)PG_DETOAST_DATUM(d); const uint8 *p = (const uint8 *)g; Geo r; uint32 n;

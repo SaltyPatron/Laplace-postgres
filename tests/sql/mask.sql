@@ -120,8 +120,8 @@ BEGIN
     RAISE EXCEPTION 'global ID uniqueness or entity mask merge failed';
   END IF;
   IF (SELECT count(*) FROM public.physicality WHERE entity = laplace_compose(ARRAY[pg_temp.leaf(97), pg_temp.leaf(98)])) <> 1
-     OR NOT (SELECT laplace_mask_has_value(mask, 'kind', 'claim') AND laplace_mask_has_value(mask, 'kind', 'record')
-                    AND laplace_mask_has_value(mask, 'deprel', 'nsubj')
+     OR NOT (SELECT laplace_mask256_has_value(mask, 'kind', 'claim') AND laplace_mask256_has_value(mask, 'kind', 'record')
+                    AND laplace_mask256_has_value(mask, 'deprel', 'nsubj')
              FROM public.physicality WHERE entity = laplace_compose(ARRAY[pg_temp.leaf(97), pg_temp.leaf(98)])) THEN
     RAISE EXCEPTION 'physicality mask OR merge failed';
   END IF;

@@ -56,20 +56,8 @@ static inline bool is_result_id(const lp_id *id, const RosterConsts *rc)
 
 static size_t roster_expand_small(lp_path p, lp_id *ids, uint32 *saids, size_t cap)
 {
-    size_t total = 0;
-    for (size_t i = 0; i < p.n; i++) {
-        uint32 run = lp_path_run(p, i);
-        if (run == 0) run = 1;
-        if (total + (size_t)run > cap) return cap + 1;
-        lp_id id = lp_path_id(p, i);
-        uint32 said = saids ? lp_path_said(p, i) : 0;
-        for (uint32 k = 0; k < run; k++) {
-            ids[total] = id;
-            if (saids) saids[total] = said;
-            total++;
-        }
-    }
-    return total;
+    size_t n = lp_path_expand_saids(p, ids, saids, cap);
+    return n > cap ? cap + 1 : n;
 }
 
 static bool roster_parse_uint(const char *s, int len, unsigned *out)
@@ -123,28 +111,7 @@ static bool roster_ascii_upper(const char *s, size_t len, char *out)
 
 static void roster_json_cstr(StringInfo out, const char *s, int len)
 {
-    if (!s) {
-        appendStringInfoString(out, "null");
-        return;
-    }
-    appendStringInfoChar(out, '"');
-    for (int i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)s[i];
-        switch (c) {
-            case '"':  appendStringInfoString(out, "\\\""); break;
-            case '\\': appendStringInfoString(out, "\\\\"); break;
-            case '\b': appendStringInfoString(out, "\\b"); break;
-            case '\f': appendStringInfoString(out, "\\f"); break;
-            case '\n': appendStringInfoString(out, "\\n"); break;
-            case '\r': appendStringInfoString(out, "\\r"); break;
-            case '\t': appendStringInfoString(out, "\\t"); break;
-            default:
-                if (c < 0x20u) appendStringInfo(out, "\\u%04x", (unsigned)c);
-                else appendStringInfoChar(out, (char)c);
-                break;
-        }
-    }
-    appendStringInfoChar(out, '"');
+    lp_pg_append_json_escaped(out, s, len);
 }
 
 typedef struct {
@@ -1481,25 +1448,13 @@ static bool chess_cont_gin_visit(TupleTableSlot *slot, void *ctx)
     bytea *det = (bytea *)PG_DETOAST_DATUM(dp);
     Geo g = geo_of(PointerGetDatum(det));
     bool adjacent = false;
-    if (g.p.n >= 2) {
-        lp_id prev = lp_path_id(g.p, 0);
-        if (lp_path_run(g.p, 0) > 1 && lp_id_eq(&prev, &c->parent) && lp_id_eq(&prev, &c->child)) {
-            adjacent = true;
-        } else {
-            for (size_t k = 1; k < g.p.n; k++) {
-                lp_id cur = lp_path_id(g.p, k);
-                if (lp_id_eq(&prev, &c->parent) && lp_id_eq(&cur, &c->child)) {
-                    adjacent = true;
-                    break;
-                }
-                if (lp_path_run(g.p, k) > 1 && lp_id_eq(&cur, &c->parent) && lp_id_eq(&cur, &c->child)) {
-                    adjacent = true;
-                    break;
-                }
-                prev = cur;
-            }
-        }
+    if (g.p.n >= 2 || (g.p.n == 1 && lp_path_run(g.p, 0) >= 2)) {
+        lp_id pair[2] = { c->parent, c->child };
+        bool hit_end = false;
+        size_t nf = lp_path_follows_ex(g.p, pair, 2, NULL, NULL, NULL, 0, &hit_end);
+        adjacent = (nf > 0 || hit_end);
     }
+    geo_free(&g);
     if ((Pointer)det != DatumGetPointer(dp)) pfree(det);
     if (!adjacent) return true;
 
@@ -1539,41 +1494,20 @@ Datum laplace_chess_continuations(PG_FUNCTION_ARGS)
     lp_id parent;
     memcpy(parent.b, VARDATA_ANY(pb), sizeof(lp_id));
 
-    ArrayType *ca = PG_GETARG_ARRAYTYPE_P(1);
-    if (ARR_NDIM(ca) > 1)
-        ereport(ERROR, (errcode(ERRCODE_ARRAY_SUBSCRIPT_ERROR),
-                        errmsg("laplace_chess_continuations: child_positions must be 1-D bytea[]")));
-    Datum *elems = NULL; bool *nulls = NULL; int n = 0;
-    deconstruct_array(ca, BYTEAOID, -1, false, TYPALIGN_INT, &elems, &nulls, &n);
+    int n = 0;
+    lp_id *children = lp_pg_parse_bytea_ids(PG_GETARG_ARRAYTYPE_P(1), &n, "laplace_chess_continuations", true, false);
     if (n <= 0) {
-        if (elems) pfree(elems);
-        if (nulls) pfree(nulls);
+        pfree(children);
         PG_RETURN_NULL();
     }
 
     int32 cap = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 64;
-    if (cap < 1)
+    if (cap < 1) {
+        pfree(children);
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_chess_continuations: cap must be >= 1")));
-    if (cap > 512) cap = 512;
-
-    lp_id *children = (lp_id *)palloc(sizeof(lp_id) * (Size)n);
-    for (int i = 0; i < n; i++) {
-        if (nulls[i]) {
-            pfree(children); pfree(elems); pfree(nulls);
-            ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-                            errmsg("laplace_chess_continuations: child_positions cannot contain NULL")));
-        }
-        bytea *cb = DatumGetByteaPP(elems[i]);
-        if (VARSIZE_ANY_EXHDR(cb) != sizeof(lp_id)) {
-            pfree(children); pfree(elems); pfree(nulls);
-            ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                            errmsg("laplace_chess_continuations: child position must be 16 bytes")));
-        }
-        memcpy(children[i].b, VARDATA_ANY(cb), sizeof(lp_id));
     }
-    pfree(elems);
-    pfree(nulls);
+    if (cap > 512) cap = 512;
 
     const char *cols[4] = { "entity", "path", "tier", "mask" };
     const char *id_col = NULL;
@@ -1602,7 +1536,7 @@ Datum laplace_chess_continuations(PG_FUNCTION_ARGS)
             sctx.child = children[i];
             sctx.child_idx = i;
             sctx.collected = 0;
-            lp_pg_gin_scan_container_rows(phys, id_col, want_map, LP_PG_GIN_EXACT_OVERLAPS,
+            lp_pg_gin_scan_container_rows(phys, id_col, want_map, 3,
                                           req_map, false, 0, NULL, sctx.claim_bits, false,
                                           0, 4, 6, chess_cont_gin_visit, &sctx);
             lp_idmap_free(want_map);

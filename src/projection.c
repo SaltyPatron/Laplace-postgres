@@ -508,59 +508,6 @@ Datum laplace_recoordinate(PG_FUNCTION_ARGS)
     PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(BlessTupleDesc(desc), values, nulls)));
 }
 
-typedef struct {
-    lp_id id;
-    int16 tier;
-    uint8 occupied;
-} AuditEntity;
-
-typedef struct {
-    AuditEntity *v;
-    size_t n;
-    size_t cap;
-} AuditBucket;
-
-static inline size_t audit_hash_slot(const lp_id *id, size_t mask)
-{
-    uint64 h;
-    memcpy(&h, id->b + 1, sizeof h);
-    return (size_t)h & mask;
-}
-
-static void audit_bucket_grow(AuditBucket *bk)
-{
-    size_t ncap = bk->cap ? bk->cap * 2 : 1024;
-    size_t nmask = ncap - 1;
-    AuditEntity *nv = palloc_extended(ncap * sizeof(AuditEntity), MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
-    if (bk->v) {
-        for (size_t i = 0; i < bk->cap; i++) {
-            if (!bk->v[i].occupied) continue;
-            size_t pos = audit_hash_slot(&bk->v[i].id, nmask);
-            while (nv[pos].occupied)
-                pos = (pos + 1) & nmask;
-            nv[pos] = bk->v[i];
-        }
-        pfree(bk->v);
-    }
-    bk->v = nv;
-    bk->cap = ncap;
-}
-
-static void audit_bucket_insert(AuditBucket *bk, const lp_id *id)
-{
-    if (!bk->cap || (bk->n + 1) * 10 > bk->cap * 7)
-        audit_bucket_grow(bk);
-    size_t mask = bk->cap - 1;
-    size_t pos = audit_hash_slot(id, mask);
-    while (bk->v[pos].occupied) {
-        if (memcmp(bk->v[pos].id.b, id->b, sizeof(lp_id)) == 0)
-            return;
-        pos = (pos + 1) & mask;
-    }
-    bk->v[pos] = (AuditEntity){ *id, -1, 1 };
-    bk->n++;
-}
-
 static void audit_jb_key(JsonbParseState **st, const char *k)
 {
     JsonbValue v = { .type = jbvString };
@@ -607,59 +554,35 @@ static void audit_collect_witness(const lp_id *id, const lp_id *lineage, double 
 
 static char *hex_id_str(const lp_id *id)
 {
-    static const char hx[] = "0123456789abcdef";
     char *s = palloc(33);
-    for (int i = 0; i < 16; i++) {
-        s[2 * i] = hx[id->b[i] >> 4];
-        s[2 * i + 1] = hx[id->b[i] & 15];
-    }
-    s[32] = '\0';
+    lp_id_hex(id, s);
     return s;
 }
 
 static char *hex32_str(const uint8 fp[32])
 {
-    static const char hx[] = "0123456789abcdef";
     char *s = palloc(65);
-    for (int i = 0; i < 32; i++) {
-        s[2 * i] = hx[fp[i] >> 4];
-        s[2 * i + 1] = hx[fp[i] & 15];
-    }
-    s[64] = '\0';
+    lp_hex(fp, 32, s);
     return s;
 }
 
-static AuditEntity *audit_find_entity_mut(AuditBucket buckets[256], const lp_id *id)
+static int16 *audit_find_entity_mut(lp_idmap *buckets[256], const lp_id *id)
 {
-    AuditBucket *bk = &buckets[(int)id->b[0]];
-    if (!bk->n) return NULL;
-    size_t mask = bk->cap - 1;
-    size_t pos = audit_hash_slot(id, mask);
-    while (bk->v[pos].occupied) {
-        if (memcmp(bk->v[pos].id.b, id->b, sizeof(lp_id)) == 0)
-            return &bk->v[pos];
-        pos = (pos + 1) & mask;
-    }
-    return NULL;
+    lp_idmap *bk = buckets[(int)id->b[0]];
+    return bk ? (int16 *)lp_idmap_lookup(bk, id) : NULL;
 }
 
-static int16 audit_find_entity_tier(const AuditBucket buckets[256], int nparts, const lp_id *id)
+static int16 audit_find_entity_tier(lp_idmap *const buckets[256], int nparts, const lp_id *id)
 {
     (void)nparts;
-    const AuditBucket *bk = &buckets[(int)id->b[0]];
-    if (!bk->n) return -1;
-    size_t mask = bk->cap - 1;
-    size_t pos = audit_hash_slot(id, mask);
-    while (bk->v[pos].occupied) {
-        if (memcmp(bk->v[pos].id.b, id->b, sizeof(lp_id)) == 0)
-            return bk->v[pos].tier;
-        pos = (pos + 1) & mask;
-    }
-    return -1;
+    lp_idmap *bk = buckets[(int)id->b[0]];
+    if (!bk) return -1;
+    int64_t idx = lp_idmap_find(bk, id);
+    return idx >= 0 ? *(const int16 *)lp_idmap_at(bk, (size_t)idx) : -1;
 }
 
 typedef struct {
-    const AuditBucket *buckets;
+    lp_idmap *const *buckets;
     int n_ent;
     int16 ptier;
     int64 *total_edges;
@@ -689,46 +612,6 @@ static bool audit_path_span(void *context, const lp_ewkb_span *span)
         audit_visit_vertex(ctx, vertex);
     }
     return true;
-}
-
-/* Zero-copy fast path for standard PostGIS GSERIALIZED POINT ZM / LINESTRING ZM
- * datums (avoids 300M+ OidFunctionCall1(st_asewkb) round-trips). Any non-simple
- * or extended/geodetic geometry falls back cleanly to lp_pg_path_export + lp_ewkb_visit. */
-static bool audit_try_gserialized_fast(Datum dp, AuditPathCtx *ctx)
-{
-    struct varlena *raw = PG_DETOAST_DATUM_PACKED(dp);
-    const uint8 *data = (const uint8 *)VARDATA_ANY(raw);
-    size_t len = VARSIZE_ANY_EXHDR(raw);
-    bool handled = false;
-
-    if (len >= 12u) {
-        uint8 gflags = data[3];
-        /* Require Z (0x01) + M (0x02), allow BBOX (0x04) and GSERIALIZED v2 (0x40),
-         * reject GEODETIC (0x08), EXTENDED (0x10), or any other flag bits. */
-        if ((gflags & ~(uint8)(0x04u | 0x40u)) == 0x03u) {
-            size_t off = 4u + ((gflags & 0x04u) ? 32u : 0u);
-            if (off + 8u <= len) {
-                uint32 gtype = 0, npts = 0;
-                memcpy(&gtype, data + off, 4u);
-                memcpy(&npts, data + off + 4u, 4u);
-                if ((gtype == 1u || gtype == 2u) &&
-                    npts <= (len - off - 8u) / 32u &&
-                    off + 8u + (size_t)npts * 32u == len) {
-                    const uint8 *pts = data + off + 8u;
-                    for (uint32 i = 0; i < npts; i++) {
-                        double vertex[4];
-                        memcpy(vertex, pts + (size_t)i * 32u, 32u);
-                        audit_visit_vertex(ctx, vertex);
-                    }
-                    handled = true;
-                }
-            }
-        }
-    }
-
-    if ((Pointer)raw != DatumGetPointer(dp))
-        pfree(raw);
-    return handled;
 }
 
 PG_FUNCTION_INFO_V1(laplace_audit_admitted);
@@ -791,7 +674,7 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
 
     MemoryContext caller = CurrentMemoryContext;
     MemoryContext audit_ctx = AllocSetContextCreate(caller, "laplace_audit_admitted", ALLOCSET_DEFAULT_SIZES);
-    AuditBucket buckets[256] = {0};
+    lp_idmap *buckets[256] = {0};
 
     int64 entities = 0;
     int64 max_tier = 0;
@@ -824,7 +707,11 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
                 Datum di = slot_getattr(slot, a_eid, &ni);
                 if (!ni) {
                     const lp_id *id = (const lp_id *)DatumGetPointer(di);
-                    audit_bucket_insert(&buckets[(int)id->b[0]], id);
+                    int b = (int)id->b[0];
+                    if (!buckets[b]) buckets[b] = lp_idmap_sized(sizeof(int16));
+                    bool fresh = false;
+                    int16 *slot_t = (int16 *)lp_idmap_get(buckets[b], id, &fresh);
+                    if (fresh) *slot_t = -1;
                     entities++;
                 }
                 ExecClearTuple(slot);
@@ -865,9 +752,9 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
                     if (!ne && !nt) {
                         const lp_id *pid = (const lp_id *)DatumGetPointer(de);
                         int16 ptier = DatumGetInt16(dt);
-                        AuditEntity *hit = audit_find_entity_mut(buckets, pid);
+                        int16 *hit = audit_find_entity_mut(buckets, pid);
                         if (hit) {
-                            hit->tier = ptier;
+                            *hit = ptier;
                             if (ptier > max_tier) max_tier = ptier;
                             if (ptier >= 0 && ptier <= 255) tier_counts[ptier]++;
                         }
@@ -887,9 +774,9 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
                     if (!ne && !nt) {
                         const lp_id *pid = (const lp_id *)DatumGetPointer(de);
                         int16 ptier = DatumGetInt16(dt);
-                        AuditEntity *hit = audit_find_entity_mut(buckets, pid);
+                        int16 *hit = audit_find_entity_mut(buckets, pid);
                         if (hit) {
-                            hit->tier = ptier;
+                            *hit = ptier;
                             if (ptier > max_tier) max_tier = ptier;
                             if (ptier >= 0 && ptier <= 255) tier_counts[ptier]++;
                         }
@@ -902,10 +789,12 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
             table_close(part, NoLock);
         }
         for (int b = 0; b < 256; b++) {
-            for (size_t i = 0; i < buckets[b].cap; i++) {
-                if (buckets[b].v[i].occupied && buckets[b].v[i].tier < 0 &&
-                    lp_tier0_codepoint(t0, &buckets[b].v[i].id) >= 0) {
-                    buckets[b].v[i].tier = 0;
+            if (!buckets[b]) continue;
+            size_t nb = lp_idmap_count(buckets[b]);
+            for (size_t i = 0; i < nb; i++) {
+                int16 *ti = (int16 *)lp_idmap_at(buckets[b], i);
+                if (*ti < 0 && lp_tier0_codepoint(t0, lp_idmap_key(buckets[b], i)) >= 0) {
+                    *ti = 0;
                     if (0 > max_tier) max_tier = 0;
                     tier_counts[0]++;
                 }
@@ -940,16 +829,12 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
                         .height_violations = &height_violations,
                         .missing_ids = missing_ids
                     };
-                    if (!audit_try_gserialized_fast(dp, &pctx)) {
-                        MemoryContextSwitchTo(row_ctx);
-                        bytea *ewkb = lp_pg_path_export(dp);
-                        if (!lp_ewkb_visit((const uint8 *)VARDATA_ANY(ewkb), VARSIZE_ANY_EXHDR(ewkb),
-                                           audit_path_span, &pctx, NULL))
-                            ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                                            errmsg("laplace: expected a complete ZM geometry")));
-                        MemoryContextSwitchTo(audit_ctx);
-                        MemoryContextReset(row_ctx);
-                    }
+                    MemoryContextSwitchTo(row_ctx);
+                    if (!lp_pg_geo_visit(dp, audit_path_span, &pctx))
+                        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                                        errmsg("laplace: expected a complete ZM geometry")));
+                    MemoryContextSwitchTo(audit_ctx);
+                    MemoryContextReset(row_ctx);
                 }
                 ExecClearTuple(slot);
             }
@@ -985,6 +870,7 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
     }
     PG_FINALLY();
     {
+        for (int b = 0; b < 256; b++) lp_idmap_free(buckets[b]);
         lp_idmap_free(missing_ids);
         lp_vec_free(&witness_ids);
         MemoryContextSwitchTo(caller);

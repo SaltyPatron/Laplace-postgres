@@ -22,32 +22,7 @@
 
 static lp_id *exp_parse_bytea_ids(ArrayType *arr, int *out_n, const char *fn)
 {
-    if (ARR_NDIM(arr) > 1)
-        ereport(ERROR, (errcode(ERRCODE_ARRAY_SUBSCRIPT_ERROR),
-                        errmsg("%s: ids must be 1-D bytea[]", fn)));
-    Datum *elems = NULL;
-    bool *nulls = NULL;
-    int n = 0;
-    deconstruct_array(arr, BYTEAOID, -1, false, TYPALIGN_INT, &elems, &nulls, &n);
-    lp_id *ids = (lp_id *)palloc(sizeof(lp_id) * (Size)(n > 0 ? n : 1));
-    int w = 0;
-    for (int i = 0; i < n; i++) {
-        if (nulls[i]) continue;
-        bytea *b = DatumGetByteaPP(elems[i]);
-        size_t len = (size_t)VARSIZE_ANY_EXHDR(b);
-        if (len != sizeof(lp_id)) {
-            pfree(ids);
-            if (elems) pfree(elems);
-            if (nulls) pfree(nulls);
-            ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                            errmsg("%s: ID must be 16 bytes (got %zu)", fn, len)));
-        }
-        memcpy(ids[w++].b, VARDATA_ANY(b), sizeof(lp_id));
-    }
-    if (elems) pfree(elems);
-    if (nulls) pfree(nulls);
-    *out_n = w;
-    return ids;
+    return lp_pg_parse_bytea_ids(arr, out_n, fn, true, true);
 }
 
 static inline double exp_conf2(double rating, double dev, double vol)
@@ -705,7 +680,7 @@ Datum laplace_entity_web(PG_FUNCTION_ARGS)
             bytea *b_obj = bytes_datum(r->id.b, sizeof(lp_id));
             double conf = exp_conf2(ni->rating, ni->deviation, ni->volatility);
             double cw = exp_conf0(ni->rating, ni->deviation, ni->volatility);
-            bool refuted = (ni->rating < 1450.0);
+            bool refuted = (lp_claim_verdict(ni->rating, ni->deviation, (uint64_t)Max(ni->matches, (int64)1)) == LP_VERDICT_REFUTED);
 
             Datum v[8] = {
                 PointerGetDatum(b_src),
@@ -772,7 +747,7 @@ static void induced_claim_hit(const PgClaimHit *hit, void *ctx)
         Float8GetDatum(exp_conf2(hit->rating, hit->deviation, hit->volatility)),
         Int64GetDatum(hit->matches),
         Float8GetDatum(exp_conf0(hit->rating, hit->deviation, hit->volatility)),
-        BoolGetDatum(hit->rating < 1450.0)
+        BoolGetDatum(lp_claim_verdict(hit->rating, hit->deviation, (uint64_t)Max(hit->matches, (int64)1)) == LP_VERDICT_REFUTED)
     };
     bool nl[10] = { false };
     set_put(c->fcinfo, c->ts, c->td, v, nl);

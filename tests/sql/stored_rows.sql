@@ -35,7 +35,7 @@ BEGIN
            WHERE r.tier<>ph.tier OR r.hilbert<>e.hilbert OR r.mask<>e.mask
               OR ST_AsEWKB(r.coord)<>ST_AsEWKB(e.coord))
  OR EXISTS(SELECT FROM laplace_physicalities(requested) r JOIN physicality p ON p.entity=r.entity
-           WHERE r.tier<>p.tier OR r.mask<>p.mask
+           WHERE r.tier<>p.tier OR r.mask<>p.mask::bigint
               OR ST_AsEWKB(r.path)<>ST_AsEWKB(p.path)) THEN
   RAISE EXCEPTION 'stored-row carrier differs from PostgreSQL';
  END IF;

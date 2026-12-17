@@ -100,12 +100,10 @@ static inline void direction_of(const double p[4], double u[4]){
  * rounding, so a chord between opposite ones can exceed 2 by an ulp). Monotone in c. */
 static inline double angle_of_chord(double c){ double h = c / 2.0; return 2.0 * asin(h > 1.0 ? 1.0 : h); }   /* NaN (the origin) passes through */
 
-/* <=>: the angle between two points' directions, in radians. */
+/* <=>: the angle between two points' directions, in radians (canonical Native lp_angle4). */
 PG_FUNCTION_INFO_V1(laplace_angular4d);
 Datum laplace_angular4d(PG_FUNCTION_ARGS){
-    double u[4], v[4];
-    direction_of(point_of(PG_GETARG_DATUM(0)), u); direction_of(point_of(PG_GETARG_DATUM(1)), v);
-    PG_RETURN_FLOAT8(angle_of_chord(lp_distance4(u, v)));
+    PG_RETURN_FLOAT8(lp_angle4(point_of(PG_GETARG_DATUM(0)), point_of(PG_GETARG_DATUM(1))));
 }
 
 PG_FUNCTION_INFO_V1(laplace_direction4d_ewkb);
@@ -140,10 +138,8 @@ static inline double box4_distance(const Box4 *b, const double q[4]){
 }
 static inline uint64 box_hilbert(const Box4 *b){
     uint32_t g[4];
-    for (int d = 0; d < 4; d++) {
-        double c = ((double)b->lo[d] + (double)b->hi[d]) / 2.0, v = (c + 1.0) / 2.0 * 65536.0;
-        g[d] = !(v >= 0) ? 0 : v > 65535.0 ? 65535u : (uint32_t)v;   /* NaN and below the ball: 0 */
-    }
+    for (int d = 0; d < 4; d++)
+        g[d] = lp_hilbert4_axis(((double)b->lo[d] + (double)b->hi[d]) * 0.5);
     return lp_hilbert4_grid(g);
 }
 

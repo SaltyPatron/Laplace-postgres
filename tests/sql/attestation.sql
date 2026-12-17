@@ -93,7 +93,7 @@ BEGIN
   -- may already be stored by real sources.
   preview_binary:=pg_temp.series_node(ARRAY(SELECT laplace_cp_id(ascii(c))
     FROM regexp_split_to_table('lpcheckxroll','') WITH ORDINALITY s(c,n) ORDER BY n),'claim');
-  UPDATE physicality SET mask=mask | laplace_mask_slot('kind','record') | laplace_mask_slot('kind','file')
+  UPDATE physicality SET mask=laplace_mask256_or(mask, (laplace_mask_slot('kind','record') | laplace_mask_slot('kind','file'))::mask256)
     WHERE entity=preview_binary;
   preview_joint:=pg_temp.series_node(ARRAY[preview_binary,bang]);
   SELECT array_agg(content ORDER BY i) INTO actual FROM laplace_labels(ARRAY[preview_binary,preview_joint]);

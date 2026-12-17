@@ -84,9 +84,7 @@ static text *label_text_or_hex(lp_idmap *label_map, const lp_id *id)
 static int lex_utf8_trunc(const char *s, int len, int32 max_bytes)
 {
     if (max_bytes <= 0 || len <= max_bytes) return len;
-    int cut = (int)max_bytes;
-    while (cut > 0 && (((unsigned char)s[cut] & 0xC0u) == 0x80u)) cut--;
-    return cut;
+    return (int)lp_utf8_truncate(s, (size_t)len, (size_t)max_bytes);
 }
 
 /* ---------------------------------------------------------------- shared sense/synset bridge discovery */

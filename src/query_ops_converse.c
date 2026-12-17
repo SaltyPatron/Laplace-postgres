@@ -416,12 +416,15 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
             for (int64 i = 0; i < nclosedb; i++) lp_idmap_put(req, &closedb[i], NULL);
             lp_pg_q_resolve_labels_with_ili(lp_idmap_keys(req), lp_idmap_count(req), NULL, 0, 256, qctx, lmap, ili_map);
 
-            lp_idmap *cmap = lp_idmap_sized(sizeof(QCoord4));
-            if (is_astar && use_geometry)
-                lp_pg_lookup_entity_coords(lp_idmap_keys(req), lp_idmap_count(req), lp_pg_q_coord_visit, cmap);
+            lp_idmap *cmap = lp_idmap_sized(sizeof(PgCoord4));
+            if (is_astar && use_geometry) {
+                for (size_t ri = 0; ri < lp_idmap_count(req); ri++)
+                    lp_idmap_put(cmap, lp_idmap_key(req, ri), NULL);
+                lp_pg_coords_load(cmap);
+            }
             lp_idmap_free(req);
 
-            const QCoord4 *goal_c = (is_astar && use_geometry) ? (const QCoord4 *)lp_idmap_lookup(cmap, &topic2) : NULL;
+            const PgCoord4 *goal_c = (is_astar && use_geometry) ? (const PgCoord4 *)lp_idmap_lookup(cmap, &topic2) : NULL;
 
             for (int64 i = 0; i < nclosed; i++) {
                 if (lp_idmap_find(dst_seeds, &closed[i]) < 0) continue;
@@ -436,11 +439,9 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
                 if (goal_c && goal_c->has && nn > 1) {
                     double dsum = 0.0; int dcnt = 0;
                     for (int k = 0; k < nn - 1; k++) {
-                        const QCoord4 *hc = (const QCoord4 *)lp_idmap_lookup(cmap, &chain[k]);
+                        const PgCoord4 *hc = (const PgCoord4 *)lp_idmap_lookup(cmap, &chain[k]);
                         if (hc && hc->has) {
-                            double dx = hc->c[0] - goal_c->c[0], dy = hc->c[1] - goal_c->c[1];
-                            double dz = hc->c[2] - goal_c->c[2], dm = hc->c[3] - goal_c->c[3];
-                            dsum += sqrt(dx * dx + dy * dy + dz * dz + dm * dm);
+                            dsum += lp_distance4(hc->x, goal_c->x);
                             dcnt++;
                         }
                     }

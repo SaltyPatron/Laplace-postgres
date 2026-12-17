@@ -1210,33 +1210,24 @@ static void collect_continuations_native(const lp_id *ids, int n, int64 fan, boo
         lp_pg_coords_load(kc);
 
         double *qa = palloc(sizeof(double) * 4 * (size_t)n);
-        int nqa = 0;
-        for (int i = 0; i < n; i++) {
-            const PgCoord4 *c = lp_idmap_lookup(kc, &ids[i]);
-            if (c && c->has) memcpy(qa + 4 * nqa++, c->x, 32);
-        }
-        if (nqa >= 2 && sub_cv.n > 0) {
+        size_t nqa = lp_pg_curve_points(kc, ids, (size_t)n, qa);
+        if (nqa == (size_t)n && nqa >= 2 && sub_cv.n > 0) {
             double *cb = palloc(sizeof(double) * 4 * 1024);
-            int *cidx = palloc(sizeof(int) * 1024);
             for (size_t i = 0; i < sub_cv.n; i++) {
-                int ncb = 0;
-                for (int k = 0; k < sub_cv.v[i].nv && ncb < 1024; k++) {
-                    const PgCoord4 *c = lp_idmap_lookup(kc, &sub_cv.v[i].v[k]);
-                    if (c && c->has) { memcpy(cb + 4 * ncb, c->x, 32); cidx[ncb] = k; ncb++; }
-                }
-                if (ncb <= nqa) continue;
+                size_t nv_cap = sub_cv.v[i].nv < 1024 ? (size_t)sub_cv.v[i].nv : 1024u;
+                size_t ncb = lp_pg_curve_points(kc, sub_cv.v[i].v, nv_cap, cb);
+                if (ncb != nv_cap || ncb <= nqa) continue;
                 size_t ms = 0, me = 0;
-                double df = lp_frechet4_sub(qa, (size_t)nqa, cb, (size_t)ncb, &ms, &me);
+                double df = lp_frechet4_sub(qa, nqa, cb, ncb, &ms, &me);
                 /* Tight DUCET/B4 neighborhood (< 0.12 chord bottleneck) aligns typos, case variants & inflections */
-                if (df <= 0.12 && me + 1 < (size_t)ncb) {
-                    int after = cidx[me] + 1;
+                if (df <= 0.12 && me + 1 < ncb) {
+                    int after = (int)me + 1;
                     while (after < sub_cv.v[i].nv && couple_is_ws_id(t0, fl, ws_f, &sub_cv.v[i].v[after])) after++;
                     if (after < sub_cv.v[i].nv) {
                         comp_accum(acc, &sub_cv.v[i].v[after], (int32)(nqa - 1), 1, 1);
                     }
                 }
             }
-            pfree(cidx);
             pfree(cb);
         }
         pfree(qa);
