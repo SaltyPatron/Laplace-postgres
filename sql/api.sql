@@ -943,6 +943,20 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_graph_walk(
     LANGUAGE c STABLE STRICT ROWS 256 PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_graph_walk';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_graph_walk(
+    seed @extschema@.blake3, hops integer, fanout integer, max_nodes integer,
+    families text[], min_tier smallint, max_tier smallint, min_witnesses bigint,
+    OUT source_id @extschema@.blake3, OUT target_id @extschema@.blake3,
+    OUT source_hop integer, OUT target_hop integer, OUT kind text,
+    OUT ordinal bigint, OUT run_length bigint, OUT said integer,
+    OUT claim_id @extschema@.blake3, OUT predicate_id @extschema@.blake3,
+    OUT rating double precision, OUT deviation double precision,
+    OUT volatility double precision, OUT matches bigint, OUT witnesses bigint,
+    OUT confidence double precision, OUT complete_weight double precision,
+    OUT refuted boolean, OUT truncated boolean) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 256 PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_graph_walk';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_web(
     seed bytea,
     hops integer DEFAULT 2,

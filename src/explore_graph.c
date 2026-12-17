@@ -3,10 +3,18 @@
  * induced read also returns links across branches and back to earlier hops. */
 #include "pg_core.h"
 #include "geo.h"
+#include "catalog/pg_type.h"
+#include "utils/array.h"
 #include "utils/builtins.h"
+#include <ctype.h>
+
+#define GF_CONSENSUS   1u
+#define GF_ATTESTATION 2u
+#define GF_PATH        4u
+#define GF_ALL         (GF_CONSENSUS | GF_ATTESTATION | GF_PATH)
 
 typedef lp_vec(lp_id) IdList;
-enum Lane { DOWN, PEER, TESTIMONY, UP, DETAIL, LANES };
+enum Lane { PEER, DOWN, TESTIMONY, UP, DETAIL, LANES };
 /* A property of this walk, never a tier on an entity. Entering an
  * unmarked constituent costs one descent. Coming back up from a glyph
  * does not turn its incidental holders into peers of the seed. */
@@ -29,6 +37,10 @@ typedef struct {
     lp_idmap *nodes, *projections, *standing, *counts;
     lp_id *front;
     int n, fan, limit;
+    uint32 family_mask;
+    bool has_min_tier, has_max_tier;
+    int16 min_tier, max_tier;
+    int64 min_witnesses;
     lp_mask claim_bit;
     Neighbors *next;
     bool partial;
@@ -37,12 +49,21 @@ typedef struct {
     Tuplestorestate *rows;
 } Graph;
 
+static inline size_t lane_cap(const Graph *g)
+{
+    if (g->has_min_tier || g->has_max_tier) {
+        size_t expanded = (size_t)g->fan * 4u;
+        return expanded > 32u ? expanded : 32u;
+    }
+    return (size_t)g->fan;
+}
+
 static void offer(Graph *g, int i, enum Lane lane, lp_id id)
 {
     if (lp_idmap_find(g->nodes, &id) >= 0) return;
     IdList *list = &g->next[i].lane[lane];
     for (size_t k=0; k<list->n; k++) if (lp_id_eq(&list->v[k], &id)) return;
-    if (list->n >= (size_t)g->fan) { g->partial = true; return; }
+    if (list->n >= lane_cap(g)) { g->partial = true; return; }
     lp_push(list, id);
 }
 
@@ -196,13 +217,14 @@ static void parents(const PgHolderHit *hit,void *ctx)
         lp_path p=geo_of(hit->path).p;
         uint64 len=lp_path_len(p);
         if (len==2 || len==3) {
-            /* Project claims directly onto peer consensus links rather than
-             * adding reified [subject · relation · object] tuple hubs into UP. */
-            project_tuple(g,&hit->entity,p);
+            /* Claims are discovered directly via lp_pg_claims_each_direct (GF_CONSENSUS);
+             * never add reified [subject · relation · object] tuple hubs into UP. */
+            if ((g->family_mask & GF_CONSENSUS) && g->min_witnesses == 0)
+                project_tuple(g,&hit->entity,p);
             return;
         }
     }
-    offer(g,i,UP,hit->entity);
+    if (g->family_mask & GF_PATH) offer(g,i,UP,hit->entity);
 }
 
 /* Seek candidate claim IDs below a registered source without materializing
@@ -283,42 +305,202 @@ static void seek_witness(const lp_id *id,const lp_id *lineage,double trust,void 
     lp_idmap_free(visited);lp_idmap_free(level);lp_idmap_free(s.claims);
 }
 
+typedef struct {
+    int front_idx;
+    lp_id claim;
+    lp_id peer;
+    RelationParts parts;
+    double confidence;
+    int64 matches;
+    PgStandingEntry standing;
+} PeerHit;
+typedef lp_vec(PeerHit) PeerHitVec;
+
+typedef struct {
+    Graph *g;
+    const int *map;
+    int n;
+    PeerHitVec hits;
+} PeerCtx;
+
+static void claim_peer_hit(const PgClaimHit *hit, void *context)
+{
+    PeerCtx *pc = context;
+    int k = (int)hit->i - 1;
+    if (k < 0 || k >= pc->n || !hit->path) return;
+    int i = pc->map[k];
+    if (i < 0 || i >= pc->g->n) return;
+    lp_path p = geo_of(hit->path).p;
+    uint64 len = lp_path_len(p);
+    if (len != 2 && len != 3) return;
+    lp_id subject = lp_path_id(p, 0);
+    lp_id object = lp_path_id(p, p.n - 1);
+    const lp_id *anchor = &pc->g->front[i];
+    lp_id peer;
+    if (lp_id_eq(&subject, anchor) && !lp_id_eq(&object, anchor)) peer = object;
+    else if (lp_id_eq(&object, anchor) && !lp_id_eq(&subject, anchor)) peer = subject;
+    else return;
+    PeerHit *ph = lp_vec_add(&pc->hits);
+    ph->front_idx = i;
+    ph->claim = hit->entity;
+    ph->peer = peer;
+    ph->parts.subject = subject;
+    ph->parts.object = object;
+    ph->parts.binary = (len == 2);
+    if (len == 3) ph->parts.predicate = lp_path_id(p, lp_path_run(p, 0) > 1 ? 0 : 1);
+    else memset(&ph->parts.predicate, 0, sizeof(lp_id));
+    lp_rating r = { hit->rating, hit->deviation, hit->volatility };
+    ph->confidence = lp_confidence(&r, 2.0);
+    ph->matches = hit->matches;
+    ph->standing = (PgStandingEntry){
+        .rating = hit->rating,
+        .deviation = hit->deviation,
+        .volatility = hit->volatility,
+        .matches = hit->matches,
+        .present = true,
+    };
+}
+
+static int peer_hit_order(const void *a, const void *b)
+{
+    const PeerHit *x = a, *y = b;
+    if (x->confidence != y->confidence) return x->confidence > y->confidence ? -1 : 1;
+    if (x->matches != y->matches) return x->matches > y->matches ? -1 : 1;
+    int c = memcmp(x->claim.b, y->claim.b, sizeof(lp_id));
+    return c ? c : memcmp(x->peer.b, y->peer.b, sizeof(lp_id));
+}
+
+static int pair_order(const void *a, const void *b);
+
 static void discover(Graph *g)
 {
-    lp_pg_lookup_witnesses(g->front,g->n,false,seek_witness,g);
-    lp_pg_lookup_paths(g->front,g->n,true,children,g);
+    if (g->family_mask & GF_ATTESTATION)
+        lp_pg_lookup_witnesses(g->front,g->n,false,seek_witness,g);
+    if (g->family_mask & GF_PATH)
+        lp_pg_lookup_paths(g->front,g->n,true,children,g);
+
     lp_id *up_ids=palloc_array(lp_id,g->n);
     int *up_map=palloc_array(int,g->n);
     int n_up=0;
     for (int i=0; i<g->n; i++) {
-        /* Never boomerang UP from a descended glyph/constituent into unrelated holders. */
+        /* Never boomerang UP from a descended glyph/constituent into unrelated holders or claims. */
         if (g->next[i].step.descents>0) continue;
         up_ids[n_up]=g->front[i];
         up_map[n_up++]=i;
     }
-    if (n_up>0) {
+    if (n_up>0 && (g->family_mask & GF_PATH)) {
         UpCtx u={.g=g,.map=up_map,.n=n_up};
-        lp_pg_preview_holders(up_ids,n_up,(int64)g->fan+1,parents,&u);
+        int64 holder_fan = (g->has_min_tier || g->has_max_tier)
+            ? Max((int64)g->fan * 4, (int64)32)
+            : (int64)g->fan + 1;
+        lp_pg_preview_holders(up_ids,n_up,holder_fan,parents,&u);
+    }
+    if (n_up>0 && (g->family_mask & GF_CONSENSUS)) {
+        PeerCtx pc={.g=g,.map=up_map,.n=n_up};
+        int64 claim_fan = (g->has_min_tier || g->has_max_tier || g->min_witnesses > 0)
+            ? Max((int64)g->fan * 6, (int64)64)
+            : Max((int64)g->fan * 2, (int64)24);
+        lp_pg_claims_each_direct(up_ids, n_up, claim_fan, g->claim_bit,
+                                 NULL, 0, 0, NULL, 0, 0, NULL, 0,
+                                 claim_peer_hit, &pc);
+        if (pc.hits.n > 1)
+            lp_sort(pc.hits.v, pc.hits.n, sizeof(PeerHit), peer_hit_order);
+        lp_idmap *wit_counts = NULL;
+        if (g->min_witnesses > 0 && pc.hits.n > 0) {
+            lp_idmap *cset = lp_idmap_new();
+            for (size_t k = 0; k < pc.hits.n; k++)
+                lp_idmap_put(cset, &pc.hits.v[k].claim, NULL);
+            PgAttrRows ca = { 0 };
+            lp_pg_read_attestation_pk(lp_idmap_keys(cset), (int)lp_idmap_count(cset), NULL, &ca, NULL);
+            if (ca.n > 1) lp_sort(ca.v, ca.n, sizeof(*ca.v), pair_order);
+            wit_counts = lp_idmap_sized(sizeof(int64));
+            for (size_t k = 0; k < ca.n; k++) {
+                if (k && !pair_order(&ca.v[k - 1], &ca.v[k])) continue;
+                bool fresh = false;
+                int64 *w = lp_idmap_get(wit_counts, &ca.v[k].claim, &fresh);
+                *w = fresh ? 1 : *w + 1;
+            }
+            lp_vec_free(&ca);
+            lp_idmap_free(cset);
+        }
+        for (size_t k = 0; k < pc.hits.n; k++) {
+            const PeerHit *ph = &pc.hits.v[k];
+            if (g->min_witnesses > 0) {
+                const int64 *wc = wit_counts ? lp_idmap_lookup(wit_counts, &ph->claim) : NULL;
+                if (!wc || *wc < g->min_witnesses) continue;
+            }
+            *(RelationParts *)lp_idmap_get(g->projections, &ph->claim, NULL) = ph->parts;
+            *(PgStandingEntry *)lp_idmap_get(g->standing, &ph->claim, NULL) = ph->standing;
+            offer(g, ph->front_idx, PEER, ph->peer);
+        }
+        if (wit_counts) lp_idmap_free(wit_counts);
+        lp_vec_free(&pc.hits);
     }
     pfree(up_map);
     pfree(up_ids);
-    PgAttrRows a={0};
-    lp_pg_read_attestation_pk(g->front,g->n,NULL,&a,NULL);
-    for (size_t j=0; j<a.n; j++) {
-        int i=front_index(g,&a.v[j].claim);
-        if (i>=0) offer(g,i,TESTIMONY,a.v[j].trunk);
+
+    if (g->family_mask & GF_ATTESTATION) {
+        PgAttrRows a={0};
+        lp_pg_read_attestation_pk(g->front,g->n,NULL,&a,NULL);
+        for (size_t j=0; j<a.n; j++) {
+            int i=front_index(g,&a.v[j].claim);
+            if (i>=0) offer(g,i,TESTIMONY,a.v[j].trunk);
+        }
+        lp_vec_free(&a);
     }
-    lp_vec_free(&a);
-    lp_pg_lookup_standings(lp_idmap_keys(g->projections),lp_idmap_count(g->projections),g->standing);
-    for (size_t k=0; k<lp_idmap_count(g->projections); k++) {
-        const lp_id *id=lp_idmap_key(g->projections,k);
-        const PgStandingEntry *st=lp_idmap_lookup(g->standing,id);
-        if (!st || !st->present) continue;
-        const RelationParts *p=lp_idmap_at(g->projections,k);
-        int i=front_index(g,&p->subject), j=front_index(g,&p->object);
-        if (i>=0) offer(g,i,PEER,p->object);
-        if (j>=0) offer(g,j,PEER,p->subject);
+    if ((g->family_mask & GF_CONSENSUS) && g->min_witnesses == 0 && lp_idmap_count(g->projections) > 0) {
+        lp_pg_lookup_standings(lp_idmap_keys(g->projections),lp_idmap_count(g->projections),g->standing);
+        for (size_t k=0; k<lp_idmap_count(g->projections); k++) {
+            const lp_id *id=lp_idmap_key(g->projections,k);
+            const PgStandingEntry *st=lp_idmap_lookup(g->standing,id);
+            if (!st || !st->present) continue;
+            const RelationParts *p=lp_idmap_at(g->projections,k);
+            int i=front_index(g,&p->subject), j=front_index(g,&p->object);
+            if (i>=0) offer(g,i,PEER,p->object);
+            if (j>=0) offer(g,j,PEER,p->subject);
+        }
     }
+}
+
+static void filter_tiers(Graph *g)
+{
+    if (!g->has_min_tier && !g->has_max_tier) return;
+    lp_idmap *cands = lp_idmap_new();
+    for (int i = 0; i < g->n; i++) {
+        for (int l = 0; l < LANES; l++) {
+            IdList *list = &g->next[i].lane[l];
+            for (size_t k = 0; k < list->n; k++)
+                lp_idmap_put(cands, &list->v[k], NULL);
+        }
+    }
+    size_t nc = lp_idmap_count(cands);
+    if (!nc) { lp_idmap_free(cands); return; }
+    const lp_id *keys = lp_idmap_keys(cands);
+    int16 *tiers = palloc_array(int16, nc);
+    lp_pg_lookup_entity_tiers(keys, nc, tiers);
+    const lp_tier0_record *t0 = lp_pg_tier0();
+    for (size_t k = 0; k < nc; k++) {
+        if (lp_tier0_codepoint(t0, &keys[k]) >= 0)
+            tiers[k] = 0;
+    }
+    for (int i = 0; i < g->n; i++) {
+        for (int l = 0; l < LANES; l++) {
+            IdList *list = &g->next[i].lane[l];
+            size_t out = 0;
+            for (size_t k = 0; k < list->n; k++) {
+                int64 at = lp_idmap_find(cands, &list->v[k]);
+                int16 t = (at >= 0) ? tiers[at] : -1;
+                if (t < 0) continue;
+                if (g->has_min_tier && t < g->min_tier) continue;
+                if (g->has_max_tier && t > g->max_tier) continue;
+                if (out >= (size_t)g->fan) { g->partial = true; break; }
+                list->v[out++] = list->v[k];
+            }
+            list->n = out;
+        }
+    }
+    pfree(tiers);
+    lp_idmap_free(cands);
 }
 
 static bool advance(Graph *g, Neighbors *n, int hop, int descents)
@@ -370,6 +552,7 @@ static void walk(Graph *g,int hops)
         lp_sort(order,g->n,sizeof(Branch),branch_order);
         pfree(tiers);
         discover(g);
+        filter_tiers(g);
         /* Round-robin by frontier node and direction. Leave space for the
          * remaining requested layers when breadth exceeds the node budget. */
         int room=g->limit-end;
@@ -446,17 +629,23 @@ static void induced(Graph *g)
 {
     const lp_id *ids=lp_idmap_keys(g->nodes);
     size_t n=lp_idmap_count(g->nodes);
-    lp_pg_lookup_paths(ids,n,true,placements,g);
+    if (g->family_mask & GF_PATH)
+        lp_pg_lookup_paths(ids,n,true,placements,g);
     lp_idmap *claims=lp_idmap_new();
-    for(size_t i=0;i<n;i++) lp_idmap_put(claims,&ids[i],NULL);
-    for(size_t i=0;i<lp_idmap_count(g->projections);i++) {
-        const RelationParts *p=lp_idmap_at(g->projections,i);
-        if(lp_idmap_find(g->nodes,&p->subject)>=0 && lp_idmap_find(g->nodes,&p->object)>=0)
-            lp_idmap_put(claims,lp_idmap_key(g->projections,i),NULL);
+    if (g->family_mask & GF_ATTESTATION)
+        for(size_t i=0;i<n;i++) lp_idmap_put(claims,&ids[i],NULL);
+    if (g->family_mask & GF_CONSENSUS) {
+        for(size_t i=0;i<lp_idmap_count(g->projections);i++) {
+            const RelationParts *p=lp_idmap_at(g->projections,i);
+            if(lp_idmap_find(g->nodes,&p->subject)>=0 && lp_idmap_find(g->nodes,&p->object)>=0)
+                lp_idmap_put(claims,lp_idmap_key(g->projections,i),NULL);
+        }
     }
     PgAttrRows a={0};
-    lp_pg_lookup_standings(lp_idmap_keys(claims),lp_idmap_count(claims),g->standing);
-    lp_pg_read_attestation_pk(lp_idmap_keys(claims),(int)lp_idmap_count(claims),NULL,&a,NULL);
+    if (lp_idmap_count(claims) > 0) {
+        lp_pg_lookup_standings(lp_idmap_keys(claims),lp_idmap_count(claims),g->standing);
+        lp_pg_read_attestation_pk(lp_idmap_keys(claims),(int)lp_idmap_count(claims),NULL,&a,NULL);
+    }
     if(a.n>1) lp_sort(a.v,a.n,sizeof(*a.v),pair_order);
     for(size_t i=0;i<a.n;i++) {
         if(i && !pair_order(&a.v[i-1],&a.v[i]))continue;
@@ -464,26 +653,94 @@ static void induced(Graph *g)
         int64 *w=lp_idmap_get(g->counts,&a.v[i].claim,&fresh);
         *w=fresh?1:*w+1;
     }
-    for(size_t i=0;i<a.n;i++) {
-        if(i && !pair_order(&a.v[i-1],&a.v[i]))continue;
-        emit(g,&a.v[i].trunk,&a.v[i].claim,"attestation",0,0,0,&a.v[i].claim,NULL);
+    if (g->family_mask & GF_ATTESTATION) {
+        for(size_t i=0;i<a.n;i++) {
+            if(i && !pair_order(&a.v[i-1],&a.v[i]))continue;
+            emit(g,&a.v[i].trunk,&a.v[i].claim,"attestation",0,0,0,&a.v[i].claim,NULL);
+        }
     }
-    for(size_t i=0;i<lp_idmap_count(g->projections);i++) {
-        const lp_id *id=lp_idmap_key(g->projections,i);
-        const PgStandingEntry *s=lp_idmap_lookup(g->standing,id);
-        const RelationParts *p=lp_idmap_at(g->projections,i);
-        if(s && s->present && lp_idmap_find(g->counts,id)>=0)
-            emit(g,&p->subject,&p->object,"consensus",0,0,0,id,p->binary?NULL:&p->predicate);
+    if (g->family_mask & GF_CONSENSUS) {
+        for(size_t i=0;i<lp_idmap_count(g->projections);i++) {
+            const lp_id *id=lp_idmap_key(g->projections,i);
+            const PgStandingEntry *s=lp_idmap_lookup(g->standing,id);
+            const int64 *w=lp_idmap_lookup(g->counts,id);
+            const RelationParts *p=lp_idmap_at(g->projections,i);
+            if(s && s->present && w && *w > 0 && *w >= g->min_witnesses)
+                emit(g,&p->subject,&p->object,"consensus",0,0,0,id,p->binary?NULL:&p->predicate);
+        }
     }
     lp_vec_free(&a);
     lp_idmap_free(claims);
 }
 
+static uint32 parse_families(ArrayType *arr)
+{
+    Datum *elems = NULL;
+    bool *nulls = NULL;
+    int nelems = 0;
+    deconstruct_array(arr, TEXTOID, -1, false, TYPALIGN_INT, &elems, &nulls, &nelems);
+    uint32 mask = 0;
+    for (int i = 0; i < nelems; i++) {
+        if (nulls[i]) continue;
+        char *raw = text_to_cstring(DatumGetTextPP(elems[i]));
+        char *s = raw;
+        while (*s && isspace((unsigned char)*s)) s++;
+        size_t len = strlen(s);
+        while (len > 0 && isspace((unsigned char)s[len - 1])) s[--len] = '\0';
+        for (size_t k = 0; k < len; k++) s[k] = (char)tolower((unsigned char)s[k]);
+        if (!strcmp(s, "consensus") || !strcmp(s, "claim") || !strcmp(s, "claims"))
+            mask |= GF_CONSENSUS;
+        else if (!strcmp(s, "attestation") || !strcmp(s, "attestations"))
+            mask |= GF_ATTESTATION;
+        else if (!strcmp(s, "path") || !strcmp(s, "paths") || !strcmp(s, "constituent") || !strcmp(s, "constituents") || !strcmp(s, "tuple"))
+            mask |= GF_PATH;
+        else {
+            char bad[64];
+            snprintf(bad, sizeof(bad), "%s", s);
+            pfree(raw);
+            if (elems) pfree(elems);
+            if (nulls) pfree(nulls);
+            ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                            errmsg("laplace_graph_walk: unknown edge family \"%s\" (expected consensus, attestation, or path)", bad)));
+        }
+        pfree(raw);
+    }
+    if (elems) pfree(elems);
+    if (nulls) pfree(nulls);
+    if (!mask)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("laplace_graph_walk: families array cannot be empty")));
+    return mask;
+}
+
 PG_FUNCTION_INFO_V1(laplace_graph_walk);
 Datum laplace_graph_walk(PG_FUNCTION_ARGS)
 {
-    Graph g={.fan=PG_GETARG_INT32(2),.limit=PG_GETARG_INT32(3),.call=fcinfo};
+    if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2) || PG_ARGISNULL(3))
+        PG_RETURN_NULL();
+    Graph g={.fan=PG_GETARG_INT32(2),.limit=PG_GETARG_INT32(3),.family_mask=GF_ALL,.call=fcinfo};
     int hops=PG_GETARG_INT32(1);
+    if (PG_NARGS() >= 5 && !PG_ARGISNULL(4))
+        g.family_mask = parse_families(PG_GETARG_ARRAYTYPE_P(4));
+    if (PG_NARGS() >= 6 && !PG_ARGISNULL(5)) {
+        g.has_min_tier = true;
+        g.min_tier = PG_GETARG_INT16(5);
+    }
+    if (PG_NARGS() >= 7 && !PG_ARGISNULL(6)) {
+        g.has_max_tier = true;
+        g.max_tier = PG_GETARG_INT16(6);
+    }
+    if (PG_NARGS() >= 8 && !PG_ARGISNULL(7))
+        g.min_witnesses = PG_GETARG_INT64(7);
+    if (g.has_min_tier && g.min_tier < 0)
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_graph_walk: min_tier cannot be negative")));
+    if (g.has_max_tier && g.max_tier < 0)
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_graph_walk: max_tier cannot be negative")));
+    if (g.has_min_tier && g.has_max_tier && g.min_tier > g.max_tier)
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_graph_walk: min_tier (%d) cannot exceed max_tier (%d)", g.min_tier, g.max_tier)));
+    if (g.min_witnesses < 0)
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_graph_walk: min_witnesses cannot be negative")));
+
     g.rows=set_begin(fcinfo,"laplace_graph_walk",&g.desc);
     if(hops<0 || g.fan<0 || g.limit<0)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("negative graph bound")));

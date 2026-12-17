@@ -39,7 +39,12 @@ END $$;
 
 DO $$
 DECLARE
-  tag text := 'ro' || pg_current_xact_id()::text;
+  -- Interleave xact_id digits with distinct position markers so no repeated multi-char substring
+  -- ever triggers sub-word folding inside pg_temp.put_text's flat codepoint fixture helper.
+  tag text := 'ro' || (
+    SELECT string_agg(substr('ghjkmqvwxz', n::int, 1) || d, '' ORDER BY n)
+      FROM regexp_split_to_table(right(pg_current_xact_id()::text, 10), '') WITH ORDINALITY t(d, n)
+  );
   c_mask bigint := laplace_mask_slot('kind', 'claim');
   w_a blake3 := pg_temp.put_text(tag || 'quasar');
   w_b blake3 := pg_temp.put_text(tag || 'pancake');
@@ -665,6 +670,61 @@ BEGIN
         IF first_conf < top_conf - 1e-12 THEN
           RAISE EXCEPTION 'laplace_claim_testimony_labeled(lim=1) did not return highest-confidence row (got %, max %)', first_conf, top_conf;
         END IF;
+      END;
+    END;
+
+    -- 6d. laplace_graph_walk pre-fanout edge-family, tier-bound, and min_witnesses filters
+    DECLARE
+      gw_cons int;
+      gw_path int;
+      gw_w2 int;
+      gw_t1 int;
+    BEGIN
+      -- Consensus-only walk returns consensus peers with zero path edges even at fanout=2
+      SELECT count(*) FILTER (WHERE kind = 'consensus'),
+             count(*) FILTER (WHERE kind = 'path')
+        INTO gw_cons, gw_path
+        FROM public.laplace_graph_walk(w_a, 2, 2, 32, ARRAY['consensus'], NULL::smallint, NULL::smallint, 0::bigint);
+      IF gw_cons < 1 OR gw_path <> 0 THEN
+        RAISE EXCEPTION 'laplace_graph_walk consensus-only failed (cons=%, path=%)', gw_cons, gw_path;
+      END IF;
+
+      -- min_witnesses=2 keeps cl_hyp (2 witnesses) and drops 1-witness/0-witness claims
+      SELECT count(*) INTO gw_w2
+        FROM public.laplace_graph_walk(w_a, 1, 8, 32, ARRAY['consensus'], NULL::smallint, NULL::smallint, 2::bigint)
+       WHERE claim_id = cl_hyp;
+      IF gw_w2 <> 1 THEN
+        RAISE EXCEPTION 'laplace_graph_walk min_witnesses=2 missed 2-witness claim cl_hyp (got %)', gw_w2;
+      END IF;
+
+      -- min_tier=1 excludes Tier-0 codepoints while keeping Tier-1+ targets
+      SELECT count(*) INTO gw_t1
+        FROM public.laplace_graph_walk(w_a, 1, 8, 32, ARRAY['path'], 1::smallint, 3::smallint, 0::bigint)
+       WHERE laplace_codepoint(target_id) IS NOT NULL;
+      IF gw_t1 <> 0 THEN
+        RAISE EXCEPTION 'laplace_graph_walk min_tier=1 leaked Tier-0 atoms (got %)', gw_t1;
+      END IF;
+
+      -- Fail loud on invalid family, empty family array, inverted tier range, negative min_witnesses
+      BEGIN
+        PERFORM * FROM public.laplace_graph_walk(w_a, 1, 4, 16, ARRAY['bogus_family'], NULL::smallint, NULL::smallint, 0::bigint);
+        RAISE EXCEPTION 'laplace_graph_walk failed to reject unknown family';
+      EXCEPTION WHEN invalid_parameter_value THEN NULL;
+      END;
+      BEGIN
+        PERFORM * FROM public.laplace_graph_walk(w_a, 1, 4, 16, ARRAY[]::text[], NULL::smallint, NULL::smallint, 0::bigint);
+        RAISE EXCEPTION 'laplace_graph_walk failed to reject empty families';
+      EXCEPTION WHEN invalid_parameter_value THEN NULL;
+      END;
+      BEGIN
+        PERFORM * FROM public.laplace_graph_walk(w_a, 1, 4, 16, NULL::text[], 3::smallint, 1::smallint, 0::bigint);
+        RAISE EXCEPTION 'laplace_graph_walk failed to reject min_tier > max_tier';
+      EXCEPTION WHEN invalid_parameter_value THEN NULL;
+      END;
+      BEGIN
+        PERFORM * FROM public.laplace_graph_walk(w_a, 1, 4, 16, NULL::text[], NULL::smallint, NULL::smallint, -1::bigint);
+        RAISE EXCEPTION 'laplace_graph_walk failed to reject negative min_witnesses';
+      EXCEPTION WHEN invalid_parameter_value THEN NULL;
       END;
     END;
   END;
