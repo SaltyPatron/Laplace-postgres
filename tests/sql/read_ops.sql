@@ -585,28 +585,32 @@ BEGIN
       w_rec_sf blake3;
       w_rec_sf_study blake3;
       w_raw_study blake3 := pg_temp.put_text(tag || 'raw_study');
+      m_tuple_run2 double precision := 3221225474.0; -- (LP_SAID_TUPLE << 30) | 2 (RLE self-play pair)
       m_metadata double precision := 4294967297.0; -- (LP_SAID_METADATA << 30) | 1
       sf_j jsonb;
     BEGIN
-      w_seat_sf := laplace_compose(ARRAY[w_sf, cp_dash]);
-      INSERT INTO entity (id, coord, hilbert, mask)
-        SELECT w_seat_sf, coord, hilbert, 0 FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
-      INSERT INTO physicality (entity, tier, path, mask)
-        VALUES (w_seat_sf, 2, laplace_path(ARRAY[w_sf, cp_dash]), 0::bigint) ON CONFLICT DO NOTHING;
+      w_seat_sf := pg_temp.put_node(ARRAY[w_sf, cp_dash], t_mask);
 
       w_pair_sf := laplace_compose(ARRAY[w_seat_sf, w_seat_sf]);
+      p_geom := laplace_path(ARRAY[w_seat_sf, w_seat_sf]);
+      IF ST_GeometryType(p_geom) = 'ST_Point' THEN
+        p_geom := ST_MakePoint(ST_X(p_geom), ST_Y(p_geom), ST_Z(p_geom), m_tuple_run2);
+      ELSE
+        p_geom := ST_SetPoint(p_geom, 0, ST_MakePoint(ST_X(ST_PointN(p_geom, 1)), ST_Y(ST_PointN(p_geom, 1)), ST_Z(ST_PointN(p_geom, 1)), m_tuple));
+        p_geom := ST_SetPoint(p_geom, 1, ST_MakePoint(ST_X(ST_PointN(p_geom, 2)), ST_Y(ST_PointN(p_geom, 2)), ST_Z(ST_PointN(p_geom, 2)), m_tuple));
+      END IF;
       INSERT INTO entity (id, coord, hilbert, mask)
-        SELECT w_pair_sf, coord, hilbert, 0 FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
+        SELECT w_pair_sf, coord, hilbert, t_mask FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
       INSERT INTO physicality (entity, tier, path, mask)
-        VALUES (w_pair_sf, 3, laplace_path(ARRAY[w_seat_sf, w_seat_sf]), (1::bigint << 2)) ON CONFLICT DO NOTHING;
+        VALUES (w_pair_sf, 4, p_geom, t_mask) ON CONFLICT DO NOTHING;
 
-      w_meta_sf := laplace_compose(ARRAY[w_pair_sf, cp_eq, w_d1, cp_dash, cp_dash, cp_dash, w_eco, cp_dash, cp_dash, cp_dash]);
-      p_geom := laplace_path(ARRAY[w_pair_sf, cp_eq, w_d1, cp_dash, cp_dash, cp_dash, w_eco, cp_dash, cp_dash, cp_dash]);
+      w_meta_sf := laplace_compose(ARRAY[w_pair_sf, cp_eq, w_date1, cp_dash, cp_dash, cp_dash, w_eco1, cp_dash, cp_dash, cp_dash]);
+      p_geom := laplace_path(ARRAY[w_pair_sf, cp_eq, w_date1, cp_dash, cp_dash, cp_dash, w_eco1, cp_dash, cp_dash, cp_dash]);
       p_geom := ST_SetPoint(p_geom, 0, ST_MakePoint(ST_X(ST_PointN(p_geom, 1)), ST_Y(ST_PointN(p_geom, 1)), ST_Z(ST_PointN(p_geom, 1)), m_tuple));
       INSERT INTO entity (id, coord, hilbert, mask)
-        SELECT w_meta_sf, coord, hilbert, 0 FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
+        SELECT w_meta_sf, coord, hilbert, t_mask FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
       INSERT INTO physicality (entity, tier, path, mask)
-        VALUES (w_meta_sf, 4, p_geom, (1::bigint << 2)) ON CONFLICT DO NOTHING;
+        VALUES (w_meta_sf, 5, p_geom, t_mask) ON CONFLICT DO NOTHING;
 
       w_rec_sf := laplace_compose(ARRAY[w_meta_sf, w_raw2]);
       p_geom := laplace_path(ARRAY[w_meta_sf, w_raw2]);
