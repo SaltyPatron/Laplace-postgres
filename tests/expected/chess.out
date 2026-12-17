@@ -2,6 +2,6 @@
 t
 t
 t
-2:position:4 3:move:2 4:position:4
+2:position:3 3:move:2 4:position:3
 t
 chess: the configured perf-cache's records are the extension's own compositions; misses are no rows

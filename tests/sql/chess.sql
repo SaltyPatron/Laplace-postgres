@@ -14,10 +14,11 @@ CREATE FUNCTION pg_temp.ps(text) RETURNS blake3 LANGUAGE sql IMMUTABLE
   AS $$ SELECT laplace_compose(ARRAY[pg_temp.cp(substr($1,1,1)), pg_temp.sq(substr($1,2,2))]) $$;
 CREATE FUNCTION pg_temp.num(text) RETURNS blake3 LANGUAGE sql IMMUTABLE
   AS $$ SELECT laplace_compose(ARRAY(SELECT pg_temp.cp(d) FROM regexp_split_to_table($1,'') WITH ORDINALITY t(d,o) ORDER BY o)) $$;
--- [board, side, castling, en passant], the board its [piece, square]s in square order
+-- flat canonical position: [[piece, square]... in a1..h8 order, side, castling, en passant]
 CREATE FUNCTION pg_temp.position(text[], text, text, text, text) RETURNS blake3 LANGUAGE sql IMMUTABLE
-  AS $$ SELECT laplace_compose(ARRAY[laplace_compose(ARRAY(SELECT pg_temp.ps(p) FROM unnest($1) WITH ORDINALITY t(p,o) ORDER BY o)),
-                                     pg_temp.cp($2), laplace_compose(ARRAY[pg_temp.num($3), pg_temp.num($4)]), pg_temp.cp($5)]) $$;
+  AS $$ SELECT laplace_compose(
+                 ARRAY(SELECT pg_temp.ps(p) FROM unnest($1) WITH ORDINALITY t(p,o) ORDER BY o)
+                 || ARRAY[pg_temp.cp($2), laplace_compose(ARRAY[pg_temp.num($3), pg_temp.num($4)]), pg_temp.cp($5)]) $$;
 CREATE TEMP TABLE chess_case AS SELECT
   pg_temp.position(ARRAY['Ra1','Nb1','Bc1','Qd1','Ke1','Bf1','Ng1','Rh1','Pa2','Pb2','Pc2','Pd2','Pe2','Pf2','Pg2','Ph2',
                          'pa7','pb7','pc7','pd7','pe7','pf7','pg7','ph7','ra8','nb8','bc8','qd8','ke8','bf8','ng8','rh8'], 'w', '137', '137', '-') AS start,

@@ -583,6 +583,9 @@ BEGIN
       w_pair_sf blake3;
       w_meta_sf blake3;
       w_rec_sf blake3;
+      w_rec_sf_study blake3;
+      w_raw_study blake3 := pg_temp.put_text(tag || 'raw_study');
+      m_metadata double precision := 4294967297.0; -- (LP_SAID_METADATA << 30) | 1
       sf_j jsonb;
     BEGIN
       w_seat_sf := laplace_compose(ARRAY[w_sf, cp_dash]);
@@ -613,6 +616,15 @@ BEGIN
       INSERT INTO physicality (entity, tier, path, mask)
         VALUES (w_rec_sf, 6, p_geom, 0::bigint) ON CONFLICT DO NOTHING;
 
+      -- Study/opening-book record (LP_SAID_METADATA) for the same player must NOT be counted as a competitive played game.
+      w_rec_sf_study := laplace_compose(ARRAY[w_meta_sf, w_raw_study]);
+      p_geom := laplace_path(ARRAY[w_meta_sf, w_raw_study]);
+      p_geom := ST_SetPoint(p_geom, 0, ST_MakePoint(ST_X(ST_PointN(p_geom, 1)), ST_Y(ST_PointN(p_geom, 1)), ST_Z(ST_PointN(p_geom, 1)), m_metadata));
+      INSERT INTO entity (id, coord, hilbert, mask)
+        SELECT w_rec_sf_study, coord, hilbert, 0 FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
+      INSERT INTO physicality (entity, tier, path, mask)
+        VALUES (w_rec_sf_study, 6, p_geom, 0::bigint) ON CONFLICT DO NOTHING;
+
       sf_j := public.laplace_chess_player(ARRAY[blake3_send(w_sf)], NULL, 25, 0, 25)::jsonb;
       IF (sf_j->'overall'->>'games')::int <> 1
          OR (sf_j->'overall'->>'draws')::int <> 1
@@ -622,7 +634,7 @@ BEGIN
          OR jsonb_array_length(sf_j->'games') <> 1
          OR (sf_j->'games'->0->>'both_sides')::boolean IS NOT TRUE
          OR (sf_j->'opponents'->0->>'games')::int <> 1 THEN
-        RAISE EXCEPTION 'laplace_chess_player self-play dedup failed: %', sf_j::text;
+        RAISE EXCEPTION 'laplace_chess_player self-play/study dedup failed: %', sf_j::text;
       END IF;
     END;
 

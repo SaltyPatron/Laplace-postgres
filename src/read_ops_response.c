@@ -514,7 +514,13 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                     RfSeedCand sc = *(RfSeedCand *)lp_idmap_at(occ_cands[o], k);
                     const PgSalience *sal = lp_idmap_lookup(cand_sal_map, &sc.id);
                     if (rf_is_mega_hub(sal)) continue;
-                    double sal_w = (sal && isfinite(sal->salience) && sal->salience > 0.0) ? sal->salience : 1e-6;
+                    /* Weight Round-(rnd-1) seed candidates by continuous Shannon self-information I(e)
+                     * (info_bits = -log2((df+1)/(total+1))) rather than 1/sqrt(df+1), so genuine
+                     * multi-edge bridges and synsets are not penalized 2-3x against df=1 dead ends
+                     * while high-df generic hubs remain strongly downweighted and mega-hub filtered. */
+                    double sal_w = (sal && isfinite(sal->info_bits) && sal->info_bits > 0.0)
+                        ? sal->info_bits
+                        : ((sal && isfinite(sal->salience) && sal->salience > 0.0) ? sal->salience : 1e-6);
                     sc.salience = sal_w;
                     sc.weighted = Max(sc.best_conf, 1e-6) * sal_w;
                     arr[nkeep_cands++] = sc;
