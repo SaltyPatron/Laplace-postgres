@@ -232,6 +232,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
     lp_idmap *desc_rels = lp_idmap_new();
     lp_idmap *lex_rels = lp_idmap_new();
     lp_idmap *seen_curves = lp_idmap_new();
+    lp_idmap *seen_claims = lp_idmap_new();
     lp_idmap *expanded_anchors = lp_idmap_new();
     lp_idmap *entity_origins = lp_idmap_sized(sizeof(RfOrigins));
     lp_idmap *witness_counts = lp_idmap_sized(sizeof(int64));
@@ -283,6 +284,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                     bool fresh = false;
                     lp_idmap_put(dedup, &s->claim, &fresh);
                     if (!fresh) continue;
+                    lp_idmap_put(seen_claims, &s->claim, NULL);
                     RfRow *r = lp_vec_add(&rows);
                     r->round = 1;
                     r->occ = o + 1;
@@ -584,10 +586,23 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                     int kept = 0;
                     for (size_t i = 0; i < occ_hits[o].n && kept < per_occ_row_cap; i++) {
                         const RfRawStrand *s = &occ_hits[o].v[i];
+                        const RfRoundSeed *rs = &rseeds.v[s->seed_idx];
+                        /* Suppress feedback echoes: never re-emit a claim already
+                         * traversed in an earlier round or bounce back to the same origin root. */
+                        if (lp_idmap_find(seen_claims, &s->claim) >= 0) continue;
+                        bool same_origin_echo = false;
+                        for (int oi = 0; oi < rs->origins.n; oi++) {
+                            int orig_idx = rs->origins.v[oi] - 1;
+                            if (orig_idx >= 0 && orig_idx < nocc && lp_id_eq(&s->target, &seeds[orig_idx])) {
+                                same_origin_echo = true;
+                                break;
+                            }
+                        }
+                        if (same_origin_echo) continue;
                         bool fresh = false;
                         lp_idmap_put(dedup, &s->claim, &fresh);
                         if (!fresh) continue;
-                        const RfRoundSeed *rs = &rseeds.v[s->seed_idx];
+                        lp_idmap_put(seen_claims, &s->claim, NULL);
                         RfRow *r = lp_vec_add(&rows);
                         r->round = rnd;
                         r->occ = rs->primary_occ;
@@ -791,6 +806,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
         lp_idmap_free(witness_counts);
         lp_idmap_free(entity_origins);
         lp_idmap_free(expanded_anchors);
+        lp_idmap_free(seen_claims);
         lp_idmap_free(seen_curves);
         lp_vec_free(&cv);
         lp_vec_free(&rows);

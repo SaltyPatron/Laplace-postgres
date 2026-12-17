@@ -178,13 +178,31 @@ static void children(const lp_id *id, Datum path, Datum mask, void *ctx)
     }
 }
 
+typedef struct {
+    Graph *g;
+    const int *map;
+    int n;
+} UpCtx;
+
 static void parents(const PgHolderHit *hit,void *ctx)
 {
-    Graph *g=ctx;
-    int i=(int)hit->ordinal-1;
-    if (i<0 || i>=g->n || hit->hub) return;
+    UpCtx *u=ctx;
+    Graph *g=u->g;
+    int k=(int)hit->ordinal-1;
+    if (k<0 || k>=u->n || hit->hub) return;
+    int i=u->map[k];
+    if (i<0 || i>=g->n) return;
+    if (hit->kind && hit->path) {
+        lp_path p=geo_of(hit->path).p;
+        uint64 len=lp_path_len(p);
+        if (len==2 || len==3) {
+            /* Project claims directly onto peer consensus links rather than
+             * adding reified [subject · relation · object] tuple hubs into UP. */
+            project_tuple(g,&hit->entity,p);
+            return;
+        }
+    }
     offer(g,i,UP,hit->entity);
-    if (hit->kind && hit->path) project_tuple(g,&hit->entity,geo_of(hit->path).p);
 }
 
 /* Seek candidate claim IDs below a registered source without materializing
@@ -269,7 +287,21 @@ static void discover(Graph *g)
 {
     lp_pg_lookup_witnesses(g->front,g->n,false,seek_witness,g);
     lp_pg_lookup_paths(g->front,g->n,true,children,g);
-    lp_pg_preview_holders(g->front,g->n,(int64)g->fan+1,parents,g);
+    lp_id *up_ids=palloc_array(lp_id,g->n);
+    int *up_map=palloc_array(int,g->n);
+    int n_up=0;
+    for (int i=0; i<g->n; i++) {
+        /* Never boomerang UP from a descended glyph/constituent into unrelated holders. */
+        if (g->next[i].step.descents>0) continue;
+        up_ids[n_up]=g->front[i];
+        up_map[n_up++]=i;
+    }
+    if (n_up>0) {
+        UpCtx u={.g=g,.map=up_map,.n=n_up};
+        lp_pg_preview_holders(up_ids,n_up,(int64)g->fan+1,parents,&u);
+    }
+    pfree(up_map);
+    pfree(up_ids);
     PgAttrRows a={0};
     lp_pg_read_attestation_pk(g->front,g->n,NULL,&a,NULL);
     for (size_t j=0; j<a.n; j++) {
