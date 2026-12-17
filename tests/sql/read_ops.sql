@@ -726,6 +726,150 @@ BEGIN
         RAISE EXCEPTION 'laplace_graph_walk failed to reject negative min_witnesses';
       EXCEPTION WHEN invalid_parameter_value THEN NULL;
       END;
+
+      -- 6e. Artery-first routing & predicate diversification:
+      -- Add 1 high-standing definition claim alongside w_a's 20 hypernym claims.
+      -- At fan=4 on default (all-family) walk, hop 1 MUST include both predicates (definition + hypernym)
+      -- and MUST NOT burn hop-1 slots on Tier-0 single-character spelling capillaries.
+      DECLARE
+        w_def_peer blake3 := pg_temp.put_text(tag || 'defartery');
+        cl_def_art blake3 := pg_temp.put_node(ARRAY[w_a, w_def, w_def_peer], c_mask);
+        n_div_preds int;
+        n_t0_hop1 int;
+      BEGIN
+        INSERT INTO consensus(claim, rating, deviation, volatility, matches)
+          VALUES (cl_def_art, 1790.0, 55.0, 0.06, 2) ON CONFLICT DO NOTHING;
+        INSERT INTO attestation(claim, witness, lineage, games, tokens, score, "position", trust)
+          VALUES (cl_def_art, w_w1, NULL, 1, 1, 1.0, 1, NULL) ON CONFLICT DO NOTHING;
+        -- Also attest one hypernym claim so both have witness rows for induced()
+        SELECT count(DISTINCT predicate_id) FILTER (WHERE kind = 'consensus'),
+               count(*) FILTER (WHERE target_hop = 1 AND laplace_codepoint(target_id) IS NOT NULL)
+          INTO n_div_preds, n_t0_hop1
+          FROM public.laplace_graph_walk(w_a, 1, 4, 32);
+        IF n_div_preds < 2 THEN
+          RAISE EXCEPTION 'laplace_graph_walk did not diversify distinct predicates on hop 1 (preds=%)', n_div_preds;
+        END IF;
+        IF n_t0_hop1 <> 0 THEN
+          RAISE EXCEPTION 'laplace_graph_walk leaked Tier-0 character capillaries into hop 1 when arteries filled fan (t0=%)', n_t0_hop1;
+        END IF;
+      END;
+
+      -- 6f. Witness trunk -> LP_SAID_HOLDS shard -> LP_SAID_RECORD attested claims (ATOMIC10X shape)
+      --     AND O(1) laplace_preview_labels on witness trunk, file, collection, holds shard, and large record.
+      DECLARE
+        m_meta_v double precision := 4294967297.0;  -- (LP_SAID_METADATA << 30) | 1
+        m_holds_v double precision := 5368709121.0; -- (LP_SAID_HOLDS << 30) | 1
+        m_rec_v double precision := 2147483649.0;   -- (LP_SAID_RECORD << 30) | 1
+        w_src_name blake3 := pg_temp.put_text(tag || 'CorpusX');
+        w_p1 blake3 := pg_temp.put_text(tag || 'xAttr');
+        w_p2 blake3 := pg_temp.put_text(tag || 'xIntent');
+        w_s1 blake3 := pg_temp.put_text(tag || 'actoralpha');
+        w_o1 blake3 := pg_temp.put_text(tag || 'brave');
+        w_s2 blake3 := pg_temp.put_text(tag || 'actorbeta');
+        w_o2 blake3 := pg_temp.put_text(tag || 'succeed');
+        cl_r1 blake3 := pg_temp.put_node(ARRAY[w_s1, w_p1, w_o1], c_mask);
+        cl_r2 blake3 := pg_temp.put_node(ARRAY[w_s2, w_p2, w_o2], c_mask);
+        w_chunk blake3;
+        w_body blake3;
+        w_fmeta blake3;
+        w_cfile blake3;
+        w_trunk blake3;
+        w_coll blake3;
+        g_tmp geometry;
+        n_trunk_att int;
+        n_trunk_cons int;
+        n_holds_hop1 int;
+        prev_arr text[];
+      BEGIN
+        -- Chunk holding LP_SAID_RECORD claims
+        w_chunk := laplace_compose(ARRAY[cl_r1, cl_r2]);
+        g_tmp := laplace_path(ARRAY[cl_r1, cl_r2]);
+        g_tmp := ST_SetPoint(g_tmp, 0, ST_MakePoint(ST_X(ST_PointN(g_tmp, 1)), ST_Y(ST_PointN(g_tmp, 1)), ST_Z(ST_PointN(g_tmp, 1)), m_rec_v));
+        g_tmp := ST_SetPoint(g_tmp, 1, ST_MakePoint(ST_X(ST_PointN(g_tmp, 2)), ST_Y(ST_PointN(g_tmp, 2)), ST_Z(ST_PointN(g_tmp, 2)), m_rec_v));
+        INSERT INTO entity(id, coord, hilbert, mask) SELECT w_chunk, coord, hilbert, 0 FROM entity WHERE id = cl_r1 ON CONFLICT DO NOTHING;
+        INSERT INTO physicality(entity, tier, path, mask) VALUES (w_chunk, 4, g_tmp, 0::bigint) ON CONFLICT DO NOTHING;
+
+        -- Body holding LP_SAID_HOLDS chunk (2 chunks)
+        w_body := laplace_compose(ARRAY[w_chunk, w_chunk]);
+        g_tmp := laplace_path(ARRAY[w_chunk, w_chunk]);
+        IF ST_GeometryType(g_tmp) = 'ST_Point' THEN
+          g_tmp := ST_MakePoint(ST_X(g_tmp), ST_Y(g_tmp), ST_Z(g_tmp), 5368709122.0); -- (LP_SAID_HOLDS << 30) | 2
+        ELSE
+          g_tmp := ST_SetPoint(g_tmp, 0, ST_MakePoint(ST_X(ST_PointN(g_tmp, 1)), ST_Y(ST_PointN(g_tmp, 1)), ST_Z(ST_PointN(g_tmp, 1)), m_holds_v));
+          g_tmp := ST_SetPoint(g_tmp, 1, ST_MakePoint(ST_X(ST_PointN(g_tmp, 2)), ST_Y(ST_PointN(g_tmp, 2)), ST_Z(ST_PointN(g_tmp, 2)), m_holds_v));
+        END IF;
+        INSERT INTO entity(id, coord, hilbert, mask) SELECT w_body, coord, hilbert, 0 FROM entity WHERE id = cl_r1 ON CONFLICT DO NOTHING;
+        INSERT INTO physicality(entity, tier, path, mask) VALUES (w_body, 5, g_tmp, 0::bigint) ON CONFLICT DO NOTHING;
+
+        -- Named file [meta(s4), body(s5)]
+        w_fmeta := pg_temp.put_node(ARRAY[pg_temp.put_text('pathname'), pg_temp.put_text(tag || 'corpus.jsonl')]);
+        w_cfile := laplace_compose(ARRAY[w_fmeta, w_body]);
+        g_tmp := laplace_path(ARRAY[w_fmeta, w_body]);
+        g_tmp := ST_SetPoint(g_tmp, 0, ST_MakePoint(ST_X(ST_PointN(g_tmp, 1)), ST_Y(ST_PointN(g_tmp, 1)), ST_Z(ST_PointN(g_tmp, 1)), m_meta_v));
+        g_tmp := ST_SetPoint(g_tmp, 1, ST_MakePoint(ST_X(ST_PointN(g_tmp, 2)), ST_Y(ST_PointN(g_tmp, 2)), ST_Z(ST_PointN(g_tmp, 2)), m_holds_v));
+        INSERT INTO entity(id, coord, hilbert, mask) SELECT w_cfile, coord, hilbert, laplace_mask_slot('kind', 'file') FROM entity WHERE id = cl_r1 ON CONFLICT DO NOTHING;
+        INSERT INTO physicality(entity, tier, path, mask) VALUES (w_cfile, 6, g_tmp, laplace_mask_slot('kind', 'file')) ON CONFLICT DO NOTHING;
+
+        -- Collection [file, file]
+        w_coll := pg_temp.put_node(ARRAY[w_cfile, w_cfile]);
+
+        -- Witness trunk [src_name(s4), file(s0)]
+        w_trunk := laplace_compose(ARRAY[w_src_name, w_cfile]);
+        g_tmp := laplace_path(ARRAY[w_src_name, w_cfile]);
+        g_tmp := ST_SetPoint(g_tmp, 0, ST_MakePoint(ST_X(ST_PointN(g_tmp, 1)), ST_Y(ST_PointN(g_tmp, 1)), ST_Z(ST_PointN(g_tmp, 1)), m_meta_v));
+        INSERT INTO entity(id, coord, hilbert, mask) SELECT w_trunk, coord, hilbert, 0 FROM entity WHERE id = cl_r1 ON CONFLICT DO NOTHING;
+        INSERT INTO physicality(entity, tier, path, mask) VALUES (w_trunk, 7, g_tmp, 0::bigint) ON CONFLICT DO NOTHING;
+
+        -- Register trunk as witness and attest both LP_SAID_RECORD claims + consensus standings
+        INSERT INTO attestation(claim, witness, lineage, games, tokens, score, "position", trust)
+          VALUES (w_trunk, w_trunk, NULL, 0, 0, 0.0, NULL, 0.80),
+                 (cl_r1, w_trunk, NULL, 1, 1, 1.0, 1, NULL),
+                 (cl_r2, w_trunk, NULL, 1, 1, 1.0, 2, NULL) ON CONFLICT DO NOTHING;
+        INSERT INTO consensus(claim, rating, deviation, volatility, matches)
+          VALUES (cl_r1, 1950.0, 45.0, 0.06, 2),
+                 (cl_r2, 1940.0, 45.0, 0.06, 2) ON CONFLICT DO NOTHING;
+
+        -- Walking witness trunk MUST discover LP_SAID_RECORD attestations & project consensus claims!
+        SELECT count(*) FILTER (WHERE kind = 'attestation' AND source_id = w_trunk),
+               count(*) FILTER (WHERE kind = 'consensus' AND claim_id IN (cl_r1, cl_r2)),
+               count(*) FILTER (WHERE target_id = w_body AND target_hop <= 2)
+          INTO n_trunk_att, n_trunk_cons, n_holds_hop1
+          FROM public.laplace_graph_walk(w_trunk, 2, 8, 64);
+        IF n_trunk_att < 2 OR n_trunk_cons < 2 THEN
+          RAISE EXCEPTION 'laplace_graph_walk missed LP_SAID_RECORD witness attestations/consensus (att=%, cons=%)', n_trunk_att, n_trunk_cons;
+        END IF;
+
+        -- O(1) laplace_preview_labels must cleanly label witness trunk, file, holds body, chunk, collection, and Tier-0 space
+        prev_arr := public.laplace_preview_labels(ARRAY[
+          blake3_send(w_trunk), blake3_send(w_cfile), blake3_send(w_chunk),
+          blake3_send(w_body), blake3_send(w_coll), blake3_send(laplace_cp_id(32)),
+          NULL::bytea
+        ], 96);
+        IF prev_arr[1] IS DISTINCT FROM (tag || 'CorpusX') THEN
+          RAISE EXCEPTION 'laplace_preview_labels witness trunk mismatch: %', prev_arr[1];
+        END IF;
+        IF prev_arr[2] IS DISTINCT FROM (tag || 'corpus.jsonl') THEN
+          RAISE EXCEPTION 'laplace_preview_labels file mismatch: %', prev_arr[2];
+        END IF;
+        IF prev_arr[3] IS NULL OR prev_arr[3] NOT LIKE ('%' || tag || 'actoralpha%(+1)') THEN
+          RAISE EXCEPTION 'laplace_preview_labels record chunk mismatch: %', prev_arr[3];
+        END IF;
+        IF prev_arr[4] IS NULL OR prev_arr[4] NOT LIKE ('%' || tag || 'actoralpha%(+1)') THEN
+          RAISE EXCEPTION 'laplace_preview_labels holds body mismatch: %', prev_arr[4];
+        END IF;
+        IF prev_arr[5] IS NULL OR prev_arr[5] NOT LIKE ('%' || tag || 'corpus.jsonl%') THEN
+          RAISE EXCEPTION 'laplace_preview_labels file collection mismatch: %', prev_arr[5];
+        END IF;
+        IF prev_arr[6] IS DISTINCT FROM ' ' OR prev_arr[7] IS NOT NULL THEN
+          RAISE EXCEPTION 'laplace_preview_labels Tier-0 or NULL mismatch: %, %', prev_arr[6], prev_arr[7];
+        END IF;
+
+        BEGIN
+          PERFORM public.laplace_preview_labels(ARRAY[blake3_send(w_trunk)], 4);
+          RAISE EXCEPTION 'laplace_preview_labels failed to reject max_chars=4';
+        EXCEPTION WHEN invalid_parameter_value THEN NULL;
+        END;
+      END;
     END;
   END;
 

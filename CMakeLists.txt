@@ -94,6 +94,7 @@ add_library(laplace_pg MODULE
   src/query_ops_converse.c
   src/query_ops_trace.c
   src/inspect_ops.c
+  src/preview_labels.c
   src/function_bindings.c
   src/binding.c
 )

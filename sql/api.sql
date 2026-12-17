@@ -350,6 +350,10 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_label_array(ids bytea[], null_if_
     LANGUAGE c STABLE PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_label_array';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_preview_labels(ids bytea[], max_chars integer DEFAULT 128) RETURNS text[]
+    LANGUAGE c STABLE PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_preview_labels';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_hilbert_neighbors(anchor @extschema:postgis@.geometry,
     exclude_id @extschema@.blake3 DEFAULT NULL, k integer DEFAULT 16, target_tier smallint DEFAULT 0,
     OUT id @extschema@.blake3, OUT hilbert bigint, OUT anchor_hilbert bigint) RETURNS SETOF record

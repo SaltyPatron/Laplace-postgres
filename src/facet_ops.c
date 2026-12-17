@@ -364,6 +364,40 @@ Datum laplace_entity_facets(PG_FUNCTION_ARGS)
         }
         if (lp_idmap_count(all_lbl_req) > 0)
             lp_pg_realize_labels_map(lp_idmap_keys(all_lbl_req), lp_idmap_count(all_lbl_req), max_text, false, fctx, lbl_map);
+        /* Resolve opaque roots/parts (files, witness trunks, collections, large records, holds blocks)
+         * via O(1) bounded preview instead of surfacing raw 32-char hex IDs. */
+        {
+            lp_vec(lp_id) opaque_ids = { 0 };
+            for (size_t i = 0; i < lp_idmap_count(all_lbl_req); i++) {
+                const lp_id *cid = lp_idmap_key(all_lbl_req, i);
+                const PgLabelEntry *le = (const PgLabelEntry *)lp_idmap_lookup(lbl_map, cid);
+                bool embedded_hex = false;
+                if (le && !le->is_hex && le->text && le->len >= 34 && le->text[0] == '[') {
+                    int hx = 0;
+                    for (int p = 1; p < le->len && p <= 34; p++) {
+                        char ch = le->text[p];
+                        if (ch == '[') { hx = 0; continue; }
+                        if ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) hx++;
+                        else break;
+                    }
+                    if (hx == 32) embedded_hex = true;
+                }
+                if (!le || le->is_hex || embedded_hex)
+                    lp_push(&opaque_ids, *cid);
+            }
+            if (opaque_ids.n > 0) {
+                lp_idmap *prev_map = lp_idmap_sized(sizeof(PgLabelEntry));
+                lp_pg_preview_labels_map(opaque_ids.v, opaque_ids.n, max_text, fctx, prev_map);
+                for (size_t i = 0; i < opaque_ids.n; i++) {
+                    const PgLabelEntry *pe_lbl = (const PgLabelEntry *)lp_idmap_lookup(prev_map, &opaque_ids.v[i]);
+                    if (pe_lbl && !pe_lbl->is_hex && pe_lbl->text && pe_lbl->len > 0) {
+                        *(PgLabelEntry *)lp_idmap_get(lbl_map, &opaque_ids.v[i], NULL) = *pe_lbl;
+                    }
+                }
+                lp_idmap_free(prev_map);
+            }
+            lp_vec_free(&opaque_ids);
+        }
         if (lp_idmap_count(all_txt_req) > 0)
             lp_pg_realize_text_map(lp_idmap_keys(all_txt_req), lp_idmap_count(all_txt_req), max_text, fctx, txt_map);
 
