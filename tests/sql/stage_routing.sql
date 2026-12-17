@@ -35,7 +35,7 @@ DO $$ DECLARE result record; pre bigint := (SELECT cnt FROM routing_preexisting)
 END $$;
 SELECT pg_temp.routing_batch();
 UPDATE stage.check_routing_entities SET mask=laplace_mask_slot('kind','record');
-UPDATE stage.check_routing_paths SET mask=laplace_mask_slot('kind','tuple');
+UPDATE stage.check_routing_paths SET mask=laplace_mask256_slot('kind','tuple');
 -- Parent UPDATE privileges must suffice even though routing prunes child
 -- targets. The maintenance-test role has no UPDATE grant on any child.
 GRANT USAGE ON SCHEMA stage TO :"writer";
@@ -55,7 +55,7 @@ DO $$ BEGIN
   IF EXISTS (SELECT FROM routing_words w JOIN public.entity e ON e.id=w.id
              JOIN public.physicality p ON p.entity=w.id AND p.tier=w.tier
              WHERE NOT laplace_mask_has_value(e.mask,'kind','record')
-                OR NOT laplace_mask_has_value(p.mask,'kind','tuple')
+                OR NOT laplace_mask256_has_value(p.mask,'kind','tuple')
                 OR ST_AsEWKB(p.path)<>ST_AsEWKB(laplace_path(ARRAY(
                   SELECT laplace_cp_id(ascii(c)) FROM regexp_split_to_table(w.content,'') c)))) THEN
     RAISE EXCEPTION 'routed enrichment lost role flags or changed canonical geometry';

@@ -1,5 +1,5 @@
-/* PostGIS serialized geometry (version 2), read in place: POINT or LINESTRING with Z and M, its vertex block handed to
- * Native as it lies (lp_path). Shared by the extension's functions (laplace_pg.c) and its 4D index classes (gist4d.c). */
+/* PostGIS serialized geometry (version 2). The sequential view gathers
+ * multipart vertices for walks only. Compare and enrich the complete EWKB. */
 #ifndef LAPLACE_PG_GEO_H
 #define LAPLACE_PG_GEO_H
 
@@ -29,7 +29,11 @@ static inline Geo geo_of(Datum d){
     if (flags & G2_EXTENDED) off += 8;
     if (flags & G2_BBOX) off += (flags & G2_GEODETIC) ? 6 * sizeof(float) : 2 * 4 * sizeof(float);
     memcpy(&r.type, p + off, 4);
-    if (r.type != 1 && r.type != 2) return lp_pg_geo_general_zm(d, r.type);
+    if (r.type != 1 && r.type != 2) {
+        r=lp_pg_geo_general_zm(PointerGetDatum(g),r.type);
+        if ((Pointer)g!=DatumGetPointer(d)) pfree(g);
+        return r;
+    }
     memcpy(&n, p + off + 4, 4);
     if (off + 8 + (size_t)n * 32 > (size_t)VARSIZE(g)) ereport(ERROR, (errmsg("laplace: truncated geometry")));
     r.p = lp_path_block(p + off + 8, n);

@@ -252,20 +252,12 @@ Datum lp_pg_geom_from_ewkb(const uint8 *ewkb, size_t len, int32 srid){
     bytea *b = bytes_datum(ewkb, len);
     Datum g = OidFunctionCall1(importer, PointerGetDatum(b));
     pfree(b);
-    if (srid != 0) g = OidFunctionCall2(setsrid, g, Int32GetDatum(srid));
-    return g;
-}
-static int32 geom_srid_of(Datum geometry){
-    static Oid getter;
-    static uint64 generation;
-    uint64 current = lp_pg_binding_generation();
-    if (!OidIsValid(getter) || generation != current) {
-        Oid schema = get_extension_schema(get_extension_oid("postgis", false));
-        Oid geom_type = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum("geometry"), ObjectIdGetDatum(schema));
-        getter = LookupFuncName(list_make2(makeString(get_namespace_name(schema)), makeString("st_srid")), 1, &geom_type, false);
-        generation = current;
+    if (srid != 0) {
+        Datum tagged = OidFunctionCall2(setsrid, g, Int32GetDatum(srid));
+        if (tagged != g) pfree(DatumGetPointer(g));
+        g = tagged;
     }
-    return DatumGetInt32(OidFunctionCall1(getter, geometry));
+    return g;
 }
 typedef struct { double *dst; size_t at; } GeoSpanGather;
 static bool gather_zm_span(void *context, const lp_ewkb_span *span){
@@ -298,22 +290,80 @@ Geo lp_pg_geo_general_zm(Datum d, uint32 root_type){
     return r;
 }
 
-static bytea *enrich_path_ewkb(Datum rec_geom, Datum inc_geom){
-    Geo recorded = geo_of(rec_geom), incoming = geo_of(inc_geom);
-    size_t size = lp_ewkb_enrich_path(recorded.p, incoming.p, NULL, 0);
+/* PostGIS exports both inputs in server byte order. Keep the complete
+ * container (including empty members, SRID, rings and member sizes) and
+ * enrich each corresponding vertex under the same Native annotation law.
+ * A change to any member boundary is incompatible, even when concatenating
+ * all of the coordinates would give the same sequence. */
+typedef struct {
+    const uint8 *recorded, *incoming;
+    uint8 *output;
+    size_t cursor;
+} EnrichParts;
+static bool enrich_part(void *context,const lp_ewkb_span *span){
+    EnrichParts *p=context;
+    size_t offset=(size_t)(span->data-p->recorded);
+    if (memcmp(p->recorded+p->cursor,p->incoming+p->cursor,offset-p->cursor)) return false;
+    size_t stride=4*sizeof(double);
+    for (size_t j=0;j<span->count;j++,offset+=stride) {
+        const uint8 *a=p->recorded+offset,*b=p->incoming+offset;
+        if (!memcmp(a,b,stride)) continue;
+        uint8 point[1+sizeof(uint32)+4*sizeof(double)];
+        size_t bytes=lp_ewkb_enrich_path(lp_path_block(a,1),lp_path_block(b,1),point,sizeof point);
+        if (bytes!=sizeof point) return false;
+        lp_path merged=lp_path_of(point,bytes);
+        if (merged.n!=1) return false;
+        memcpy(p->output+offset,merged.v,stride);
+    }
+    p->cursor=offset;
+    return true;
+}
+bytea *lp_pg_merge_path_ewkb(const bytea *a,const bytea *b){
+    const uint8 *left=(const uint8 *)VARDATA_ANY(a), *right=(const uint8 *)VARDATA_ANY(b);
+    size_t n=VARSIZE_ANY_EXHDR(a), m=VARSIZE_ANY_EXHDR(b);
+    lp_ewkb_info rec,inc;
+    if (!lp_ewkb_visit(left,n,NULL,NULL,&rec) || !lp_ewkb_visit(right,m,NULL,NULL,&inc))
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace: expected a complete ZM geometry")));
+    if (rec.has_srid!=inc.has_srid || (rec.has_srid && rec.srid!=inc.srid)) return NULL;
+    lp_path recorded=lp_path_of(left,n),incoming=lp_path_of(right,m);
+    if (!recorded.n || !incoming.n) {
+        if (n!=m || recorded.n!=incoming.n) return NULL;
+        bytea *out=bytes_datum(left,n);
+        EnrichParts parts={left,right,(uint8 *)VARDATA(out),0};
+        if (!lp_ewkb_visit(left,n,enrich_part,&parts,NULL) ||
+            memcmp(left+parts.cursor,right+parts.cursor,n-parts.cursor)) {
+            pfree(out);return NULL;
+        }
+        return out;
+    }
+    size_t size = lp_ewkb_enrich_path(recorded, incoming, NULL, 0);
     if (!size) return NULL;
     if (size > MaxAllocSize - VARHDRSZ)
         ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("laplace: enriched path exceeds the geometry allocation limit")));
     bytea *out = palloc(VARHDRSZ + size);
     SET_VARSIZE(out, VARHDRSZ + size);
-    lp_ewkb_enrich_path(recorded.p, incoming.p, (uint8 *)VARDATA(out), size);
+    lp_ewkb_enrich_path(recorded, incoming, (uint8 *)VARDATA(out), size);
+    /* The native sequential encoder emits untagged EWKB. Restore a
+     * recorded SRID here so the bytea and geometry APIs agree, even if
+     * coalescing runs changed the number of vertices. */
+    if (rec.has_srid) {
+        Datum tagged=lp_pg_geom_from_ewkb((const uint8 *)VARDATA(out),size,(int32)rec.srid);
+        pfree(out);
+        out=lp_pg_path_export(tagged);
+        pfree(DatumGetPointer(tagged));
+    }
     return out;
 }
+static bytea *enrich_path_ewkb(Datum recorded, Datum incoming){
+    bytea *a=lp_pg_path_export(recorded),*b=lp_pg_path_export(incoming);
+    bytea *result=lp_pg_merge_path_ewkb(a,b);
+    pfree(a);pfree(b);
+    return result;
+}
 Datum lp_pg_path_enrich_datum(Datum recorded, Datum incoming){
-    if (geom_srid_of(recorded) != geom_srid_of(incoming)) return (Datum)0;
     bytea *ewkb = enrich_path_ewkb(recorded, incoming);
     if (!ewkb) return (Datum)0;
-    Datum out = lp_pg_geom_from_ewkb((const uint8 *)VARDATA(ewkb), VARSIZE_ANY_EXHDR(ewkb), geom_srid_of(recorded));
+    Datum out = lp_pg_geom_from_ewkb((const uint8 *)VARDATA(ewkb), VARSIZE_ANY_EXHDR(ewkb), 0);
     pfree(ewkb);
     return out;
 }

@@ -113,37 +113,44 @@ Datum laplace_present_stage(PG_FUNCTION_ARGS)
     PG_RETURN_NULL();
 }
 
-static bool geom_fast_equal(bool is_paths, Datum a, Datum b)
+static bool geom_fast_equal(Datum a, Datum b)
 {
-    (void)is_paths;
-    Geo ga = geo_of(a), gb = geo_of(b);
-    if (ga.type != gb.type || ga.p.n != gb.p.n) return false;
-    return memcmp(ga.p.v, gb.p.v, ga.p.n * (size_t)32) == 0;
+    bytea *ga=DatumGetByteaPP(a), *gb=DatumGetByteaPP(b);
+    bool equal=VARSIZE_ANY_EXHDR(ga)==VARSIZE_ANY_EXHDR(gb) &&
+        !memcmp(VARDATA_ANY(ga),VARDATA_ANY(gb),VARSIZE_ANY_EXHDR(ga));
+    if ((Pointer)ga!=DatumGetPointer(a)) pfree(ga);
+    if ((Pointer)gb!=DatumGetPointer(b)) pfree(gb);
+    return equal;
 }
 
-static bool check_carrier_compatible(bool is_paths, const lp_id *did, const lp_id *sid,
+/* Only return an owned replacement geometry for a real annotation change.
+ * Stage validation and the writer both use the same complete EWKB merge. */
+static Datum check_carrier_compatible(bool is_paths, const lp_id *did, const lp_id *sid,
                                      Datum d_carrier, Datum s_carrier, bool s_carrier_null,
                                      int64 d_hilbert, bool d_hilbert_null,
-                                     int64 s_hilbert, bool s_hilbert_null)
+                                     int64 s_hilbert, bool s_hilbert_null, bool write_path)
 {
-    if (!lp_id_eq(did, sid)) return true;
+    if (!lp_id_eq(did, sid)) return (Datum)0;
     if (!s_hilbert_null && (d_hilbert_null || d_hilbert != s_hilbert))
         ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION), errmsg("laplace_merge_stage: conflicting identity Hilbert key")));
-    if (s_carrier_null) return true;
-    if (geom_fast_equal(is_paths, d_carrier, s_carrier)) return true;
-    if (!is_paths)
-        ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION), errmsg("laplace_merge_stage: conflicting identity data or incompatible path annotations")));
+    if (s_carrier_null || geom_fast_equal(d_carrier, s_carrier)) return (Datum)0;
+    /* PostGIS can store the same geometry with or without a cached box. */
     bytea *a = lp_pg_path_export(d_carrier), *b = lp_pg_path_export(s_carrier);
     bool equal = (VARSIZE_ANY_EXHDR(a) == VARSIZE_ANY_EXHDR(b) &&
                   !memcmp(VARDATA_ANY(a), VARDATA_ANY(b), VARSIZE_ANY_EXHDR(a)));
-    bool valid = equal ||
-                 lp_ewkb_enrich_path(lp_path_of((const uint8 *)VARDATA_ANY(a), VARSIZE_ANY_EXHDR(a)),
-                                     lp_path_of((const uint8 *)VARDATA_ANY(b), VARSIZE_ANY_EXHDR(b)), NULL, 0);
+    Datum replacement=(Datum)0;
+    if (!equal) {
+        bytea *merged=is_paths ? lp_pg_merge_path_ewkb(a,b) : NULL;
+        if (!merged)
+            ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION), errmsg("laplace_merge_stage: conflicting identity data or incompatible path annotations")));
+        if (write_path && (VARSIZE_ANY_EXHDR(a)!=VARSIZE_ANY_EXHDR(merged) ||
+            memcmp(VARDATA_ANY(a),VARDATA_ANY(merged),VARSIZE_ANY_EXHDR(a))))
+            replacement=lp_pg_geom_from_ewkb((const uint8 *)VARDATA_ANY(merged),VARSIZE_ANY_EXHDR(merged),0);
+        pfree(merged);
+    }
     pfree(a);
     pfree(b);
-    if (!valid)
-        ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION), errmsg("laplace_merge_stage: conflicting identity data or incompatible path annotations")));
-    return equal;
+    return replacement;
 }
 
 PG_FUNCTION_INFO_V1(laplace_stage_compatible);
@@ -156,23 +163,9 @@ Datum laplace_stage_compatible(PG_FUNCTION_ARGS)
     if (PG_ARGISNULL(3)) PG_RETURN_BOOL(true);
     if (PG_ARGISNULL(2) || PG_ARGISNULL(6))
         ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION), errmsg("laplace_merge_stage: invalid carrier comparison")));
-    FmgrInfo *send = fcinfo->flinfo->fn_extra;
-    if (!send) {
-        Oid function; bool variable;
-        getTypeBinaryOutputInfo(get_fn_expr_argtype(fcinfo->flinfo, 2), &function, &variable);
-        send = MemoryContextAlloc(fcinfo->flinfo->fn_mcxt, sizeof *send);
-        fmgr_info_cxt(function, send, fcinfo->flinfo->fn_mcxt);
-        fcinfo->flinfo->fn_extra = send;
-    }
-    bytea *a = SendFunctionCall(send, PG_GETARG_DATUM(2)), *b = SendFunctionCall(send, PG_GETARG_DATUM(3));
-    bool equal = VARSIZE_ANY_EXHDR(a) == VARSIZE_ANY_EXHDR(b)
-        && !memcmp(VARDATA_ANY(a), VARDATA_ANY(b), VARSIZE_ANY_EXHDR(a));
-    bool valid = equal || (PG_GETARG_BOOL(6) && lp_ewkb_enrich_path(
-        lp_path_of((const uint8 *)VARDATA_ANY(a), VARSIZE_ANY_EXHDR(a)),
-        lp_path_of((const uint8 *)VARDATA_ANY(b), VARSIZE_ANY_EXHDR(b)), NULL, 0));
-    pfree(a); pfree(b);
-    if (!valid)
-        ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION), errmsg("laplace_merge_stage: conflicting identity data or incompatible path annotations")));
+    check_carrier_compatible(PG_GETARG_BOOL(6),(const lp_id *)PG_GETARG_POINTER(0),
+        (const lp_id *)PG_GETARG_POINTER(1),PG_GETARG_DATUM(2),PG_GETARG_DATUM(3),false,
+        0,true,0,true,false);
     PG_RETURN_BOOL(true);
 }
 
@@ -293,7 +286,9 @@ uint64 lp_pg_enr_enrich_partition_rows(Oid partOid, Oid pkOid, Oid idtype, bool 
         bool missing = false;
         Datum d_id = slot_getattr(old_slot, a_id, &missing);
         if (missing) ereport(ERROR, (errmsg("Native enrichment: null destination ID")));
-        const lp_id *did = (const lp_id *)DatumGetPointer(d_id);
+        /* A concurrent update can replace old_slot during retry_lock. */
+        const lp_id identity = *(const lp_id *)DatumGetPointer(d_id);
+        const lp_id *did = &identity;
         while (at < n && memcmp(rows[at].id.b, did->b, sizeof(lp_id)) < 0) at++;
         if (at >= n || !lp_id_eq(&rows[at].id, did)) { ExecClearTuple(old_slot); continue; }
         matched++;
@@ -314,10 +309,11 @@ uint64 lp_pg_enr_enrich_partition_rows(Oid partOid, Oid pkOid, Oid idtype, bool 
             else lp_mask256_from64(lp_pg_entity_mask(d_mask_d), &d_mask);
             int64 d_hilbert = d_null_h ? 0 : DatumGetInt64(d_hilb_d);
 
-            bool carriers_equal = false;
-            if (check_compat)
-                carriers_equal = check_carrier_compatible(paths, did, &s->id, d_carrier_d, s->carrier, s->carrier_null,
-                                                          d_hilbert, d_null_h, s->hilbert, paths || s->hilbert_null);
+            Datum new_path = (Datum)0;
+            if (check_compat || paths)
+                new_path = check_carrier_compatible(paths, did, &s->id, d_carrier_d, s->carrier, s->carrier_null,
+                                                   d_hilbert, d_null_h, s->hilbert, paths || s->hilbert_null, paths);
+            bool path_changed = new_path != (Datum)0;
 
             int16 new_tier = (a_tier != InvalidAttrNumber) ? Min(d_tier, s->tier) : d_tier;
             if (new_tier != d_tier) {
@@ -349,16 +345,6 @@ uint64 lp_pg_enr_enrich_partition_rows(Oid partOid, Oid pkOid, Oid idtype, bool 
                 lp_mask256_from64(merged64, &merged_mask);
             }
 
-            Datum new_path = d_carrier_d;
-            bool path_changed = false;
-            if (paths && !s->carrier_null && !carriers_equal &&
-                (check_compat || !geom_fast_equal(true, d_carrier_d, s->carrier))) {
-                Datum cand = lp_pg_path_enrich_datum(d_carrier_d, s->carrier);
-                if (cand && !geom_fast_equal(true, d_carrier_d, cand)) {
-                    new_path = cand;
-                    path_changed = true;
-                }
-            }
             bool mask_same = (memcmp(merged_mask.w, d_mask.w, sizeof(d_mask.w)) == 0);
             if (new_tier == d_tier && mask_same && !path_changed) continue;
             if (path_changed && !path_acl_ok) {
@@ -399,6 +385,7 @@ uint64 lp_pg_enr_enrich_partition_rows(Oid partOid, Oid pkOid, Oid idtype, bool 
                                                true, &tmfd, &lockmode, &update_indexes);
             if (res == TM_Updated) {
                 ExecClearTuple(new_slot);
+                if (path_changed) pfree(DatumGetPointer(new_path));
                 if (IsolationUsesXactSnapshot())
                     ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
                                     errmsg("could not serialize access due to concurrent update")));
@@ -418,6 +405,7 @@ uint64 lp_pg_enr_enrich_partition_rows(Oid partOid, Oid pkOid, Oid idtype, bool 
                 }
             }
             ExecClearTuple(new_slot);
+            if (path_changed) pfree(DatumGetPointer(new_path));
         }
         ExecClearTuple(old_slot);
     }

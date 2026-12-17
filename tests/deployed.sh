@@ -87,7 +87,7 @@ echo 'PASS extension functions are bound to one installed laplace module'
 
 # Regression cases. Results go to scratch; psql's relative include of the
 # shared geometry fixture resolves against the driver's working directory.
-cp "$source_root/tests/sql/geometry_cases.sql" "$work/"
+cp "$source_root/tests/sql/geometry_cases.sql" "$source_root/tests/sql/geometry_enrichment.sql" "$work/"
 mapfile -t cases < <(tr -d '\r' < "$source_root/tests/regression_cases.txt" | grep -v '^[[:space:]]*$')
 if ! (cd "$work" && "$pg_regress" --use-existing "${regress_connection[@]}" --bindir="$bindir" \
       --inputdir="$source_root/tests" --outputdir="$work/regress" "${cases[@]}"); then

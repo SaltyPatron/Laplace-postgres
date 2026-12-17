@@ -40,6 +40,7 @@ bytea *lp_pg_path_export(Datum geometry);
 bytea *lp_pg_path_ewkb(Datum geometry);
 Datum lp_pg_geom_from_ewkb(const uint8 *ewkb, size_t len, int32 srid);
 Datum lp_pg_path_enrich_datum(Datum recorded, Datum incoming);
+bytea *lp_pg_merge_path_ewkb(const bytea *recorded, const bytea *incoming);
 lp_id *lp_pg_path_keys(bytea *ewkb, int *n);
 lp_id *lp_pg_ordered_parts(Datum path, int *count);
 

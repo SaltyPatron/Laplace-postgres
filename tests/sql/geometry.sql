@@ -5,10 +5,14 @@ SET client_min_messages = warning;
 -- Temporary tables only; the transaction is rolled back.
 BEGIN;
 \ir geometry_cases.sql
+\ir geometry_enrichment.sql
 DO $$
 DECLARE r record; actual blake3[];
 BEGIN
   FOR r IN SELECT * FROM geometry_cases LOOP
+    IF ST_AsEWKB(laplace_path_enrich(r.path,r.path)) IS DISTINCT FROM ST_AsEWKB(r.path) THEN
+      RAISE EXCEPTION 'self enrichment changed the geometry of %',r.name;
+    END IF;
     actual := laplace_vertex_ids(r.path);
     IF cardinality(actual) <> cardinality(r.expected) OR NOT actual @> r.expected OR NOT r.expected @> actual THEN
       RAISE EXCEPTION 'incorrect full ZM keys for %: %', r.name, actual;

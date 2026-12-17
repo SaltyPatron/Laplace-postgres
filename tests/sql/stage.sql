@@ -34,6 +34,42 @@ SELECT laplace_ensure_stage();
 SELECT pg_temp.fill_stage();
 SELECT entity_rows = 0 AND physicality_rows = 0 AND updated_rows = 0 AS replay
 FROM laplace_merge_stage('stage.check_merge_entities', 'stage.check_merge_paths');
+-- Exercise the actual destination update and replay under the same ID.
+-- Changing a role within a member is valid. Moving its boundary is not.
+DO $$
+DECLARE
+  word text := 'lpcheckmultipart';
+  key_id blake3 := laplace_id(word);
+  ids blake3[] := ARRAY(SELECT laplace_cp_id(ascii(c)) FROM regexp_split_to_table(word,'') c);
+  strand geometry := laplace_path(ids[1:4]);
+  pt geometry := ST_PointN(strand,1);
+  annotated geometry := ST_SetPoint(strand,0,ST_MakePoint(ST_X(pt),ST_Y(pt),ST_Z(pt),1073741825));
+  original geometry := ST_Collect(strand,laplace_path(ids[5:]));
+  expected geometry := ST_Collect(annotated,laplace_path(ids[5:]));
+  moved geometry := ST_Collect(laplace_path(ids[1:5]),laplace_path(ids[6:]));
+  result record;
+BEGIN
+  FOR step IN 1..4 LOOP
+    INSERT INTO stage.check_merge_entities (id,coord,hilbert)
+      VALUES (key_id,laplace_coord(word),laplace_hilbert(word));
+    INSERT INTO stage.check_merge_paths (entity,tier,path)
+      VALUES (key_id,laplace_tier(word),CASE step WHEN 1 THEN original WHEN 4 THEN moved ELSE expected END);
+    BEGIN
+      SELECT * INTO result FROM laplace_merge_stage('stage.check_merge_entities','stage.check_merge_paths');
+      IF step=4 THEN RAISE EXCEPTION 'moved member boundary accepted on replay'; END IF;
+      IF (step=2 AND result.updated_rows<>1) OR (step=3 AND result.updated_rows<>0) THEN
+        RAISE EXCEPTION 'unexpected multipart update count at step %',step;
+      END IF;
+    EXCEPTION WHEN check_violation THEN
+      IF step<>4 THEN RAISE; END IF;
+    END;
+    IF (SELECT ST_AsEWKB(path) FROM public.physicality WHERE entity=key_id)
+         IS DISTINCT FROM ST_AsEWKB(CASE WHEN step=1 THEN original ELSE expected END) THEN
+      RAISE EXCEPTION 'multipart path changed unexpectedly at step %',step;
+    END IF;
+  END LOOP;
+  TRUNCATE stage.check_merge_entities,stage.check_merge_paths;
+END $$;
 -- A failure midway through merge must preserve all copied input and public
 -- state, rather than leaving one side of an entity/path pair committed.
 DO $$ BEGIN
@@ -49,10 +85,10 @@ DO $$ BEGIN
 END $$;
 TRUNCATE stage.check_merge_entities, stage.check_merge_paths;
 SELECT pg_temp.fill_stage();
-UPDATE stage.check_merge_paths SET mask = laplace_mask_slot('kind', 'tuple');
+UPDATE stage.check_merge_paths SET mask = laplace_mask256_slot('kind', 'tuple');
 SELECT entity_rows = 0 AND physicality_rows = 0 AND updated_rows = 3 AS carriers_merged
 FROM laplace_merge_stage('stage.check_merge_entities', 'stage.check_merge_paths');
-SELECT bool_and(laplace_mask_has_value(p.mask, 'kind', 'tuple')) AS carriers_preserved
+SELECT bool_and(laplace_mask256_has_value(p.mask, 'kind', 'tuple')) AS carriers_preserved
 FROM physicality p WHERE p.entity = ANY(ARRAY[laplace_id('lpcheckstagedog'),laplace_id('lpcheckstagecat'),laplace_id('lpcheckstageant')]);
 -- Complete set validation must still reject identity conflicts and missing
 -- partner rows, leaving the caller's copied batch available for correction.
@@ -137,7 +173,7 @@ DO $$ DECLARE result record; routed oid[]; expected oid[]; BEGIN
     FROM public.physicality WHERE entity=ANY(ARRAY[laplace_id('lpcheckstagedog'),laplace_id('lpcheckstagecat'),laplace_id('lpcheckstageant')]);
   SELECT array_agg(p ORDER BY p) INTO routed FROM unnest(laplace_stage_partitions('stage.check_merge_paths')) p;
   IF routed IS DISTINCT FROM expected THEN RAISE EXCEPTION 'maintenance returned incorrect destination partitions'; END IF;
-  UPDATE stage.check_merge_paths SET mask=laplace_mask_slot('kind','claim');
+  UPDATE stage.check_merge_paths SET mask=laplace_mask256_slot('kind','claim');
   SELECT * INTO result FROM laplace_merge_stage('stage.check_merge_entities','stage.check_merge_paths',true);
   SELECT array_agg(p ORDER BY p) INTO routed FROM unnest(result.pending_partitions) p;
   IF result.entity_rows<>0 OR result.physicality_rows<>0 OR result.updated_rows<0
@@ -206,12 +242,12 @@ ALTER TABLE stage.check_merge_entities ALTER coord DROP NOT NULL,ALTER hilbert D
 ALTER TABLE stage.check_merge_paths ALTER path DROP NOT NULL;
 DO $$ BEGIN PERFORM pg_temp.fill_stage(); END $$;
 UPDATE stage.check_merge_entities SET coord=NULL,hilbert=NULL;
-UPDATE stage.check_merge_paths SET path=NULL,mask=laplace_mask_slot('kind','record');
+UPDATE stage.check_merge_paths SET path=NULL,mask=laplace_mask256_slot('kind','record');
 DO $$ DECLARE result record; BEGIN
   SELECT * INTO result FROM laplace_merge_stage('stage.check_merge_entities','stage.check_merge_paths');
   IF result.entity_rows<>0 OR result.physicality_rows<>0
      OR EXISTS(SELECT FROM unnest(ARRAY['lpcheckstagedog','lpcheckstagecat','lpcheckstageant']) t JOIN public.physicality p ON p.entity=laplace_id(t)
-       WHERE NOT laplace_mask_has_value(p.mask,'kind','record')
+       WHERE NOT laplace_mask256_has_value(p.mask,'kind','record')
           OR laplace_text(p.entity)<>t) THEN
     RAISE EXCEPTION 'metadata-only update changed content or lost its new role';
   END IF;
@@ -229,9 +265,9 @@ DO $$ DECLARE result record; pre_al bigint; BEGIN
            laplace_coord('lpcheckstagealign'),laplace_hilbert('lpcheckstagealign'),0,false;
   INSERT INTO stage.check_merge_paths(entity,tier,path,mask,present)
     SELECT laplace_id('lpcheckstagealign'),laplace_tier('lpcheckstagealign'),
-           laplace_path(ARRAY(SELECT laplace_cp_id(ascii(c)) FROM regexp_split_to_table('lpcheckstagealign','') c)),0,false
+           laplace_path(ARRAY(SELECT laplace_cp_id(ascii(c)) FROM regexp_split_to_table('lpcheckstagealign','') c)),(0::bigint)::mask256,false
     UNION ALL
-    SELECT laplace_id('lpcheckstagedog'),laplace_tier('lpcheckstagedog'),NULL,laplace_mask_slot('kind','record'),true;
+    SELECT laplace_id('lpcheckstagedog'),laplace_tier('lpcheckstagedog'),NULL,laplace_mask256_slot('kind','record'),true;
   SELECT * INTO result FROM laplace_merge_stage('stage.check_merge_entities','stage.check_merge_paths');
   IF result.entity_rows<>(1 - pre_al) OR result.physicality_rows<>(1 - pre_al)
      OR NOT EXISTS(SELECT 1 FROM public.entity WHERE id=laplace_id('lpcheckstagealign'))

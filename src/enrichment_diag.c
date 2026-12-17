@@ -531,6 +531,7 @@ Datum laplace_merge_diagnostics(PG_FUNCTION_ARGS)
                 sewkb = lp_pg_path_ewkb(s->carrier);
                 coord_eq = (VARSIZE_ANY_EXHDR(sewkb) == VARSIZE_ANY_EXHDR(d->ewkb) &&
                             memcmp(VARDATA_ANY(sewkb), VARDATA_ANY(d->ewkb), (size_t)VARSIZE_ANY_EXHDR(sewkb)) == 0);
+                pfree(sewkb);
             }
             bool conflict = (!s->carrier_null && !coord_eq) || (!s->hilbert_null && !hilb_eq);
             if (conflict) {
@@ -586,7 +587,11 @@ Datum laplace_merge_diagnostics(PG_FUNCTION_ARGS)
             bytea *sewkb = lp_pg_path_ewkb(s->carrier);
             ewkb_eq = (VARSIZE_ANY_EXHDR(sewkb) == VARSIZE_ANY_EXHDR(d->ewkb) &&
                        memcmp(VARDATA_ANY(sewkb), VARDATA_ANY(d->ewkb), (size_t)VARSIZE_ANY_EXHDR(sewkb)) == 0);
-            if (!ewkb_eq) enriched = (lp_pg_path_enrich_datum(d->carrier, s->carrier) != (Datum)0);
+            if (!ewkb_eq) {
+                bytea *merged = lp_pg_merge_path_ewkb(d->ewkb, sewkb);
+                enriched = merged != NULL;
+                if (merged) pfree(merged);
+            }
             bool conflict = !ewkb_eq && !enriched;
             if (conflict) {
                 int snv = 0, rnv = 0;
@@ -601,7 +606,10 @@ Datum laplace_merge_diagnostics(PG_FUNCTION_ARGS)
                     .detail = psprintf("ids_equal=%s staged_vertices=%d recorded_vertices=%d staged_prefix=%s recorded_prefix=%s",
                                        ie_str, snv, rnv, sprefix, rprefix)
                 }));
+                pfree(sk); pfree(rk);
+                pfree(sprefix); pfree(rprefix);
             }
+            pfree(sewkb);
         }
 
         /* 7. entity without path */
