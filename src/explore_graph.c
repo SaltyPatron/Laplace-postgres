@@ -6,11 +6,20 @@
 #include "utils/builtins.h"
 
 typedef lp_vec(lp_id) IdList;
-enum Lane { DOWN, UP, TESTIMONY, PEER, LANES };
+enum Lane { DOWN, PEER, TESTIMONY, UP, DETAIL, LANES };
+/* A property of this walk, never a tier on an entity. Entering an
+ * unmarked constituent costs one descent. Coming back up from a glyph
+ * does not turn its incidental holders into peers of the seed. */
+typedef struct {
+    int hop, descents;
+    bool collection;
+} Step;
 typedef struct {
     IdList lane[LANES];
     size_t cursor[LANES];
     int turn, used;
+    Step step;
+    bool witness;
 } Neighbors;
 typedef struct {
     lp_id subject, predicate, object;
@@ -32,8 +41,8 @@ static void offer(Graph *g, int i, enum Lane lane, lp_id id)
 {
     if (lp_idmap_find(g->nodes, &id) >= 0) return;
     IdList *list = &g->next[i].lane[lane];
-    if (list->n >= (size_t)g->fan) { g->partial = true; return; }
     for (size_t k=0; k<list->n; k++) if (lp_id_eq(&list->v[k], &id)) return;
+    if (list->n >= (size_t)g->fan) { g->partial = true; return; }
     lp_push(list, id);
 }
 
@@ -57,16 +66,115 @@ static void project_tuple(Graph *g, const lp_id *id, lp_path path)
     if (len == 3) p->predicate = lp_path_id(path, lp_path_run(path,0) > 1 ? 0 : 1);
 }
 
+typedef struct { size_t index; int16 tier; } Branch;
+static int branch_order(const void *a,const void *b)
+{
+    const Branch *x=a,*y=b;
+    if (x->tier!=y->tier) return x->tier>y->tier ? -1 : 1;
+    return (x->index>y->index)-(x->index<y->index);
+}
+
+static bool record_role(uint32 role)
+{
+    return role==LP_SAID_RECORD || role==LP_SAID_HOLDS ||
+           role==LP_SAID_CLAIM || role==LP_SAID_DEPENDENCE;
+}
+
+static bool has_records(lp_path path)
+{
+    for (size_t k=0;k<path.n;k++) if (record_role(lp_path_said(path,k))) return true;
+    return false;
+}
+
+static void branch_tuple(const lp_id *id,Datum path,Datum mask,void *ctx)
+{
+    Graph *g=ctx;
+    if (lp_pg_phys_mask_w0(mask)&g->claim_bit) project_tuple(g,id,geo_of(path).p);
+}
+
+/* Nominate from both ends and across the interior. Sweep marked records
+ * only when the path mixes them with literal vertices. No label reads.
+ * The induced read retains actual placement order, including repetitions. */
+static void branches(Graph *g,int i,lp_path path,bool collection)
+{
+    size_t fan=(size_t)g->fan;
+    lp_idmap *candidate=lp_idmap_new();
+    for (size_t k=0;k<fan;k++) {
+        size_t at=(size_t)((uint64)k*path.n/fan);
+        size_t pos[]={at,k,path.n-1-k};
+        for (size_t j=0;j<lengthof(pos);j++) {
+            if (!collection && !record_role(lp_path_said(path,pos[j]))) continue;
+            lp_id child=lp_path_id(path,pos[j]);
+            lp_idmap_put(candidate,&child,NULL);
+        }
+    }
+    if (!collection) {
+        for (size_t k=0;k<path.n;k++) {
+            uint32 role=lp_path_said(path,k);
+            if (record_role(role) && lp_idmap_count(candidate)<fan) {
+                lp_id child=lp_path_id(path,k);
+                lp_idmap_put(candidate,&child,NULL);
+            } else if (!record_role(role) && g->next[i].lane[DETAIL].n<fan)
+                offer(g,i,DETAIL,lp_path_id(path,k));
+            if (lp_idmap_count(candidate)>=fan && g->next[i].lane[DETAIL].n>=fan) break;
+        }
+    }
+    size_t n=lp_idmap_count(candidate);
+    if (!n) {lp_idmap_free(candidate);return;}
+    int16 *tiers=palloc_array(int16,n);
+    lp_pg_lookup_entity_tiers(lp_idmap_keys(candidate),n,tiers);
+    Branch *ranked=palloc_array(Branch,n);
+    for (size_t k=0;k<n;k++) ranked[k]=(Branch){k,tiers[k]};
+    lp_sort(ranked,n,sizeof(Branch),branch_order);
+    /* A long record can repeat one predicate thousands of times. Give
+     * the other observed predicates a first turn, then fill by altitude.
+     * No role is identified by spelling. Standing is checked in induced. */
+    if (!collection && n>fan) {
+        lp_idmap *predicates=lp_idmap_new();
+        lp_pg_lookup_paths(lp_idmap_keys(candidate),n,true,branch_tuple,g);
+        for (size_t k=0;k<n;k++) {
+            const lp_id *id=lp_idmap_key(candidate,ranked[k].index);
+            const RelationParts *p=lp_idmap_lookup(g->projections,id);
+            if (p && !p->binary && lp_idmap_find(g->nodes,id)<0) {
+                bool fresh;
+                lp_idmap_put(predicates,&p->predicate,&fresh);
+                if (fresh) offer(g,i,DOWN,*id);
+            }
+        }
+        lp_idmap_free(predicates);
+    }
+    for (size_t k=0;k<n;k++) offer(g,i,DOWN,*lp_idmap_key(candidate,ranked[k].index));
+    pfree(ranked);pfree(tiers);lp_idmap_free(candidate);
+}
+
 static void children(const lp_id *id, Datum path, Datum mask, void *ctx)
 {
     Graph *g = ctx;
     int i = front_index(g,id);
     if (i < 0) return;
     Geo geo = geo_of(path);
-    if (lp_pg_phys_mask_w0(mask) & g->claim_bit) project_tuple(g,id,geo.p);
-    for (size_t j=0; j<geo.p.n; j++) {
-        if (g->next[i].lane[DOWN].n >= (size_t)g->fan) { g->partial=true; break; }
-        offer(g,i,DOWN,lp_path_id(geo.p,j));
+    Neighbors *n=g->next+i;
+    bool claim=(lp_pg_phys_mask_w0(mask) & g->claim_bit)!=0;
+    if (claim) project_tuple(g,id,geo.p);
+    size_t width=geo.p.n;
+    if (width>(size_t)g->fan && (n->step.collection || has_records(geo.p))) {
+        branches(g,i,geo.p,n->step.collection);
+        g->partial=true;
+        return;
+    }
+    for (size_t j=0; j<width; j++) {
+        uint32 role=lp_path_said(geo.p,j);
+        bool structural=record_role(role) || n->step.collection ||
+            (role==0 && n->witness) || (claim && (j==0 || j+1==geo.p.n));
+        offer(g,i,structural ? DOWN : DETAIL,lp_path_id(geo.p,j));
+        /* A wide plain path has already been checked for marked roles.
+         * Do not probe every remaining literal against a full detail list. */
+        if (n->lane[DETAIL].n>=(size_t)g->fan &&
+            (n->lane[DOWN].n>=(size_t)g->fan ||
+             (width>(size_t)g->fan && !claim && !n->witness))) {
+            if (j+1<width) g->partial=true;
+            break;
+        }
     }
 }
 
@@ -85,15 +193,25 @@ static void parents(const PgHolderHit *hit,void *ctx)
 typedef struct {
     lp_idmap *next, *plain, *claims;
     size_t fan;
-    bool partial;
+    bool partial, collection;
 } Seek;
 static void seek_path(const lp_id *id, Datum path, Datum mask, void *ctx)
 {
     Seek *s=ctx;
     Geo geo=geo_of(path);
     (void)id; (void)mask;
-    bool records=lp_pg_path_has_roles(path,(1u<<LP_SAID_HOLDS)|(1u<<LP_SAID_RECORD)|(1u<<LP_SAID_CLAIM));
-    for (size_t k=0; k<geo.p.n; k++) {
+    bool records=has_records(geo.p);
+    size_t width=geo.p.n;
+    if (s->collection && !records && width>s->fan) {
+        for (size_t j=0;j<s->fan;j++) {
+            if (lp_idmap_count(s->plain)>=s->fan) break;
+            lp_id child=lp_path_id(geo.p,(size_t)((uint64)j*width/s->fan));
+            lp_idmap_put(s->plain,&child,NULL);
+        }
+        s->partial=true;
+        return;
+    }
+    for (size_t k=0; k<width; k++) {
         uint32 role=lp_path_said(geo.p,k);
         if (role==LP_SAID_METADATA || role==LP_SAID_VOICE || role==LP_SAID_TUPLE) continue;
         if (!role && records) continue;
@@ -112,11 +230,13 @@ static void seek_witness(const lp_id *id,const lp_id *lineage,double trust,void 
     int i=front_index(g,id);
     (void)lineage; (void)trust;
     if (i<0) return;
+    g->next[i].witness=true;
     Seek s={.claims=lp_idmap_new(),.fan=(size_t)g->fan};
     lp_idmap *level=lp_idmap_new(), *visited=lp_idmap_new();
     lp_idmap_put(level,id,NULL);
-    while (lp_idmap_count(level) && lp_idmap_count(s.claims)<s.fan) {
+    for (size_t depth=0;lp_idmap_count(level) && lp_idmap_count(s.claims)<s.fan;depth++) {
         CHECK_FOR_INTERRUPTS();
+        s.collection=depth==1;
         s.next=lp_idmap_new();
         s.plain=lp_idmap_new();
         lp_pg_lookup_paths(lp_idmap_keys(level),lp_idmap_count(level),false,seek_path,&s);
@@ -147,6 +267,7 @@ static void seek_witness(const lp_id *id,const lp_id *lineage,double trust,void 
 
 static void discover(Graph *g)
 {
+    lp_pg_lookup_witnesses(g->front,g->n,false,seek_witness,g);
     lp_pg_lookup_paths(g->front,g->n,true,children,g);
     lp_pg_preview_holders(g->front,g->n,(int64)g->fan+1,parents,g);
     PgAttrRows a={0};
@@ -156,7 +277,6 @@ static void discover(Graph *g)
         if (i>=0) offer(g,i,TESTIMONY,a.v[j].trunk);
     }
     lp_vec_free(&a);
-    lp_pg_lookup_witnesses(g->front,g->n,false,seek_witness,g);
     lp_pg_lookup_standings(lp_idmap_keys(g->projections),lp_idmap_count(g->projections),g->standing);
     for (size_t k=0; k<lp_idmap_count(g->projections); k++) {
         const lp_id *id=lp_idmap_key(g->projections,k);
@@ -169,17 +289,20 @@ static void discover(Graph *g)
     }
 }
 
-static bool advance(Graph *g, Neighbors *n, int hop)
+static bool advance(Graph *g, Neighbors *n, int hop, int descents)
 {
     for (int t=0; t<LANES; t++) {
         int lane=n->turn;
         n->turn=(lane+1)%LANES;
+        int cost=n->step.descents+(lane==DETAIL);
+        if (hop>1 && cost!=descents) continue;
         IdList *ids=&n->lane[lane];
         while (n->cursor[lane]<ids->n) {
             const lp_id *id=&ids->v[n->cursor[lane]++];
             if (lp_idmap_find(g->nodes,id)>=0) continue;
             if (n->used>=g->fan) {g->partial=true; return false;}
-            *(int *)lp_idmap_get(g->nodes,id,NULL)=hop;
+            *(Step *)lp_idmap_get(g->nodes,id,NULL)=(Step){
+                .hop=hop,.descents=cost,.collection=n->witness && lane==DOWN};
             n->used++;
             return true;
         }
@@ -198,22 +321,45 @@ static void walk(Graph *g,int hops)
         g->n=end-start;
         g->front=(lp_id *)lp_idmap_keys(g->nodes)+start;
         g->next=palloc0_array(Neighbors,g->n);
+        int16 *tiers=palloc_array(int16,g->n);
+        lp_pg_lookup_entity_tiers(g->front,g->n,tiers);
+        Branch *order=palloc_array(Branch,g->n);
+        int low=hop,high=0;
+        for (int i=0;i<g->n;i++) {
+            Step step=*(const Step *)lp_idmap_at(g->nodes,start+i);
+            order[i]=(Branch){(size_t)i,tiers[i]};
+            /* A scalar reached inside a composition can lead to an entire
+             * character inventory. Keep that navigation for a scalar seed
+             * or when the active structural branches are exhausted. */
+            if (hop>1 && tiers[i]<=0 && !step.descents) step.descents=1;
+            g->next[i].step=step;
+            low=Min(low,step.descents); high=Max(high,step.descents+1);
+        }
+        lp_sort(order,g->n,sizeof(Branch),branch_order);
+        pfree(tiers);
         discover(g);
         /* Round-robin by frontier node and direction. Leave space for the
          * remaining requested layers when breadth exceeds the node budget. */
         int room=g->limit-end;
         int budget=hop==1 ? room : (int)(((int64)room+hops-hop)/(hops-hop+1));
-        bool more=true;
-        while (more && budget>0) {
-            more=false;
-            for (int i=0;i<g->n && budget>0;i++) {
-                if (advance(g,&g->next[i],hop)) {budget--;more=true;}
+        for (int d=low;d<=high && budget>0;d++) {
+            int before=budget;
+            bool more=true;
+            while (more && budget>0) {
+                more=false;
+                for (int i=0;i<g->n && budget>0;i++) {
+                    if (advance(g,&g->next[order[i].index],hop,d)) {budget--;more=true;}
+                }
             }
+            if (!budget && more) g->partial=true;
+            /* Once a branch has exceeded the preview limits, leave unused
+             * room for its next layer instead of filling it with descendants
+             * of incidental text. An explicit seed keeps all directions. */
+            if (hop==1 || (g->partial && budget<before && hop<hops)) break;
         }
-        if (!budget && more) g->partial=true;
         for (int i=0; i<g->n; i++)
             for (int j=0; j<LANES; j++) lp_vec_free(&g->next[i].lane[j]);
-        pfree(g->next);
+        pfree(order);pfree(g->next);
         start=end;
     }
 }
@@ -221,11 +367,11 @@ static void walk(Graph *g,int hops)
 static void emit(Graph *g,const lp_id *from,const lp_id *to,const char *kind,
                  size_t ordinal,uint32 run,uint32 said,const lp_id *claim,const lp_id *predicate)
 {
-    const int *h1=lp_idmap_lookup(g->nodes,from), *h2=lp_idmap_lookup(g->nodes,to);
+    const Step *h1=lp_idmap_lookup(g->nodes,from), *h2=lp_idmap_lookup(g->nodes,to);
     if (!h1 || !h2 || lp_id_eq(from,to)) return;
     const PgStandingEntry *s=claim ? lp_idmap_lookup(g->standing,claim) : NULL;
     const int64 *w=claim ? lp_idmap_lookup(g->counts,claim) : NULL;
-    Datum v[19]={PointerGetDatum(from),PointerGetDatum(to),Int32GetDatum(*h1),Int32GetDatum(*h2),
+    Datum v[19]={PointerGetDatum(from),PointerGetDatum(to),Int32GetDatum(h1->hop),Int32GetDatum(h2->hop),
         CStringGetTextDatum(kind),Int64GetDatum((int64)ordinal),Int64GetDatum(run),Int32GetDatum(said),
         PointerGetDatum(claim),PointerGetDatum(predicate)};
     bool nl[19]={0};
@@ -311,11 +457,11 @@ Datum laplace_graph_walk(PG_FUNCTION_ARGS)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("negative graph bound")));
     if(!hops || !g.fan || g.limit<=1) PG_RETURN_NULL();
     g.claim_bit=lp_pg_kind_mask("claim");
-    g.nodes=lp_idmap_sized(sizeof(int));
+    g.nodes=lp_idmap_sized(sizeof(Step));
     g.projections=lp_idmap_sized(sizeof(RelationParts));
     g.standing=lp_idmap_sized(sizeof(PgStandingEntry));
     g.counts=lp_idmap_sized(sizeof(int64));
-    *(int *)lp_idmap_get(g.nodes,(const lp_id *)PG_GETARG_POINTER(0),NULL)=0;
+    *(Step *)lp_idmap_get(g.nodes,(const lp_id *)PG_GETARG_POINTER(0),NULL)=(Step){0};
     walk(&g,hops);
     induced(&g);
     lp_idmap_free(g.counts);lp_idmap_free(g.standing);
