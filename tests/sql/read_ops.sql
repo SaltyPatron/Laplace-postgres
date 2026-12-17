@@ -575,6 +575,82 @@ BEGIN
       PERFORM public.laplace_chess_player(ARRAY[blake3_send(w_alice)], NULL, 25, -1, 25);
       RAISE EXCEPTION 'laplace_chess_player failed to reject negative off';
     EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+
+    -- 6b. Self-play deduplication: same player in both seats must count once in overall/opponents/total/games
+    DECLARE
+      w_sf blake3 := pg_temp.put_text(tag || 'stockfish_sp');
+      w_seat_sf blake3;
+      w_pair_sf blake3;
+      w_meta_sf blake3;
+      w_rec_sf blake3;
+      sf_j jsonb;
+    BEGIN
+      w_seat_sf := laplace_compose(ARRAY[w_sf, cp_dash]);
+      INSERT INTO entity (id, coord, hilbert, mask)
+        SELECT w_seat_sf, coord, hilbert, 0 FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
+      INSERT INTO physicality (entity, tier, path, mask)
+        VALUES (w_seat_sf, 2, laplace_path(ARRAY[w_sf, cp_dash]), 0::bigint) ON CONFLICT DO NOTHING;
+
+      w_pair_sf := laplace_compose(ARRAY[w_seat_sf, w_seat_sf]);
+      INSERT INTO entity (id, coord, hilbert, mask)
+        SELECT w_pair_sf, coord, hilbert, 0 FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
+      INSERT INTO physicality (entity, tier, path, mask)
+        VALUES (w_pair_sf, 3, laplace_path(ARRAY[w_seat_sf, w_seat_sf]), (1::bigint << 2)) ON CONFLICT DO NOTHING;
+
+      w_meta_sf := laplace_compose(ARRAY[w_pair_sf, cp_eq, w_d1, cp_dash, cp_dash, cp_dash, w_eco, cp_dash, cp_dash, cp_dash]);
+      p_geom := laplace_path(ARRAY[w_pair_sf, cp_eq, w_d1, cp_dash, cp_dash, cp_dash, w_eco, cp_dash, cp_dash, cp_dash]);
+      p_geom := ST_SetPoint(p_geom, 0, ST_MakePoint(ST_X(ST_PointN(p_geom, 1)), ST_Y(ST_PointN(p_geom, 1)), ST_Z(ST_PointN(p_geom, 1)), m_tuple));
+      INSERT INTO entity (id, coord, hilbert, mask)
+        SELECT w_meta_sf, coord, hilbert, 0 FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
+      INSERT INTO physicality (entity, tier, path, mask)
+        VALUES (w_meta_sf, 4, p_geom, (1::bigint << 2)) ON CONFLICT DO NOTHING;
+
+      w_rec_sf := laplace_compose(ARRAY[w_meta_sf, w_raw2]);
+      p_geom := laplace_path(ARRAY[w_meta_sf, w_raw2]);
+      p_geom := ST_SetPoint(p_geom, 0, ST_MakePoint(ST_X(ST_PointN(p_geom, 1)), ST_Y(ST_PointN(p_geom, 1)), ST_Z(ST_PointN(p_geom, 1)), m_tuple));
+      INSERT INTO entity (id, coord, hilbert, mask)
+        SELECT w_rec_sf, coord, hilbert, 0 FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
+      INSERT INTO physicality (entity, tier, path, mask)
+        VALUES (w_rec_sf, 6, p_geom, 0::bigint) ON CONFLICT DO NOTHING;
+
+      sf_j := public.laplace_chess_player(ARRAY[blake3_send(w_sf)], NULL, 25, 0, 25)::jsonb;
+      IF (sf_j->'overall'->>'games')::int <> 1
+         OR (sf_j->'overall'->>'draws')::int <> 1
+         OR (sf_j->'as_white'->>'games')::int <> 1
+         OR (sf_j->'as_black'->>'games')::int <> 1
+         OR (sf_j->>'total')::int <> 1
+         OR jsonb_array_length(sf_j->'games') <> 1
+         OR (sf_j->'games'->0->>'both_sides')::boolean IS NOT TRUE
+         OR (sf_j->'opponents'->0->>'games')::int <> 1 THEN
+        RAISE EXCEPTION 'laplace_chess_player self-play dedup failed: %', sf_j::text;
+      END IF;
+    END;
+
+    -- 6c. Unbounded full scan (-1) and confidence-sorted testimony in laplace_entity_claims / laplace_claim_testimony_labeled
+    DECLARE
+      n_all_claims int;
+      n_all_testimony int;
+      top_conf double precision;
+      min_conf double precision;
+    BEGIN
+      SELECT count(*) INTO n_all_claims
+      FROM public.laplace_entity_claims(ARRAY[blake3_send(w_a)], 1::smallint, -1, false, false, 160);
+      SELECT count(*), max(confidence), min(confidence) INTO n_all_testimony, top_conf, min_conf
+      FROM public.laplace_claim_testimony_labeled(ARRAY[blake3_send(w_a)], 0::smallint, -1, false, 160);
+      IF n_all_claims < 1 OR n_all_testimony < 1 THEN
+        RAISE EXCEPTION 'unbounded (-1) scan returned empty (claims=%, testimony=%)', n_all_claims, n_all_testimony;
+      END IF;
+      DECLARE
+        first_conf double precision;
+      BEGIN
+        SELECT confidence INTO first_conf
+        FROM public.laplace_claim_testimony_labeled(ARRAY[blake3_send(w_a)], 0::smallint, 1, false, 160)
+        LIMIT 1;
+        IF first_conf < top_conf - 1e-12 THEN
+          RAISE EXCEPTION 'laplace_claim_testimony_labeled(lim=1) did not return highest-confidence row (got %, max %)', first_conf, top_conf;
+        END IF;
+      END;
+    END;
   END;
 
   -- Verify zero-SPI lexical senses, translations, multi-tier completions, walk continuations, code search, and spectral anchors

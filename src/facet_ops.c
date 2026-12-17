@@ -1103,7 +1103,8 @@ Datum laplace_entity_claims(PG_FUNCTION_ARGS)
     bool filter_meta = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_BOOL(3) : false;
     bool with_sources = (PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? PG_GETARG_BOOL(4) : false;
     int32 max_text = (PG_NARGS() > 5 && !PG_ARGISNULL(5)) ? PG_GETARG_INT32(5) : 160;
-    if (lim <= 0) { pfree(ids); PG_RETURN_NULL(); }
+    bool unbounded = (lim < 0);
+    if (lim == 0) { pfree(ids); PG_RETURN_NULL(); }
 
     MemoryContext cctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_entity_claims", ALLOCSET_DEFAULT_SIZES);
     ParsedClaimCollect col = { { { 0 } }, { 0 } };
@@ -1113,8 +1114,8 @@ Datum laplace_entity_claims(PG_FUNCTION_ARGS)
 
     PG_TRY();
     {
-        int64 fan = (int64)lim * (filter_meta ? 3 : 2);
-        if (fan < 16) fan = 16;
+        int64 fan = unbounded ? (int64)-1 : (int64)lim * (filter_meta ? 3 : 2);
+        if (!unbounded && fan < 16) fan = 16;
         lp_pg_claims_each_direct(ids, n_ids, fan, lp_pg_kind_mask("claim"),
                                  NULL, 0, direction, NULL, 0, 0, NULL, 0,
                                  parsed_claim_hit, &col);
@@ -1131,13 +1132,13 @@ Datum laplace_entity_claims(PG_FUNCTION_ARGS)
             lp_pg_realize_labels_map(lp_idmap_keys(req), lp_idmap_count(req), max_text, false, cctx, lmap);
             lp_idmap_free(req);
 
-            /* Filter & limit per input ordinal */
+            /* Filter & limit per input ordinal (unbounded when lim < 0) */
             lp_vec(ParsedClaimRow) kept = { 0 };
             int32 *per_ord = (int32 *)palloc0(sizeof(int32) * (Size)(n_ids + 1));
             for (size_t i = 0; i < col.rows.n; i++) {
                 const ParsedClaimRow *r = &col.rows.v[i];
                 if (r->ord < 1 || r->ord > n_ids) continue;
-                if (per_ord[r->ord] >= lim) continue;
+                if (!unbounded && per_ord[r->ord] >= lim) continue;
                 if (filter_meta) {
                     const PgLabelEntry *rl = (const PgLabelEntry *)lp_idmap_lookup(lmap, &r->rel);
                     const PgLabelEntry *ol = (const PgLabelEntry *)lp_idmap_lookup(lmap, &r->obj);
@@ -1260,6 +1261,31 @@ Datum laplace_entity_claims(PG_FUNCTION_ARGS)
     PG_RETURN_NULL();
 }
 
+typedef struct {
+    size_t idx;
+    int64 ord;
+    double confidence;
+    int64 matches;
+    double games;
+    double score;
+    lp_id claim;
+    lp_id trunk;
+} TestimonySortItem;
+
+static int cmp_testimony_sort_item(const void *a, const void *b)
+{
+    const TestimonySortItem *x = (const TestimonySortItem *)a;
+    const TestimonySortItem *y = (const TestimonySortItem *)b;
+    if (x->ord != y->ord) return x->ord < y->ord ? -1 : 1;
+    if (x->confidence != y->confidence) return x->confidence > y->confidence ? -1 : 1;
+    if (x->matches != y->matches) return x->matches > y->matches ? -1 : 1;
+    if (x->games != y->games) return x->games > y->games ? -1 : 1;
+    if (x->score != y->score) return x->score > y->score ? -1 : 1;
+    int c = memcmp(x->claim.b, y->claim.b, sizeof(lp_id));
+    if (c) return c;
+    return memcmp(x->trunk.b, y->trunk.b, sizeof(lp_id));
+}
+
 PG_FUNCTION_INFO_V1(laplace_claim_testimony_labeled);
 Datum laplace_claim_testimony_labeled(PG_FUNCTION_ARGS)
 {
@@ -1275,7 +1301,8 @@ Datum laplace_claim_testimony_labeled(PG_FUNCTION_ARGS)
     int32 lim = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 64;
     bool by_claim = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_BOOL(3) : false;
     int32 max_text = (PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? PG_GETARG_INT32(4) : 160;
-    if (lim <= 0) { pfree(ids); PG_RETURN_NULL(); }
+    bool unbounded = (lim < 0);
+    if (lim == 0) { pfree(ids); PG_RETURN_NULL(); }
 
     MemoryContext tctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_claim_testimony_labeled", ALLOCSET_DEFAULT_SIZES);
     ParsedClaimCollect col = { { { 0 } }, { 0 } };
@@ -1322,7 +1349,8 @@ Datum laplace_claim_testimony_labeled(PG_FUNCTION_ARGS)
             lp_idmap_free(smap);
             lp_idmap_free(pmap);
         } else {
-            lp_pg_claims_each_direct(ids, n_ids, (int64)lim, lp_pg_kind_mask("claim"),
+            int64 claim_fan = unbounded ? (int64)-1 : (int64)lim;
+            lp_pg_claims_each_direct(ids, n_ids, claim_fan, lp_pg_kind_mask("claim"),
                                      NULL, 0, direction, NULL, 0, 0, NULL, 0,
                                      parsed_claim_hit, &col);
             for (size_t i = 0; i < col.rows.n; i++) {
@@ -1338,27 +1366,55 @@ Datum laplace_claim_testimony_labeled(PG_FUNCTION_ARGS)
             lp_pg_read_attestation_rows(lp_idmap_keys(claim_set), (int)lp_idmap_count(claim_set),
                                         NULL, &att, NULL);
 
-            lp_idmap *req = lp_idmap_new();
-            for (size_t i = 0; i < lp_idmap_count(claim_meta); i++) {
-                const ParsedClaimRow *r = (const ParsedClaimRow *)lp_idmap_at(claim_meta, i);
-                lp_idmap_put(req, &r->subj, NULL);
-                lp_idmap_put(req, &r->rel, NULL);
-                lp_idmap_put(req, &r->obj, NULL);
+            /* Order testimony rows by standing (confidence DESC, matches DESC, games DESC)
+             * rather than attestation PK (claim_id hex ASC) so bounded reads never silently
+             * drop high-standing claims behind lower-hex single-witness rows. */
+            TestimonySortItem *order = NULL;
+            size_t n_order = 0;
+            if (att.n > 0) {
+                order = (TestimonySortItem *)palloc(sizeof(TestimonySortItem) * att.n);
+                for (size_t i = 0; i < att.n; i++) {
+                    const PgAttrRow *ar = &att.v[i];
+                    const ParsedClaimRow *cr = (const ParsedClaimRow *)lp_idmap_lookup(claim_meta, &ar->claim);
+                    if (!cr) continue;
+                    order[n_order++] = (TestimonySortItem){
+                        .idx = i,
+                        .ord = cr->ord,
+                        .confidence = cr->confidence,
+                        .matches = cr->matches,
+                        .games = ar->games,
+                        .score = ar->score,
+                        .claim = ar->claim,
+                        .trunk = ar->trunk
+                    };
+                }
+                if (n_order > 1)
+                    lp_sort(order, n_order, sizeof(TestimonySortItem), cmp_testimony_sort_item);
             }
-            for (size_t i = 0; i < att.n; i++)
-                lp_idmap_put(req, &att.v[i].trunk, NULL);
-            if (lp_idmap_count(req) > 0)
+
+            size_t emit_cap = (!unbounded && !by_claim && n_ids == 1 && (size_t)lim < n_order) ? (size_t)lim : n_order;
+            lp_idmap *req = lp_idmap_new();
+            for (size_t i = 0; i < emit_cap; i++) {
+                const PgAttrRow *ar = &att.v[order[i].idx];
+                const ParsedClaimRow *cr = (const ParsedClaimRow *)lp_idmap_lookup(claim_meta, &ar->claim);
+                if (!cr) continue;
+                lp_idmap_put(req, &cr->subj, NULL);
+                lp_idmap_put(req, &cr->rel, NULL);
+                lp_idmap_put(req, &cr->obj, NULL);
+                lp_idmap_put(req, &ar->trunk, NULL);
+            }
+            if (max_text > 0 && lp_idmap_count(req) > 0)
                 lp_pg_realize_labels_map(lp_idmap_keys(req), lp_idmap_count(req), max_text, false, tctx, lmap);
             lp_idmap_free(req);
 
-            int emitted = 0;
-            for (size_t i = 0; i < att.n; i++) {
-                if (!by_claim && n_ids == 1 && emitted >= lim) break;
-                const PgAttrRow *ar = &att.v[i];
+            for (size_t i = 0; i < emit_cap; i++) {
+                const PgAttrRow *ar = &att.v[order[i].idx];
                 const ParsedClaimRow *cr = (const ParsedClaimRow *)lp_idmap_lookup(claim_meta, &ar->claim);
                 if (!cr) continue;
 
                 lp_id peer = (direction == 2) ? cr->subj : cr->obj;
+                if (direction == 0 && n_ids == 1 && lp_id_eq(&cr->obj, &ids[0]) && !lp_id_eq(&cr->subj, &ids[0]))
+                    peer = cr->subj;
                 char rhx[33], phx[33], shx[33];
                 lp_id_hex(&cr->rel, rhx); lp_id_hex(&peer, phx); lp_id_hex(&ar->trunk, shx);
 
@@ -1407,8 +1463,8 @@ Datum laplace_claim_testimony_labeled(PG_FUNCTION_ARGS)
                 pfree(b_cl); pfree(b_rl); pfree(b_pr); pfree(b_sr);
                 if (b_dp) pfree(b_dp);
                 pfree(t_rl); pfree(t_pl); pfree(t_sl);
-                emitted++;
             }
+            if (order) pfree(order);
         }
         lp_idmap_free(claim_set);
     }

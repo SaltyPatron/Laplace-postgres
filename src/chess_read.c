@@ -132,7 +132,7 @@ typedef struct {
     uint32_t date_rank;
     uint8_t has_line;
     uint8_t replays;
-    uint8_t side; /* 0 = White, 1 = Black */
+    uint8_t side; /* 0 = White, 1 = Black, 2 = Both (self-play) */
 } ChessGame;
 
 typedef struct {
@@ -195,6 +195,13 @@ static void record_tally(ChessRecord *r, uint32_t res_cp, uint8_t side)
     } else {
         r->unscored++;
     }
+}
+
+static void record_tally_both(ChessRecord *r, uint32_t res_cp)
+{
+    r->games++;
+    if (res_cp == '=') r->draws++;
+    else r->unscored++;
 }
 
 static void json_append_record(StringInfo out, const char *key, const ChessRecord *r)
@@ -356,6 +363,7 @@ typedef lp_vec(ChessGame) ChessGameVec;
 typedef struct {
     lp_idmap *pair_map;
     lp_idmap *meta_map;
+    lp_idmap *seen_recs;
     ChessGameVec *games;
 } Wave4GameCtx;
 
@@ -393,17 +401,24 @@ static void wave4_game_hit(const PgHolderHit *hit, void *context)
 
     const ChessMeta *mi = (const ChessMeta *)lp_idmap_at(c->meta_map, (size_t)midx);
     const ChessPair *pi = (const ChessPair *)lp_idmap_at(c->pair_map, (size_t)mi->pair_idx);
-    for (uint8_t s = 0; s < 2; s++) {
-        if (!(pi->side_mask & (1u << s))) continue;
-        ChessGame *cg = lp_vec_add(c->games);
-        cg->rec = hit->entity;
-        cg->line = line_id;
-        cg->meta_idx = (int32_t)midx;
-        cg->date_rank = 0;
-        cg->has_line = has_line;
-        cg->replays = replays;
-        cg->side = s;
-    }
+    uint8_t sm = pi->side_mask;
+    if (!sm) return;
+
+    bool fresh = false;
+    lp_idmap_put(c->seen_recs, &hit->entity, &fresh);
+    if (!fresh) return;
+
+    /* One canonical game entity emits exactly one row. Self-play (both seats belong to this
+     * player) records side = 2 so overall/opponents/total count the unique game once while
+     * as_white and as_black each reflect participation on that side. */
+    ChessGame *cg = lp_vec_add(c->games);
+    cg->rec = hit->entity;
+    cg->line = line_id;
+    cg->meta_idx = (int32_t)midx;
+    cg->date_rank = 0;
+    cg->has_line = has_line;
+    cg->replays = replays;
+    cg->side = (sm == 3u) ? 2u : ((sm & 1u) ? 0u : 1u);
 }
 
 typedef struct {
@@ -623,14 +638,17 @@ Datum laplace_chess_player(PG_FUNCTION_ARGS)
         /* ---- Wave 4: Game records ([line, meta(, clocks, notes)] | [meta, raw], tiers 5..7) ---- */
         if (lp_idmap_count(meta_map) > 0) {
             int16 floor4 = (w3.min_tier >= 0 && w3.min_tier < 255) ? w3.min_tier : -1;
+            lp_idmap *seen_recs = lp_idmap_new();
             Wave4GameCtx w4 = {
                 .pair_map = pair_map,
                 .meta_map = meta_map,
+                .seen_recs = seen_recs,
                 .games = &games
             };
             lp_pg_holders_bounded_direct(lp_idmap_keys(meta_map), (int)lp_idmap_count(meta_map),
                                          NULL, 0, false, floor4, 7, -1, 2, 0, 0,
                                          wave4_game_hit, &w4);
+            lp_idmap_free(seen_recs);
         }
         TimestampTz t4 = GetCurrentTimestamp();
         elog(DEBUG1,
@@ -650,32 +668,69 @@ Datum laplace_chess_player(PG_FUNCTION_ARGS)
             const ChessGame *g = &games.v[i];
             const ChessMeta *mi = (const ChessMeta *)lp_idmap_at(meta_map, (size_t)g->meta_idx);
             const ChessPair *pi = (const ChessPair *)lp_idmap_at(pair_map, (size_t)mi->pair_idx);
-            const ChessSeat *own = (const ChessSeat *)lp_idmap_lookup(all_seats, &pi->seat[g->side]);
-            const ChessSeat *opp = (const ChessSeat *)lp_idmap_lookup(all_seats, &pi->seat[1u - g->side]);
 
-            record_tally(&overall, mi->res_cp, g->side);
-            record_tally(&by_side[g->side], mi->res_cp, g->side);
+            if (g->side == 2u) {
+                const ChessSeat *s0 = (const ChessSeat *)lp_idmap_lookup(all_seats, &pi->seat[0]);
+                const ChessSeat *s1 = (const ChessSeat *)lp_idmap_lookup(all_seats, &pi->seat[1]);
+                record_tally_both(&overall, mi->res_cp);
+                record_tally(&by_side[0], mi->res_cp, 0);
+                record_tally(&by_side[1], mi->res_cp, 1);
 
-            if (own) {
-                if (own->has_name) {
-                    int64 *ac = (int64 *)lp_idmap_get(alias_map, &own->name, NULL);
+                if (s0 && s0->has_name) {
+                    int64 *ac = (int64 *)lp_idmap_get(alias_map, &s0->name, NULL);
                     (*ac)++;
                 }
-                if (own->has_elo) {
-                    int64 *ec = (int64 *)lp_idmap_get(elo_counts, &own->elo, NULL);
+                if (s1 && s1->has_name && !(s0 && s0->has_name && lp_id_eq(&s0->name, &s1->name))) {
+                    int64 *ac = (int64 *)lp_idmap_get(alias_map, &s1->name, NULL);
+                    (*ac)++;
+                }
+                if (s0 && s0->has_elo) {
+                    int64 *ec = (int64 *)lp_idmap_get(elo_counts, &s0->elo, NULL);
                     (*ec)++;
                 }
-            }
-            if (opp && opp->has_name && !lp_id_eq(&opp->name, &cp.qmark)) {
-                bool fresh = false;
-                size_t at = lp_idmap_put(rival_at, &opp->name, &fresh);
-                int32_t *ridx = (int32_t *)lp_idmap_at(rival_at, at);
-                if (fresh) {
-                    *ridx = (int32_t)rivals.n;
-                    ChessRival *rv = lp_vec_add(&rivals);
-                    rv->name = opp->name;
+                if (s1 && s1->has_elo && !(s0 && s0->has_elo && lp_id_eq(&s0->elo, &s1->elo))) {
+                    int64 *ec = (int64 *)lp_idmap_get(elo_counts, &s1->elo, NULL);
+                    (*ec)++;
                 }
-                record_tally(&rivals.v[*ridx].r, mi->res_cp, g->side);
+                if (s1 && s1->has_name && !lp_id_eq(&s1->name, &cp.qmark)) {
+                    bool fresh = false;
+                    size_t at = lp_idmap_put(rival_at, &s1->name, &fresh);
+                    int32_t *ridx = (int32_t *)lp_idmap_at(rival_at, at);
+                    if (fresh) {
+                        *ridx = (int32_t)rivals.n;
+                        ChessRival *rv = lp_vec_add(&rivals);
+                        rv->name = s1->name;
+                    }
+                    record_tally_both(&rivals.v[*ridx].r, mi->res_cp);
+                }
+            } else {
+                const ChessSeat *own = (const ChessSeat *)lp_idmap_lookup(all_seats, &pi->seat[g->side]);
+                const ChessSeat *opp = (const ChessSeat *)lp_idmap_lookup(all_seats, &pi->seat[1u - g->side]);
+
+                record_tally(&overall, mi->res_cp, g->side);
+                record_tally(&by_side[g->side], mi->res_cp, g->side);
+
+                if (own) {
+                    if (own->has_name) {
+                        int64 *ac = (int64 *)lp_idmap_get(alias_map, &own->name, NULL);
+                        (*ac)++;
+                    }
+                    if (own->has_elo) {
+                        int64 *ec = (int64 *)lp_idmap_get(elo_counts, &own->elo, NULL);
+                        (*ec)++;
+                    }
+                }
+                if (opp && opp->has_name && !lp_id_eq(&opp->name, &cp.qmark)) {
+                    bool fresh = false;
+                    size_t at = lp_idmap_put(rival_at, &opp->name, &fresh);
+                    int32_t *ridx = (int32_t *)lp_idmap_at(rival_at, at);
+                    if (fresh) {
+                        *ridx = (int32_t)rivals.n;
+                        ChessRival *rv = lp_vec_add(&rivals);
+                        rv->name = opp->name;
+                    }
+                    record_tally(&rivals.v[*ridx].r, mi->res_cp, g->side);
+                }
             }
             if (mi->has_date) {
                 lp_idmap_put(date_map, &mi->date_id, NULL);
@@ -891,7 +946,7 @@ Datum laplace_chess_player(PG_FUNCTION_ARGS)
             const ChessPair *pi = (const ChessPair *)lp_idmap_at(pair_map, (size_t)mi->pair_idx);
             const ChessSeat *s0 = (const ChessSeat *)lp_idmap_lookup(all_seats, &pi->seat[0]);
             const ChessSeat *s1 = (const ChessSeat *)lp_idmap_lookup(all_seats, &pi->seat[1]);
-            const ChessSeat *opp = (g->side == 0) ? s1 : s0;
+            const ChessSeat *opp = (g->side == 1u) ? s0 : s1;
 
             appendStringInfoString(&out, i > from ? ",{\"id\":" : "{\"id\":");
             json_append_id_hex(&out, &g->rec);
@@ -942,8 +997,10 @@ Datum laplace_chess_player(PG_FUNCTION_ARGS)
                 appendStringInfoString(&out, "null");
             }
 
-            bool as_w = (g->side == 0);
-            appendStringInfo(&out, ",\"as_white\":%s,\"opponent\":", as_w ? "true" : "false");
+            bool as_w = (g->side != 1u);
+            bool both_s = (g->side == 2u);
+            appendStringInfo(&out, ",\"as_white\":%s,\"both_sides\":%s,\"opponent\":",
+                             as_w ? "true" : "false", both_s ? "true" : "false");
             if (opp && opp->has_name) {
                 const PgLabelEntry *le = (const PgLabelEntry *)lp_idmap_lookup(emit_labels, &opp->name);
                 if (le && le->text) json_append_cstr_len(&out, le->text, le->len);
@@ -954,8 +1011,8 @@ Datum laplace_chess_player(PG_FUNCTION_ARGS)
 
             int outcome = -1;
             if (mi->res_cp == '=') outcome = 1;
-            else if (mi->res_cp == '1') outcome = as_w ? 2 : 0;
-            else if (mi->res_cp == '0') outcome = as_w ? 0 : 2;
+            else if (!both_s && mi->res_cp == '1') outcome = as_w ? 2 : 0;
+            else if (!both_s && mi->res_cp == '0') outcome = as_w ? 0 : 2;
             if (outcome >= 0) appendStringInfo(&out, ",\"outcome\":%d}", outcome);
             else appendStringInfoString(&out, ",\"outcome\":null}");
         }

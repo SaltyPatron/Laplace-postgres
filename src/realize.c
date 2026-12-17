@@ -42,8 +42,20 @@ static void text_frontier_row(const lp_id *id,Datum path,Datum mask,void *contex
         else if(p.n>=2){
             const lp_highway *hw=lp_pg_highway();
             if(hw){
-                lp_id c0=lp_path_id(p,0),c1=lp_path_id(p,1);
-                if(lp_highway_contains(hw,&c0) && lp_highway_contains(hw,&c1)){
+                /* Only treat an un-masked path as a highway tuple when its leading children
+                 * are all multi-codepoint highway codes (run == 1). Single codepoints like 'r'
+                 * paired with ISO-639 morphemes like 'ing' ("ringing" = [r, ing x 2]) are
+                 * ordinary text surfaces, never highway tuples. */
+                bool all_hw=true;
+                size_t check=p.n<4?p.n:4;
+                for(size_t i=0;i<check;i++){
+                    lp_id ci=lp_path_id(p,i);
+                    if(lp_path_run(p,i)>1 || lp_tier0_codepoint(lp_pg_tier0(),&ci)>=0 || !lp_highway_contains(hw,&ci)){
+                        all_hw=false;
+                        break;
+                    }
+                }
+                if(all_hw){
                     if(p.n>16)opaque=true;
                     else tuple=true;
                 }

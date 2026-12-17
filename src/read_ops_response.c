@@ -200,10 +200,10 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_response_field: keep must be >= 1 (got %d)", keep)));
     }
-    if (max_rounds < 1 || max_rounds > 4) {
+    if (max_rounds < 1 || max_rounds > 8) {
         if (pref_lang_str) pfree(pref_lang_str);
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                        errmsg("laplace_response_field: max_rounds must be between 1 and 4 (got %d)", max_rounds)));
+                        errmsg("laplace_response_field: max_rounds must be between 1 and 8 (got %d)", max_rounds)));
     }
     if (nearest < 0) {
         if (pref_lang_str) pfree(pref_lang_str);
@@ -255,8 +255,8 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
 
         /* ---- Round 1: strands (route 0) ---- */
         int64 r1_fan = pref_lang.active
-            ? Min(Max((int64)keep * 2, (int64)128), (int64)1024)
-            : Min(Max((int64)keep * 2, (int64)128), (int64)512);
+            ? Max((int64)keep * 2, (int64)256)
+            : Max((int64)keep * 2, (int64)128);
         RfStrandCollect sc1 = { .anchors = seeds, .nanchors = nocc };
         lp_pg_claims_each_direct(seeds, nocc, r1_fan, UINT64_C(1),
                                  NULL, 0, 0, NULL, 0, 0, NULL, 0,
@@ -427,9 +427,10 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
         }
 
         /* ---- Rounds 2..max_rounds: strictly balanced per occurrence ---- */
-        int per_occ_seed_cap = Max(4, Min((keep + nocc - 1) / nocc, 12));
+        int base_seed = (keep + nocc - 1) / nocc;
+        int per_occ_seed_cap = (keep <= 24) ? Max(4, Min(base_seed, 12)) : Max(12, base_seed);
         if (per_occ_seed_cap > keep) per_occ_seed_cap = keep;
-        int per_occ_row_cap = Min(Max(keep, 64), 256);
+        int per_occ_row_cap = Max(keep, 64);
 
         for (int32 rnd = 2; rnd <= max_rounds; rnd++) {
             CHECK_FOR_INTERRUPTS();
@@ -558,7 +559,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
             lp_id *rseed_ids = palloc(sizeof(lp_id) * rseeds.n);
             for (size_t i = 0; i < rseeds.n; i++) rseed_ids[i] = rseeds.v[i].id;
 
-            int64 r_fan = Min(Max((int64)keep, (int64)48), (int64)96);
+            int64 r_fan = Max((int64)keep, (int64)48);
             RfStrandCollect scr = { .anchors = rseed_ids, .nanchors = (int)rseeds.n };
             lp_pg_claims_each_direct(rseed_ids, (int)rseeds.n, r_fan, UINT64_C(1),
                                      NULL, 0, 0, NULL, 0, 0, NULL, 0,
