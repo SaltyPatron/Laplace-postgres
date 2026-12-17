@@ -622,6 +622,10 @@ Datum laplace_entity_web(PG_FUNCTION_ARGS)
                     rel = id_traj;
                 }
 
+                if (lp_id_eq(&target, &at->id)) continue;
+                const lp_reached *prev = lp_frontier_find(f, &target);
+                if (prev && prev->closed && prev->cost <= at->cost) continue;
+
                 used[e]++;
                 WebCandidate cand = { at, cl, target, rel };
                 lp_push(&cands, cand);

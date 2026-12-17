@@ -277,6 +277,7 @@ typedef struct {
 
 typedef struct {
     lp_idmap *by_claim;      /* claim -> LexRow */
+    lp_id term;              /* root seed term; suppress circular echoes returning to term */
     int32 hop;
     const BridgeAnchor *bridges; /* NULL for hop 1 */
     int nbridges;
@@ -300,6 +301,7 @@ static void lex_claim_hit(const PgClaimHit *hit, void *context)
     Geo g = geo_of(hit->path);
     lp_id part[4];
     if (lp_path_len(g.p) != 3 || lp_path_expand(g.p, part, 4) != 3) return;
+    if (lp_id_eq(&part[2], &c->term)) return;
 
     LexRow row = {
         .hop = c->hop,
@@ -387,7 +389,7 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
         int64 fan1 = Max((int64)lim * 4, (int64)64);
 
         /* Hop 1: direct [term, rel, obj] claims */
-        LexCollect c1 = { .by_claim = by_claim, .hop = 1, .bridges = NULL, .nbridges = 0 };
+        LexCollect c1 = { .by_claim = by_claim, .term = term, .hop = 1, .bridges = NULL, .nbridges = 0 };
         lp_pg_claims_each_direct(&term, 1, fan1, claim_mask,
                                  NULL, 0, 1,
                                  has_rels ? rel_ids : NULL, has_rels ? nrels : 0,
@@ -407,7 +409,7 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
                 bids[i] = barr[i].bridge_id;
             }
             int64 fan2 = Max((int64)lim * 2, (int64)32);
-            LexCollect c2 = { .by_claim = by_claim, .hop = 2, .bridges = barr, .nbridges = (int)nb };
+            LexCollect c2 = { .by_claim = by_claim, .term = term, .hop = 2, .bridges = barr, .nbridges = (int)nb };
             lp_pg_claims_each_direct(bids, (int)nb, fan2, claim_mask,
                                      NULL, 0, 1,
                                      has_rels ? rel_ids : NULL, has_rels ? nrels : 0,

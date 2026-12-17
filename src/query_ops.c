@@ -437,6 +437,8 @@ void lp_pg_q_run_frontier_pull(const lp_id *seeds, int nseeds, const lp_id *goal
             if (require_directed && !is_fwd) continue;
             lp_id target = is_fwd ? cr->obj : cr->subj;
             if (lp_id_eq(&target, &at->id)) continue;
+            const lp_reached *prev = lp_frontier_find(f, &target);
+            if (prev && prev->closed && prev->cost <= at->cost) continue;
 
             used[cr->src_idx]++;
             lp_rating gr = { cr->rating, cr->deviation, cr->volatility };
