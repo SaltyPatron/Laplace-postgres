@@ -519,7 +519,7 @@ BEGIN
     p_geom := ST_SetPoint(p_geom, 1, ST_MakePoint(ST_X(ST_PointN(p_geom, 2)), ST_Y(ST_PointN(p_geom, 2)), ST_Z(ST_PointN(p_geom, 2)), m_tuple));
     INSERT INTO entity (id, coord, hilbert, mask)
       SELECT w_rec1, coord, hilbert, 0 FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
-    INSERT INTO physicality (entity, tier, path, mask) VALUES (w_rec1, 6, p_geom, 0) ON CONFLICT DO NOTHING;
+    INSERT INTO physicality (entity, tier, path, mask) VALUES (w_rec1, 6, p_geom, 0::bigint) ON CONFLICT DO NOTHING;
 
     -- Game rec 2: [meta2(TUPLE), raw2] (replays = false)
     w_rec2 := laplace_compose(ARRAY[w_meta2, w_raw2]);
@@ -527,7 +527,7 @@ BEGIN
     p_geom := ST_SetPoint(p_geom, 0, ST_MakePoint(ST_X(ST_PointN(p_geom, 1)), ST_Y(ST_PointN(p_geom, 1)), ST_Z(ST_PointN(p_geom, 1)), m_tuple));
     INSERT INTO entity (id, coord, hilbert, mask)
       SELECT w_rec2, coord, hilbert, 0 FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
-    INSERT INTO physicality (entity, tier, path, mask) VALUES (w_rec2, 6, p_geom, 0) ON CONFLICT DO NOTHING;
+    INSERT INTO physicality (entity, tier, path, mask) VALUES (w_rec2, 6, p_geom, 0::bigint) ON CONFLICT DO NOTHING;
 
     res_j := public.laplace_chess_player(
       ARRAY[blake3_send(w_alice), blake3_send(w_alice_alias)],
@@ -654,6 +654,38 @@ BEGIN
       SELECT w_code_file, coord, hilbert, laplace_mask_slot('kind', 'file') FROM entity WHERE id = w_fn_unit ON CONFLICT DO NOTHING;
     INSERT INTO physicality(entity, tier, path, mask)
       VALUES (w_code_file, 4, meta_geom, laplace_mask_slot('kind', 'file')) ON CONFLICT DO NOTHING;
+    -- A one-field metadata record collapses to the key/value pair itself.
+    IF (SELECT count(*) FROM laplace_file_metadata(ARRAY[w_code_file,w_fn_unit,w_code_file])
+        WHERE is_file AND pathname = 'src/' || tag || '_engine.c') <> 2 OR
+       (SELECT is_file FROM laplace_file_metadata(ARRAY[w_fn_unit])) IS DISTINCT FROM false THEN
+      RAISE EXCEPTION 'metadata lost a repeated file or classified its contents as a file';
+    END IF;
+    DECLARE
+      leaf_name blake3 := pg_temp.put_text(tag || '.lean');
+      segment blake3 := pg_temp.put_text('proof');
+      full_path blake3 := pg_temp.put_node(array_fill(segment, ARRAY[260]) || ARRAY[leaf_name]);
+      pkg blake3 := pg_temp.put_node(ARRAY[pg_temp.put_text('packaging'),pg_temp.put_text('tar')]);
+      info blake3 := pg_temp.put_node(ARRAY[
+        pg_temp.put_node(ARRAY[w_pathname,full_path]),
+        pg_temp.put_node(ARRAY[pg_temp.put_text('filename'),leaf_name]),
+        pg_temp.put_node(ARRAY[pg_temp.put_text('syntax'),pg_temp.put_text('lean')])]);
+      packaged blake3;
+      direct blake3;
+      long_name text := repeat('proof/',200) || tag || '.lean';
+    BEGIN
+      FOR depth IN 1..7 LOOP
+        info := pg_temp.put_node(ARRAY[info,pkg]);
+      END LOOP;
+      packaged := pg_temp.put_node(ARRAY[info,w_fn_unit],laplace_mask_slot('kind','file'));
+      direct := pg_temp.put_node(ARRAY[pg_temp.put_node(ARRAY[w_pathname,pg_temp.put_text(long_name)]),
+                                       w_fn_unit],laplace_mask_slot('kind','file'));
+      IF NOT EXISTS (SELECT FROM laplace_file_metadata(ARRAY[packaged,full_path,info])
+                     WHERE entity=packaged AND is_file AND filename=tag || '.lean' AND syntax='lean'
+                       AND pathname=repeat('proof/',260) || tag || '.lean') OR
+         (SELECT pathname FROM laplace_file_metadata(ARRAY[direct])) IS DISTINCT FROM long_name THEN
+        RAISE EXCEPTION 'metadata lost a packaging layer, pathname bytes or repeated path segments';
+      END IF;
+    END;
     SELECT count(*) INTO n_found FROM public.laplace_search_code(
       ARRAY[blake3_send(w_fn_tok1), blake3_send(w_fn_tok2)], '_engine.c', 10, 0)
       WHERE file_path = ('src/' || tag || '_engine.c') AND matched_keys = 3;

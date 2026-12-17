@@ -275,7 +275,7 @@ Geo lp_pg_geo_general_zm(Datum d, uint32 root_type){
         pfree(ewkb);
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("laplace: expected a complete GeometryZM")));
     }
-    Geo r = { .type = root_type, .p = { NULL, 0 } };
+    Geo r = { .type = root_type, .p = { NULL, 0 }, .owned = false };
     if (info.vertices > 0) {
         if (info.vertices > MaxAllocSize / (4 * sizeof(double))) {
             pfree(ewkb);
@@ -285,6 +285,7 @@ Geo lp_pg_geo_general_zm(Datum d, uint32 root_type){
         GeoSpanGather gather = { buf, 0 };
         lp_ewkb_visit((const uint8 *)VARDATA_ANY(ewkb), VARSIZE_ANY_EXHDR(ewkb), gather_zm_span, &gather, NULL);
         r.p = lp_path_block(buf, gather.at);
+        r.owned = true;
     }
     pfree(ewkb);
     return r;

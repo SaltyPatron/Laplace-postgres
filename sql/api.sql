@@ -1248,3 +1248,13 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_knn4d_masked(
     OUT distance double precision) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_knn4d_masked';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_file_metadata(
+    ids @extschema@.blake3[],
+    OUT entity @extschema@.blake3,
+    OUT pathname text,
+    OUT filename text,
+    OUT syntax text,
+    OUT is_file boolean) RETURNS SETOF record
+    LANGUAGE c STABLE STRICT ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_file_metadata';
