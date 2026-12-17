@@ -645,10 +645,10 @@ static bool render_preview(PreviewRenderCtx *rc, const lp_id *id, int depth,
     {
         StringInfoData sb;
         initStringInfo(&sb);
-        bool truncated = (pn->raw_n > pn->nkid);
-        int limit_chars = max_chars;
         uint32 max_k = pn->nkid < PREVIEW_TEXT_CAP ? pn->nkid : PREVIEW_TEXT_CAP;
-        if (pn->nkid > max_k) truncated = true;
+        bool truncated = (pn->raw_n > pn->nkid) || (pn->nkid > max_k);
+        bool overflow = false;
+        int limit_chars = max_chars;
         for (uint32 k = 0; k < max_k; k++) {
             int used = utf8_count_chars(sb.data, sb.len);
             if (used >= limit_chars) { truncated = true; break; }
@@ -660,12 +660,13 @@ static bool render_preview(PreviewRenderCtx *rc, const lp_id *id, int depth,
                     appendBinaryStringInfo(&sb, part.data, part.len);
                     if (utf8_count_chars(sb.data, sb.len) > limit_chars) {
                         truncated = true;
+                        overflow = true;
                         break;
                     }
                 }
             }
             pfree(part.data);
-            if (truncated) break;
+            if (overflow) break;
         }
         if (sb.len > 0) {
             int chars = utf8_count_chars(sb.data, sb.len);

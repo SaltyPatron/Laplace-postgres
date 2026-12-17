@@ -864,6 +864,22 @@ BEGIN
           RAISE EXCEPTION 'laplace_preview_labels Tier-0 or NULL mismatch: %, %', prev_arr[6], prev_arr[7];
         END IF;
 
+        -- Long plain-text sentence (>32 vertices) must preview multiple leading tokens, never break at vertex 0
+        DECLARE
+          long_parts blake3[] := ARRAY[]::blake3[];
+          w_long_sent blake3;
+          long_prev text;
+        BEGIN
+          FOR idx IN 1..20 LOOP
+            long_parts := long_parts || ARRAY[pg_temp.put_text('tok' || idx::text), laplace_cp_id(32)];
+          END LOOP;
+          w_long_sent := pg_temp.put_node(long_parts);
+          long_prev := (public.laplace_preview_labels(ARRAY[blake3_send(w_long_sent)], 64))[1];
+          IF long_prev IS NULL OR long_prev NOT LIKE 'tok1 tok2 tok3 tok4%' THEN
+            RAISE EXCEPTION 'laplace_preview_labels truncated long plain sentence prematurely: %', long_prev;
+          END IF;
+        END;
+
         BEGIN
           PERFORM public.laplace_preview_labels(ARRAY[blake3_send(w_trunk)], 4);
           RAISE EXCEPTION 'laplace_preview_labels failed to reject max_chars=4';
