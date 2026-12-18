@@ -561,7 +561,15 @@ Datum laplace_merge_stage(PG_FUNCTION_ARGS)
         pfree(probe_ids); pfree(probe_tiers); pfree(probe_idx); pfree(probe_res);
     }
 
-    for (size_t i = 0; i < erows.n; i++) if (erows.v[i].present) lp_push(&e_exist, erows.v[i]);
+    for (size_t i = 0; i < erows.n; i++) {
+        if (!erows.v[i].present) continue;
+        /* On tier-free entity(id PK), an existing row carrying neither carrier/hilbert
+         * checks nor nonzero entity mask bits is a mathematical no-op: avoid millions
+         * of redundant PK probes and random heap fetches on retries/overlapping corpora. */
+        if (!has_ent_tier && erows.v[i].carrier_null && erows.v[i].hilbert_null && erows.v[i].mask.w[0] == 0)
+            continue;
+        lp_push(&e_exist, erows.v[i]);
+    }
     for (size_t i = 0; i < prows.n; i++) if (prows.v[i].present) lp_push(&p_exist, prows.v[i]);
 
     HASHCTL hctl = {.keysize = sizeof(Oid), .entrysize = sizeof(Oid)};

@@ -223,7 +223,7 @@ void lp_pg_fi_indexed_keys_until(Relation parent, const char *column, PresenceKe
         || key->partattrs[0] != attribute)) || (!key && parent->rd_rel->relkind != RELKIND_RELATION))
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("Native presence requires canonical ID range partitions")));
     Oid native_id = get_atttype(target, attribute);
-    size_t array_ids = (MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id);
+    size_t array_ids = Min((MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id), (size_t)65536u);
 
     if (by_tier) {
         lp_sort(keys, (size_t)count, sizeof(*keys), lp_pg_fi_presence_order);

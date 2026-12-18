@@ -497,9 +497,44 @@ static int publish_attest_cmp(const void *a, const void *b)
     return x->has_lin ? lp_id_cmp(&x->lineage, &y->lineage) : 0;
 }
 
+static void fold_publish_attest_items(MeasureAttestItemVec *items)
+{
+    if (items->n <= 1) return;
+    lp_sort(items->v, items->n, sizeof(*items->v), publish_attest_cmp);
+    size_t keep = 0;
+    for (size_t i = 0; i < items->n; i++) {
+        if (keep > 0 && items->v[keep - 1].partition == items->v[i].partition
+            && lp_id_eq(&items->v[keep - 1].claim, &items->v[i].claim)
+            && lp_id_eq(&items->v[keep - 1].witness, &items->v[i].witness)
+            && items->v[keep - 1].has_lin == items->v[i].has_lin
+            && (!items->v[i].has_lin || lp_id_eq(&items->v[keep - 1].lineage, &items->v[i].lineage))) {
+            MeasureAttestItem *dst = &items->v[keep - 1];
+            const MeasureAttestItem *src = &items->v[i];
+            int64 total_games = dst->games + src->games;
+            double dst_wins = dst->has_wins ? dst->wins : dst->score * (double)dst->games;
+            double src_wins = src->has_wins ? src->wins : src->score * (double)src->games;
+            double total_wins = dst_wins + src_wins;
+            dst->games = total_games;
+            dst->tokens += src->tokens;
+            dst->wins = total_wins;
+            dst->has_wins = (dst->has_wins && src->has_wins);
+            dst->score = total_games > 0 ? fmin(1.0, fmax(0.0, total_wins / (double)total_games)) : 0.0;
+            if (src->has_pos && (!dst->has_pos || src->pos < dst->pos)) { dst->pos = src->pos; dst->has_pos = true; }
+            if (src->has_trust) {
+                dst->trust = dst->has_trust ? fmax(dst->trust, src->trust) : src->trust;
+                dst->has_trust = true;
+            }
+        } else {
+            items->v[keep++] = items->v[i];
+        }
+    }
+    items->n = keep;
+}
+
 static void scan_pending_leaf(Oid scan_oid, Oid native_id, Oid att_oid, PartitionKey att_pkey, PartitionDesc att_pdesc,
-                              Snapshot snap, uint16_t bucket_mask, bool has_wit_override, const lp_id *wit_override,
-                              MeasureAttestItemVec *items)
+                              Snapshot snap, uint16_t bucket_mask, uint16_t sub_mask,
+                              bool has_wit_override, const lp_id *wit_override,
+                              MeasureAttestItemVec *items, size_t *fold_threshold)
 {
     Relation rel = table_open(scan_oid, AccessShareLock);
     if (rel->rd_rel->relkind != RELKIND_RELATION || rel->rd_rel->relpersistence != RELPERSISTENCE_UNLOGGED) {
@@ -532,6 +567,7 @@ static void scan_pending_leaf(Oid scan_oid, Oid native_id, Oid att_oid, Partitio
         if (nc) lp_pg_attr_series_invalid();
         memcpy(m.claim.b, DatumGetPointer(v), sizeof(lp_id));
         if (!((bucket_mask >> (m.claim.b[0] >> 4)) & 1u)) { ExecClearTuple(pslot); continue; }
+        if (sub_mask != 0xFFFFu && !((sub_mask >> (m.claim.b[0] & 0x0Fu)) & 1u)) { ExecClearTuple(pslot); continue; }
         if (has_wit_override) {
             m.witness = *wit_override;
         } else {
@@ -562,6 +598,12 @@ static void scan_pending_leaf(Oid scan_oid, Oid native_id, Oid att_oid, Partitio
         m.has_trust = true;
         m.partition = lp_pg_enrichment_partition(att_oid, att_pkey, att_pdesc, PointerGetDatum(&m.claim));
         lp_push(items, m);
+        if (items->n >= *fold_threshold) {
+            fold_publish_attest_items(items);
+            size_t next_thresh = items->n + 262144u;
+            if (next_thresh < 524288u) next_thresh = 524288u;
+            *fold_threshold = next_thresh;
+        }
         ExecClearTuple(pslot);
     }
     ExecDropSingleTupleTableSlot(pslot);
@@ -610,9 +652,19 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
         bucket_mask = (uint16_t)raw_mask;
     }
 
+    uint16_t sub_mask = 0xFFFFu;
+    if (PG_NARGS() > 5 && !PG_ARGISNULL(5)) {
+        int32 raw_sub = PG_GETARG_INT32(5);
+        if (raw_sub < 0 || raw_sub > 0xFFFF)
+            ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                            errmsg("laplace_stage_publish_attestations: sub_mask must be in 0..65535")));
+        sub_mask = (uint16_t)raw_sub;
+    }
+
     MeasureAttestItemVec items = {0};
+    size_t fold_threshold = 524288u;
     Snapshot snap = GetActiveSnapshot();
-    if (bucket_mask != 0) {
+    if (bucket_mask != 0 && sub_mask != 0) {
         if (pending_partitioned) {
             PartitionKey ppkey = RelationGetPartitionKey(pending_rel);
             PartitionDesc ppdesc = ppkey ? RelationGetPartitionDesc(pending_rel, true) : NULL;
@@ -632,10 +684,10 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
             }
             for (int k = 0; k < nt; k++)
                 scan_pending_leaf(targets[k], native_id, att_oid, pkey, pdesc, snap,
-                                  bucket_mask, has_wit_override, &wit_override, &items);
+                                  bucket_mask, sub_mask, has_wit_override, &wit_override, &items, &fold_threshold);
         } else {
             scan_pending_leaf(pending_oid, native_id, att_oid, pkey, pdesc, snap,
-                              bucket_mask, has_wit_override, &wit_override, &items);
+                              bucket_mask, sub_mask, has_wit_override, &wit_override, &items, &fold_threshold);
         }
     }
     table_close(pending_rel, NoLock);
@@ -690,7 +742,8 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
                 .lineage = inf->lineage,
                 .has_lineage = inf->has_lin ? 1 : 0
             };
-            if (bucket_mask == 0xFFFFu || ((bucket_mask >> (inf->id.b[0] >> 4)) & 1u))
+            if ((bucket_mask == 0xFFFFu || ((bucket_mask >> (inf->id.b[0] >> 4)) & 1u))
+                && (sub_mask == 0xFFFFu || ((sub_mask >> (inf->id.b[0] & 0x0Fu)) & 1u)))
                 lp_push(&to_reg, *inf);
         }
         if (to_reg.n > 0) lp_pg_attr_upsert_witness_registrations(to_reg.v, to_reg.n, native_id);
@@ -710,35 +763,7 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
         }
         lp_idmap_free(reg_map);
 
-        lp_sort(items.v, items.n, sizeof(*items.v), publish_attest_cmp);
-        size_t keep = 0;
-        for (size_t i = 0; i < items.n; i++) {
-            if (keep > 0 && items.v[keep - 1].partition == items.v[i].partition
-                && lp_id_eq(&items.v[keep - 1].claim, &items.v[i].claim)
-                && lp_id_eq(&items.v[keep - 1].witness, &items.v[i].witness)
-                && items.v[keep - 1].has_lin == items.v[i].has_lin
-                && (!items.v[i].has_lin || lp_id_eq(&items.v[keep - 1].lineage, &items.v[i].lineage))) {
-                MeasureAttestItem *dst = &items.v[keep - 1];
-                const MeasureAttestItem *src = &items.v[i];
-                int64 total_games = dst->games + src->games;
-                double dst_wins = dst->has_wins ? dst->wins : dst->score * (double)dst->games;
-                double src_wins = src->has_wins ? src->wins : src->score * (double)src->games;
-                double total_wins = dst_wins + src_wins;
-                dst->games = total_games;
-                dst->tokens += src->tokens;
-                dst->wins = total_wins;
-                dst->has_wins = (dst->has_wins && src->has_wins);
-                dst->score = total_games > 0 ? fmin(1.0, fmax(0.0, total_wins / (double)total_games)) : 0.0;
-                if (src->has_pos && (!dst->has_pos || src->pos < dst->pos)) { dst->pos = src->pos; dst->has_pos = true; }
-                if (src->has_trust) {
-                    dst->trust = dst->has_trust ? fmax(dst->trust, src->trust) : src->trust;
-                    dst->has_trust = true;
-                }
-            } else {
-                items.v[keep++] = items.v[i];
-            }
-        }
-        items.n = keep;
+        fold_publish_attest_items(&items);
 
         /* Count distinct (witness, claim) admitted for new witnesses directly from sorted items. */
         if (new_wmap && lp_idmap_count(new_wmap) > 0) {
@@ -751,7 +776,7 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
             }
         }
 
-        size_t array_ids = (MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id);
+        size_t array_ids = Min((MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id), (size_t)LP_PG_SEARCH_ARRAY_CHUNK);
         for (size_t begin = 0; begin < items.n;) {
             CHECK_FOR_INTERRUPTS();
             size_t end = begin + 1;
@@ -877,10 +902,10 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
         if (derived_claims && lp_idmap_count(derived_claims) > 0)
             consensus_rows = lp_pg_attr_attest_stage_core(InvalidOid, native_id, derived_claims, derived_buckets);
         if (derived_claims) lp_idmap_free(derived_claims);
-    } else if (OidIsValid(affected_oid) && bucket_mask != 0) {
+    } else if (OidIsValid(affected_oid) && bucket_mask != 0 && sub_mask != 0) {
         lp_idmap *claims = lp_idmap_new();
         uint16_t buckets = 0;
-        lp_pg_attr_collect_stage_claims_masked(affected_oid, native_id, bucket_mask, claims, &buckets);
+        lp_pg_attr_collect_stage_claims_masked(affected_oid, native_id, bucket_mask, sub_mask, claims, &buckets);
         if (lp_idmap_count(claims) > 0)
             consensus_rows = lp_pg_attr_attest_stage_core(InvalidOid, native_id, claims, buckets);
         lp_idmap_free(claims);

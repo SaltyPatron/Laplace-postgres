@@ -39,7 +39,7 @@ static void record_series_observation(PgSeriesBatch *batch, const lp_id *claim, 
     lp_push(&batch->observations, o);
 }
 
-void lp_pg_attr_collect_stage_claims_masked(Oid relid, Oid native_id, uint16_t bucket_mask,
+void lp_pg_attr_collect_stage_claims_masked(Oid relid, Oid native_id, uint16_t bucket_mask, uint16_t sub_mask,
                                             lp_idmap *claims, uint16_t *buckets_out)
 {
     Relation rel = table_open(relid, AccessShareLock);
@@ -56,6 +56,7 @@ void lp_pg_attr_collect_stage_claims_masked(Oid relid, Oid native_id, uint16_t b
         memcpy(claim.b, DatumGetPointer(val), sizeof(lp_id));
         uint16_t bit = (uint16_t)(1u << (claim.b[0] >> 4));
         if (!(bucket_mask & bit)) { ExecClearTuple(slot); continue; }
+        if (sub_mask != 0xFFFFu && !((sub_mask >> (claim.b[0] & 0x0Fu)) & 1u)) { ExecClearTuple(slot); continue; }
         lp_idmap_put(claims, &claim, NULL);
         if (buckets_out) *buckets_out |= bit;
         ExecClearTuple(slot);
@@ -67,7 +68,7 @@ void lp_pg_attr_collect_stage_claims_masked(Oid relid, Oid native_id, uint16_t b
 
 void lp_pg_attr_collect_stage_claims(Oid relid, Oid native_id, lp_idmap *claims, uint16_t *buckets_out)
 {
-    lp_pg_attr_collect_stage_claims_masked(relid, native_id, 0xFFFFu, claims, buckets_out);
+    lp_pg_attr_collect_stage_claims_masked(relid, native_id, 0xFFFFu, 0xFFFFu, claims, buckets_out);
 }
 
 static void scan_pending_for_claims(Oid pending_oid, Oid native_id, PgSeriesBatch *batch)
@@ -374,7 +375,7 @@ int64 lp_pg_attr_write_consensus_items(ConsensusWriteItem *items, size_t count, 
 
     const Oid *parts = NULL, *pks = NULL;
     int nparts = lp_pg_canonical_partitions("consensus", &parts, &pks, NULL, NULL);
-    size_t array_ids = (MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id);
+    size_t array_ids = Min((MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id), (size_t)LP_PG_SEARCH_ARRAY_CHUNK);
     int64 affected = 0;
 
     for (size_t begin = 0; begin < count;) {
@@ -461,38 +462,87 @@ int64 lp_pg_attr_write_consensus_items(ConsensusWriteItem *items, size_t count, 
 
 int64 lp_pg_attr_attest_stage_core(Oid pending_oid, Oid native_id, lp_idmap *claims, uint16_t buckets)
 {
-    if (lp_idmap_count(claims) == 0) return 0;
+    size_t total = lp_idmap_count(claims);
+    if (total == 0) return 0;
 
     for (int h = 0; h < 16; h++)
         if (buckets & (uint16_t)(1u << h))
             DirectFunctionCall2(pg_advisory_xact_lock_int4, Int32GetDatum(1279348803), Int32GetDatum(h));
 
     int64 affected = 0;
-    PgEvaluatedSeries eval = {0};
     PushActiveSnapshot(GetTransactionSnapshot());
     PG_TRY(); {
-        lp_pg_attr_eval_series_for_claims(pending_oid, native_id, claims, CurrentMemoryContext, &eval);
-        if (eval.count > 0) {
-            ConsensusWriteItem *items = palloc_extended(sizeof(*items) * eval.count, MCXT_ALLOC_HUGE);
-            for (size_t i = 0; i < eval.count; i++) {
-                items[i] = (ConsensusWriteItem){
-                    .claim = eval.claims[i],
-                    .standing = eval.standings[i],
-                    .present = eval.present[i],
-                    .partition = InvalidOid,
-                    .orig_idx = i
-                };
+        if (total <= LP_PG_CONSENSUS_CHUNK_CLAIMS) {
+            PgEvaluatedSeries eval = {0};
+            lp_pg_attr_eval_series_for_claims(pending_oid, native_id, claims, CurrentMemoryContext, &eval);
+            if (eval.count > 0) {
+                ConsensusWriteItem *items = palloc_extended(sizeof(*items) * eval.count, MCXT_ALLOC_HUGE);
+                for (size_t i = 0; i < eval.count; i++) {
+                    items[i] = (ConsensusWriteItem){
+                        .claim = eval.claims[i],
+                        .standing = eval.standings[i],
+                        .present = eval.present[i],
+                        .partition = InvalidOid,
+                        .orig_idx = i
+                    };
+                }
+                affected = lp_pg_attr_write_consensus_items(items, eval.count, native_id);
+                pfree(items);
             }
-            affected = lp_pg_attr_write_consensus_items(items, eval.count, native_id);
-            pfree(items);
+            if (eval.claims) pfree(eval.claims);
+            if (eval.standings) pfree(eval.standings);
+            if (eval.present) pfree(eval.present);
+        } else {
+            /* Bound per-wave consensus evaluation and B-tree upsert memory on multi-million-claim
+             * ingests while keeping each 64K-claim wave ordered by ID for sequential leaf access. */
+            lp_id *sorted = palloc_extended(sizeof(lp_id) * total, MCXT_ALLOC_HUGE);
+            memcpy(sorted, lp_idmap_keys(claims), sizeof(lp_id) * total);
+            lp_sort(sorted, total, sizeof(lp_id), lp_id_cmp);
+
+            MemoryContext caller = CurrentMemoryContext;
+            MemoryContext chunk_ctx = AllocSetContextCreate(caller, "Native consensus chunk", ALLOCSET_DEFAULT_SIZES);
+            lp_idmap *chunk_claims = NULL;
+            PG_TRY(); {
+                for (size_t off = 0; off < total; off += LP_PG_CONSENSUS_CHUNK_CLAIMS) {
+                    CHECK_FOR_INTERRUPTS();
+                    size_t nchunk = Min((size_t)LP_PG_CONSENSUS_CHUNK_CLAIMS, total - off);
+                    chunk_claims = lp_idmap_new();
+                    for (size_t i = 0; i < nchunk; i++)
+                        lp_idmap_put(chunk_claims, &sorted[off + i], NULL);
+
+                    MemoryContextSwitchTo(chunk_ctx);
+                    PgEvaluatedSeries eval = {0};
+                    lp_pg_attr_eval_series_for_claims(pending_oid, native_id, chunk_claims, chunk_ctx, &eval);
+                    lp_idmap_free(chunk_claims);
+                    chunk_claims = NULL;
+
+                    if (eval.count > 0) {
+                        ConsensusWriteItem *items = palloc_extended(sizeof(*items) * eval.count, MCXT_ALLOC_HUGE);
+                        for (size_t i = 0; i < eval.count; i++) {
+                            items[i] = (ConsensusWriteItem){
+                                .claim = eval.claims[i],
+                                .standing = eval.standings[i],
+                                .present = eval.present[i],
+                                .partition = InvalidOid,
+                                .orig_idx = i
+                            };
+                        }
+                        affected += lp_pg_attr_write_consensus_items(items, eval.count, native_id);
+                    }
+                    MemoryContextSwitchTo(caller);
+                    MemoryContextReset(chunk_ctx);
+                }
+            } PG_FINALLY(); {
+                if (chunk_claims) lp_idmap_free(chunk_claims);
+                MemoryContextSwitchTo(caller);
+                MemoryContextDelete(chunk_ctx);
+                pfree(sorted);
+            } PG_END_TRY();
         }
     } PG_FINALLY(); {
         PopActiveSnapshot();
     } PG_END_TRY();
 
-    if (eval.claims) pfree(eval.claims);
-    if (eval.standings) pfree(eval.standings);
-    if (eval.present) pfree(eval.present);
     return affected;
 }
 
@@ -750,7 +800,7 @@ int64 lp_pg_attr_accumulate_series_core(Oid pending_oid, Oid delta_oid, Oid affe
         Oid eq_op = get_opfamily_member(idx->rd_opfamily[0], native_id, native_id, BTEqualStrategyNumber);
         RegProcedure eq_proc = get_opcode(eq_op);
         IndexScanDesc iscan = index_beginscan(w.rel, idx, w.snap, NULL, 1, 0);
-        size_t array_ids = (MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id);
+        size_t array_ids = Min((MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id), (size_t)LP_PG_SEARCH_ARRAY_CHUNK);
         for (size_t off = 0; off < nprobe; off += array_ids) {
             CHECK_FOR_INTERRUPTS();
             size_t chunk = Min(array_ids, nprobe - off);
@@ -862,7 +912,7 @@ int64 lp_pg_attr_accumulate_series_core(Oid pending_oid, Oid delta_oid, Oid affe
             Oid eq_op = get_opfamily_member(aidx->rd_opfamily[0], native_id, native_id, BTEqualStrategyNumber);
             RegProcedure eq_proc = get_opcode(eq_op);
             IndexScanDesc ascan = index_beginscan(aw_rel.rel, aidx, aw_rel.snap, NULL, 1, 0);
-            size_t array_ids = (MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id);
+            size_t array_ids = Min((MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id), (size_t)LP_PG_SEARCH_ARRAY_CHUNK);
             for (size_t off = 0; off < nu; off += array_ids) {
                 CHECK_FOR_INTERRUPTS();
                 size_t chunk = Min(array_ids, nu - off);

@@ -390,6 +390,70 @@ BEGIN
 END $$;
 ROLLBACK TO direct_partitioned_pending;
 DO $$
+DECLARE c_lo blake3; c_hi blake3; cand blake3; b_idx int; b_mask int;
+        w_part blake3 := pg_temp.series_node(ARRAY[laplace_id('lpcheckxsource'), laplace_id('lpcheckxtwo')]);
+        prov blake3 := laplace_id('lpcheckxone');
+        i int; hx text; lo text; hi text; byte0 int;
+        pub1 record; pub2 record; expected record; got record;
+BEGIN
+  FOR i IN 1..2000 LOOP
+    cand := pg_temp.leaf(90000 + i);
+    byte0 := get_byte(decode(cand::text, 'hex'), 0);
+    IF c_lo IS NULL AND (byte0 & 15) < 8 THEN
+      c_lo := cand; b_idx := byte0 >> 4;
+    ELSIF c_lo IS NOT NULL AND c_hi IS NULL AND (byte0 >> 4) = b_idx AND (byte0 & 15) >= 8 THEN
+      c_hi := cand; EXIT;
+    END IF;
+  END LOOP;
+  IF c_lo IS NULL OR c_hi IS NULL THEN RAISE EXCEPTION 'failed to synthesize same-bucket sub_mask claims'; END IF;
+  b_mask := 1 << b_idx;
+  PERFORM laplace_ensure_stage();
+  CREATE TABLE stage.lp_pending_9999992 (
+    LIKE stage.attestation INCLUDING DEFAULTS,
+    wins double precision NOT NULL,
+    CHECK(games>0 AND games<=9007199254740992 AND wins>=0 AND wins<=games)
+  ) PARTITION BY RANGE (claim);
+  FOR i IN 0..15 LOOP
+    hx := to_hex(i);
+    lo := CASE WHEN i=0 THEN 'MINVALUE' ELSE quote_literal(hx||repeat('0',31)) END;
+    hi := CASE WHEN i=15 THEN 'MAXVALUE' ELSE quote_literal(to_hex(i+1)||repeat('0',31)) END;
+    EXECUTE format('CREATE UNLOGGED TABLE stage.lp_pending_9999992_%s PARTITION OF stage.lp_pending_9999992 FOR VALUES FROM (%s) TO (%s) WITH (autovacuum_enabled=false)', hx, lo, hi);
+  END LOOP;
+  PERFORM laplace_stage_own(9999992::bigint, ARRAY['stage.lp_pending_9999992'::regclass]);
+  INSERT INTO attestation(claim,witness,lineage,games,tokens,score,"position",trust)
+    VALUES (w_part, w_part, NULL, 0, 0, 0, NULL, 0.85);
+  INSERT INTO stage.lp_pending_9999992(claim,witness,lineage,games,tokens,score,trust,wins)
+    VALUES (c_lo, prov, NULL, 2, 2, 1.0, 0.85, 2.0),
+           (c_lo, prov, NULL, 3, 3, 0.0, 0.85, 0.0),
+           (c_hi, prov, NULL, 4, 4, 0.5, 0.85, 2.0);
+  SELECT * INTO pub1 FROM laplace_stage_publish_attestations('stage.lp_pending_9999992','stage.lp_pending_9999992',ARRAY[w_part],b_mask,w_part,255);
+  IF pub1.admitted <> 1 OR pub1.consensus_rows <> 1
+     OR NOT EXISTS (SELECT FROM attestation WHERE claim = c_lo AND witness = w_part AND games = 5 AND tokens = 5)
+     OR EXISTS (SELECT FROM attestation WHERE claim = c_hi AND witness = w_part) THEN
+    RAISE EXCEPTION 'sub_mask low wave leaked or missed rows: admitted=%, consensus=%', pub1.admitted, pub1.consensus_rows;
+  END IF;
+  SELECT * INTO pub2 FROM laplace_stage_publish_attestations('stage.lp_pending_9999992','stage.lp_pending_9999992',ARRAY[w_part],b_mask,w_part,65280);
+  IF pub2.admitted <> 1 OR pub2.consensus_rows <> 1
+     OR NOT EXISTS (SELECT FROM attestation WHERE claim = c_hi AND witness = w_part AND games = 4 AND tokens = 4) THEN
+    RAISE EXCEPTION 'sub_mask high wave mismatch: admitted=%, consensus=%', pub2.admitted, pub2.consensus_rows;
+  END IF;
+  SELECT rating, deviation, volatility, matches INTO got FROM consensus WHERE claim = c_lo;
+  SELECT rating, deviation, volatility, matches INTO expected FROM laplace_series(ARRAY[w_part], ARRAY[5::bigint], ARRAY[0.4::float8], ARRAY[0.85::float8]);
+  IF (got.rating, got.deviation, got.volatility, got.matches) IS DISTINCT FROM
+     (expected.rating, expected.deviation, expected.volatility, expected.matches) THEN
+    RAISE EXCEPTION 'sub_mask consensus differs from Native standing';
+  END IF;
+  BEGIN
+    PERFORM * FROM laplace_stage_publish_attestations('stage.lp_pending_9999992','stage.lp_pending_9999992',ARRAY[w_part],b_mask,w_part,-1);
+    RAISE EXCEPTION 'negative sub_mask accepted';
+  EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+  BEGIN
+    PERFORM * FROM laplace_stage_publish_attestations('stage.lp_pending_9999992','stage.lp_pending_9999992',ARRAY[w_part],b_mask,w_part,65536);
+    RAISE EXCEPTION 'out-of-range sub_mask accepted';
+  EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+END $$;
+ROLLBACK TO direct_partitioned_pending;
+DO $$
 DECLARE a blake3 := (SELECT id FROM series_claims WHERE name = 'a');
         b blake3 := (SELECT id FROM series_claims WHERE name = 'b');
         snapshot record; expected record; before_rows text; after_rows text;

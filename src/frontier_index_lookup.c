@@ -49,7 +49,7 @@ void lp_pg_lookup_witnesses(const lp_id *ids, size_t count, bool lineage, lp_pg_
     const Oid *parts = NULL, *aux = NULL;
     int nparts = lp_pg_canonical_partitions("attestation", &parts, NULL, &aux, NULL);
     Snapshot snap = GetActiveSnapshot();
-    size_t array_ids = (MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id);
+    size_t array_ids = Min((MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id), (size_t)65536u);
 
     for (size_t begin = 0; begin < nuniq;) {
         CHECK_FOR_INTERRUPTS();
@@ -116,7 +116,7 @@ static void scan_one_partition_sorted_keys(Relation parent, const char *column, 
         nu++;
         i = j;
     }
-    size_t array_ids = (MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id);
+    size_t array_ids = Min((MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id), (size_t)65536u);
     Relation table = table_open(part_oid, AccessShareLock);
     AttrNumber stored_attribute = get_attnum(part_oid, column);
     TupleConversionMap *conversion = lp_pg_tuple_conversion(RelationGetDescr(table), RelationGetDescr(parent));
@@ -754,7 +754,7 @@ void lp_pg_read_attestation_pk_present(const lp_id *claims, int n, const lp_idma
     const Oid *parts = NULL, *pks = NULL;
     int nparts = lp_pg_canonical_partitions("attestation", &parts, &pks, NULL, NULL);
     Snapshot snap = GetActiveSnapshot();
-    size_t array_ids = (MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id);
+    size_t array_ids = Min((MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id), (size_t)65536u);
 
     size_t start_n = out->n;
     lp_idmap *seen_wits = lp_idmap_new();

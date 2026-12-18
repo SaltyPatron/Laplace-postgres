@@ -253,21 +253,9 @@ uint64 lp_pg_enr_enrich_partition_rows(Oid partOid, Oid pkOid, Oid idtype, bool 
     AttrNumber a_hilbert = paths ? InvalidAttrNumber : get_attnum(partOid, "hilbert");
     AttrNumber a_carrier = get_attnum(partOid, paths ? "path" : "coord");
 
-    Datum *vals = palloc((Size)n * sizeof(Datum));
-    int nvals = 0;
-    for (size_t i = 0; i < n; i++) {
-        if (i == 0 || !lp_id_eq(&rows[i].id, &rows[i - 1].id))
-            vals[nvals++] = PointerGetDatum(&rows[i].id);
-    }
-    ArrayType *wanted = construct_array(vals, nvals, idtype, sizeof(lp_id), false, TYPALIGN_CHAR);
-    pfree(vals);
-
     Oid eq_op = get_opfamily_member(idx->rd_opfamily[0], idtype, idtype, BTEqualStrategyNumber);
-    ScanKeyData sk;
-    ScanKeyEntryInitialize(&sk, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, idtype,
-        idx->rd_indcollation[0], get_opcode(eq_op), PointerGetDatum(wanted));
+    RegProcedure eq_proc = get_opcode(eq_op);
     IndexScanDesc scan = index_beginscan(part, idx, snap, NULL, 1, 0);
-    index_rescan(scan, &sk, 1, NULL, 0);
 
     TupleDesc part_td = RelationGetDescr(part);
     TupleTableSlot *old_slot = table_slot_create(part, NULL);
@@ -276,160 +264,182 @@ uint64 lp_pg_enr_enrich_partition_rows(Oid partOid, Oid pkOid, Oid idtype, bool 
     ResultRelInfo *rri = NULL;
     uint64 updated = 0;
     size_t matched = 0;
-    size_t at = 0;
     CommandId cid = GetCurrentCommandId(true);
     bool path_acl_ok = update_path_acl_checked || !paths;
     bool checked_tier_partition = false, is_by_tier = false;
 
-    while (index_getnext_slot(scan, ForwardScanDirection, old_slot)) {
+    const size_t chunk_cap = 65536u;
+    Datum *vals = palloc(Min(n, chunk_cap) * sizeof(Datum));
+    for (size_t c_begin = 0; c_begin < n;) {
         CHECK_FOR_INTERRUPTS();
-        bool missing = false;
-        Datum d_id = slot_getattr(old_slot, a_id, &missing);
-        if (missing) ereport(ERROR, (errmsg("Native enrichment: null destination ID")));
-        /* A concurrent update can replace old_slot during retry_lock. */
-        const lp_id identity = *(const lp_id *)DatumGetPointer(d_id);
-        const lp_id *did = &identity;
-        while (at < n && memcmp(rows[at].id.b, did->b, sizeof(lp_id)) < 0) at++;
-        if (at >= n || !lp_id_eq(&rows[at].id, did)) { ExecClearTuple(old_slot); continue; }
-        matched++;
-        /* Collapse duplicate stage rows matching the same ID sequentially against updated tuple state. */
-        ItemPointerData tid = old_slot->tts_tid;
-        for (; at < n && lp_id_eq(&rows[at].id, did); at++) {
-            const StageEnrichRow *s = &rows[at];
-            retry_lock:
-            slot_getallattrs(old_slot);
-            bool d_null_t = true, d_null_m = false, d_null_c = false, d_null_h = true;
-            Datum d_tier_d = (a_tier != InvalidAttrNumber) ? slot_getattr(old_slot, a_tier, &d_null_t) : (Datum)0;
-            Datum d_mask_d = slot_getattr(old_slot, a_mask, &d_null_m);
-            Datum d_carrier_d = slot_getattr(old_slot, a_carrier, &d_null_c);
-            Datum d_hilb_d = (a_hilbert != InvalidAttrNumber) ? slot_getattr(old_slot, a_hilbert, &d_null_h) : (Datum)0;
-            int16 d_tier = (a_tier != InvalidAttrNumber && !d_null_t) ? DatumGetInt16(d_tier_d) : s->tier;
-            lp_mask256 d_mask;
-            if (paths) d_mask = lp_pg_phys_mask256(d_mask_d);
-            else lp_mask256_from64(lp_pg_entity_mask(d_mask_d), &d_mask);
-            int64 d_hilbert = d_null_h ? 0 : DatumGetInt64(d_hilb_d);
+        int nvals = 0;
+        size_t c_end = c_begin;
+        while (c_end < n && (size_t)nvals < chunk_cap) {
+            if (c_end == c_begin || !lp_id_eq(&rows[c_end].id, &rows[c_end - 1].id))
+                vals[nvals++] = PointerGetDatum(&rows[c_end].id);
+            size_t next = c_end + 1;
+            while (next < n && lp_id_eq(&rows[next].id, &rows[c_end].id)) next++;
+            c_end = next;
+        }
+        ArrayType *wanted = construct_array(vals, nvals, idtype, sizeof(lp_id), false, TYPALIGN_CHAR);
+        ScanKeyData sk;
+        ScanKeyEntryInitialize(&sk, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, idtype,
+            idx->rd_indcollation[0], eq_proc, PointerGetDatum(wanted));
+        index_rescan(scan, &sk, 1, NULL, 0);
 
-            Datum new_path = (Datum)0;
-            if (check_compat || paths)
-                new_path = check_carrier_compatible(paths, did, &s->id, d_carrier_d, s->carrier, s->carrier_null,
-                                                   d_hilbert, d_null_h, s->hilbert, paths || s->hilbert_null, paths);
-            bool path_changed = new_path != (Datum)0;
+        size_t at = c_begin;
+        while (index_getnext_slot(scan, ForwardScanDirection, old_slot)) {
+            CHECK_FOR_INTERRUPTS();
+            bool missing = false;
+            Datum d_id = slot_getattr(old_slot, a_id, &missing);
+            if (missing) ereport(ERROR, (errmsg("Native enrichment: null destination ID")));
+            /* A concurrent update can replace old_slot during retry_lock. */
+            const lp_id identity = *(const lp_id *)DatumGetPointer(d_id);
+            const lp_id *did = &identity;
+            while (at < c_end && memcmp(rows[at].id.b, did->b, sizeof(lp_id)) < 0) at++;
+            if (at >= c_end || !lp_id_eq(&rows[at].id, did)) { ExecClearTuple(old_slot); continue; }
+            matched++;
+            /* Collapse duplicate stage rows matching the same ID sequentially against updated tuple state. */
+            ItemPointerData tid = old_slot->tts_tid;
+            for (; at < c_end && lp_id_eq(&rows[at].id, did); at++) {
+                const StageEnrichRow *s = &rows[at];
+                retry_lock:
+                slot_getallattrs(old_slot);
+                bool d_null_t = true, d_null_m = false, d_null_c = false, d_null_h = true;
+                Datum d_tier_d = (a_tier != InvalidAttrNumber) ? slot_getattr(old_slot, a_tier, &d_null_t) : (Datum)0;
+                Datum d_mask_d = slot_getattr(old_slot, a_mask, &d_null_m);
+                Datum d_carrier_d = slot_getattr(old_slot, a_carrier, &d_null_c);
+                Datum d_hilb_d = (a_hilbert != InvalidAttrNumber) ? slot_getattr(old_slot, a_hilbert, &d_null_h) : (Datum)0;
+                int16 d_tier = (a_tier != InvalidAttrNumber && !d_null_t) ? DatumGetInt16(d_tier_d) : s->tier;
+                lp_mask256 d_mask;
+                if (paths) d_mask = lp_pg_phys_mask256(d_mask_d);
+                else lp_mask256_from64(lp_pg_entity_mask(d_mask_d), &d_mask);
+                int64 d_hilbert = d_null_h ? 0 : DatumGetInt64(d_hilb_d);
 
-            int16 new_tier = (a_tier != InvalidAttrNumber) ? Min(d_tier, s->tier) : d_tier;
-            if (new_tier != d_tier) {
-                Relation parent = table_open(parent_target, AccessShareLock);
-                PartitionKey pkey = RelationGetPartitionKey(parent);
-                if (!checked_tier_partition) {
-                    is_by_tier = lp_pg_enr_canonical_is_by_tier(parent_target, pkey);
-                    checked_tier_partition = true;
+                Datum new_path = (Datum)0;
+                if (check_compat || paths)
+                    new_path = check_carrier_compatible(paths, did, &s->id, d_carrier_d, s->carrier, s->carrier_null,
+                                                       d_hilbert, d_null_h, s->hilbert, paths || s->hilbert_null, paths);
+                bool path_changed = new_path != (Datum)0;
+
+                int16 new_tier = (a_tier != InvalidAttrNumber) ? Min(d_tier, s->tier) : d_tier;
+                if (new_tier != d_tier) {
+                    Relation parent = table_open(parent_target, AccessShareLock);
+                    PartitionKey pkey = RelationGetPartitionKey(parent);
+                    if (!checked_tier_partition) {
+                        is_by_tier = lp_pg_enr_canonical_is_by_tier(parent_target, pkey);
+                        checked_tier_partition = true;
+                    }
+                    if (is_by_tier) {
+                        PartitionDesc pdesc = RelationGetPartitionDesc(parent, true);
+                        Oid dest_part = lp_pg_enrichment_partition(parent_target, pkey, pdesc, Int16GetDatum(new_tier));
+                        if (dest_part != partOid) {
+                            table_close(parent, NoLock);
+                            ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION),
+                                            errmsg("laplace_merge_stage: conflicting entity tier")));
+                        }
+                    }
+                    table_close(parent, NoLock);
                 }
-                if (is_by_tier) {
-                    PartitionDesc pdesc = RelationGetPartitionDesc(parent, true);
-                    Oid dest_part = lp_pg_enrichment_partition(parent_target, pkey, pdesc, Int16GetDatum(new_tier));
-                    if (dest_part != partOid) {
-                        table_close(parent, NoLock);
-                        ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION),
-                                        errmsg("laplace_merge_stage: conflicting entity tier")));
+                lp_mask256 merged_mask; lp_mask256_zero(&merged_mask);
+                if (paths) {
+                    if (!lp_mask256_merge(hw, &d_mask, &s->mask, &merged_mask)) {
+                        char hex[33]; lp_id_hex(&s->id, hex);
+                        ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
+                                        errmsg("laplace: conflicting enum values or reserved bits in carrier mask merge"),
+                                        errdetail("physicality entity=%s tier=%d existing=[%016llx,%016llx,%016llx,%016llx] incoming=[%016llx,%016llx,%016llx,%016llx]",
+                                                  hex, (int)d_tier,
+                                                  (unsigned long long)d_mask.w[0], (unsigned long long)d_mask.w[1],
+                                                  (unsigned long long)d_mask.w[2], (unsigned long long)d_mask.w[3],
+                                                  (unsigned long long)s->mask.w[0], (unsigned long long)s->mask.w[1],
+                                                  (unsigned long long)s->mask.w[2], (unsigned long long)s->mask.w[3])));
+                    }
+                } else {
+                    lp_mask merged64 = 0;
+                    if (!lp_mask_merge(hw, d_mask.w[0], s->mask.w[0], &merged64)) {
+                        char hex[33]; lp_id_hex(&s->id, hex);
+                        ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
+                                        errmsg("laplace: conflicting enum values or reserved bits in carrier mask merge"),
+                                        errdetail("entity=%s existing=%016llx incoming=%016llx",
+                                                  hex, (unsigned long long)d_mask.w[0], (unsigned long long)s->mask.w[0])));
+                    }
+                    lp_mask256_from64(merged64, &merged_mask);
+                }
+
+                bool mask_same = (memcmp(merged_mask.w, d_mask.w, sizeof(d_mask.w)) == 0);
+                if (new_tier == d_tier && mask_same && !path_changed) continue;
+                if (path_changed && !path_acl_ok) {
+                    const char *pcols[1] = {"path"};
+                    lp_pg_enr_require_table_or_col_acl(parent_target, ACL_UPDATE, pcols, 1);
+                    path_acl_ok = true;
+                }
+                if (!estate) {
+                    estate = CreateExecutorState();
+                    rri = makeNode(ResultRelInfo);
+                    InitResultRelInfo(rri, part, 0, NULL, 0);
+                    ExecOpenIndices(rri, false);
+                }
+
+                ExecClearTuple(new_slot);
+                for (int c = 0; c < part_td->natts; c++) {
+                    new_slot->tts_values[c] = old_slot->tts_values[c];
+                    new_slot->tts_isnull[c] = old_slot->tts_isnull[c];
+                }
+                if (a_tier != InvalidAttrNumber) {
+                    new_slot->tts_values[a_tier - 1] = Int16GetDatum(new_tier);
+                    new_slot->tts_isnull[a_tier - 1] = false;
+                }
+                new_slot->tts_values[a_mask - 1] = paths
+                    ? lp_pg_phys_mask256_datum(&merged_mask)
+                    : lp_pg_entity_mask_sql(merged_mask.w[0]);
+                new_slot->tts_isnull[a_mask - 1] = false;
+                if (path_changed) {
+                    new_slot->tts_values[a_carrier - 1] = new_path;
+                    new_slot->tts_isnull[a_carrier - 1] = false;
+                }
+                ExecStoreVirtualTuple(new_slot);
+
+                TM_FailureData tmfd;
+                LockTupleMode lockmode;
+                TU_UpdateIndexes update_indexes = TU_None;
+                TM_Result res = table_tuple_update(part, &tid, new_slot, cid, snap, InvalidSnapshot,
+                                                   true, &tmfd, &lockmode, &update_indexes);
+                if (res == TM_Updated) {
+                    ExecClearTuple(new_slot);
+                    if (path_changed) pfree(DatumGetPointer(new_path));
+                    if (IsolationUsesXactSnapshot())
+                        ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+                                        errmsg("could not serialize access due to concurrent update")));
+                    ExecClearTuple(old_slot);
+                    if (table_tuple_lock(part, &tid, snap, old_slot, cid, lockmode, LockWaitBlock,
+                                         TUPLE_LOCK_FLAG_FIND_LAST_VERSION, &tmfd) == TM_Ok)
+                        goto retry_lock;
+                    break;
+                }
+                if (res == TM_Ok) {
+                    updated++;
+                    if (touched) *touched = true;
+                    if (update_indexes != TU_None) {
+                        List *recheck = ExecInsertIndexTuples(rri, new_slot, estate, true, false, NULL, NIL,
+                                                              update_indexes == TU_Summarizing);
+                        list_free(recheck);
                     }
                 }
-                table_close(parent, NoLock);
-            }
-            lp_mask256 merged_mask; lp_mask256_zero(&merged_mask);
-            if (paths) {
-                if (!lp_mask256_merge(hw, &d_mask, &s->mask, &merged_mask)) {
-                    char hex[33]; lp_id_hex(&s->id, hex);
-                    ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
-                                    errmsg("laplace: conflicting enum values or reserved bits in carrier mask merge"),
-                                    errdetail("physicality entity=%s tier=%d existing=[%016llx,%016llx,%016llx,%016llx] incoming=[%016llx,%016llx,%016llx,%016llx]",
-                                              hex, (int)d_tier,
-                                              (unsigned long long)d_mask.w[0], (unsigned long long)d_mask.w[1],
-                                              (unsigned long long)d_mask.w[2], (unsigned long long)d_mask.w[3],
-                                              (unsigned long long)s->mask.w[0], (unsigned long long)s->mask.w[1],
-                                              (unsigned long long)s->mask.w[2], (unsigned long long)s->mask.w[3])));
-                }
-            } else {
-                lp_mask merged64 = 0;
-                if (!lp_mask_merge(hw, d_mask.w[0], s->mask.w[0], &merged64)) {
-                    char hex[33]; lp_id_hex(&s->id, hex);
-                    ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
-                                    errmsg("laplace: conflicting enum values or reserved bits in carrier mask merge"),
-                                    errdetail("entity=%s existing=%016llx incoming=%016llx",
-                                              hex, (unsigned long long)d_mask.w[0], (unsigned long long)s->mask.w[0])));
-                }
-                lp_mask256_from64(merged64, &merged_mask);
-            }
-
-            bool mask_same = (memcmp(merged_mask.w, d_mask.w, sizeof(d_mask.w)) == 0);
-            if (new_tier == d_tier && mask_same && !path_changed) continue;
-            if (path_changed && !path_acl_ok) {
-                const char *pcols[1] = {"path"};
-                lp_pg_enr_require_table_or_col_acl(parent_target, ACL_UPDATE, pcols, 1);
-                path_acl_ok = true;
-            }
-            if (!estate) {
-                estate = CreateExecutorState();
-                rri = makeNode(ResultRelInfo);
-                InitResultRelInfo(rri, part, 0, NULL, 0);
-                ExecOpenIndices(rri, false);
-            }
-
-            ExecClearTuple(new_slot);
-            for (int c = 0; c < part_td->natts; c++) {
-                new_slot->tts_values[c] = old_slot->tts_values[c];
-                new_slot->tts_isnull[c] = old_slot->tts_isnull[c];
-            }
-            if (a_tier != InvalidAttrNumber) {
-                new_slot->tts_values[a_tier - 1] = Int16GetDatum(new_tier);
-                new_slot->tts_isnull[a_tier - 1] = false;
-            }
-            new_slot->tts_values[a_mask - 1] = paths
-                ? lp_pg_phys_mask256_datum(&merged_mask)
-                : lp_pg_entity_mask_sql(merged_mask.w[0]);
-            new_slot->tts_isnull[a_mask - 1] = false;
-            if (path_changed) {
-                new_slot->tts_values[a_carrier - 1] = new_path;
-                new_slot->tts_isnull[a_carrier - 1] = false;
-            }
-            ExecStoreVirtualTuple(new_slot);
-
-            TM_FailureData tmfd;
-            LockTupleMode lockmode;
-            TU_UpdateIndexes update_indexes = TU_None;
-            TM_Result res = table_tuple_update(part, &tid, new_slot, cid, snap, InvalidSnapshot,
-                                               true, &tmfd, &lockmode, &update_indexes);
-            if (res == TM_Updated) {
                 ExecClearTuple(new_slot);
                 if (path_changed) pfree(DatumGetPointer(new_path));
-                if (IsolationUsesXactSnapshot())
-                    ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
-                                    errmsg("could not serialize access due to concurrent update")));
-                ExecClearTuple(old_slot);
-                if (table_tuple_lock(part, &tid, snap, old_slot, cid, lockmode, LockWaitBlock,
-                                     TUPLE_LOCK_FLAG_FIND_LAST_VERSION, &tmfd) == TM_Ok)
-                    goto retry_lock;
-                break;
             }
-            if (res == TM_Ok) {
-                updated++;
-                if (touched) *touched = true;
-                if (update_indexes != TU_None) {
-                    List *recheck = ExecInsertIndexTuples(rri, new_slot, estate, true, false, NULL, NIL,
-                                                          update_indexes == TU_Summarizing);
-                    list_free(recheck);
-                }
-            }
-            ExecClearTuple(new_slot);
-            if (path_changed) pfree(DatumGetPointer(new_path));
+            ExecClearTuple(old_slot);
         }
-        ExecClearTuple(old_slot);
+        pfree(wanted);
+        c_begin = c_end;
     }
+    pfree(vals);
 
     if (rri) ExecCloseIndices(rri);
     if (estate) FreeExecutorState(estate);
     ExecDropSingleTupleTableSlot(new_slot);
     ExecDropSingleTupleTableSlot(old_slot);
     index_endscan(scan);
-    pfree(wanted);
     index_close(idx, NoLock);
     table_close(part, NoLock);
     if (matched_unique) *matched_unique = matched;

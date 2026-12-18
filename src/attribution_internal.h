@@ -140,7 +140,10 @@ bool lp_pg_attr_writer_update_tid(PgRelWriter *w, ItemPointer tid,
 bool lp_pg_attr_writer_delete_tid(PgRelWriter *w, ItemPointer tid);
 
 /* Series & consensus writers defined in attribution_series.c */
-void lp_pg_attr_collect_stage_claims_masked(Oid relid, Oid native_id, uint16_t bucket_mask,
+#define LP_PG_SEARCH_ARRAY_CHUNK 65536u
+#define LP_PG_CONSENSUS_CHUNK_CLAIMS 65536u
+
+void lp_pg_attr_collect_stage_claims_masked(Oid relid, Oid native_id, uint16_t bucket_mask, uint16_t sub_mask,
                                             lp_idmap *claims, uint16_t *buckets_out);
 void lp_pg_attr_collect_stage_claims(Oid relid, Oid native_id, lp_idmap *claims, uint16_t *buckets_out);
 void lp_pg_attr_eval_series_for_claims(Oid pending_oid, Oid native_id, lp_idmap *claims,
