@@ -163,7 +163,7 @@ BEGIN
   END IF;
 
   -- 1b. laplace_response_field 6-arg preferred_lang: ISO-639 expansion (en-US / English -> en/eng),
-  --     3-vertex sense filtering, 2-vertex language-tagged value filtering, descriptive word probe, and hub suppression
+  --     3-vertex sense filtering, 2-vertex language-tagged value filtering, descriptive word probe, and high-frequency endpoint qualification
   DECLARE
     t_mask_l bigint := laplace_mask_slot('kind', 'tuple');
     w_eng blake3 := pg_temp.put_text('eng');
@@ -194,8 +194,7 @@ BEGIN
     n_fr_senses integer;
     n_en_defs integer;
     n_fr_defs integer;
-    n_noun_r2 integer;
-    noun_df bigint;
+    n_shared_r2 integer;
     lb_lbl text;
     lb_pj text;
     lb_wits bigint;
@@ -259,18 +258,28 @@ BEGIN
       RAISE EXCEPTION 'laplace_response_field preferred_lang=English failed (en_s=%, fr_s=%)', n_en_senses, n_fr_senses;
     END IF;
 
-    -- Hub suppression check on populated substrate (when NOUN has df > 8192)
-    SELECT df INTO noun_df FROM public.laplace_salience(ARRAY[laplace_text_id('NOUN')]) LIMIT 1;
-    IF coalesce(noun_df, 0) > 8192 THEN
-      cl_tmp := pg_temp.put_node(ARRAY[w_topic, laplace_text_id('NOUN')], c_mask);
-      INSERT INTO consensus(claim, rating, deviation, volatility, matches) VALUES (cl_tmp, 2200.0, 20.0, 0.06, 5) ON CONFLICT DO NOTHING;
-      SELECT count(*) INTO n_noun_r2
-        FROM public.laplace_response_field(ARRAY[blake3_send(w_topic)], 16, 2, 0, 160, 'en-US')
-       WHERE round = 2 AND source = blake3_send(laplace_text_id('NOUN'));
-      IF n_noun_r2 <> 0 THEN
-        RAISE EXCEPTION 'laplace_response_field expanded mega-hub NOUN in Round 2 (rows=%)', n_noun_r2;
+    -- A common holder with many unrelated paths has one rated outgoing
+    -- edge. The path count cannot prove absence of that edge. Unrated
+    -- containers and the edge back to the input must not become replies.
+    DECLARE
+      shared_id blake3 := pg_temp.put_text(tag || 'shared');
+      root_id blake3 := pg_temp.put_text(tag || 'origin');
+      answer_id blake3 := pg_temp.put_text(tag || 'target');
+      wanted blake3;
+      reached integer;
+    BEGIN
+      cl_tmp := pg_temp.put_node(ARRAY[root_id,w_hyp,shared_id],c_mask);
+      wanted := pg_temp.put_node(ARRAY[shared_id,w_hyp,answer_id],c_mask);
+      INSERT INTO consensus VALUES (cl_tmp,2200,20,0.06,5),(wanted,2000,20,0.06,4);
+      PERFORM pg_temp.put_node(ARRAY[shared_id,laplace_cp_id(i)])
+        FROM generate_series(1000,9193) i;
+      SELECT count(*), count(*) FILTER (WHERE target=blake3_send(answer_id) AND claim=blake3_send(wanted))
+        INTO n_shared_r2,reached FROM public.laplace_response_field(ARRAY[blake3_send(root_id)],1,2,0,160)
+        WHERE round=2 AND route=0;
+      IF n_shared_r2<>1 OR reached<>1 THEN
+        RAISE EXCEPTION 'frequent endpoint lost its sole continuation or emitted unrelated evidence';
       END IF;
-    END IF;
+    END;
 
     -- Verify laplace_leaderboard 6-arg: exact-text '112' (never [1 x 2 . 2]), true distinct witnesses, & CILI ILI resolution
     cl_112 := pg_temp.put_node(ARRAY[w_syn, w_ex_rel, w_112], c_mask);
@@ -436,9 +445,27 @@ BEGIN
     RAISE EXCEPTION 'laplace_taxonomy_tree failed depth/node bounds (max_d=%, count=%)', n_tax_max_d, n_tax_capped;
   END IF;
 
+  DECLARE
+    prev_id blake3 := w_tax_up2;
+    next_id blake3;
   BEGIN
-    PERFORM * FROM public.laplace_taxonomy_tree(blake3_send(w_tax_root), ARRAY['hypernym'], ARRAY['hyponym'], 7, 64, 160);
-    RAISE EXCEPTION 'laplace_taxonomy_tree failed to reject max_depth=7';
+    FOR i IN 3..7 LOOP
+      next_id := pg_temp.put_text(tag || 'ancestor' || i);
+      cl := pg_temp.put_node(ARRAY[prev_id,w_hyp,next_id],c_mask);
+      INSERT INTO consensus VALUES (cl,2020,45,0.06,3);
+      prev_id := next_id;
+    END LOOP;
+    IF NOT EXISTS(SELECT FROM public.laplace_taxonomy_tree(blake3_send(w_tax_root), ARRAY['hypernym'], ARRAY['hyponym'],7,64,160)
+                  WHERE direction='up' AND depth=7 AND child=blake3_send(next_id))
+    OR EXISTS(SELECT FROM public.laplace_taxonomy_tree(blake3_send(w_tax_root), ARRAY['hypernym'], ARRAY['hyponym'],6,64,160)
+              WHERE child=blake3_send(next_id)) THEN
+      RAISE EXCEPTION 'taxonomy lost or exceeded requested depth';
+    END IF;
+  END;
+
+  BEGIN
+    PERFORM * FROM public.laplace_taxonomy_tree(blake3_send(w_tax_root), ARRAY['hypernym'], ARRAY['hyponym'], 0, 64, 160);
+    RAISE EXCEPTION 'laplace_taxonomy_tree failed to reject max_depth=0';
   EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
 
   BEGIN

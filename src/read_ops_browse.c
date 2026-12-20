@@ -69,6 +69,44 @@ static inline bool browse_tier_ok(const BrowseFilter *f, int16 tier)
     return tier >= 0 && tier <= 255 && f->want_tier[tier];
 }
 
+typedef lp_vec(BrowseCand) BrowsePage;
+
+/* Mask postings arrive in heap order. Qualify and rank every batch with the
+ * final comparator. A row behind need others in its batch cannot enter the
+ * global page. Count all qualifying rows, including displaced candidates. */
+static void browse_merge_mask(BrowsePage *page, BrowsePage *pending,
+                              const BrowseFilter *filter, size_t need,
+                              lp_idmap *standings, int64 *total)
+{
+    size_t n = pending->n;
+    if (!n) return;
+    lp_id *ids = palloc_array(lp_id, n);
+    int16 *tiers = palloc_array(int16, n);
+    for (size_t i = 0; i < n; i++) ids[i] = pending->v[i].id;
+    lp_pg_lookup_entity_tiers(ids, n, tiers);
+    lp_idmap_clear(standings);
+    lp_pg_lookup_standings(ids, n, standings);
+    for (size_t i = 0; i < n; i++) {
+        BrowseCand bc = pending->v[i];
+        bc.tier = Max(tiers[i], 0);
+        if (!browse_tier_ok(filter, bc.tier)) continue;
+        (*total)++;
+        const PgStandingEntry *se = lp_idmap_lookup(standings, &bc.id);
+        if (se && se->present) {
+            bc.has_standing = true;
+            bc.rating = se->rating;
+            bc.deviation = se->deviation;
+            bc.confidence = lp_pg_ro_standing_confidence(se->rating, se->deviation);
+            bc.matches = se->matches;
+        }
+        lp_push(page, bc);
+    }
+    pfree(tiers); pfree(ids);
+    pending->n = 0;
+    if (page->n > 1) lp_sort(page->v, page->n, sizeof(BrowseCand), cmp_browse_cand);
+    page->n = Min(page->n, need);
+}
+
 static inline bool browse_part_tier_ok(const BrowseFilter *f, int16 lo, int16 hi)
 {
     if (!f->has_tiers) return true;
@@ -491,9 +529,9 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
             const Oid *parts = NULL;
             int nparts = lp_pg_canonical_partitions("entity", &parts, NULL, NULL, NULL);
             Snapshot snap = GetActiveSnapshot();
-            Size bm_mem = Min((Size)work_mem * 1024, (Size)16 * 1024 * 1024);
-            size_t pool_cap = Max((size_t)4096, need * 16);
-            lp_vec(BrowseCand) pool = { 0 };
+            Size bm_mem = (Size)work_mem * 1024;
+            size_t batch_size = Max((size_t)1, Min(bm_mem, MaxAllocSize) / sizeof(BrowseCand));
+            BrowsePage pool = { 0 }, pending = { 0 };
 
             for (int p = 0; p < nparts; p++) {
                 CHECK_FOR_INTERRUPTS();
@@ -530,17 +568,16 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                             bool ni = true, nm = true;
                             Datum dm = slot_getattr(slot, a_mask, &nm);
                             if (!nm && browse_mask_ok(&filter, DatumGetInt64(dm))) {
-                                total_count++;
-                                if (pool.n < pool_cap) {
-                                    Datum di = slot_getattr(slot, a_id, &ni);
-                                    if (!ni) {
-                                        BrowseCand bc = { 0 };
-                                        memcpy(bc.id.b, DatumGetPointer(di), sizeof(lp_id));
-                                        bc.tier = -1;
-                                        bc.mask = DatumGetInt64(dm);
-                                        bc.match_kind = BROWSE_KIND_MASK;
-                                        lp_push(&pool, bc);
-                                    }
+                                Datum di = slot_getattr(slot, a_id, &ni);
+                                if (!ni) {
+                                    BrowseCand bc = { 0 };
+                                    memcpy(bc.id.b, DatumGetPointer(di), sizeof(lp_id));
+                                    bc.tier = -1;
+                                    bc.mask = DatumGetInt64(dm);
+                                    bc.match_kind = BROWSE_KIND_MASK;
+                                    lp_push(&pending, bc);
+                                    if (pending.n == batch_size)
+                                        browse_merge_mask(&pool, &pending, &filter, need, st_map, &total_count);
                                 }
                             }
                             ExecClearTuple(slot);
@@ -560,17 +597,16 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                         bool ni = true, nm = true;
                         Datum dm = slot_getattr(slot, a_mask, &nm);
                         if (!nm && browse_mask_ok(&filter, DatumGetInt64(dm))) {
-                            total_count++;
-                            if (pool.n < pool_cap) {
-                                Datum di = slot_getattr(slot, a_id, &ni);
-                                if (!ni) {
-                                    BrowseCand bc = { 0 };
-                                    memcpy(bc.id.b, DatumGetPointer(di), sizeof(lp_id));
-                                    bc.tier = -1;
-                                    bc.mask = DatumGetInt64(dm);
-                                    bc.match_kind = BROWSE_KIND_MASK;
-                                    lp_push(&pool, bc);
-                                }
+                            Datum di = slot_getattr(slot, a_id, &ni);
+                            if (!ni) {
+                                BrowseCand bc = { 0 };
+                                memcpy(bc.id.b, DatumGetPointer(di), sizeof(lp_id));
+                                bc.tier = -1;
+                                bc.mask = DatumGetInt64(dm);
+                                bc.match_kind = BROWSE_KIND_MASK;
+                                lp_push(&pending, bc);
+                                if (pending.n == batch_size)
+                                    browse_merge_mask(&pool, &pending, &filter, need, st_map, &total_count);
                             }
                         }
                         ExecClearTuple(slot);
@@ -581,42 +617,9 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                 table_close(part, NoLock);
             }
 
+            browse_merge_mask(&pool, &pending, &filter, need, st_map, &total_count);
+            lp_vec_free(&pending);
             if (pool.n > 0) {
-                lp_id *tids = palloc(sizeof(lp_id) * pool.n);
-                int16 *ttiers = palloc(sizeof(int16) * pool.n);
-                for (size_t i = 0; i < pool.n; i++) tids[i] = pool.v[i].id;
-                lp_pg_lookup_entity_tiers(tids, pool.n, ttiers);
-                pfree(tids);
-                size_t kept = 0;
-                bool filter_tier = filter.has_tiers;
-                for (size_t i = 0; i < pool.n; i++) {
-                    int16 t = ttiers[i] >= 0 ? ttiers[i] : 0;
-                    if (filter_tier && !browse_tier_ok(&filter, t)) continue;
-                    pool.v[kept] = pool.v[i];
-                    pool.v[kept].tier = t;
-                    kept++;
-                }
-                pfree(ttiers);
-                if (filter_tier) total_count = (int64)kept;
-                pool.n = kept;
-            }
-            if (pool.n > 0) {
-                lp_id *pids = palloc(sizeof(lp_id) * pool.n);
-                for (size_t i = 0; i < pool.n; i++) pids[i] = pool.v[i].id;
-                lp_pg_lookup_standings(pids, pool.n, st_map);
-                pfree(pids);
-                for (size_t i = 0; i < pool.n; i++) {
-                    const PgStandingEntry *se = lp_idmap_lookup(st_map, &pool.v[i].id);
-                    if (se && se->present) {
-                        pool.v[i].has_standing = true;
-                        pool.v[i].rating = se->rating;
-                        pool.v[i].deviation = se->deviation;
-                        pool.v[i].confidence = lp_pg_ro_standing_confidence(se->rating, se->deviation);
-                        pool.v[i].matches = se->matches;
-                    }
-                }
-                if (pool.n > 1) lp_sort(pool.v, pool.n, sizeof(BrowseCand), cmp_browse_cand);
-
                 size_t start = Min((size_t)off, pool.n);
                 size_t stop = Min(need, pool.n);
                 if (stop > start) {
@@ -662,21 +665,21 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
             lp_idmap *seen_ids = lp_idmap_new();
 
             lp_pg_ro_standing_merge_open(&merge, 1);
-            size_t scan_budget = Max((size_t)4096, need * 32);
-            size_t scanned = 0;
+            /* Exhaust the ordered standing stream before falling back to
+             * unrated entities. Batch width only controls metadata I/O. */
             const size_t BATCH = 256;
             StandingRow *batch = palloc(sizeof(StandingRow) * BATCH);
             lp_id *batch_ids = palloc(sizeof(lp_id) * BATCH);
 
-            while (page.n < need && scanned < scan_budget) {
+            while (page.n < need) {
                 CHECK_FOR_INTERRUPTS();
                 size_t nb = 0;
-                while (nb < BATCH && scanned < scan_budget && lp_pg_ro_standing_merge_next(&merge, &batch[nb])) {
+                while (nb < BATCH && lp_pg_ro_standing_merge_next(&merge, &batch[nb])) {
                     batch_ids[nb] = batch[nb].claim;
                     nb++;
-                    scanned++;
                 }
                 if (nb == 0) break;
+                lp_idmap_clear(meta_map);
                 lp_pg_lookup_entity_meta(batch_ids, nb, meta_map);
                 for (size_t i = 0; i < nb && page.n < need; i++) {
                     const PgEntityMeta *em = lp_idmap_lookup(meta_map, &batch[i].claim);

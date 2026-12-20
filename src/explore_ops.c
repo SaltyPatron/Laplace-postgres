@@ -730,16 +730,15 @@ static void induced_claim_hit(const PgClaimHit *hit, void *ctx)
     if (!fresh) return;
 
     Geo g = geo_of(hit->path);
-    lp_id pts[64];
-    size_t np = lp_path_expand(g.p, pts, 64);
-    if (np < 2 || np > 64) return;
-    if (lp_idmap_find(c->node_set, &pts[0]) < 0 || lp_idmap_find(c->node_set, &pts[np - 1]) < 0)
+    lp_claim_parts claim;
+    if (!lp_claim_decode(g.p, &claim)) return;
+    if (lp_idmap_find(c->node_set, &claim.subj) < 0 || lp_idmap_find(c->node_set, &claim.obj) < 0)
         return;
 
-    lp_id rel = (np >= 3) ? pts[1] : c->id_member;
-    bytea *b_src = bytes_datum(pts[0].b, sizeof(lp_id));
+    lp_id rel = claim.has_relation ? claim.rel : c->id_member;
+    bytea *b_src = bytes_datum(claim.subj.b, sizeof(lp_id));
     bytea *b_typ = bytes_datum(rel.b, sizeof(lp_id));
-    bytea *b_obj = bytes_datum(pts[np - 1].b, sizeof(lp_id));
+    bytea *b_obj = bytes_datum(claim.obj.b, sizeof(lp_id));
 
     Datum v[10] = {
         PointerGetDatum(b_src),
@@ -1109,12 +1108,11 @@ static void contrast_claim_hit(const PgClaimHit *hit, void *ctx)
     ContrastCollect *c = (ContrastCollect *)ctx;
     if (!hit->path || (hit->i != 1 && hit->i != 2)) return;
     Geo g = geo_of(hit->path);
-    lp_id pts[64];
-    size_t np = lp_path_expand(g.p, pts, 64);
-    if (np < 2 || np > 64) return;
+    lp_claim_parts claim;
+    if (!lp_claim_decode(g.p, &claim)) return;
 
-    lp_id rel = (np >= 3) ? pts[1] : c->id_member;
-    lp_id obj = pts[np - 1];
+    lp_id rel = claim.has_relation ? claim.rel : c->id_member;
+    lp_id obj = claim.obj;
     uint8 key[32];
     memcpy(key, rel.b, 16);
     memcpy(key + 16, obj.b, 16);

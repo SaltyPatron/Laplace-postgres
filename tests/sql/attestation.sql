@@ -1200,6 +1200,19 @@ BEGIN
     RAISE EXCEPTION 'laplace_forward / suffix failed witness isolation';
   END IF;
 
+  -- Both word caches overflow. The joint segment still has two exact
+  -- successors before witness filtering and exactly one after it.
+  IF (SELECT count(*) FROM laplace_forward(ARRAY[w_prefix,w_shared],1)
+        WHERE paths=2 AND runs=2 AND times=1 AND next IN (w_next1,w_next2)) <> 2
+     OR (SELECT count(*) FROM laplace_forward(ARRAY[w_prefix,w_shared],1,ARRAY[w1])
+        WHERE paths=1 AND runs=1 AND times=1 AND next=w_next1) <> 1
+     OR EXISTS(SELECT * FROM laplace_forward(ARRAY[w_prefix,w_shared],0)
+               EXCEPT ALL SELECT * FROM laplace_forward(ARRAY[w_prefix,w_shared],-1))
+     OR EXISTS(SELECT * FROM laplace_forward(ARRAY[w_prefix,w_shared],-1)
+               EXCEPT ALL SELECT * FROM laplace_forward(ARRAY[w_prefix,w_shared],0)) THEN
+    RAISE EXCEPTION 'word-cache overflow changed exact forward counts or witness scope';
+  END IF;
+
   -- The terminal has two observations and two claims. A one-row transfer
   -- must still count both ordered observations and preserve the full suffix.
   IF (SELECT count(*) FROM laplace_forward_suffix(ARRAY[w_prefix, w_shared], 1)

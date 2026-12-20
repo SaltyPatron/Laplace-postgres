@@ -17,13 +17,14 @@ static void rf_nominate_curve(RfCurves *cv, lp_idmap *seen, const lp_id *id, Dat
     lp_idmap_put(seen, id, &fresh);
     if (!fresh) return;
     Geo g = geo_of(path);
-    size_t n = lp_path_len(g.p);
-    if (n < 2 || n > 1024) return;
+    size_t n = curve_length(g.p);
+    if (n < 2) { geo_free(&g); return; }
     RfCurve *c = lp_vec_add(cv);
     c->id = *id;
     c->v = MemoryContextAlloc(ctx, sizeof(lp_id) * n);
     c->nv = (int)lp_path_expand(g.p, c->v, n);
     c->d = INFINITY;
+    geo_free(&g);
 }
 
 typedef struct { RfCurves *cv; lp_idmap *seen; MemoryContext ctx; } RfKnnNom;
@@ -112,8 +113,6 @@ typedef struct {
     const lp_id *seeds;
     const int *orig_idx;
     int group_n;
-    int *occ_counts;
-    int keep;
     int nearest;
     RfCurves *cv;
     lp_idmap *seen_curves;
@@ -127,45 +126,27 @@ static void rf_contain_hit(const PgHolderHit *hit, void *context)
     int64 gidx = hit->ordinal - 1;
     if (gidx < 0 || gidx >= c->group_n) return;
     int orig = c->orig_idx[gidx];
-    if (c->occ_counts[orig] < c->keep) {
-        c->occ_counts[orig]++;
-        RfRow *r = lp_vec_add(c->rows);
-        r->round = 1;
-        r->occ = orig + 1;
-        r->has_source = true;
-        r->source = c->seeds[orig];
-        r->target = hit->entity;
-        r->route = 1;
-        r->tier = hit->tier;
-        rf_origins_add(&r->origins, orig + 1, c->ctx);
-    }
+    RfRow *r = lp_vec_add(c->rows);
+    r->round = 1;
+    r->occ = orig + 1;
+    r->has_source = true;
+    r->source = c->seeds[orig];
+    r->target = hit->entity;
+    r->route = 1;
+    r->tier = hit->tier;
+    rf_origins_add(&r->origins, orig + 1, c->ctx);
     if (c->nearest > 0)
         rf_nominate_curve(c->cv, c->seen_curves, &hit->entity, hit->path, c->ctx);
 }
 
-typedef struct {
-    lp_id id;
-    double best_conf;
-    int64 best_matches;
-    double salience;
-    double weighted;
-} RfSeedCand;
-
-static inline bool rf_is_mega_hub(const PgSalience *sal)
+/* Holder heap scan order varies with storage. Select the closest structural
+ * tiers first and break ties by identity, after reading the full posting. */
+static int cmp_rf_container(const void *a, const void *b)
 {
-    if (!sal) return false;
-    if (sal->df > 8192) return true;
-    if (sal->total > 4096 && sal->df > 32 && sal->info_bits < 10.0) return true;
-    return false;
-}
-
-static int cmp_rf_seed_cand(const void *a, const void *b)
-{
-    const RfSeedCand *x = a, *y = b;
-    if (x->weighted != y->weighted) return x->weighted > y->weighted ? -1 : 1;
-    if (x->best_conf != y->best_conf) return x->best_conf > y->best_conf ? -1 : 1;
-    if (x->best_matches != y->best_matches) return x->best_matches > y->best_matches ? -1 : 1;
-    return memcmp(x->id.b, y->id.b, sizeof(lp_id));
+    const RfRow *x = a, *y = b;
+    if (x->occ != y->occ) return x->occ < y->occ ? -1 : 1;
+    if (x->tier != y->tier) return x->tier < y->tier ? -1 : 1;
+    return memcmp(x->target.b, y->target.b, sizeof(lp_id));
 }
 
 typedef struct {
@@ -200,10 +181,10 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_response_field: keep must be >= 1 (got %d)", keep)));
     }
-    if (max_rounds < 1 || max_rounds > 8) {
+    if (max_rounds < 1) {
         if (pref_lang_str) pfree(pref_lang_str);
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                        errmsg("laplace_response_field: max_rounds must be between 1 and 8 (got %d)", max_rounds)));
+                        errmsg("laplace_response_field: max_rounds must be positive (got %d)", max_rounds)));
     }
     if (nearest < 0) {
         if (pref_lang_str) pfree(pref_lang_str);
@@ -254,12 +235,11 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
             lp_idmap_put(expanded_anchors, &seeds[i], NULL);
 
         /* ---- Round 1: strands (route 0) ---- */
-        int64 r1_fan = pref_lang.active
-            ? Max((int64)keep * 2, (int64)256)
-            : Max((int64)keep * 2, (int64)128);
+        /* Language eligibility, opposite endpoint, ties and prior visits are
+         * resolved after the index probe. No finite overfetch factor suffices. */
         RfStrandCollect sc1 = { .anchors = seeds, .nanchors = nocc };
-        lp_pg_claims_each_direct(seeds, nocc, r1_fan, UINT64_C(1),
-                                 NULL, 0, 0, NULL, 0, 0, NULL, 0,
+        lp_pg_claims_each_direct(seeds, nocc, -1, UINT64_C(1),
+                                 NULL, 0, 3, NULL, 0, 0, NULL, 0,
                                  lp_pg_ro_strand_hit, &sc1);
         if (sc1.hits.n > 0) {
             if (pref_lang.active)
@@ -325,7 +305,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
             bool *done = palloc0(sizeof(bool) * (Size)nocc);
             lp_id *g_ids = palloc(sizeof(lp_id) * (Size)nocc);
             int *g_orig = palloc(sizeof(int) * (Size)nocc);
-            int *occ_counts = palloc0(sizeof(int) * (Size)nocc);
+            size_t start = rows.n;
             for (int i = 0; i < nocc; i++) {
                 if (done[i] || occ_tier[i] < 0) continue;
                 int16 t = occ_tier[i];
@@ -338,10 +318,20 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                         gn++;
                     }
                 }
-                RfContainCollect cc = { &rows, seeds, g_orig, gn, occ_counts, keep, nearest, &cv, seen_curves, rfctx };
-                lp_pg_holders_direct(g_ids, gn, NULL, 0, true, t, keep, 2, 0, 0, rf_contain_hit, &cc);
+                RfContainCollect cc = { &rows, seeds, g_orig, gn, nearest, &cv, seen_curves, rfctx };
+                lp_pg_holders_direct(g_ids, gn, NULL, 0, true, t, -1, 2, 0, 0, rf_contain_hit, &cc);
             }
-            pfree(occ_counts); pfree(g_orig); pfree(g_ids); pfree(done); pfree(occ_tier);
+            if (rows.n > start) {
+                lp_sort(rows.v + start, rows.n - start, sizeof(RfRow), cmp_rf_container);
+                int occ = 0;
+                size_t written = start, kept = 0;
+                for (size_t i = start; i < rows.n; i++) {
+                    if (rows.v[i].occ != occ) { occ = rows.v[i].occ; kept = 0; }
+                    if (kept++ < (size_t)keep) rows.v[written++] = rows.v[i];
+                }
+                rows.n = written;
+            }
+            pfree(g_orig); pfree(g_ids); pfree(done); pfree(occ_tier);
         }
 
         /* ---- Round 1: shape curves (route 2, when nearest > 0) ---- */
@@ -374,9 +364,9 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                     for (int i = 0; i < npa; i++)
                         for (int k = 0; k < 4; k++) cen[k] += pa[4 * i + k] / (double)npa;
                 }
-                int knn_k = Max(nearest * 4, 32);
-                if (knn_k > 128) knn_k = 128;
-                if (knn_k < nearest) knn_k = nearest;
+                /* nearest is the requested centroid nomination width. All
+                 * containment curves also enter the subsequent DTW ranking. */
+                int knn_k = nearest;
                 PgKnnHit *khits = palloc(sizeof(PgKnnHit) * (Size)knn_k);
                 int nk = lp_pg_knn4d(cen, knn_k, false, 3, false, 0, NULL, khits, CurrentMemoryContext);
                 if (nk > 0) {
@@ -393,7 +383,9 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                     for (size_t i = 0; i < cv.n; i++)
                         for (int k = 0; k < cv.v[i].nv; k++) lp_idmap_put(kc, &cv.v[i].v[k], NULL);
                     lp_pg_coords_load(kc);
-                    double *b = palloc(sizeof(double) * 4 * 1024);
+                    size_t longest = 0;
+                    for (size_t i = 0; i < cv.n; i++) longest = Max(longest, (size_t)cv.v[i].nv);
+                    double *b = palloc(sizeof(double) * 4 * longest);
                     for (size_t i = 0; i < cv.n; i++) {
                         int nb = (int)lp_pg_curve_points(kc, cv.v[i].v, (size_t)cv.v[i].nv, b);
                         if (nb >= 2) {
@@ -427,136 +419,36 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
         }
 
         /* ---- Rounds 2..max_rounds: strictly balanced per occurrence ---- */
-        int base_seed = (keep + nocc - 1) / nocc;
-        int per_occ_seed_cap = (keep <= 24) ? Max(4, Min(base_seed, 12)) : Max(12, base_seed);
-        if (per_occ_seed_cap > keep) per_occ_seed_cap = keep;
-        int per_occ_row_cap = Max(keep, 64);
-
-        for (int32 rnd = 2; rnd <= max_rounds; rnd++) {
+        size_t begin = 0;
+        for (int64 rnd = 2; rnd <= max_rounds; rnd++) {
             CHECK_FOR_INTERRUPTS();
-            /* Collect candidate seeds per input occurrence from round (rnd - 1). */
-            lp_idmap **occ_cands = palloc(sizeof(lp_idmap *) * (Size)nocc);
-            for (int o = 0; o < nocc; o++) occ_cands[o] = lp_idmap_sized(sizeof(RfSeedCand));
-
-            /* Track full origins & binding claims for every entity reached in rnd - 1. */
-            lp_idmap *prev_origins = lp_idmap_sized(sizeof(RfOrigins));
-            typedef lp_vec(lp_id) BindVec;
-            lp_idmap *prev_binds = lp_idmap_sized(sizeof(BindVec));
-
-            for (size_t i = 0; i < rows.n; i++) {
-                const RfRow *r = &rows.v[i];
-                if (r->round != rnd - 1 || r->route != 0) continue;
-                if (lp_idmap_find(expanded_anchors, &r->target) >= 0) continue;
-
-                bool fo = false;
-                RfOrigins *po = lp_idmap_get(prev_origins, &r->target, &fo);
-                if (fo) memset(po, 0, sizeof(*po));
-                rf_origins_merge(po, &r->origins, rfctx);
-
-                if (r->nbindings > 0) {
-                    bool fb = false;
-                    BindVec *bv = lp_idmap_get(prev_binds, &r->target, &fb);
-                    if (fb) memset(bv, 0, sizeof(*bv));
-                    for (int b = 0; b < r->nbindings && bv->n < 16; b++) {
-                        bool dup = false;
-                        for (size_t k = 0; k < bv->n; k++)
-                            if (lp_id_eq(&bv->v[k], &r->bindings[b])) { dup = true; break; }
-                        if (!dup) lp_push(bv, r->bindings[b]);
-                    }
-                }
-
-                for (int oi = 0; oi < r->origins.n; oi++) {
-                    int o = r->origins.v[oi] - 1;
-                    if (o < 0 || o >= nocc) continue;
-                    bool fresh = false;
-                    RfSeedCand *cand = lp_idmap_get(occ_cands[o], &r->target, &fresh);
-                    if (fresh || r->confidence > cand->best_conf ||
-                        (r->confidence == cand->best_conf && r->matches > cand->best_matches)) {
-                        cand->id = r->target;
-                        cand->best_conf = r->confidence;
-                        cand->best_matches = r->matches;
-                    }
-                }
-            }
-
-            /* Compute substrate salience for all unique Round-(rnd-1) candidates to suppress mega-hubs
-             * (e.g. NOUN, VERB, ADJ, Concept, eng) and prioritize specific concepts over generic tags. */
-            lp_idmap *cand_sal_map = lp_idmap_sized(sizeof(PgSalience));
-            {
-                lp_idmap *all_cand_set = lp_idmap_new();
-                for (int o = 0; o < nocc; o++) {
-                    size_t nc = lp_idmap_count(occ_cands[o]);
-                    for (size_t k = 0; k < nc; k++)
-                        lp_idmap_put(all_cand_set, lp_idmap_key(occ_cands[o], k), NULL);
-                }
-                size_t n_all = lp_idmap_count(all_cand_set);
-                if (n_all > 0) {
-                    const lp_id *all_ids = lp_idmap_keys(all_cand_set);
-                    PgSalience *sal_arr = palloc0(sizeof(PgSalience) * n_all);
-                    lp_pg_salience_df(all_ids, (int)n_all, sal_arr);
-                    for (size_t i = 0; i < n_all; i++)
-                        *(PgSalience *)lp_idmap_get(cand_sal_map, &all_ids[i], NULL) = sal_arr[i];
-                    pfree(sal_arr);
-                }
-                lp_idmap_free(all_cand_set);
-            }
-
-            /* Balanced selection: each occurrence o picks up to per_occ_seed_cap non-hub seeds,
-             * ordered by salience-weighted standing. */
+            /* Expand every distinct target from the preceding round once.
+             * Merge all origins and binding claims before marking it visited. */
             lp_vec(RfRoundSeed) rseeds = { 0 };
-            lp_idmap *rseed_idx = lp_idmap_sized(sizeof(size_t));
-            for (int o = 0; o < nocc; o++) {
-                size_t nc = lp_idmap_count(occ_cands[o]);
-                if (nc == 0) continue;
-                RfSeedCand *arr = palloc(sizeof(RfSeedCand) * nc);
-                size_t nkeep_cands = 0;
-                for (size_t k = 0; k < nc; k++) {
-                    RfSeedCand sc = *(RfSeedCand *)lp_idmap_at(occ_cands[o], k);
-                    const PgSalience *sal = lp_idmap_lookup(cand_sal_map, &sc.id);
-                    if (rf_is_mega_hub(sal)) continue;
-                    /* Weight Round-(rnd-1) seed candidates by continuous Shannon self-information I(e)
-                     * (info_bits = -log2((df+1)/(total+1))) rather than 1/sqrt(df+1), so genuine
-                     * multi-edge bridges and synsets are not penalized 2-3x against df=1 dead ends
-                     * while high-df generic hubs remain strongly downweighted and mega-hub filtered. */
-                    double sal_w = (sal && isfinite(sal->info_bits) && sal->info_bits > 0.0)
-                        ? sal->info_bits
-                        : ((sal && isfinite(sal->salience) && sal->salience > 0.0) ? sal->salience : 1e-6);
-                    sc.salience = sal_w;
-                    sc.weighted = Max(sc.best_conf, 1e-6) * sal_w;
-                    arr[nkeep_cands++] = sc;
+            lp_idmap *rseed_idx = lp_idmap_new();
+            for (size_t i = begin; i < rows.n; i++) {
+                const RfRow *r = &rows.v[i];
+                if (r->route != 0 || lp_idmap_find(expanded_anchors, &r->target) >= 0) continue;
+                bool fresh;
+                size_t slot = lp_idmap_put(rseed_idx, &r->target, &fresh);
+                if (fresh) {
+                    RfRoundSeed *rs = lp_vec_add(&rseeds);
+                    rs->id = r->target;
                 }
-                if (nkeep_cands > 1) lp_sort(arr, nkeep_cands, sizeof(RfSeedCand), cmp_rf_seed_cand);
-                size_t take = Min(nkeep_cands, (size_t)per_occ_seed_cap);
-                for (size_t k = 0; k < take; k++) {
-                    bool fresh = false;
-                    size_t *slot = lp_idmap_get(rseed_idx, &arr[k].id, &fresh);
-                    if (fresh) {
-                        *slot = rseeds.n;
-                        RfRoundSeed *rs = lp_vec_add(&rseeds);
-                        rs->id = arr[k].id;
-                        rs->primary_occ = o + 1;
-                        const RfOrigins *po = lp_idmap_lookup(prev_origins, &rs->id);
-                        if (po) rf_origins_merge(&rs->origins, po, rfctx);
-                        else rf_origins_add(&rs->origins, o + 1, rfctx);
-                        const BindVec *bv = lp_idmap_lookup(prev_binds, &rs->id);
-                        if (bv) {
-                            for (size_t b = 0; b < bv->n; b++) lp_push(&rs->bindings, bv->v[b]);
-                        }
-                        lp_idmap_put(expanded_anchors, &rs->id, NULL);
-                    }
-                }
-                pfree(arr);
+                RfRoundSeed *rs = &rseeds.v[slot];
+                rf_origins_merge(&rs->origins, &r->origins, rfctx);
+                rs->primary_occ = rs->origins.v[0];
+                for (int b = 0; b < r->nbindings; b++) lp_push(&rs->bindings, r->bindings[b]);
             }
-            lp_idmap_free(cand_sal_map);
-
-            for (int o = 0; o < nocc; o++) lp_idmap_free(occ_cands[o]);
-            pfree(occ_cands);
-            for (size_t i = 0; i < lp_idmap_count(prev_binds); i++)
-                lp_vec_free((BindVec *)lp_idmap_at(prev_binds, i));
-            lp_idmap_free(prev_binds);
-            lp_idmap_free(prev_origins);
+            begin = rows.n;
             lp_idmap_free(rseed_idx);
-
+            if (rseeds.n > PG_INT32_MAX)
+                ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("response field exceeds indexed ordinal range")));
+            for (size_t i = 0; i < rseeds.n; i++) {
+                RfRoundSeed *rs = &rseeds.v[i];
+                lp_idmap_put(expanded_anchors, &rs->id, NULL);
+                rs->bindings.n = lp_ids_unique(rs->bindings.v, rs->bindings.n);
+            }
             if (rseeds.n == 0) {
                 lp_vec_free(&rseeds);
                 break;
@@ -565,10 +457,9 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
             lp_id *rseed_ids = palloc(sizeof(lp_id) * rseeds.n);
             for (size_t i = 0; i < rseeds.n; i++) rseed_ids[i] = rseeds.v[i].id;
 
-            int64 r_fan = Max((int64)keep, (int64)48);
             RfStrandCollect scr = { .anchors = rseed_ids, .nanchors = (int)rseeds.n };
-            lp_pg_claims_each_direct(rseed_ids, (int)rseeds.n, r_fan, UINT64_C(1),
-                                     NULL, 0, 0, NULL, 0, 0, NULL, 0,
+            lp_pg_claims_each_direct(rseed_ids, (int)rseeds.n, -1, UINT64_C(1),
+                                     NULL, 0, 3, NULL, 0, 0, NULL, 0,
                                      lp_pg_ro_strand_hit, &scr);
 
             if (scr.hits.n > 0) {
@@ -591,7 +482,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                         lp_sort(occ_hits[o].v, occ_hits[o].n, sizeof(RfRawStrand), lp_pg_ro_cmp_raw_strand);
                     lp_idmap_clear(dedup);
                     int kept = 0;
-                    for (size_t i = 0; i < occ_hits[o].n && kept < per_occ_row_cap; i++) {
+                    for (size_t i = 0; i < occ_hits[o].n && kept < keep; i++) {
                         const RfRawStrand *s = &occ_hits[o].v[i];
                         const RfRoundSeed *rs = &rseeds.v[s->seed_idx];
                         /* Suppress feedback echoes: never re-emit a claim already
@@ -611,7 +502,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                         if (!fresh) continue;
                         lp_idmap_put(seen_claims, &s->claim, NULL);
                         RfRow *r = lp_vec_add(&rows);
-                        r->round = rnd;
+                        r->round = (int32)rnd;
                         r->occ = rs->primary_occ;
                         r->has_source = true;
                         r->source = rs->id;

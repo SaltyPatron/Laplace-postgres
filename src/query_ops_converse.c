@@ -238,7 +238,7 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
 
         if (is_session) {
             QClaimCollect col = { { 0 }, id_member };
-            lp_pg_claims_each_direct(&topic, 1, 32, claim_bits, NULL, 0, 0, NULL, 0, 0, NULL, 0, lp_pg_q_claim_hit, &col);
+            lp_pg_claims_each_direct(&topic, 1, -1, claim_bits, NULL, 0, 0, NULL, 0, 0, NULL, 0, lp_pg_q_claim_hit, &col);
             lp_idmap *req = lp_idmap_new();
             for (size_t i = 0; i < col.rows.n; i++) {
                 lp_id peer = lp_id_eq(&col.rows.v[i].subj, &topic) ? col.rows.v[i].obj : col.rows.v[i].subj;
@@ -259,7 +259,7 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
                 lp_push(&replies, rc);
             }
             lp_vec_free(&col.rows);
-            q_emit_dedup_replies(fcinfo, ts, td, &replies, Min(lim, 24));
+            q_emit_dedup_replies(fcinfo, ts, td, &replies, lim);
         } else if (is_define || is_describe || is_related) {
             lp_id pred_ids[16];
             int npreds = 0;
@@ -271,11 +271,11 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
             }
 
             lp_idmap *seeds = lp_idmap_new();
-            lp_pg_q_expand_lexical_seeds(&topic, (lang_str && lang_len > 0) ? lang_set : NULL, 24, seeds);
+            lp_pg_q_expand_lexical_seeds(&topic, (lang_str && lang_len > 0) ? lang_set : NULL, seeds);
 
             QClaimCollect dcol = { { 0 }, id_member };
             if (npreds > 0 && lp_idmap_count(seeds) > 0) {
-                lp_pg_claims_each_direct(lp_idmap_keys(seeds), (int)lp_idmap_count(seeds), 64, claim_bits,
+                lp_pg_claims_each_direct(lp_idmap_keys(seeds), (int)lp_idmap_count(seeds), -1, claim_bits,
                                          NULL, 0, 1, pred_ids, npreds, 0,
                                          (is_related && has_topic2) ? &topic2 : NULL,
                                          (is_related && has_topic2) ? 1 : 0,
@@ -284,7 +284,7 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
 
             QClaimCollect xcol = { { 0 }, id_member };
             if (is_describe) {
-                lp_pg_claims_each_direct(&topic, 1, 40, claim_bits, NULL, 0, 1, NULL, 0, 0, NULL, 0, lp_pg_q_claim_hit, &xcol);
+                lp_pg_claims_each_direct(&topic, 1, -1, claim_bits, NULL, 0, 1, NULL, 0, 0, NULL, 0, lp_pg_q_claim_hit, &xcol);
             }
 
             lp_idmap *req = lp_idmap_new();
@@ -337,11 +337,11 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
             lp_id hyp_ids[8];
             int nhyp = lp_pg_q_text_ids_from_names(Q_HYP_RELS, lengthof(Q_HYP_RELS), hyp_ids);
             lp_idmap *seeds = lp_idmap_new();
-            lp_pg_q_expand_lexical_seeds(&topic, (lang_str && lang_len > 0) ? lang_set : NULL, 16, seeds);
+            lp_pg_q_expand_lexical_seeds(&topic, (lang_str && lang_len > 0) ? lang_set : NULL, seeds);
 
             lp_frontier *f = NULL; lp_idmap *meta = NULL; lp_id *closed = NULL; int64 nclosed = 0;
             lp_pg_q_run_frontier_pull(lp_idmap_keys(seeds), (int)lp_idmap_count(seeds), NULL, 0,
-                                      3, 24, 96, hyp_ids, nhyp, true, &f, &meta, &closed, &nclosed);
+                                      depth, breadth, hyp_ids, nhyp, true, &f, &meta, &closed, &nclosed);
 
             lp_idmap *req = lp_idmap_new();
             for (int64 i = 0; i < nclosed; i++) lp_idmap_put(req, &closed[i], NULL);
@@ -370,8 +370,8 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
                 lp_idmap_put(src_seeds, &topic, NULL);
                 lp_idmap_put(dst_seeds, &topic2, NULL);
             } else {
-                lp_pg_q_expand_lexical_seeds(&topic, NULL, 16, src_seeds);
-                lp_pg_q_expand_lexical_seeds(&topic2, NULL, 16, dst_seeds);
+                lp_pg_q_expand_lexical_seeds(&topic, NULL, src_seeds);
+                lp_pg_q_expand_lexical_seeds(&topic2, NULL, dst_seeds);
             }
 
             lp_id mid_buf[16];
@@ -389,15 +389,12 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
                 }
             }
 
-            int max_d = is_is_a ? 5 : (is_reason ? 5 : Max(1, depth));
             bool req_dir = is_is_a ? true : (is_astar ? directed : false);
-            int64 fan = is_astar ? 64 : 32;
-            int64 cap_nodes = is_astar ? 1024 : 512;
 
             lp_frontier *f = NULL; lp_idmap *meta = NULL; lp_id *closed = NULL; int64 nclosed = 0;
             lp_pg_q_run_frontier_pull(lp_idmap_keys(src_seeds), (int)lp_idmap_count(src_seeds),
                                       lp_idmap_keys(dst_seeds), (int)lp_idmap_count(dst_seeds),
-                                      max_d, fan, cap_nodes, mids, nmids, req_dir,
+                                      depth, breadth, mids, nmids, req_dir,
                                       &f, &meta, &closed, &nclosed);
 
             /* Also check bidirectional meeting points for reason when direct pull didn't reach dst_seeds */
@@ -405,7 +402,7 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
             if (is_reason) {
                 lp_pg_q_run_frontier_pull(lp_idmap_keys(dst_seeds), (int)lp_idmap_count(dst_seeds),
                                           lp_idmap_keys(src_seeds), (int)lp_idmap_count(src_seeds),
-                                          3, 32, 256, mids, nmids, false,
+                                          depth, breadth, mids, nmids, false,
                                           &fb, &metab, &closedb, &nclosedb);
             }
 
@@ -430,10 +427,10 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
                 if (lp_idmap_find(dst_seeds, &closed[i]) < 0) continue;
                 const lp_reached *r = lp_frontier_find(f, &closed[i]);
                 if (!r || r->hops <= 0) continue;
-                lp_id chain[32], clms[32];
+                lp_id *chain;
                 bool fwd_ok = true; double mr = 1500.0, md = 350.0; int64 lm = 1;
-                int nn = lp_pg_q_reconstruct_chain(f, meta, &closed[i], chain, clms, max_d, &fwd_ok, &mr, &md, &lm);
-                if (req_dir && !fwd_ok) continue;
+                int nn = lp_pg_q_reconstruct_chain(f, meta, &closed[i], &chain, NULL, &fwd_ok, &mr, &md, &lm);
+                if (req_dir && !fwd_ok) { pfree(chain); continue; }
 
                 double adj_cost = r->cost;
                 if (goal_c && goal_c->has && nn > 1) {
@@ -450,6 +447,7 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
 
                 int sl = 0;
                 char *s = lp_pg_q_format_chain_string(chain, nn, lmap, ili_map, qctx, &sl);
+                pfree(chain);
                 QReplyCand rc = { s, sl, lp_pg_q_conf(mr, md), lm, 0.0, 0, adj_cost };
                 lp_push(&replies, rc);
             }
@@ -459,17 +457,20 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
                     const lp_reached *r1 = lp_frontier_find(f, &closed[i]);
                     const lp_reached *r2 = lp_frontier_find(fb, &closed[i]);
                     if (!r1 || !r2 || r1->hops <= 0 || r2->hops <= 0) continue;
-                    lp_id ch1[32], cl1[32], ch2[32], cl2[32];
+                    if ((uint64)r1->hops + r2->hops > (uint64)depth) continue;
+                    lp_id *ch1, *ch2;
                     double mr1 = 1500.0, md1 = 350.0, mr2 = 1500.0, md2 = 350.0;
                     int64 lm1 = 1, lm2 = 1;
-                    int n1 = lp_pg_q_reconstruct_chain(f, meta, &closed[i], ch1, cl1, max_d, NULL, &mr1, &md1, &lm1);
-                    int n2 = lp_pg_q_reconstruct_chain(fb, metab, &closed[i], ch2, cl2, 3, NULL, &mr2, &md2, &lm2);
-                    if (n1 + n2 - 1 > 32) continue;
+                    int n1 = lp_pg_q_reconstruct_chain(f, meta, &closed[i], &ch1, NULL, NULL, &mr1, &md1, &lm1);
+                    int n2 = lp_pg_q_reconstruct_chain(fb, metab, &closed[i], &ch2, NULL, NULL, &mr2, &md2, &lm2);
+                    ch1 = repalloc_array(ch1, lp_id, n1 + n2 - 1);
                     for (int k = n2 - 2; k >= 0; k--) ch1[n1++] = ch2[k];
+                    pfree(ch2);
                     double mr = mr1 <= mr2 ? mr1 : mr2;
                     double md = mr1 <= mr2 ? md1 : md2;
                     int sl = 0;
                     char *s = lp_pg_q_format_chain_string(ch1, n1, lmap, ili_map, qctx, &sl);
+                    pfree(ch1);
                     QReplyCand rc = { s, sl, lp_pg_q_conf(mr, md), Min(lm1, lm2), 0.0, 0, r1->cost + r2->cost };
                     lp_push(&replies, rc);
                 }
@@ -479,11 +480,11 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
             if (fb) { pfree(closedb); lp_idmap_free(metab); lp_frontier_free(fb); }
             pfree(closed); lp_idmap_free(meta); lp_frontier_free(f);
             lp_idmap_free(dst_seeds); lp_idmap_free(src_seeds);
-            q_emit_dedup_replies(fcinfo, ts, td, &replies, Min(lim, 20));
+            q_emit_dedup_replies(fcinfo, ts, td, &replies, lim);
         } else if (is_walk || is_walk_beam) {
             lp_frontier *f = NULL; lp_idmap *meta = NULL; lp_id *closed = NULL; int64 nclosed = 0;
-            lp_pg_q_run_frontier_pull(&topic, 1, NULL, 0, Max(1, depth), Max(1, breadth),
-                                      is_walk_beam ? 512 : 256, band_preds, n_band_preds, false,
+            lp_pg_q_run_frontier_pull(&topic, 1, NULL, 0, depth, breadth,
+                                      band_preds, n_band_preds, false,
                                       &f, &meta, &closed, &nclosed);
 
             lp_idmap *req = lp_idmap_new();
@@ -494,11 +495,12 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
             for (int64 i = 0; i < nclosed; i++) {
                 const lp_reached *r = lp_frontier_find(f, &closed[i]);
                 if (!r || r->hops <= 0) continue;
-                lp_id chain[32], clms[32];
+                lp_id *chain;
                 double mr = 1500.0, md = 350.0; int64 lm = 1;
-                int nn = lp_pg_q_reconstruct_chain(f, meta, &closed[i], chain, clms, Max(1, depth), NULL, &mr, &md, &lm);
+                int nn = lp_pg_q_reconstruct_chain(f, meta, &closed[i], &chain, NULL, NULL, &mr, &md, &lm);
                 int sl = 0;
                 char *s = lp_pg_q_format_chain_string(chain, nn, lmap, ili_map, qctx, &sl);
+                pfree(chain);
                 double conf = lp_pg_q_conf(mr, md);
                 QReplyCand rc = {
                     .reply = s,
@@ -515,11 +517,11 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
             q_emit_dedup_replies(fcinfo, ts, td, &replies, lim);
         } else if (is_band_facts) {
             lp_idmap *seeds = lp_idmap_new();
-            lp_pg_q_expand_lexical_seeds(&topic, NULL, 12, seeds);
+            lp_pg_q_expand_lexical_seeds(&topic, NULL, seeds);
 
             QClaimCollect col = { { 0 }, id_member };
             lp_pg_claims_each_direct(lp_idmap_keys(seeds), (int)lp_idmap_count(seeds),
-                                     Max(8, lim * 2), claim_bits, NULL, 0, 3,
+                                     -1, claim_bits, NULL, 0, 3,
                                      band_preds, n_band_preds, 0, NULL, 0, lp_pg_q_claim_hit, &col);
 
             lp_idmap *req = lp_idmap_new();
@@ -568,7 +570,7 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
             if (seq.n == before) lp_push(&seq, topic);
 
             lp_idmap *acc = lp_idmap_sized(sizeof(PgCompAcc));
-            lp_pg_collect_continuations(seq.v, (int)seq.n, 64, false, qctx, acc);
+            lp_pg_collect_continuations(seq.v, (int)seq.n, -1, false, qctx, acc);
             lp_vec_free(&seq);
 
             size_t ncand = lp_idmap_count(acc);

@@ -32,3 +32,31 @@ ranking. Costs use the caller's deviation weight and a nonnegative hop tax.
 [Walk regression](tests/sql/walks.sql) checks witness isolation, a winning
 edge beyond the initial page, a shorter but more expensive intermediate path,
 and minimum costs against independent enumeration of all simple paths.
+
+## Read limits and eligibility
+
+* `laplace_forward` caches individual word postings up to the fan. When
+  all applicable caches overflow, the index probes the full intersection.
+  A cache miss cannot stand in for a measured count. The attestation test
+  compares cached, uncached and one-entry reads with two distinct witnesses.
+* A packed run is counted at its original multiplicity. Endpoint-only readers
+  decode the first, second and last occurrences without a fixed prefix.
+  Full curves, facet vertices and predecessor chains use actual lengths.
+  SQL column overflow and PostgreSQL value limits are errors.
+* Mask browsing retains the best `offset + limit` qualified entries in
+  each merge. Once that many entries precede an item in the final order,
+  later postings cannot lift it into the page. Counting continues to the end.
+  For an already ordered standings stream, the page is complete when enough
+  eligible rows have been seen. Batch sizes affect metadata I/O only.
+* The taxonomy reader finishes a whole breadth-first level before choosing
+  the remaining requested nodes. It stops at the requested depth, a full
+  output, or exhaustion of distinct children. The root occupies one row.
+* The response field's keep count is per occurrence and route. Language
+  eligibility, previous claims, echo exclusion and duplicate checks precede
+  counting. Later rounds merge origins before expanding a distinct target.
+  The request defines the rounds and visible field. An absent candidate in
+  such a field cannot establish that the underlying substrate lacks a path.
+* Walk traces and converse beams have their own breadth and depth semantics.
+  They describe a restricted graph and do not provide the least-cost
+  guarantee of `laplace_pull`. A trace row limit applies to final ordering.
+  Display label lengths do not limit the number of IDs or witnesses read.

@@ -235,13 +235,12 @@ typedef struct {
     int32 path_len;
     int32 nparts;
     lp_claim_parts claim;
-    lp_id part_id[16];
-    uint32 part_run[16];
-    uint32 part_said[16];
+    lp_vertex *parts;
 } FacetPathEntry;
 
 typedef struct {
     lp_idmap *pmap;
+    MemoryContext parts_ctx;
 } FacetPathCtx;
 
 static void facet_path_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
@@ -253,14 +252,13 @@ static void facet_path_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
     if (path) {
         Geo g = geo_of(path);
         size_t plen = lp_path_len(g.p);
-        pe->path_len = plen > (size_t)PG_INT32_MAX ? PG_INT32_MAX : (int32)plen;
         pe->has_claim = lp_claim_decode(g.p, &pe->claim);
-        size_t n = g.p.n < 16 ? g.p.n : 16;
-        pe->nparts = (int32)n;
-        for (size_t i = 0; i < n; i++) {
-            pe->part_id[i] = lp_path_id(g.p, i);
-            pe->part_run[i] = lp_path_run(g.p, i);
-            pe->part_said[i] = lp_path_said(g.p, i);
+        if (c->parts_ctx) {
+            if (plen > PG_INT32_MAX)
+                ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("facet length exceeds int4 range")));
+            pe->path_len = (int32)plen;
+            pe->parts = MemoryContextAlloc(c->parts_ctx, sizeof(lp_vertex) * g.p.n);
+            pe->nparts = (int32)lp_path_decode(g.p, pe->parts, g.p.n);
         }
         geo_free(&g);
     }
@@ -289,7 +287,7 @@ Datum laplace_entity_facets(PG_FUNCTION_ARGS)
         PG_RETURN_NULL();
     }
     int32 max_text = (PG_NARGS() > 1 && !PG_ARGISNULL(1)) ? PG_GETARG_INT32(1) : 160;
-    if (max_text < 16) max_text = 16;
+    if (max_text < 0) ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("max_text must be nonnegative")));
 
     MemoryContext fctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_entity_facets", ALLOCSET_DEFAULT_SIZES);
     lp_idmap *meta_map = lp_idmap_sized(sizeof(PgEntityMeta));
@@ -310,7 +308,7 @@ Datum laplace_entity_facets(PG_FUNCTION_ARGS)
 
         lp_pg_lookup_entity_meta(ukeys, nu, meta_map);
         lp_pg_lookup_entity_coords(ukeys, nu, facet_coord_visit, coord_map);
-        FacetPathCtx fpc = { path_map };
+        FacetPathCtx fpc = { path_map, fctx };
         lp_pg_lookup_paths(ukeys, nu, true, facet_path_visit, &fpc);
         lp_pg_lookup_standings(ukeys, nu, st_map);
 
@@ -355,10 +353,10 @@ Datum laplace_entity_facets(PG_FUNCTION_ARGS)
             const FacetPathEntry *pe = (const FacetPathEntry *)lp_idmap_lookup(path_map, &ukeys[i]);
             const PgEntityMeta *em = (const PgEntityMeta *)lp_idmap_lookup(meta_map, &ukeys[i]);
             lp_mask cm = (pe ? pe->mask : 0) | (em && em->present ? (lp_mask)em->mask : 0);
-            if (pe && pe->has_path && pe->path_len <= 16 && ((cm & (claim_mask | tuple_mask)) != 0)) {
+            if (pe && pe->has_path && ((cm & (claim_mask | tuple_mask)) != 0)) {
                 for (int32 k = 0; k < pe->nparts; k++) {
-                    lp_idmap_put(all_lbl_req, &pe->part_id[k], NULL);
-                    lp_idmap_put(all_txt_req, &pe->part_id[k], NULL);
+                    lp_idmap_put(all_lbl_req, &pe->parts[k].id, NULL);
+                    lp_idmap_put(all_txt_req, &pe->parts[k].id, NULL);
                 }
             }
         }
@@ -486,7 +484,7 @@ Datum laplace_entity_facets(PG_FUNCTION_ARGS)
             /* Statement parts_json for claims & small tuples */
             text *t_parts = NULL;
             lp_mask comb = (lp_mask)emask | (lp_mask)pmask;
-            if (pe && pe->has_path && pe->nparts > 0 && pe->path_len <= 16 &&
+            if (pe && pe->has_path && pe->nparts > 0 &&
                 ((comb & (claim_mask | tuple_mask)) != 0)) {
                 StringInfoData pj;
                 initStringInfo(&pj);
@@ -494,10 +492,10 @@ Datum laplace_entity_facets(PG_FUNCTION_ARGS)
                 for (int32 k = 0; k < pe->nparts; k++) {
                     if (k > 0) appendStringInfoChar(&pj, ',');
                     char phex[33];
-                    lp_id_hex(&pe->part_id[k], phex);
-                    const PgLabelEntry *pt = (const PgLabelEntry *)lp_idmap_lookup(txt_map, &pe->part_id[k]);
-                    const PgLabelEntry *pl = (const PgLabelEntry *)lp_idmap_lookup(lbl_map, &pe->part_id[k]);
-                    const PgLabelEntry *pili = (const PgLabelEntry *)lp_idmap_lookup(ili_map, &pe->part_id[k]);
+                    lp_id_hex(&pe->parts[k].id, phex);
+                    const PgLabelEntry *pt = (const PgLabelEntry *)lp_idmap_lookup(txt_map, &pe->parts[k].id);
+                    const PgLabelEntry *pl = (const PgLabelEntry *)lp_idmap_lookup(lbl_map, &pe->parts[k].id);
+                    const PgLabelEntry *pili = (const PgLabelEntry *)lp_idmap_lookup(ili_map, &pe->parts[k].id);
                     const PgLabelEntry *chosen = (pt && !pt->is_hex && pt->text && pt->len > 0) ? pt : pl;
 
                     const char *role = "part";
@@ -512,7 +510,7 @@ Datum laplace_entity_facets(PG_FUNCTION_ARGS)
                     if (pili && !pili->is_hex && pili->text) facet_json_str(&pj, pili->text, pili->len);
                     else appendStringInfoString(&pj, "null");
                     appendStringInfo(&pj, ",\"role\":\"%s\",\"said\":%u,\"run\":%u}",
-                                     role, pe->part_said[k], pe->part_run[k] ? pe->part_run[k] : 1u);
+                                     role, pe->parts[k].said, pe->parts[k].run ? pe->parts[k].run : 1u);
                 }
                 appendStringInfoChar(&pj, ']');
                 t_parts = cstring_to_text_with_len(pj.data, pj.len);
@@ -670,9 +668,8 @@ Datum laplace_named_entities(PG_FUNCTION_ARGS)
     int32 lim = (PG_NARGS() > 5 && !PG_ARGISNULL(5)) ? PG_GETARG_INT32(5) : 25;
     int32 cap = (PG_NARGS() > 6 && !PG_ARGISNULL(6)) ? PG_GETARG_INT32(6) : 2048;
     int32 max_text = (PG_NARGS() > 7 && !PG_ARGISNULL(7)) ? PG_GETARG_INT32(7) : 160;
-    if (off < 0) off = 0;
-    if (lim < 0) lim = 0;
-    if (cap < 1) cap = 256;
+    if (off < 0 || lim < 0 || cap < 1 || max_text < 0)
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("invalid named entity controls")));
 
     MemoryContext nctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_named_entities", ALLOCSET_DEFAULT_SIZES);
     NamedCandVec cands = { 0 };
@@ -762,10 +759,9 @@ Datum laplace_named_entities(PG_FUNCTION_ARGS)
                     lp_idmap_put(exclude, &al_keys[i], NULL);
                 }
             }
-            for (size_t i = 0; i < nal; i++) {
-                if (nal <= 1 || max_sal <= 0.0 || sals[i].salience >= 0.40 * max_sal)
-                    lp_push(&salient, al_keys[i]);
-            }
+            /* Every member is an operand of exact containment. Discarding
+             * less salient members would broaden the requested intersection. */
+            for (size_t i = 0; i < nal; i++) lp_push(&salient, al_keys[i]);
             pfree(sals);
         }
 
@@ -780,10 +776,11 @@ Datum laplace_named_entities(PG_FUNCTION_ARGS)
                 .holders_seen = hseen,
                 .cands = &cands
             };
-            int64 hcap = cap > 256 ? (int64)cap : 256;
+            /* cap reports capacity_hit after counting distinct matches. A
+             * bounded holder read instead drops whole overflowing postings. */
             lp_pg_holders_direct(salient.v, (int)salient.n,
                                  discover ? NULL : salient.v, discover ? 0 : (int)salient.n,
-                                 true, -1, hcap, 2, 0, 0,
+                                 true, -1, -1, 2, 0, 0,
                                  named_holder_hit, &nhc);
             lp_idmap_free(hseen);
         }
@@ -1038,7 +1035,8 @@ Datum laplace_entity_record(PG_FUNCTION_ARGS)
                             errmsg("laplace_entity_record: id must be 16 bytes")));
         lp_id id;
         memcpy(id.b, VARDATA_ANY(ib), sizeof(lp_id));
-        lp_pg_claims_each_direct(&id, 1, 256, lp_pg_kind_mask(LP_KIND_CLAIM),
+        /* Verdict totals include every scored claim. Sampling is invalid for counts. */
+        lp_pg_claims_each_direct(&id, 1, -1, lp_pg_kind_mask(LP_KIND_CLAIM),
                                  NULL, 0, 0, NULL, 0, 0, NULL, 0,
                                  ent_rec_claim_hit, &acc);
     }
@@ -1075,7 +1073,7 @@ static bool is_grammar_meta_rel(const char *s)
 typedef struct {
     int64 ord;
     lp_id claim, subj, rel, obj;
-    int nparts;
+    uint32 nparts;
     double rating, deviation, confidence;
     int64 matches;
 } ParsedClaimRow;
@@ -1090,16 +1088,15 @@ static void parsed_claim_hit(const PgClaimHit *hit, void *ctx)
     ParsedClaimCollect *c = (ParsedClaimCollect *)ctx;
     if (!hit->path) return;
     Geo g = geo_of(hit->path);
-    lp_id pts[64];
-    size_t np = lp_path_expand(g.p, pts, 64);
-    if (np < 2 || np > 64) return;
+    lp_claim_parts claim;
+    if (!lp_claim_decode(g.p, &claim)) return;
     ParsedClaimRow r = { 0 };
     r.ord = hit->i;
     r.claim = hit->entity;
-    r.subj = pts[0];
-    r.rel = (np >= 3) ? pts[1] : c->id_member;
-    r.obj = pts[np - 1];
-    r.nparts = (int)np;
+    r.subj = claim.subj;
+    r.rel = claim.has_relation ? claim.rel : c->id_member;
+    r.obj = claim.obj;
+    r.nparts = claim.arity;
     r.rating = hit->rating;
     r.deviation = hit->deviation;
     {
@@ -1148,9 +1145,8 @@ Datum laplace_entity_claims(PG_FUNCTION_ARGS)
 
     PG_TRY();
     {
-        int64 fan = unbounded ? (int64)-1 : (int64)lim * (filter_meta ? 3 : 2);
-        if (!unbounded && fan < 16) fan = 16;
-        lp_pg_claims_each_direct(ids, n_ids, fan, lp_pg_kind_mask(LP_KIND_CLAIM),
+        /* Metadata filtering and matches tie-breaking follow the probe. */
+        lp_pg_claims_each_direct(ids, n_ids, -1, lp_pg_kind_mask(LP_KIND_CLAIM),
                                  NULL, 0, direction, NULL, 0, 0, NULL, 0,
                                  parsed_claim_hit, &col);
         if (col.rows.n > 0) {
@@ -1352,7 +1348,7 @@ Datum laplace_claim_testimony_labeled(PG_FUNCTION_ARGS)
         if (by_claim) {
             lp_idmap *pmap = lp_idmap_sized(sizeof(FacetPathEntry));
             lp_idmap *smap = lp_idmap_sized(sizeof(PgStandingEntry));
-            FacetPathCtx fpc = { pmap };
+            FacetPathCtx fpc = { pmap, NULL };
             lp_pg_lookup_paths(ids, (size_t)n_ids, true, facet_path_visit, &fpc);
             lp_pg_lookup_standings(ids, (size_t)n_ids, smap);
             for (int i = 0; i < n_ids; i++) {
@@ -1365,7 +1361,7 @@ Datum laplace_claim_testimony_labeled(PG_FUNCTION_ARGS)
                     r.subj = pe->claim.subj;
                     r.rel = pe->claim.has_relation ? pe->claim.rel : col.id_member;
                     r.obj = pe->claim.obj;
-                    r.nparts = (int32)pe->claim.arity;
+                    r.nparts = pe->claim.arity;
                 } else {
                     r.subj = ids[i]; r.rel = col.id_member; r.obj = ids[i]; r.nparts = 1;
                 }
@@ -1383,8 +1379,8 @@ Datum laplace_claim_testimony_labeled(PG_FUNCTION_ARGS)
             lp_idmap_free(smap);
             lp_idmap_free(pmap);
         } else {
-            int64 claim_fan = unbounded ? (int64)-1 : (int64)lim;
-            lp_pg_claims_each_direct(ids, n_ids, claim_fan, lp_pg_kind_mask(LP_KIND_CLAIM),
+            /* The caller limits testimony rows, not claims before the witness join. */
+            lp_pg_claims_each_direct(ids, n_ids, -1, lp_pg_kind_mask(LP_KIND_CLAIM),
                                      NULL, 0, direction, NULL, 0, 0, NULL, 0,
                                      parsed_claim_hit, &col);
             for (size_t i = 0; i < col.rows.n; i++) {
@@ -1426,7 +1422,13 @@ Datum laplace_claim_testimony_labeled(PG_FUNCTION_ARGS)
                     lp_sort(order, n_order, sizeof(TestimonySortItem), cmp_testimony_sort_item);
             }
 
-            size_t emit_cap = (!unbounded && !by_claim && n_ids == 1 && (size_t)lim < n_order) ? (size_t)lim : n_order;
+            /* The comparator groups input ordinals and ranks all joined
+             * witnesses first. Count the requested rows within each group. */
+            size_t emit_cap = 0, group_start = 0;
+            for (size_t i = 0; i < n_order; i++) {
+                if (!i || order[i].ord != order[i-1].ord) group_start = emit_cap;
+                if (unbounded || emit_cap - group_start < (size_t)lim) order[emit_cap++] = order[i];
+            }
             lp_idmap *req = lp_idmap_new();
             for (size_t i = 0; i < emit_cap; i++) {
                 const PgAttrRow *ar = &att.v[order[i].idx];

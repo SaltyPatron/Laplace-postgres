@@ -20,7 +20,7 @@ static inline double lp_pg_q_conf(double rating, double deviation)
 
 typedef struct {
     lp_id p0, p1, p2;
-    int nparts;
+    uint64 nparts;
 } QPath3;
 
 typedef lp_vec(lp_id) QIdVec;
@@ -28,7 +28,7 @@ typedef lp_vec(lp_id) QIdVec;
 typedef struct {
     lp_id claim;
     lp_id subj, rel, obj;
-    int nparts;
+    uint64 nparts;
     double rating, deviation, volatility, conf;
     int64 matches;
     int src_idx;
@@ -70,7 +70,7 @@ void lp_pg_q_path3_visit(const lp_id *id, Datum path, Datum mask, void *ctx);
 void lp_pg_q_claim_hit(const PgClaimHit *hit, void *ctx);
 void lp_pg_q_expand_lang_codes(const char *lang, int lang_len, lp_idmap *out_set);
 void lp_pg_q_expand_lexical_seeds(const lp_id *topic, const lp_idmap *lang_set,
-                                  size_t max_seeds, lp_idmap *out_seeds);
+                                  lp_idmap *out_seeds);
 void lp_pg_q_build_context_boost(const lp_id *ctx_ids, int n_ctx, lp_idmap *boost_map);
 double lp_pg_q_ctx_score(lp_idmap *boost_map, const lp_id *id);
 void lp_pg_q_resolve_labels_with_ili(const lp_id *ids, size_t n, const char *lang, int lang_len,
@@ -82,10 +82,10 @@ lp_id *lp_pg_q_parse_bands_and_rel(ArrayType *bands_arr, const char *rel_str, in
                                    const char *fn, int *out_n);
 void lp_pg_q_coord_visit(int64 ord, const lp_id *id, int16 tier, Datum coord, int64 hilbert, void *ctx);
 int lp_pg_q_reconstruct_chain(const lp_frontier *f, lp_idmap *meta_map, const lp_id *leaf,
-                              lp_id *chain_out, lp_id *claims_out, int max_hops,
+                              lp_id **chain_out, lp_id **claims_out,
                               bool *all_forward, double *min_rating, double *min_dev, int64 *last_matches);
 void lp_pg_q_run_frontier_pull(const lp_id *seeds, int nseeds, const lp_id *goals, int ngoals,
-                               int max_hops, int64 fan, int64 max_nodes,
+                               int max_hops, int64 fan,
                                const lp_id *middles, int nmiddles, bool require_directed,
                                lp_frontier **out_f, lp_idmap **out_meta,
                                lp_id **out_closed, int64 *out_nclosed);

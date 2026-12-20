@@ -66,9 +66,10 @@ Datum laplace_fills(PG_FUNCTION_ARGS){
 
 /* laplace_forward(ids, fan): the forward pass over every contiguous segment of a prompt at once. For each segment
  * [i..j] of the prompt's constituents: the observations holding all of its parts (claims left out), how many hold it as
- * a run, and what follows the run in each, counted. A segment held by more than fan observations is a hub, reached and
- * not crossed: its row says paths fan + 1 (more than the fan), runs 0, and nothing follows it. Counting over the first
- * fan the index met would count a different set on another install of the same content. One row per continuation (next, times);
+ * a run, and what follows the run in each, counted. Fan limits the per-word
+ * cache only. On overflow, probe the segment intersection directly. A full
+ * word cache or an exact segment probe gives the same qualifying paths.
+ * One row per continuation (next, times);
  * a segment held by nothing, or held where nothing follows the run, has a row with next null. Direct index access
  * fetches the paths that hold a segment through the GIN container index; the runs are matched and what follows them is
  * counted here, by Laplace-Native: precedes, contains and co-occurrence from the trajectories, no softmax, no window. */
@@ -324,6 +325,7 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
         if (!nwitnesses) { pfree(witnesses); PG_RETURN_NULL(); }
     }
     int n; lp_id *ids = ids_of(PG_GETARG_ARRAYTYPE_P(0), &n); int64 fan = PG_GETARG_INT64(1);
+    if (fan < -1) ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_forward: invalid fan")));
     if (n < (suffix_only ? 1 : 2)) { pfree(ids); if (witnesses) pfree(witnesses); PG_RETURN_NULL(); }
     const lp_tier0_record *t0 = lp_pg_tier0();
     const lp_layout *fl = lp_pg_flags();
@@ -347,7 +349,8 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
     bool *w_hub = palloc0(sizeof(bool) * (size_t)(nw ? nw : 1));
     if (!suffix_only && nw > 0) {
         ForwardBatchCtx bctx = { w_held, w_hub, nw, wordctx };
-        lp_pg_holders_direct(w_ids, nw, NULL, 0, true, -1, fan, 2, 0, 0, forward_batch_hit, &bctx);
+        if (!fan) memset(w_hub, true, sizeof(bool) * (size_t)nw);
+        else lp_pg_holders_direct(w_ids, nw, NULL, 0, true, -1, fan, 2, 0, 0, forward_batch_hit, &bctx);
         if (has_scope) filter_forward_held(w_held, (size_t)nw, witnesses, nwitnesses);
     }
     Helds held[2] = { { 0 }, { 0 } };
@@ -360,7 +363,6 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
             int cur = 0, have = 0, floor = tier[i], words = (tier[i] > 0 || !couple_is_ws_id(t0, fl, ws_f, &ids[i]));
             for (int j = i + 1; j < n; j++) {
                 CHECK_FOR_INTERRUPTS();
-                int prev_words = words, prev_floor = floor;
                 words += (tier[j] > 0 || !couple_is_ws_id(t0, fl, ws_f, &ids[j]));
                 if (tier[j] > floor) floor = tier[j];
                 int next = cur ^ 1, np = j - i + 1; held[next].n = 0;
@@ -378,22 +380,14 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
                         }
                         have = 1;
                     } else {
-                        bool dup_part = false;
-                        if (j > i + 1 && prev_words > 0 && floor == prev_floor) {
-                            for (int k = i; k < j; k++) if (lp_id_eq(&ids[k], &ids[j])) { dup_part = true; break; }
-                        }
-                        if (!dup_part) {
-                            int probe = i; for (int k = i; k <= j; k++) if (tier[k] == floor) { probe = k; break; }
-                            ForwardSegCtx sctx = { &held[next], false, keepctx };
-                            lp_pg_holders_direct(ids + probe, 1, ids + i, np, true, (int16)floor, fan, 2, 0, 0, forward_seg_hit, &sctx);
-                            if (has_scope && !sctx.is_hub) filter_forward_held(&held[next], 1, witnesses, nwitnesses);
-                            have = !sctx.is_hub;
-                        }
-                    }
-                    if (!have) {
-                        Datum v[6]; bool nl[6] = { false, false, false, false, true, false };
-                        v[0] = Int32GetDatum(i + 1); v[1] = Int32GetDatum(j + 1); v[2] = Int64GetDatum(fan + 1); v[3] = Int64GetDatum(0); v[4] = (Datum)0; v[5] = Int64GetDatum(0);
-                        set_put(fcinfo, ts, td, v, nl); cur = next; continue;
+                        /* All constituent caches overflowed. No conclusion about
+                         * the intersection follows from an individual df. */
+                        int probe = i;
+                        for (int k = i; k <= j; k++) if (tier[k] == floor) { probe = k; break; }
+                        ForwardSegCtx sctx = { &held[next], false, keepctx };
+                        lp_pg_holders_direct(ids + probe, 1, ids + i, np, true, (int16)floor, -1, 2, 0, 0, forward_seg_hit, &sctx);
+                        if (has_scope) filter_forward_held(&held[next], 1, witnesses, nwitnesses);
+                        have = 1;
                     }
                 } else
                     for (size_t r = 0; r < held[cur].n; r++) { const Held *h = &held[cur].v[r]; Geo g = geo_of(h->path);
@@ -458,12 +452,6 @@ static int by_distance(const void *a, const void *b){ double x = ((const Curve *
 typedef lp_vec(Curve) Curves;
 /* Preserve the full trajectory. A PostgreSQL allocation failure must not
  * masquerade as an absent curve. */
-static size_t curve_length(lp_path p){
-    uint64 n=lp_path_len(p);
-    if (n>(MaxAllocSize-VARHDRSZ-9)/(4*sizeof(double)))
-        ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("laplace: realized curve exceeds PostgreSQL value size")));
-    return (size_t)n;
-}
 static double *curve_scratch(const Curves *curves){
     size_t longest=1;
     for (size_t i=0;i<curves->n;i++) longest=Max(longest,(size_t)curves->v[i].nv);
@@ -498,16 +486,16 @@ static void couple_strand_hit(const PgClaimHit *hit, void *context){
     if (idx < 0 || idx >= c->nocc) return;
     if (++c->held[idx] > c->fan || !hit->path) return;
     Geo g = geo_of(hit->path);
-    lp_id part[64];
-    size_t np = lp_path_expand(g.p, part, 64);
-    if (np < 2 || np > 64) return;
-    int other = lp_tuple_other(part, np, &c->occ[idx]);
+    lp_claim_parts claim;
+    if (!lp_claim_decode(g.p, &claim)) return;
+    lp_id ends[] = { claim.subj, claim.obj };
+    int other = lp_tuple_other(ends, lengthof(ends), &c->occ[idx]);
     if (other < 0) return;
     StrandHit *s = lp_vec_add(&c->hits);
     s->idx = idx;
     s->rt = (lp_rating){ hit->rating, hit->deviation, hit->volatility };
-    s->target = part[other];
-    s->rel = np >= 3 ? part[1] : c->occ[idx];
+    s->target = ends[other];
+    s->rel = claim.has_relation ? claim.rel : c->occ[idx];
 }
 typedef struct {
     Field *f;
@@ -1397,7 +1385,7 @@ Datum laplace_completions(PG_FUNCTION_ARGS){
             trunk_of(prompt, parts, np, &got);
             lp_id *ids = MemoryContextAlloc(cctx, sizeof(lp_id) * Max(got, (size_t)1));
             for (size_t i = 0; i < got; i++) ids[i] = parts[i].id;
-            collect_continuations_native(ids, (int)got, 2048, true, cctx, acc);
+            collect_continuations_native(ids, (int)got, -1, true, cctx, acc);
         }
 
         size_t ncand = lp_idmap_count(acc);
@@ -1406,7 +1394,8 @@ Datum laplace_completions(PG_FUNCTION_ARGS){
             for (size_t i = 0; i < ncand; i++) rows[i] = *(const CompAcc *)lp_idmap_at(acc, i);
             lp_sort(rows, ncand, sizeof(CompAcc), cmp_comp_acc);
 
-            size_t lcap = Min(ncand, (size_t)Max(lim * 4, 64));
+            /* Blank and unresolved labels do not count toward the requested rows. */
+            size_t lcap = ncand;
             lp_id *lids = MemoryContextAlloc(cctx, sizeof(lp_id) * lcap);
             for (size_t i = 0; i < lcap; i++) lids[i] = rows[i].id;
             lp_pg_realize_labels_map(lids, lcap, 256, false, cctx, labels);
@@ -1446,7 +1435,9 @@ static void topic_parts_visit(const lp_id *id, Datum path, Datum mask, void *con
     if (!path || c->ids) return;
     Geo g = geo_of(path);
     size_t len = lp_path_len(g.p);
-    if (len == 0 || len > 4096) return;
+    if (!len) return;
+    if (len > MaxAllocSize / sizeof(lp_id))
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("topic exceeds PostgreSQL allocation size")));
     MemoryContext old = MemoryContextSwitchTo(c->ctx);
     c->ids = palloc(sizeof(lp_id) * len);
     c->n = (int)lp_path_expand(g.p, c->ids, len);
@@ -1480,12 +1471,12 @@ Datum laplace_walk_continuations(PG_FUNCTION_ARGS){
     lp_id topic;
     memcpy(topic.b, VARDATA_ANY(topic_b), sizeof(lp_id));
 
-    int32 steps = (PG_NARGS() > 1 && !PG_ARGISNULL(1)) ? Max(1, PG_GETARG_INT32(1)) : 8;
+    int32 steps = (PG_NARGS() > 1 && !PG_ARGISNULL(1)) ? PG_GETARG_INT32(1) : 8;
     int32 max_stride = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 0;
     double spread = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_FLOAT8(3) : 0.25;
-    if (spread < 0.0) spread = 0.0;
-    if (spread > 1.0) spread = 1.0;
-    int32 breadth = (PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? Max(1, PG_GETARG_INT32(4)) : 32;
+    int32 breadth = (PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? PG_GETARG_INT32(4) : 32;
+    if (steps < 1 || breadth < 1 || max_stride < 0 || !(spread >= 0.0 && spread <= 1.0))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("invalid continuation controls")));
     bool has_seed = (PG_NARGS() > 5 && !PG_ARGISNULL(5));
     uint64 seed = has_seed ? (uint64)PG_GETARG_INT64(5) : 0;
 
@@ -1528,7 +1519,7 @@ Datum laplace_walk_continuations(PG_FUNCTION_ARGS){
             }
             if (nr > 0) {
                 lp_sort(rows, nr, sizeof(WalkContRow), cmp_walk_cont);
-                size_t lcap = Min(nr, (size_t)Max(steps * 4, 32));
+                size_t lcap = nr;
                 lp_id *lids = MemoryContextAlloc(wctx, sizeof(lp_id) * lcap);
                 for (size_t i = 0; i < lcap; i++) lids[i] = rows[i].id;
                 lp_pg_realize_labels_map(lids, lcap, 256, false, wctx, labels);
@@ -1579,19 +1570,24 @@ static void spectral_claim_hit(const PgClaimHit *hit, void *context){
     int src = (int)hit->i - 1;
     if (src < 0 || src >= c->n || !hit->path) return;
     Geo g = geo_of(hit->path);
-    lp_id part[64];
-    size_t np = lp_path_expand(g.p, part, 64);
-    if (np < 2 || np > 64) return;
+    if (lp_path_len(g.p) < 2) return;
     lp_rating rt = { hit->rating, hit->deviation, hit->volatility };
     double conf = lp_confidence(&rt, 2.0);
     if (!(conf > 0.0)) return;
-    for (size_t k = 0; k < np; k++) {
-        const int *dstp = lp_idmap_lookup(c->idx_map, &part[k]);
+    for (size_t k = 0; k < g.p.n; k++) {
+        lp_id id = lp_path_id(g.p, k);
+        const int *dstp = lp_idmap_lookup(c->idx_map, &id);
         if (!dstp || *dstp == src) continue;
         int dst = *dstp;
         /* Series-parallel conductance union: 1 - (1 - w_old)*(1 - conf) */
         double w_old = c->W[(size_t)src * (size_t)c->n + (size_t)dst];
-        double w_new = 1.0 - (1.0 - w_old) * (1.0 - conf);
+        /* Preserve the exact update order of an expanded run. */
+        double w_new = w_old;
+        for (uint32 run = lp_path_run(g.p, k); run; run--) {
+            double next = 1.0 - (1.0 - w_new) * (1.0 - conf);
+            if (next == w_new) break;
+            w_new = next;
+        }
         c->W[(size_t)src * (size_t)c->n + (size_t)dst] = w_new;
         c->W[(size_t)dst * (size_t)c->n + (size_t)src] = w_new;
     }
@@ -1606,14 +1602,15 @@ Datum laplace_spectral_anchors(PG_FUNCTION_ARGS){
     lp_id *raw = ids_of(PG_GETARG_ARRAYTYPE_P(0), &n_in);
     int32 dims = (PG_NARGS() > 1 && !PG_ARGISNULL(1)) ? PG_GETARG_INT32(1) : 4;
     int64 fan = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT64(2) : 512;
-    if (dims < 1 || dims > 64) {
+    if (dims < 1 || fan < -1) {
         pfree(raw);
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                        errmsg("laplace_spectral_anchors: dims must be between 1 and 64")));
+                        errmsg("laplace_spectral_anchors: dims must be positive and fan must be at least -1")));
     }
 
     int n = (int)lp_ids_unique(raw, (size_t)n_in);
-    if (n < dims + 2 || n > 1024) {
+    /* lp_eigenmap requires two more samples than output dimensions. */
+    if (dims > n - 2) {
         pfree(raw);
         PG_RETURN_NULL();
     }
@@ -1629,28 +1626,32 @@ Datum laplace_spectral_anchors(PG_FUNCTION_ARGS){
         }
         lp_pg_coords_load(cmap);
 
+        if ((size_t)n > MaxAllocSize / sizeof(double) / (size_t)n)
+            ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("spectral matrix exceeds PostgreSQL allocation size")));
         double *W = MemoryContextAllocZero(sctx, sizeof(double) * (size_t)n * (size_t)n);
         SpectralClaimCtx cctx = { idx_map, W, n };
-        lp_pg_claims_each_direct(raw, n, Max(fan, INT64_C(16)), lp_pg_kind_mask(LP_KIND_CLAIM),
+        lp_pg_claims_each_direct(raw, n, fan, lp_pg_kind_mask(LP_KIND_CLAIM),
                                  NULL, 0, 0, NULL, 0, 0, NULL, 0, spectral_claim_hit, &cctx);
 
         /* Also add weak structural co-containment conductance when pairs share observed physicalities */
         Helds ch = { 0 };
         ForwardSegCtx hctx = { &ch, false, sctx };
-        lp_pg_holders_direct(raw, n, NULL, 0, true, -1, Min(Max(fan, INT64_C(16)), INT64_C(128)), 2, 0, 0, forward_seg_hit, &hctx);
+        lp_pg_holders_direct(raw, n, NULL, 0, true, -1, fan, 2, 0, 0, forward_seg_hit, &hctx);
+        int *hit_idx = palloc_array(int, n);
+        size_t *seen_at = palloc0_array(size_t, n);
         for (size_t r = 0; r < ch.n; r++) {
             Geo g = geo_of(ch.v[r].path);
             size_t plen = lp_path_len(g.p);
-            if (plen < 2 || plen > 256) continue;
-            lp_id seq[256];
-            size_t np = lp_path_expand(g.p, seq, plen);
-            int hit_idx[64], nh = 0;
-            for (size_t k = 0; k < np && nh < 64; k++) {
-                const int *ip = lp_idmap_lookup(idx_map, &seq[k]);
-                if (!ip) continue;
-                bool dup = false;
-                for (int u = 0; u < nh; u++) if (hit_idx[u] == *ip) { dup = true; break; }
-                if (!dup) hit_idx[nh++] = *ip;
+            if (plen < 2) continue;
+            /* A co-containment pair contributes once per path. There can
+             * be at most n distinct input IDs, independent of run length. */
+            int nh = 0;
+            for (size_t k = 0; k < g.p.n; k++) {
+                lp_id id = lp_path_id(g.p, k);
+                const int *ip = lp_idmap_lookup(idx_map, &id);
+                if (!ip || seen_at[*ip] == r + 1) continue;
+                seen_at[*ip] = r + 1;
+                hit_idx[nh++] = *ip;
             }
             if (nh >= 2) {
                 double c_edge = 1.0 / (double)plen;
@@ -1665,6 +1666,7 @@ Datum laplace_spectral_anchors(PG_FUNCTION_ARGS){
                 }
             }
         }
+        pfree(seen_at); pfree(hit_idx);
         lp_vec_free(&ch);
 
         double *Y = MemoryContextAllocZero(sctx, sizeof(double) * (size_t)n * (size_t)dims);

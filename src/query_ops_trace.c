@@ -59,10 +59,12 @@ Datum laplace_walk_trace(PG_FUNCTION_ARGS)
         }
     }
 
-    int32 depth = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? Max(1, PG_GETARG_INT32(3)) : 3;
-    int32 breadth = (PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? Max(1, PG_GETARG_INT32(4)) : 8;
-    int32 lim = (PG_NARGS() > 5 && !PG_ARGISNULL(5)) ? Max(1, PG_GETARG_INT32(5)) : 100;
+    int32 depth = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_INT32(3) : 3;
+    int32 breadth = (PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? PG_GETARG_INT32(4) : 8;
+    int32 lim = (PG_NARGS() > 5 && !PG_ARGISNULL(5)) ? PG_GETARG_INT32(5) : 100;
 
+    if (depth < 1 || breadth < 1 || lim < 1)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("walk depth, breadth and limit must be positive")));
     MemoryContext wctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_walk_trace", ALLOCSET_DEFAULT_SIZES);
     lp_idmap *lmap = lp_idmap_sized(sizeof(PgLabelEntry));
     lp_idmap *ili_map = lp_idmap_sized(sizeof(PgLabelEntry));
@@ -70,8 +72,7 @@ Datum laplace_walk_trace(PG_FUNCTION_ARGS)
 
     PG_TRY();
     {
-        int64 max_nodes = Min((int64)512, Max((int64)lim * 2, (int64)16));
-        lp_pg_q_run_frontier_pull(&seed, 1, NULL, 0, depth, breadth, max_nodes,
+        lp_pg_q_run_frontier_pull(&seed, 1, NULL, 0, depth, breadth,
                                   nmids > 0 ? &mid_id : NULL, nmids, false,
                                   &f, &meta, &closed, &nclosed);
         if (nclosed > 0) {
@@ -92,9 +93,9 @@ Datum laplace_walk_trace(PG_FUNCTION_ARGS)
 
             size_t nout = Min(ord.n, (size_t)lim);
             for (size_t i = 0; i < nout; i++) {
-                lp_id chain[32], clms[32];
+                lp_id *chain, *clms;
                 double mr = 1500.0, md = 350.0; int64 lm = 1;
-                int nn = lp_pg_q_reconstruct_chain(f, meta, &ord.v[i].id, chain, clms, depth, NULL, &mr, &md, &lm);
+                int nn = lp_pg_q_reconstruct_chain(f, meta, &ord.v[i].id, &chain, &clms, NULL, &mr, &md, &lm);
                 int ncl = nn > 0 ? nn - 1 : 0;
 
                 ArrayType *a_path = q_ids_to_hex_text_array(chain, nn);
@@ -120,6 +121,7 @@ Datum laplace_walk_trace(PG_FUNCTION_ARGS)
                 };
                 bool nl[9] = { false };
                 set_put(fcinfo, ts, td, v, nl);
+                pfree(chain); pfree(clms);
                 pfree(a_path); pfree(a_clms); pfree(t_chain); pfree(b_eid); pfree(t_elbl);
             }
             lp_vec_free(&ord);
@@ -181,13 +183,15 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
     int plen = VARSIZE_ANY_EXHDR(t_prompt);
     if (plen <= 0) PG_RETURN_NULL();
 
-    int32 steps = (PG_NARGS() > 1 && !PG_ARGISNULL(1)) ? Max(1, PG_GETARG_INT32(1)) : 8;
+    int32 steps = (PG_NARGS() > 1 && !PG_ARGISNULL(1)) ? PG_GETARG_INT32(1) : 8;
     int32 max_stride = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 8;
     double spread = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_FLOAT8(3) : 0.25;
-    int32 top_k = (PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? Max(1, PG_GETARG_INT32(4)) : 8;
-    int32 hops = (PG_NARGS() > 5 && !PG_ARGISNULL(5)) ? Max(1, PG_GETARG_INT32(5)) : 2;
-    int32 fanout = (PG_NARGS() > 6 && !PG_ARGISNULL(6)) ? Max(1, PG_GETARG_INT32(6)) : 16;
+    int32 top_k = (PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? PG_GETARG_INT32(4) : 8;
+    int32 hops = (PG_NARGS() > 5 && !PG_ARGISNULL(5)) ? PG_GETARG_INT32(5) : 2;
+    int32 fanout = (PG_NARGS() > 6 && !PG_ARGISNULL(6)) ? PG_GETARG_INT32(6) : 16;
 
+    if (steps < 1 || top_k < 1 || hops < 1 || fanout < 1 || max_stride < 0 || !(spread >= 0 && spread <= 1))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("invalid forward trace controls")));
     MemoryContext fctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_forward_trace", ALLOCSET_DEFAULT_SIZES);
     lp_idmap *lmap = lp_idmap_sized(sizeof(PgLabelEntry));
     lp_idmap *meta_map = lp_idmap_sized(sizeof(PgEntityMeta));
@@ -244,23 +248,27 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
             "identifies", "syntactic behaviour", "type", "identifier vocabulary", "CLDR short name of sequence"
         };
         int nrefuse = lp_pg_q_text_ids_from_names(ref_names, lengthof(ref_names), refuse_rels);
-        lp_pg_claims_each_direct(parts.v, (int)parts.n, Max(64, fanout), lp_pg_kind_mask(LP_KIND_CLAIM),
+        lp_pg_claims_each_direct(parts.v, (int)parts.n, fanout, lp_pg_kind_mask(LP_KIND_CLAIM),
                                  refuse_rels, nrefuse, 0, NULL, 0, 0, NULL, 0, lp_pg_q_claim_hit, &ccol);
 
         /* 2. Multi-hop route pull */
-        lp_pg_q_run_frontier_pull(parts.v, (int)parts.n, NULL, 0, hops, fanout, Max(64, top_k * 16),
+        lp_pg_q_run_frontier_pull(parts.v, (int)parts.n, NULL, 0, hops, fanout,
                                   NULL, 0, false, &f, &pmeta, &closed, &nclosed);
 
         /* 3. Forward trajectory suffix continuations */
         lp_idmap *acc = lp_idmap_sized(sizeof(PgCompAcc));
-        lp_pg_collect_continuations(parts.v + stride_start, stride_cnt, Max(64, fanout), false, fctx, acc);
+        lp_pg_collect_continuations(parts.v + stride_start, stride_cnt, fanout, false, fctx, acc);
 
         int64 total_seq_occ = 0;
         int total_cov_occ = 0;
         for (size_t i = 0; i < lp_idmap_count(acc); i++) {
             const PgCompAcc *a = (const PgCompAcc *)lp_idmap_at(acc, i);
+            /* SQL exposes int8 occurrence and int4 coverage totals. Saturation
+             * would alter both the receipt and the coverage comparator. */
+            if (a->total_paths > PG_INT32_MAX - total_cov_occ || a->total_times > PG_INT64_MAX - total_seq_occ)
+                ereport(ERROR,(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),errmsg("forward trace counts exceed SQL column range")));
             total_seq_occ += a->total_times;
-            total_cov_occ += (int)Min(a->total_paths, (int64)1000000);
+            total_cov_occ += (int)a->total_paths;
         }
 
         /* Build emit pool combining coupled claims + suffix continuations */
@@ -315,7 +323,7 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
             ep->proposal_channels++;
             ep->stride_used = a->best_span > 0 ? (a->best_span + 1) : stride_cnt;
             ep->seq_occ = a->total_times;
-            ep->cov_occ = (int)Min(a->total_paths, (int64)1000000);
+            ep->cov_occ = (int)a->total_paths;
             lp_idmap_put(req_labels, &a->id, NULL);
         }
 

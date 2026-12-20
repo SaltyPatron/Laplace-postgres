@@ -222,17 +222,17 @@ void lp_pg_ro_strand_hit(const PgClaimHit *hit, void *context)
     int idx = (int)hit->i - 1;
     if (idx < 0 || idx >= c->nanchors || !hit->path) return;
     Geo g = geo_of(hit->path);
-    lp_id part[64];
-    size_t np = lp_path_expand(g.p, part, 64);
-    if (np < 2 || np > 64) return;
-    int other = lp_tuple_other(part, np, &c->anchors[idx]);
+    lp_claim_parts claim;
+    if (!lp_claim_decode(g.p, &claim)) return;
+    lp_id ends[] = { claim.subj, claim.obj };
+    int other = lp_tuple_other(ends, lengthof(ends), &c->anchors[idx]);
     if (other < 0) return;
     RfRawStrand *s = lp_vec_add(&c->hits);
     s->seed_idx = idx;
     s->claim = hit->entity;
-    s->target = part[other];
-    if (np >= 3) {
-        s->relation = part[1];
+    s->target = ends[other];
+    if (claim.has_relation) {
+        s->relation = claim.rel;
     } else {
         lp_id id_mem = { { 0 } };
         if (lp_text_id(lp_pg_text_context(), "member", 6, &id_mem))
@@ -245,7 +245,7 @@ void lp_pg_ro_strand_hit(const PgClaimHit *hit, void *context)
     s->volatility = hit->volatility;
     s->confidence = lp_pg_ro_standing_confidence(hit->rating, hit->deviation);
     s->matches = hit->matches;
-    s->outbound = lp_id_eq(&part[0], &c->anchors[idx]);
+    s->outbound = lp_id_eq(&claim.subj, &c->anchors[idx]);
     s->lang_tier = 1;
 }
 
@@ -289,16 +289,6 @@ bool lp_pg_ro_is_cili_ili_code(const char *s, int len)
 {
     if (!s || len < 2 || s[0] != 'i') return false;
     for (int i = 1; i < len; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (c < '0' || c > '9') return false;
-    }
-    return true;
-}
-
-static bool rf_is_ascii_digits(const char *s, int len)
-{
-    if (!s || len <= 0) return false;
-    for (int i = 0; i < len; i++) {
         unsigned char c = (unsigned char)s[i];
         if (c < '0' || c > '9') return false;
     }
@@ -495,7 +485,7 @@ void lp_pg_ro_pref_lang_init(RfPrefLang *pl, const char *raw_tag, int raw_len, M
             .allowed_rels = allowed,
             .out_cands = cands
         };
-        lp_pg_claims_each_direct(cur, ncur, 64, claim_mask,
+        lp_pg_claims_each_direct(cur, ncur, -1, claim_mask,
                                  NULL, 0, 3, lp_idmap_keys(allowed), (int)lp_idmap_count(allowed), 3,
                                  NULL, 0, rf_iso_claim_hit, &ic);
 
@@ -583,7 +573,9 @@ void lp_pg_ro_target_path_visit(const lp_id *id, Datum path, Datum mask, void *c
     Geo g = geo_of(path);
     size_t n = lp_path_len(g.p);
     if (n == 0) return;
-    if (n > 64) n = 64;
+    /* lp_path_expand returns the full length even for a short buffer. */
+    if (n > MaxAllocSize / sizeof(lp_id))
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("language path exceeds PostgreSQL allocation size")));
     tp->v = MemoryContextAlloc(c->ctx, sizeof(lp_id) * n);
     tp->nv = (int)lp_path_expand(g.p, tp->v, n);
 }
@@ -712,131 +704,97 @@ void lp_pg_ro_score_strand_langs(RfRawStrand *hits, size_t nhits,
                 .pref_langs = pl->lang_set,
                 .explicit_tier = desc_tier
             };
-            lp_pg_claims_each_direct(lp_idmap_keys(desc_tgts), (int)ndesc, 8, claim_mask,
+            lp_pg_claims_each_direct(lp_idmap_keys(desc_tgts), (int)ndesc, -1, claim_mask,
                                      NULL, 0, 1, id_language, 1, 3, NULL, 0,
                                      rf_explicit_lang_hit, &elc);
         }
 
         /* C2: Constituent-word probe against preferred language codes for targets without explicit language claims. */
         if (pl->code_ids.n > 0) {
-            typedef struct {
-                lp_id target;
-                lp_id raw_words[12];
-                int nraw;
-                lp_id words[6];
-                int nwords;
-            } DescSample;
-            lp_vec(DescSample) samples = { 0 };
-            lp_idmap *raw_word_set = lp_idmap_new();
-
+            /* Probe each distinct constituent once. Display length, script and
+             * position in the description do not determine language evidence. */
+            typedef struct { lp_id target; lp_vec(lp_id) words; } DescWords;
+            lp_vec(DescWords) samples = { 0 };
+            lp_idmap *probe_set = lp_idmap_sized(sizeof(int));
+            lp_idmap *seen = lp_idmap_new();
             for (size_t i = 0; i < ndesc; i++) {
                 const lp_id *tid = lp_idmap_key(desc_tgts, i);
                 if (lp_idmap_find(desc_tier, tid) >= 0) continue;
                 const RfTargetPath *tp = lp_idmap_lookup(tgt_paths, tid);
-                if (!tp || tp->nv <= 0) continue;
-
-                DescSample ds = { .target = *tid, .nraw = 0, .nwords = 0 };
-                bool all_tier0 = true;
-                for (int k = 0; k < tp->nv && ds.nraw < 12; k++) {
+                if (!tp || !tp->nv) continue;
+                DescWords ds = { .target = *tid };
+                lp_idmap_clear(seen);
+                for (int k = 0; k < tp->nv; k++) {
                     if (lp_tier0_codepoint(t0, &tp->v[k]) >= 0) continue;
-                    all_tier0 = false;
-                    bool dup = false;
-                    for (int j = 0; j < ds.nraw; j++)
-                        if (lp_id_eq(&ds.raw_words[j], &tp->v[k])) { dup = true; break; }
-                    if (!dup) {
-                        ds.raw_words[ds.nraw++] = tp->v[k];
-                        lp_idmap_put(raw_word_set, &tp->v[k], NULL);
-                    }
+                    bool fresh;
+                    lp_idmap_put(seen, &tp->v[k], &fresh);
+                    if (fresh) lp_push(&ds.words, tp->v[k]);
                 }
-                if (all_tier0 && ds.nraw == 0) {
-                    /* Single-word definition/example (e.g. tier-1 token): probe the target itself. */
-                    ds.raw_words[ds.nraw++] = *tid;
-                    lp_idmap_put(raw_word_set, tid, NULL);
+                if (!ds.words.n) lp_push(&ds.words, *tid);
+                for (size_t k = 0; k < ds.words.n; k++) {
+                    size_t slot = lp_idmap_put(probe_set, &ds.words.v[k], NULL);
+                    if (slot >= PG_INT32_MAX)
+                        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("language probe exceeds ordinal range")));
+                    *(int *)lp_idmap_at(probe_set, slot) = (int)slot;
                 }
-                if (ds.nraw > 0) lp_push(&samples, ds);
+                lp_push(&samples, ds);
             }
-
-            if (samples.n > 0 && lp_idmap_count(raw_word_set) > 0) {
-                lp_idmap *wtxt = lp_idmap_sized(sizeof(PgLabelEntry));
-                lp_pg_realize_text_map(lp_idmap_keys(raw_word_set), lp_idmap_count(raw_word_set), 64, ctx, wtxt);
-
-                lp_idmap *probe_set = lp_idmap_sized(sizeof(int));
-                lp_vec(lp_id) probe_words = { 0 };
-
+            lp_idmap_free(seen);
+            size_t nprobe = lp_idmap_count(probe_set);
+            const lp_id *probe_words = lp_idmap_keys(probe_set);
+            if (nprobe) {
+                bool *wmatched = palloc0(sizeof(bool) * nprobe);
+                lp_id *rem_words = palloc(sizeof(lp_id) * nprobe);
+                int *rem_orig = palloc(sizeof(int) * nprobe);
+                for (size_t ci = 0; ci < pl->code_ids.n; ci++) {
+                    int nrem = 0;
+                    for (size_t wi = 0; wi < nprobe; wi++) {
+                        if (!wmatched[wi]) {
+                            rem_words[nrem] = probe_words[wi];
+                            rem_orig[nrem] = (int)wi;
+                            nrem++;
+                        }
+                    }
+                    if (nrem == 0) break;
+                    RfWordLangProbe wp = { .matched = wmatched, .orig_idx = rem_orig, .nwords = nrem };
+                    lp_pg_holders_bounded_direct(rem_words, nrem,
+                                                 &pl->code_ids.v[ci], 1,
+                                                 true, 0, 2, 1, 3, 0, 0,
+                                                 rf_word_lang_hit, &wp);
+                }
+                for (size_t ci = 0; ci < pl->code_ids.n; ci++) {
+                    int nrem = 0;
+                    for (size_t wi = 0; wi < nprobe; wi++) {
+                        if (!wmatched[wi]) {
+                            rem_words[nrem] = probe_words[wi];
+                            rem_orig[nrem] = (int)wi;
+                            nrem++;
+                        }
+                    }
+                    if (nrem == 0) break;
+                    RfWordLangProbe wp = { .matched = wmatched, .orig_idx = rem_orig, .nwords = nrem };
+                    lp_pg_holders_bounded_direct(rem_words, nrem,
+                                                 &pl->code_ids.v[ci], 1,
+                                                 true, 2, 3, 1, 3, 0, 1,
+                                                 rf_word_lang_hit, &wp);
+                }
+                pfree(rem_orig);
+                pfree(rem_words);
                 for (size_t i = 0; i < samples.n; i++) {
-                    DescSample *ds = &samples.v[i];
-                    for (int k = 0; k < ds->nraw && ds->nwords < 3; k++) {
-                        const PgLabelEntry *we = lp_idmap_lookup(wtxt, &ds->raw_words[k]);
-                        if (!we || we->is_hex || !we->text || we->len <= 0) continue;
-                        if (rf_is_ascii_digits(we->text, we->len)) continue;
-                        if (rf_is_pure_ascii(we->text, we->len) && we->len < 3) continue;
-                        ds->words[ds->nwords++] = ds->raw_words[k];
-                        bool fresh = false;
-                        int *widx = lp_idmap_get(probe_set, &ds->raw_words[k], &fresh);
-                        if (fresh) {
-                            *widx = (int)probe_words.n;
-                            lp_push(&probe_words, ds->raw_words[k]);
-                        }
+                    const DescWords *ds = &samples.v[i];
+                    size_t matched = 0;
+                    for (size_t k = 0; k < ds->words.n; k++) {
+                        const int *widx = lp_idmap_lookup(probe_set, &ds->words.v[k]);
+                        if (widx && *widx >= 0 && (size_t)*widx < nprobe && wmatched[*widx])
+                            matched++;
                     }
+                    bool pass = matched * 2 >= ds->words.n;
+                    *(int16 *)lp_idmap_get(desc_tier, &ds->target, NULL) = pass ? 2 : 0;
                 }
-                lp_idmap_free(wtxt);
-
-                if (probe_words.n > 0) {
-                    bool *wmatched = palloc0(sizeof(bool) * probe_words.n);
-                    lp_id *rem_words = palloc(sizeof(lp_id) * probe_words.n);
-                    int *rem_orig = palloc(sizeof(int) * probe_words.n);
-                    for (size_t ci = 0; ci < pl->code_ids.n; ci++) {
-                        int nrem = 0;
-                        for (size_t wi = 0; wi < probe_words.n; wi++) {
-                            if (!wmatched[wi]) {
-                                rem_words[nrem] = probe_words.v[wi];
-                                rem_orig[nrem] = (int)wi;
-                                nrem++;
-                            }
-                        }
-                        if (nrem == 0) break;
-                        RfWordLangProbe wp = { .matched = wmatched, .orig_idx = rem_orig, .nwords = nrem };
-                        lp_pg_holders_bounded_direct(rem_words, nrem,
-                                                     &pl->code_ids.v[ci], 1,
-                                                     true, 0, 2, 1, 3, 0, 0,
-                                                     rf_word_lang_hit, &wp);
-                    }
-                    for (size_t ci = 0; ci < pl->code_ids.n; ci++) {
-                        int nrem = 0;
-                        for (size_t wi = 0; wi < probe_words.n; wi++) {
-                            if (!wmatched[wi]) {
-                                rem_words[nrem] = probe_words.v[wi];
-                                rem_orig[nrem] = (int)wi;
-                                nrem++;
-                            }
-                        }
-                        if (nrem == 0) break;
-                        RfWordLangProbe wp = { .matched = wmatched, .orig_idx = rem_orig, .nwords = nrem };
-                        lp_pg_holders_bounded_direct(rem_words, nrem,
-                                                     &pl->code_ids.v[ci], 1,
-                                                     true, 2, 3, 1, 3, 0, 1,
-                                                     rf_word_lang_hit, &wp);
-                    }
-                    pfree(rem_orig);
-                    pfree(rem_words);
-                    for (size_t i = 0; i < samples.n; i++) {
-                        const DescSample *ds = &samples.v[i];
-                        if (ds->nwords == 0) continue;
-                        int matched = 0;
-                        for (int k = 0; k < ds->nwords; k++) {
-                            const int *widx = lp_idmap_lookup(probe_set, &ds->words[k]);
-                            if (widx && *widx >= 0 && (size_t)*widx < probe_words.n && wmatched[*widx])
-                                matched++;
-                        }
-                        bool pass = (ds->nwords <= 2) ? (matched >= 1) : (matched * 2 >= ds->nwords);
-                        *(int16 *)lp_idmap_get(desc_tier, &ds->target, NULL) = pass ? 2 : 0;
-                    }
-                    pfree(wmatched);
-                }
-                lp_vec_free(&probe_words);
-                lp_idmap_free(probe_set);
+                pfree(wmatched);
             }
-            lp_idmap_free(raw_word_set);
+            lp_idmap_free(probe_set);
+            for (size_t i = 0; i < samples.n; i++) lp_vec_free(&samples.v[i].words);
             lp_vec_free(&samples);
         }
 

@@ -296,43 +296,54 @@ Datum laplace_file_metadata(PG_FUNCTION_ARGS)
 /* ---------------------------------------------------------------- 2. laplace_slot_variations */
 
 typedef struct {
-    lp_id entity;
-    lp_id parts[64];
-    int32 nparts;
-} SlotContainer;
-
-typedef struct {
-    lp_vec(SlotContainer) items;
-    lp_idmap *seen;
-    int32 cap;
-} SlotHoldCtx;
-
-static void slot_holder_visit(const PgHolderHit *hit, void *ctx)
-{
-    SlotHoldCtx *c = (SlotHoldCtx *)ctx;
-    if (!hit->path || (int32)c->items.n >= c->cap) return;
-    bool fresh = false;
-    lp_idmap_put(c->seen, &hit->entity, &fresh);
-    if (!fresh) return;
-    Geo g = geo_of(hit->path);
-    size_t len = lp_path_len(g.p);
-    if (len >= 2 && len <= 64) {
-        SlotContainer sc;
-        sc.entity = hit->entity;
-        sc.nparts = (int32)lp_path_expand_saids(g.p, sc.parts, NULL, 64);
-        if (sc.nparts >= 2 && sc.nparts <= 64)
-            lp_push(&c->items, sc);
-    }
-    geo_free(&g);
-}
-
-typedef struct {
     lp_id anchor;
     lp_id sample_container;
     lp_id variant;
     int32 slot_index;
     int64 count;
 } SlotVarRow;
+
+typedef struct { lp_idmap *anchors, *seen; lp_strmap *variants; } SlotHoldCtx;
+
+/* Fold directly into the (ordinal, variant) counts. Position includes runs
+ * and the sample is the lowest holder ID, independent of heap order. */
+static void slot_holder_visit(const PgHolderHit *hit, void *ctx)
+{
+    SlotHoldCtx *c = ctx;
+    if (!hit->path) return;
+    bool fresh;
+    lp_idmap_put(c->seen, &hit->entity, &fresh);
+    if (!fresh) return;
+    Geo g = geo_of(hit->path);
+    size_t len = lp_path_len(g.p);
+    if (len > PG_INT32_MAX)
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("slot ordinal exceeds int4 range")));
+    lp_id primary = *lp_idmap_key(c->anchors, 0);
+    for (size_t k = 0; k < g.p.n; k++) {
+        lp_id id = lp_path_id(g.p, k);
+        if (lp_idmap_find(c->anchors, &id) >= 0) { primary = id; break; }
+    }
+    int32 pos = 0;
+    for (size_t k = 0; k < g.p.n; k++) {
+        lp_id id = lp_path_id(g.p, k);
+        int32 end = pos + (int32)lp_path_run(g.p, k);
+        if (lp_idmap_find(c->anchors, &id) >= 0) { pos = end; continue; }
+        for (; pos < end; pos++) {
+            CHECK_FOR_INTERRUPTS();
+            uint8 key[sizeof(pos) + sizeof(id)];
+            memcpy(key, &pos, sizeof(pos));
+            memcpy(key + sizeof(pos), &id, sizeof(id));
+            SlotVarRow *row = lp_strmap_get(c->variants, key, sizeof(key), &fresh);
+            if (fresh) *row = (SlotVarRow){ primary, hit->entity, id, pos, 0 };
+            else if (lp_id_cmp(&hit->entity, &row->sample_container) < 0) {
+                row->sample_container = hit->entity;
+                row->anchor = primary;
+            }
+            row->count++;
+        }
+    }
+    geo_free(&g);
+}
 
 static int cmp_slot_var_row(const void *a, const void *b)
 {
@@ -360,53 +371,16 @@ Datum laplace_slot_variations(PG_FUNCTION_ARGS)
         pfree(anchors);
         PG_RETURN_NULL();
     }
-    if (max_res > 4096) max_res = 4096;
-
-    SlotHoldCtx hctx = { { 0 }, lp_idmap_new(), 256 };
     lp_idmap *anchor_set = lp_idmap_new();
     lp_strmap *var_map = lp_strmap_sized(sizeof(SlotVarRow));
+    SlotHoldCtx hctx = { anchor_set, lp_idmap_new(), var_map };
 
     PG_TRY();
     {
         for (int i = 0; i < na; i++) lp_idmap_put(anchor_set, &anchors[i], NULL);
 
-        /* Nominate containers holding all anchors (if >1) or the single anchor. */
-        if (na == 1) {
-            lp_pg_holders_direct(anchors, 1, NULL, 0, true, -1, 256, 3, 0, 0, slot_holder_visit, &hctx);
-        } else {
-            lp_pg_holders_direct(&anchors[0], 1, anchors + 1, na - 1, true, -1, 256, 3, 0, 0, slot_holder_visit, &hctx);
-        }
-
-        /* Group non-anchor slot occupants by (slot_index, variant) across nominated sibling containers. */
-        for (size_t ci = 0; ci < hctx.items.n; ci++) {
-            const SlotContainer *sc = &hctx.items.v[ci];
-            /* Find primary anchor in this container. */
-            lp_id primary = anchors[0];
-            for (int32 s = 0; s < sc->nparts; s++) {
-                if (lp_idmap_find(anchor_set, &sc->parts[s]) >= 0) {
-                    primary = sc->parts[s];
-                    break;
-                }
-            }
-            for (int32 s = 0; s < sc->nparts; s++) {
-                if (lp_idmap_find(anchor_set, &sc->parts[s]) >= 0) continue;
-                uint8 key[4 + 16];
-                memcpy(key, &s, 4);
-                memcpy(key + 4, sc->parts[s].b, 16);
-                bool fresh = false;
-                SlotVarRow *row = (SlotVarRow *)lp_strmap_get(var_map, key, sizeof(key), &fresh);
-                if (fresh) {
-                    row->anchor = primary;
-                    row->sample_container = sc->entity;
-                    row->variant = sc->parts[s];
-                    row->slot_index = s;
-                    row->count = 1;
-                } else {
-                    row->count++;
-                }
-            }
-        }
-
+        lp_pg_holders_direct(anchors, 1, na > 1 ? anchors + 1 : NULL, na - 1,
+                             true, -1, -1, 3, 0, 0, slot_holder_visit, &hctx);
         size_t nv = lp_strmap_count(var_map);
         if (nv > 0) {
             SlotVarRow *rows = (SlotVarRow *)palloc(sizeof(SlotVarRow) * nv);
@@ -435,7 +409,6 @@ Datum laplace_slot_variations(PG_FUNCTION_ARGS)
         lp_strmap_free(var_map);
         lp_idmap_free(anchor_set);
         lp_idmap_free(hctx.seen);
-        lp_vec_free(&hctx.items);
         pfree(anchors);
     }
     PG_END_TRY();

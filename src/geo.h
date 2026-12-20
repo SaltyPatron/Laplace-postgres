@@ -53,4 +53,13 @@ static inline Geo geo_of(Datum d){
     return r;
 }
 
+/* Four doubles per resolved vertex. Refuse an unrepresentable PostgreSQL
+ * value before allocating scratch space or narrowing its point count. */
+static inline size_t curve_length(lp_path p){
+    uint64 n=lp_path_len(p);
+    if (n>(MaxAllocSize-VARHDRSZ-9)/(4*sizeof(double)))
+        ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("laplace: realized curve exceeds PostgreSQL value size")));
+    return (size_t)n;
+}
+
 #endif

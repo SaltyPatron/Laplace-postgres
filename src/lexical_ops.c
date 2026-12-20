@@ -150,11 +150,9 @@ static void sense_phys_visit(const lp_id *id, Datum path, Datum mask, void *cont
     const BridgeAnchor *src = lp_idmap_lookup(c->sense_map, id);
     if (!src || !path) return;
     Geo g = geo_of(path);
-    size_t n = lp_path_len(g.p);
-    if (n < 3 || n > 64) return;
-    lp_id part[64];
-    if (lp_path_expand(g.p, part, 64) != n) return;
-    bridge_record(c->out_map, &part[n - 1], &src->via_claim, src->confidence, src->matches);
+    lp_claim_parts claim;
+    if (!lp_claim_decode(g.p, &claim) || !claim.has_relation) return;
+    bridge_record(c->out_map, &claim.obj, &src->via_claim, src->confidence, src->matches);
 }
 
 typedef struct {
@@ -182,7 +180,7 @@ static void sense_ref_hit(const PgClaimHit *hit, void *context)
  *  3) [mid, 'reference', synset] -> synset
  *  4) binary membership [synset, term] (when include_binary is true)
  * `term` itself is excluded from `out_bridges`. */
-static void discover_sense_bridges(const lp_id *term, int64 sense_fan, bool include_binary,
+static void discover_sense_bridges(const lp_id *term, bool include_binary,
                                    lp_idmap *out_bridges)
 {
     lp_text *tx = lp_pg_text_context();
@@ -205,7 +203,7 @@ static void discover_sense_bridges(const lp_id *term, int64 sense_fan, bool incl
     {
         /* 1. Direct sense/reference links from term */
         BridgeMapCollect bc = { .by_id = senses };
-        lp_pg_claims_each_direct(term, 1, sense_fan, claim_mask,
+        lp_pg_claims_each_direct(term, 1, -1, claim_mask,
                                  NULL, 0, 1, sense_rels, nsrels, 3, NULL, 0,
                                  bridge_sense_hit, &bc);
 
@@ -230,7 +228,7 @@ static void discover_sense_bridges(const lp_id *term, int64 sense_fan, bool incl
                     .sense_map = senses,
                     .out_map = all
                 };
-                lp_pg_claims_each_direct(sense_ids, (int)ns, 8, claim_mask,
+                lp_pg_claims_each_direct(sense_ids, (int)ns, -1, claim_mask,
                                          NULL, 0, 1, &id_reference, 1, 3, NULL, 0,
                                          sense_ref_hit, &src);
             }
@@ -239,7 +237,7 @@ static void discover_sense_bridges(const lp_id *term, int64 sense_fan, bool incl
         /* 4. Binary synset membership [synset, term] */
         if (include_binary) {
             BridgeMapCollect b2 = { .by_id = all };
-            lp_pg_claims_each_direct(term, 1, 16, claim_mask,
+            lp_pg_claims_each_direct(term, 1, -1, claim_mask,
                                      NULL, 0, 2, NULL, 0, 2, NULL, 0,
                                      bridge_member2_hit, &b2);
         }
@@ -386,19 +384,19 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
     PG_TRY();
     {
         lp_mask claim_mask = lp_pg_kind_mask(LP_KIND_CLAIM);
-        int64 fan1 = Max((int64)lim * 4, (int64)64);
+
 
         /* Hop 1: direct [term, rel, obj] claims */
         LexCollect c1 = { .by_claim = by_claim, .term = term, .hop = 1, .bridges = NULL, .nbridges = 0 };
-        lp_pg_claims_each_direct(&term, 1, fan1, claim_mask,
+        lp_pg_claims_each_direct(&term, 1, -1, claim_mask,
                                  NULL, 0, 1,
                                  has_rels ? rel_ids : NULL, has_rels ? nrels : 0,
                                  3, NULL, 0,
                                  lex_claim_hit, &c1);
 
         /* Hop 2: sense/synset-bridged [term, sense_rel, sense] -> [sense/synset, rel, obj] */
-        int64 sense_fan = Max((int64)lim * 2, (int64)64);
-        discover_sense_bridges(&term, sense_fan, true, bridges);
+
+        discover_sense_bridges(&term, true, bridges);
 
         size_t nb = lp_idmap_count(bridges);
         if (nb > 0) {
@@ -408,9 +406,9 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
                 barr[i] = *(BridgeAnchor *)lp_idmap_at(bridges, i);
                 bids[i] = barr[i].bridge_id;
             }
-            int64 fan2 = Max((int64)lim * 2, (int64)32);
+
             LexCollect c2 = { .by_claim = by_claim, .term = term, .hop = 2, .bridges = barr, .nbridges = (int)nb };
-            lp_pg_claims_each_direct(bids, (int)nb, fan2, claim_mask,
+            lp_pg_claims_each_direct(bids, (int)nb, -1, claim_mask,
                                      NULL, 0, 1,
                                      has_rels ? rel_ids : NULL, has_rels ? nrels : 0,
                                      3, NULL, 0,
@@ -625,8 +623,9 @@ static void run_taxonomy_bfs(const lp_id *root, const lp_id *anchors, size_t nan
             if (fresh) lp_push(&frontier, anchors[i]);
         }
 
-        int64 fan = Max((int64)max_collect * 2, (int64)32);
-        for (int32 d = 1; d <= max_depth && frontier.n > 0 && out_edges->n < max_collect; d++) {
+        /* Finish the entire level before taking the remaining rows. A
+         * deeper edge sorts after every edge already returned. */
+        for (int64 d = 1; d <= max_depth && frontier.n > 0 && out_edges->n < max_collect; d++) {
             CHECK_FOR_INTERRUPTS();
             lp_idmap_clear(level_map);
 
@@ -635,12 +634,12 @@ static void run_taxonomy_bfs(const lp_id *root, const lp_id *anchors, size_t nan
                     .frontier = frontier.v,
                     .nfrontier = (int)frontier.n,
                     .root = *root,
-                    .depth = d,
+                    .depth = (int32)d,
                     .inverse = false,
                     .visited = visited,
                     .level_map = level_map
                 };
-                lp_pg_claims_each_direct(frontier.v, (int)frontier.n, fan, claim_mask,
+                lp_pg_claims_each_direct(frontier.v, (int)frontier.n, -1, claim_mask,
                                          NULL, 0, 1, fwd_rels, nfwd, 3, NULL, 0,
                                          tax_step_hit, &sc);
             }
@@ -649,12 +648,12 @@ static void run_taxonomy_bfs(const lp_id *root, const lp_id *anchors, size_t nan
                     .frontier = frontier.v,
                     .nfrontier = (int)frontier.n,
                     .root = *root,
-                    .depth = d,
+                    .depth = (int32)d,
                     .inverse = true,
                     .visited = visited,
                     .level_map = level_map
                 };
-                lp_pg_claims_each_direct(frontier.v, (int)frontier.n, fan, claim_mask,
+                lp_pg_claims_each_direct(frontier.v, (int)frontier.n, -1, claim_mask,
                                          NULL, 0, 2, inv_rels, ninv, 3, NULL, 0,
                                          tax_step_hit, &sc);
             }
@@ -742,7 +741,6 @@ static void ili_member_hit(const PgClaimHit *hit, void *context)
     lp_id part[4];
     if (lp_path_len(g.p) != 2 || lp_path_expand(g.p, part, 4) != 2) return;
     if (!lp_id_eq(&part[0], &c->ili_ids[idx])) return;
-    if (c->members[idx].n >= 12) return;
     for (size_t k = 0; k < c->members[idx].n; k++) {
         if (lp_id_eq(&c->members[idx].v[k], &part[1])) return;
     }
@@ -759,7 +757,6 @@ static void ili_synlemma_hit(const PgClaimHit *hit, void *context)
     lp_id part[4];
     if (lp_path_len(g.p) != 3 || lp_path_expand(g.p, part, 4) != 3) return;
     if (!lp_id_eq(&part[2], &c->ili_ids[idx])) return;
-    if (c->members[idx].n >= 12) return;
     for (size_t k = 0; k < c->members[idx].n; k++) {
         if (lp_id_eq(&c->members[idx].v[k], &part[0])) return;
     }
@@ -792,12 +789,12 @@ static void enrich_ili_labels(lp_idmap *label_map, int32 max_text, MemoryContext
             .members = members,
             .all_member_ids = all_mids
         };
-        lp_pg_claims_each_direct(ili_ids.v, (int)ili_ids.n, 12, lp_pg_kind_mask(LP_KIND_CLAIM),
+        lp_pg_claims_each_direct(ili_ids.v, (int)ili_ids.n, -1, lp_pg_kind_mask(LP_KIND_CLAIM),
                                  NULL, 0, 1, NULL, 0, 2, NULL, 0,
                                  ili_member_hit, &mc);
         lp_id id_syn_lemma = { { 0 } };
         if (lp_text_id(lp_pg_text_context(), "synset containing lemma", 23, &id_syn_lemma)) {
-            lp_pg_claims_each_direct(ili_ids.v, (int)ili_ids.n, 8, lp_pg_kind_mask(LP_KIND_CLAIM),
+            lp_pg_claims_each_direct(ili_ids.v, (int)ili_ids.n, -1, lp_pg_kind_mask(LP_KIND_CLAIM),
                                      NULL, 0, 2, &id_syn_lemma, 1, 3, NULL, 0,
                                      ili_synlemma_hit, &mc);
         }
@@ -896,9 +893,9 @@ Datum laplace_taxonomy_tree(PG_FUNCTION_ARGS)
     int32 max_nodes = (PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? PG_GETARG_INT32(4) : 64;
     int32 max_text = (PG_NARGS() > 5 && !PG_ARGISNULL(5)) ? PG_GETARG_INT32(5) : 160;
 
-    if (max_depth < 1 || max_depth > 6)
+    if (max_depth < 1)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                        errmsg("laplace_taxonomy_tree: max_depth must be between 1 and 6 (got %d)", max_depth)));
+                        errmsg("laplace_taxonomy_tree: max_depth must be positive (got %d)", max_depth)));
     if (max_nodes < 1)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_taxonomy_tree: max_nodes must be >= 1 (got %d)", max_nodes)));
@@ -925,8 +922,8 @@ Datum laplace_taxonomy_tree(PG_FUNCTION_ARGS)
     {
         /* Build anchor set: root + any sense/synset bridges of root */
         lp_push(&anchors, root);
-        discover_sense_bridges(&root, 16, false, bridges);
-        for (size_t i = 0; i < lp_idmap_count(bridges) && anchors.n < 16; i++) {
+        discover_sense_bridges(&root, false, bridges);
+        for (size_t i = 0; i < lp_idmap_count(bridges); i++) {
             const BridgeAnchor *ba = lp_idmap_at(bridges, i);
             lp_push(&anchors, ba->bridge_id);
         }
@@ -1050,7 +1047,7 @@ static void raw_sense_claim_hit(const PgClaimHit *hit, void *context)
         .claim_matches = hit->matches > 0 ? hit->matches : 1,
         .def_matches = 0,
         .uses = 0,
-        .ord_pos = 999999,
+        .ord_pos = PG_INT32_MAX,
         .has_ili = false,
         .has_gloss = false
     };
@@ -1065,13 +1062,11 @@ static void sense_tuple_visit(const lp_id *id, Datum path, Datum mask, void *con
     SenseTuple3 *st = lp_idmap_lookup(m, id);
     if (!st || !path) return;
     Geo g = geo_of(path);
-    size_t n = lp_path_len(g.p);
-    if (n < 3 || n > 16) return;
-    lp_id part[16];
-    if (lp_path_expand(g.p, part, 16) != n) return;
-    st->lemma = part[0];
-    st->lang = part[1];
-    st->ili = part[n - 1];
+    lp_claim_parts claim;
+    if (!lp_claim_decode(g.p, &claim) || !claim.has_relation) return;
+    st->lemma = claim.subj;
+    st->lang = claim.rel;
+    st->ili = claim.obj;
     st->valid = true;
 }
 
@@ -1090,14 +1085,12 @@ static void ili_def_hit(const PgClaimHit *hit, void *context)
     int idx = (int)hit->i - 1;
     if (idx < 0 || idx >= c->nilis || !hit->path) return;
     Geo g = geo_of(hit->path);
-    size_t n = lp_path_len(g.p);
-    if (n < 3 || n > 64) return;
-    lp_id part[64];
-    if (lp_path_expand(g.p, part, 64) != n) return;
+    lp_claim_parts claim;
+    if (!lp_claim_decode(g.p, &claim) || !claim.has_relation) return;
     double conf = lex_confidence(hit->rating, hit->deviation);
     if (!c->has_def[idx] || conf > c->best_conf[idx] ||
         (conf == c->best_conf[idx] && hit->matches > c->best_matches[idx])) {
-        c->best_obj[idx] = part[n - 1];
+        c->best_obj[idx] = claim.obj;
         c->best_conf[idx] = conf;
         c->best_matches[idx] = hit->matches;
         c->has_def[idx] = true;
@@ -1172,7 +1165,7 @@ Datum laplace_lexical_senses(PG_FUNCTION_ARGS)
 
     PG_TRY();
     {
-        lp_pg_claims_each_direct(&term, 1, 64, lp_pg_kind_mask(LP_KIND_CLAIM),
+        lp_pg_claims_each_direct(&term, 1, -1, lp_pg_kind_mask(LP_KIND_CLAIM),
                                  NULL, 0, 1, &id_lex_sense, 1, 3, NULL, 0,
                                  raw_sense_claim_hit, &raw);
         if (raw.n > 0) {
@@ -1231,7 +1224,7 @@ Datum laplace_lexical_senses(PG_FUNCTION_ARGS)
                 int64 *bmat = MemoryContextAllocZero(sctx, sizeof(int64) * nili);
                 bool *hdef = MemoryContextAllocZero(sctx, sizeof(bool) * nili);
                 IliDefCollect dc = { ilis, (int)nili, bobj, bconf, bmat, hdef };
-                lp_pg_claims_each_direct(ilis, (int)nili, 16, lp_pg_kind_mask(LP_KIND_CLAIM),
+                lp_pg_claims_each_direct(ilis, (int)nili, -1, lp_pg_kind_mask(LP_KIND_CLAIM),
                                          NULL, 0, 1, def_ids, ndef, 0, NULL, 0,
                                          ili_def_hit, &dc);
                 for (size_t k = 0; k < nili; k++) {
@@ -1332,11 +1325,9 @@ static void iso_equiv_hit(const PgClaimHit *hit, void *context)
     int idx = (int)hit->i - 1;
     if (idx < 0 || idx >= c->nsrc || !hit->path) return;
     Geo g = geo_of(hit->path);
-    size_t n = lp_path_len(g.p);
-    if (n < 3 || n > 8) return;
-    lp_id part[8];
-    if (lp_path_expand(g.p, part, 8) != n) return;
-    const lp_id *other = lp_id_eq(&part[0], &c->src_langs[idx]) ? &part[n - 1] : &part[0];
+    lp_claim_parts claim;
+    if (!lp_claim_decode(g.p, &claim) || !claim.has_relation) return;
+    const lp_id *other = lp_id_eq(&claim.subj, &c->src_langs[idx]) ? &claim.obj : &claim.subj;
     lp_idmap_put(c->all_langs, other, NULL);
 }
 
@@ -1514,7 +1505,7 @@ Datum laplace_lexical_translations(PG_FUNCTION_ARGS)
 
     PG_TRY();
     {
-        lp_pg_claims_each_direct(&tid, 1, 64, lp_pg_kind_mask(LP_KIND_CLAIM),
+        lp_pg_claims_each_direct(&tid, 1, -1, lp_pg_kind_mask(LP_KIND_CLAIM),
                                  NULL, 0, 1, &id_lex_sense, 1, 3, NULL, 0,
                                  raw_sense_claim_hit, &raw);
         if (raw.n > 0) {
@@ -1574,7 +1565,7 @@ Datum laplace_lexical_translations(PG_FUNCTION_ARGS)
                 if (lp_text_id(tx, "Part2t", 6, &iso_rels[niso])) niso++;
                 if (niso > 0) {
                     IsoEquivCollect ic = { base_langs, (int)nsl, src_langs };
-                    lp_pg_claims_each_direct(base_langs, (int)nsl, 16, lp_pg_kind_mask(LP_KIND_CLAIM),
+                    lp_pg_claims_each_direct(base_langs, (int)nsl, -1, lp_pg_kind_mask(LP_KIND_CLAIM),
                                              NULL, 0, 0, iso_rels, niso, 0, NULL, 0,
                                              iso_equiv_hit, &ic);
                 }
@@ -1582,21 +1573,14 @@ Datum laplace_lexical_translations(PG_FUNCTION_ARGS)
 
             if (raw.n > 0) {
                 lp_sort(raw.v, raw.n, sizeof(RawSenseCand), cmp_sense_cand);
-                lp_id top_ilis[8];
-                int ntop_ilis = 0;
-                for (size_t i = 0; i < raw.n && ntop_ilis < 8; i++) {
-                    bool dup = false;
-                    for (int k = 0; k < ntop_ilis; k++) {
-                        if (lp_id_eq(&top_ilis[k], &raw.v[i].ili_id)) { dup = true; break; }
-                    }
-                    if (!dup) top_ilis[ntop_ilis++] = raw.v[i].ili_id;
-                }
-
-                if (ntop_ilis > 0) {
-                    IliHolderCollect hc = { top_ilis, ntop_ilis, src_langs, &holders };
-                    lp_pg_holders_direct(top_ilis, ntop_ilis, NULL, 0, true, -1, 512, 3, 0, 0,
-                                         ili_trans_holder_hit, &hc);
-                }
+                /* A later sense can be the only one with a target-language witness.
+                 * Deduplicate the full set before the indexed reverse lookup. */
+                lp_idmap *ilis = lp_idmap_new();
+                for (size_t i = 0; i < raw.n; i++) lp_idmap_put(ilis, &raw.v[i].ili_id, NULL);
+                IliHolderCollect hc = { lp_idmap_keys(ilis), (int)lp_idmap_count(ilis), src_langs, &holders };
+                lp_pg_holders_direct(lp_idmap_keys(ilis), (int)lp_idmap_count(ilis), NULL, 0, true, -1, -1, 3, 0, 0,
+                                     ili_trans_holder_hit, &hc);
+                lp_idmap_free(ilis);
 
                 if (holders.n > 0) {
                     lp_idmap *uniq_senses = lp_idmap_new();
@@ -1608,7 +1592,7 @@ Datum laplace_lexical_translations(PG_FUNCTION_ARGS)
                     int64 *vmat = MemoryContextAllocZero(xctx, sizeof(int64) * nus);
                     bool *vok = MemoryContextAllocZero(xctx, sizeof(bool) * nus);
                     TgtSenseVerify tv = { us_ids, (int)nus, vconf, vmat, vok };
-                    lp_pg_claims_each_direct(us_ids, (int)nus, 8, lp_pg_kind_mask(LP_KIND_CLAIM),
+                    lp_pg_claims_each_direct(us_ids, (int)nus, -1, lp_pg_kind_mask(LP_KIND_CLAIM),
                                              NULL, 0, 2, &id_lex_sense, 1, 3, NULL, 0,
                                              tgt_sense_verify_hit, &tv);
 

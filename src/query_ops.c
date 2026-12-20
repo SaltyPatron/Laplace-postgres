@@ -76,11 +76,11 @@ void lp_pg_q_expand_seq_visit(const lp_id *id, Datum path, Datum mask, void *ctx
     if (!path) return;
     Geo g = geo_of(path);
     size_t pl = lp_path_len(g.p);
-    if (pl == 0 || pl > 2048) return;
-    lp_id *tmp = (lp_id *)palloc(sizeof(lp_id) * pl);
-    size_t got = lp_path_expand(g.p, tmp, pl);
-    for (size_t k = 0; k < got; k++) lp_push(dst, tmp[k]);
-    pfree(tmp);
+    if (!pl) return;
+    if (pl > (size_t)PG_INT32_MAX - dst->n)
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("continuation exceeds indexed ordinal range")));
+    lp_vec_reserve(dst, dst->n + pl);
+    dst->n += lp_path_expand(g.p, dst->v + dst->n, pl);
 }
 
 void lp_pg_q_path3_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
@@ -89,14 +89,12 @@ void lp_pg_q_path3_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
     lp_idmap *m = (lp_idmap *)ctx;
     if (!path) return;
     Geo g = geo_of(path);
-    lp_id pts[16];
-    size_t np = lp_path_expand(g.p, pts, 16);
-    if (np == 0 || np > 16) return;
-    QPath3 *e = (QPath3 *)lp_idmap_get(m, id, NULL);
-    e->nparts = (int)np;
-    e->p0 = pts[0];
-    e->p1 = np >= 2 ? pts[1] : pts[0];
-    e->p2 = pts[np - 1];
+    if (!g.p.n) return;
+    QPath3 *e = lp_idmap_get(m, id, NULL);
+    e->nparts = lp_path_len(g.p);
+    lp_path_endpoints(g.p, &e->p0, &e->p2);
+    /* The second occurrence can be in the first run. */
+    e->p1 = g.p.n > 1 && lp_path_run(g.p, 0) == 1 ? lp_path_id(g.p, 1) : e->p0;
 }
 
 void lp_pg_q_claim_hit(const PgClaimHit *hit, void *ctx)
@@ -104,15 +102,14 @@ void lp_pg_q_claim_hit(const PgClaimHit *hit, void *ctx)
     QClaimCollect *c = (QClaimCollect *)ctx;
     if (!hit->path) return;
     Geo g = geo_of(hit->path);
-    lp_id pts[32];
-    size_t np = lp_path_expand(g.p, pts, 32);
-    if (np < 2 || np > 32) return;
+    lp_claim_parts claim;
+    if (!lp_claim_decode(g.p, &claim)) return;
     QClaimRow r = {
         .claim = hit->entity,
-        .subj = pts[0],
-        .rel = (np >= 3) ? pts[1] : c->id_member,
-        .obj = pts[np - 1],
-        .nparts = (int)np,
+        .subj = claim.subj,
+        .rel = claim.has_relation ? claim.rel : c->id_member,
+        .obj = claim.obj,
+        .nparts = claim.arity,
         .rating = hit->rating,
         .deviation = hit->deviation,
         .volatility = hit->volatility,
@@ -138,7 +135,7 @@ void lp_pg_q_expand_lang_codes(const char *lang, int lang_len, lp_idmap *out_set
 
     QClaimCollect col = { { 0 }, { { 0 } } };
     lp_text_id(tx, "member", 6, &col.id_member);
-    lp_pg_claims_each_direct(&lid, 1, 16, lp_pg_kind_mask(LP_KIND_CLAIM),
+    lp_pg_claims_each_direct(&lid, 1, -1, lp_pg_kind_mask(LP_KIND_CLAIM),
                              NULL, 0, 3, iso_rels, niso, 3, NULL, 0, lp_pg_q_claim_hit, &col);
     for (size_t i = 0; i < col.rows.n; i++) {
         lp_id other = lp_id_eq(&col.rows.v[i].subj, &lid) ? col.rows.v[i].obj : col.rows.v[i].subj;
@@ -149,7 +146,7 @@ void lp_pg_q_expand_lang_codes(const char *lang, int lang_len, lp_idmap *out_set
 
 /* Expand topic into [topic, senses..., ili_synsets...], optionally filtered by lang_set */
 void lp_pg_q_expand_lexical_seeds(const lp_id *topic, const lp_idmap *lang_set,
-                                  size_t max_seeds, lp_idmap *out_seeds)
+                                  lp_idmap *out_seeds)
 {
     lp_idmap_put(out_seeds, topic, NULL);
     lp_id sense_rels[3];
@@ -158,7 +155,7 @@ void lp_pg_q_expand_lexical_seeds(const lp_id *topic, const lp_idmap *lang_set,
 
     QClaimCollect col = { { 0 }, { { 0 } } };
     lp_text_id(lp_pg_text_context(), "member", 6, &col.id_member);
-    lp_pg_claims_each_direct(topic, 1, 32, lp_pg_kind_mask(LP_KIND_CLAIM),
+    lp_pg_claims_each_direct(topic, 1, -1, lp_pg_kind_mask(LP_KIND_CLAIM),
                              NULL, 0, 1, sense_rels, nsense, 3, NULL, 0, lp_pg_q_claim_hit, &col);
     if (col.rows.n == 0) return;
 
@@ -168,7 +165,7 @@ void lp_pg_q_expand_lexical_seeds(const lp_id *topic, const lp_idmap *lang_set,
     lp_pg_lookup_paths(sids.v, sids.n, false, lp_pg_q_path3_visit, pmap);
 
     lp_vec(lp_id) kept_senses = { 0 };
-    for (size_t i = 0; i < sids.n && lp_idmap_count(out_seeds) < max_seeds; i++) {
+    for (size_t i = 0; i < sids.n; i++) {
         const QPath3 *sp = (const QPath3 *)lp_idmap_lookup(pmap, &sids.v[i]);
         if (lang_set && lp_idmap_count(lang_set) > 0) {
             if (!sp || sp->nparts < 2 || lp_idmap_find((lp_idmap *)lang_set, &sp->p1) < 0)
@@ -176,17 +173,17 @@ void lp_pg_q_expand_lexical_seeds(const lp_id *topic, const lp_idmap *lang_set,
         }
         lp_idmap_put(out_seeds, &sids.v[i], NULL);
         lp_push(&kept_senses, sids.v[i]);
-        if (sp && sp->nparts >= 3 && lp_idmap_count(out_seeds) < max_seeds)
+        if (sp && sp->nparts >= 3)
             lp_idmap_put(out_seeds, &sp->p2, NULL);
     }
 
-    if (kept_senses.n > 0 && lp_idmap_count(out_seeds) < max_seeds) {
+    if (kept_senses.n > 0) {
         lp_id id_ref;
         if (lp_text_id(lp_pg_text_context(), "reference", 9, &id_ref)) {
             QClaimCollect rcol = { { 0 }, col.id_member };
-            lp_pg_claims_each_direct(kept_senses.v, (int)kept_senses.n, 4, lp_pg_kind_mask(LP_KIND_CLAIM),
+            lp_pg_claims_each_direct(kept_senses.v, (int)kept_senses.n, -1, lp_pg_kind_mask(LP_KIND_CLAIM),
                                      NULL, 0, 1, &id_ref, 1, 3, NULL, 0, lp_pg_q_claim_hit, &rcol);
-            for (size_t i = 0; i < rcol.rows.n && lp_idmap_count(out_seeds) < max_seeds; i++)
+            for (size_t i = 0; i < rcol.rows.n; i++)
                 lp_idmap_put(out_seeds, &rcol.rows.v[i].obj, NULL);
             lp_vec_free(&rcol.rows);
         }
@@ -204,7 +201,7 @@ void lp_pg_q_build_context_boost(const lp_id *ctx_ids, int n_ctx, lp_idmap *boos
     if (!ctx_ids || n_ctx <= 0) return;
     QClaimCollect col = { { 0 }, { { 0 } } };
     lp_text_id(lp_pg_text_context(), "member", 6, &col.id_member);
-    lp_pg_claims_each_direct(ctx_ids, n_ctx, 32, lp_pg_kind_mask(LP_KIND_CLAIM),
+    lp_pg_claims_each_direct(ctx_ids, n_ctx, -1, lp_pg_kind_mask(LP_KIND_CLAIM),
                              NULL, 0, 0, NULL, 0, 0, NULL, 0, lp_pg_q_claim_hit, &col);
     for (int i = 0; i < n_ctx; i++)
         (*(double *)lp_idmap_get(boost_map, &ctx_ids[i], NULL)) += 1.0;
@@ -333,37 +330,34 @@ void lp_pg_q_coord_visit(int64 ord, const lp_id *id, int16 tier, Datum coord, in
 
 /* Reconstruct chain of nodes [seed .. leaf] and claims [c1 .. ck] from lp_frontier + QPullMeta map */
 int lp_pg_q_reconstruct_chain(const lp_frontier *f, lp_idmap *meta_map, const lp_id *leaf,
-                              lp_id *chain_out, lp_id *claims_out, int max_hops,
+                              lp_id **chain_out, lp_id **claims_out,
                               bool *all_forward, double *min_rating, double *min_dev, int64 *last_matches)
 {
-    lp_id rev_nodes[32];
-    lp_id rev_claims[32];
-    int n_cl = 0;
+    const lp_reached *end = lp_frontier_find(f, leaf);
+    if (!end || end->hops >= MaxAllocSize / sizeof(lp_id))
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("invalid or oversized frontier path")));
+    int n_nd = (int)end->hops + 1;
+    *chain_out = palloc_array(lp_id, n_nd);
+    if (claims_out) *claims_out = palloc_array(lp_id, n_nd - 1);
     lp_id cur = *leaf;
     bool fwd_ok = true;
     double mr = 1500.0, md = 350.0;
     bool has_r = false;
     int64 lm = 1;
 
-    rev_nodes[0] = cur;
-    int n_nd = 1;
-    while (n_cl < max_hops && n_cl < 30) {
-        const lp_reached *r = lp_frontier_find(f, &cur);
-        if (!r || r->hops <= 0) break;
-        const QPullMeta *pm = (const QPullMeta *)lp_idmap_lookup(meta_map, &cur);
-        if (!pm) break;
+    (*chain_out)[n_nd - 1] = cur;
+    for (int pos = n_nd - 2; pos >= 0; pos--) {
+        const QPullMeta *pm = lp_idmap_lookup(meta_map, &cur);
+        if (!pm) ereport(ERROR, (errmsg("incomplete frontier predecessor chain")));
         if (!pm->forward_edge) fwd_ok = false;
         if (!has_r) {
             mr = pm->rating; md = pm->deviation; lm = pm->matches > 0 ? pm->matches : 1; has_r = true;
         } else if (pm->rating < mr) {
             mr = pm->rating; md = pm->deviation;
         }
-        rev_claims[n_cl++] = pm->claim;
-        rev_nodes[n_nd++] = pm->from;
-        cur = pm->from;
+        if (claims_out) (*claims_out)[pos] = pm->claim;
+        (*chain_out)[pos] = cur = pm->from;
     }
-    for (int i = 0; i < n_nd; i++) chain_out[i] = rev_nodes[n_nd - 1 - i];
-    for (int i = 0; i < n_cl; i++) claims_out[i] = rev_claims[n_cl - 1 - i];
     if (all_forward) *all_forward = fwd_ok;
     if (min_rating) *min_rating = mr;
     if (min_dev) *min_dev = md;
@@ -372,15 +366,13 @@ int lp_pg_q_reconstruct_chain(const lp_frontier *f, lp_idmap *meta_map, const lp
 }
 
 void lp_pg_q_run_frontier_pull(const lp_id *seeds, int nseeds, const lp_id *goals, int ngoals,
-                               int max_hops, int64 fan, int64 max_nodes,
+                               int max_hops, int64 fan,
                                const lp_id *middles, int nmiddles, bool require_directed,
                                lp_frontier **out_f, lp_idmap **out_meta,
                                lp_id **out_closed, int64 *out_nclosed)
 {
-    if (max_hops < 1) max_hops = 1;
-    if (max_hops > 16) max_hops = 16;
-    if (fan < 1) fan = 1;
-    if (max_nodes < 1) max_nodes = 64;
+    if (max_hops < 1 || fan < 1)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("depth and breadth must be positive")));
 
     lp_frontier *f = lp_frontier_new();
     for (int i = 0; i < nseeds; i++)
@@ -395,26 +387,37 @@ void lp_pg_q_run_frontier_pull(const lp_id *seeds, int nseeds, const lp_id *goal
     }
 
     lp_idmap *meta = lp_idmap_sized(sizeof(QPullMeta));
-    lp_id *closed = (lp_id *)palloc(sizeof(lp_id) * (Size)(max_nodes + 4));
+    /* A result count cannot bound the number of intermediate vertices. */
+    Size capacity = Max(nseeds, 1);
+    lp_id *closed = palloc_array(lp_id, capacity);
     int64 nclosed = 0;
     lp_mask claim_bits = lp_pg_kind_mask(LP_KIND_CLAIM);
     lp_id id_member = { { 0 } };
     lp_text_id(lp_pg_text_context(), "member", 6, &id_member);
 
-    while (nclosed < max_nodes && (!goal_set || goals_left > 0)) {
+    while ((!goal_set || goals_left > 0)) {
         CHECK_FOR_INTERRUPTS();
         lp_reached batch[64];
         int nb = 0;
         const lp_reached *x;
-        while (nb < 64 && nclosed < max_nodes && (!goal_set || goals_left > 0) && (x = lp_frontier_next(f))) {
+        /* Only settle equal-cost entries together. A cheaper pending vertex
+         * can otherwise relax a more expensive entry in the same batch. */
+        double least = lp_frontier_least(f);
+        while (nb < (int)lengthof(batch) && lp_frontier_least(f) == least && (!goal_set || goals_left > 0) && (x = lp_frontier_next(f))) {
             batch[nb++] = *x;
+            if ((Size)nclosed == capacity) {
+                capacity = Min(capacity * 2, MaxAllocSize / sizeof(lp_id));
+                if ((Size)nclosed == capacity)
+                    ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("frontier exceeds PostgreSQL allocation size")));
+                closed = repalloc_array(closed, lp_id, capacity);
+            }
             closed[nclosed++] = x->id;
             if (goal_set && lp_idmap_find(goal_set, &x->id) >= 0 && goals_left > 0)
                 goals_left--;
         }
         if (nb == 0) break;
 
-        lp_id exp[64];
+        lp_id exp[lengthof(batch)];
         int nexp = 0;
         for (int k = 0; k < nb; k++) {
             if ((int)batch[k].hops < max_hops)
@@ -426,7 +429,7 @@ void lp_pg_q_run_frontier_pull(const lp_id *seeds, int nseeds, const lp_id *goal
         lp_pg_claims_each_direct(exp, nexp, fan, claim_bits,
                                  NULL, 0, require_directed ? 1 : 3,
                                  middles, nmiddles, 3, NULL, 0, lp_pg_q_claim_hit, &col);
-        int64 used[64] = { 0 };
+        int64 used[lengthof(batch)] = { 0 };
         for (size_t i = 0; i < col.rows.n; i++) {
             const QClaimRow *cr = &col.rows.v[i];
             if (cr->src_idx < 0 || cr->src_idx >= nexp) continue;
@@ -443,9 +446,11 @@ void lp_pg_q_run_frontier_pull(const lp_id *seeds, int nseeds, const lp_id *goal
             used[cr->src_idx]++;
             lp_rating gr = { cr->rating, cr->deviation, cr->volatility };
             double step_cost = lp_cost(&gr, 400.0, 0.25);
-            if (lp_frontier_reach(f, &target, &at->id, &cr->claim, at->cost + step_cost, 0, at->hops + 1)) {
+            /* Insertion may relocate the frontier storage. */
+            lp_id from = at->id;
+            if (lp_frontier_reach(f, &target, &from, &cr->claim, at->cost + step_cost, 0, at->hops + 1)) {
                 QPullMeta *pm = (QPullMeta *)lp_idmap_get(meta, &target, NULL);
-                pm->from = at->id;
+                pm->from = from;
                 pm->claim = cr->claim;
                 pm->rel = cr->rel;
                 pm->rating = cr->rating;
@@ -508,8 +513,8 @@ Datum laplace_source_roster(PG_FUNCTION_ARGS)
     {
         lp_pg_contained_series(&src_id, 1, &series);
         QIdVec cids = { 0 };
-        size_t cap = (size_t)lim * 3;
-        for (size_t i = 0; i < series.n && cids.n < cap; i++) {
+        /* A series may lack a renderable claim. Qualify before counting output rows. */
+        for (size_t i = 0; i < series.n; i++) {
             if (series.v[i].games > 0.0)
                 lp_push(&cids, series.v[i].claim);
         }
