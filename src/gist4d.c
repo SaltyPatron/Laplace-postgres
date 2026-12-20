@@ -771,11 +771,30 @@ static bool tier_probes_match(TierPartProbe *probes, int nprobes, const lp_id *c
                                     false, NULL, NULL, out_tier);
 }
 
+/* Only authorized candidates may establish a stopping distance. Delaying
+ * proof for a batch leaves the bound looser, so it can only add work. */
+typedef struct {
+    const lp_id *witnesses;
+    int nwitnesses;
+    KnnCand *pending;
+    lp_id *ids;
+    bool *allowed;
+    size_t n, window;
+} KnnProof;
+
+static void knn_prove(KnnProof *proof, KnnCand *top, int *count, int k){
+    if (!proof || !proof->n) return;
+    lp_pg_filter_witness_entities(proof->ids, proof->n, proof->witnesses, proof->nwitnesses, proof->allowed);
+    for (size_t i=0; i<proof->n; i++)
+        if (proof->allowed[i]) knn_insert_topk(top, count, k, &proof->pending[i]);
+    proof->n=0;
+}
+
 static void knn_advance_partition(KnnPartScan *sc, const double query[4], const double uquery[4],
                                   bool angular, int16 min_tier, bool has_max_tier, int16 max_tier,
                                   TierPartProbe *tprobes, int ntprobes, bool use_tprobes,
                                   bool has_mask_filter, const lp_mask256 *req_mask, const lp_mask256 *forbid_mask,
-                                  const lp_id *exclude_id, KnnCand *top, int *count, int k){
+                                  const lp_id *exclude_id, KnnCand *top, int *count, int k, KnnProof *proof){
     while (index_getnext_slot(sc->scan, ForwardScanDirection, sc->slot)) {
         CHECK_FOR_INTERRUPTS();
         bool ni = false, nc = false;
@@ -819,7 +838,11 @@ static void knn_advance_partition(KnnPartScan *sc, const double query[4], const 
             KnnCand cand = { .tier = tier, .distance = dist };
             memcpy(cand.id.b, id_bytes, sizeof(lp_id));
             memcpy(cand.p, cp, sizeof(cand.p));
-            knn_insert_topk(top, count, k, &cand);
+            if (proof) {
+                proof->ids[proof->n] = cand.id;
+                proof->pending[proof->n++] = cand;
+                if (proof->n >= proof->window) knn_prove(proof, top, count, k);
+            } else knn_insert_topk(top, count, k, &cand);
         }
         ExecClearTuple(sc->slot);
         sc->bound = isnan(bound) ? dist : bound;
@@ -841,7 +864,7 @@ static void knn_advance_partition(KnnPartScan *sc, const double query[4], const 
 
 static int lp_pg_knn4d_impl(const double query[4], int k, bool angular, int16 min_tier, bool has_max_tier, int16 max_tier,
                             bool has_mask_filter, const lp_mask256 *req_mask, const lp_mask256 *forbid_mask,
-                            const lp_id *exclude_id, PgKnnHit *out, MemoryContext result_ctx){
+                            const lp_id *exclude_id, PgKnnHit *out, MemoryContext result_ctx, KnnProof *proof){
     if (k <= 0 || (has_max_tier && min_tier > max_tier)) return 0;
     Oid target = lp_pg_relation("entity");
     const char *selected[] = {"id", "coord"};
@@ -892,7 +915,7 @@ static int lp_pg_knn4d_impl(const double query[4], int k, bool angular, int16 mi
             index_rescan(sc->scan, NULL, 0, &okey, 1);
             knn_advance_partition(sc, query, uquery, angular, min_tier, has_max_tier, max_tier,
                                   tprobes, ntprobes, use_tprobes, has_mask_filter, req_mask, forbid_mask,
-                                  exclude_id, top, &found, k);
+                                  exclude_id, top, &found, k, proof);
             if (sc->active) active_count++;
         }
 
@@ -909,7 +932,7 @@ static int lp_pg_knn4d_impl(const double query[4], int k, bool angular, int16 mi
                 break;
             knn_advance_partition(&scans[best_p], query, uquery, angular, min_tier, has_max_tier, max_tier,
                                   tprobes, ntprobes, use_tprobes, has_mask_filter, req_mask, forbid_mask,
-                                  exclude_id, top, &found, k);
+                                  exclude_id, top, &found, k, proof);
             if (!scans[best_p].active) active_count--;
         }
     } PG_FINALLY(); {
@@ -924,6 +947,7 @@ static int lp_pg_knn4d_impl(const double query[4], int k, bool angular, int16 mi
         pfree(qgeom);
     } PG_END_TRY();
 
+    knn_prove(proof, top, &found, k);
     if (found > 0 && min_tier <= 0 && !has_max_tier) {
         lp_id *hids = palloc((Size)found * sizeof(lp_id));
         int16 *htiers = palloc((Size)found * sizeof(int16));
@@ -948,7 +972,26 @@ static int lp_pg_knn4d_impl(const double query[4], int k, bool angular, int16 mi
 
 int lp_pg_knn4d(const double query[4], int k, bool angular, int16 min_tier, bool has_max_tier, int16 max_tier,
                 const lp_id *exclude_id, PgKnnHit *out, MemoryContext result_ctx){
-    return lp_pg_knn4d_impl(query, k, angular, min_tier, has_max_tier, max_tier, false, NULL, NULL, exclude_id, out, result_ctx);
+    return lp_pg_knn4d_impl(query, k, angular, min_tier, has_max_tier, max_tier, false, NULL, NULL, exclude_id, out, result_ctx, NULL);
+}
+
+int lp_pg_knn4d_scoped(const double query[4], int k, int16 min_tier, bool has_max_tier, int16 max_tier,
+                       const lp_id *exclude_id, const lp_id *witnesses, int nwitnesses, PgKnnHit *out){
+    if (!witnesses)
+        return lp_pg_knn4d(query,k,false,min_tier,has_max_tier,max_tier,exclude_id,out,CurrentMemoryContext);
+    if (!nwitnesses || k<=0) return 0;
+    /* Aim for one result set per proof. Only memory limits the batch,
+     * not the number of candidates the index can visit. */
+    size_t bytes=Min((size_t)work_mem*1024,(size_t)MaxAllocSize);
+    size_t capacity=Max((size_t)1,bytes/(sizeof(KnnCand)+sizeof(lp_id)+sizeof(bool)));
+    KnnProof proof={.witnesses=witnesses,.nwitnesses=nwitnesses,.window=Min(capacity,(size_t)k)};
+    proof.pending=palloc_array(KnnCand,proof.window);
+    proof.ids=palloc_array(lp_id,proof.window);
+    proof.allowed=palloc_array(bool,proof.window);
+    int found=lp_pg_knn4d_impl(query,k,false,min_tier,has_max_tier,max_tier,false,NULL,NULL,
+                               exclude_id,out,CurrentMemoryContext,&proof);
+    pfree(proof.pending); pfree(proof.ids); pfree(proof.allowed);
+    return found;
 }
 
 static bool bits_array_to_mask256(ArrayType *a, lp_mask256 *out){
@@ -986,7 +1029,7 @@ Datum laplace_knn4d_masked(PG_FUNCTION_ARGS){
     if (k == 0 || (has_max_tier && min_tier > max_tier)) return (Datum)0;
     PgKnnHit *hits = palloc((Size)k * sizeof(*hits));
     int found = lp_pg_knn4d_impl(q, k, angular, min_tier, has_max_tier, max_tier,
-                                 has_req || has_forbid, &req_m, &forbid_m, NULL, hits, CurrentMemoryContext);
+                                 has_req || has_forbid, &req_m, &forbid_m, NULL, hits, CurrentMemoryContext, NULL);
     for (int i = 0; i < found; i++) {
         Datum v[5] = {
             Int64GetDatum((int64)i + 1),

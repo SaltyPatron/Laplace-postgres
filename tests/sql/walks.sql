@@ -68,6 +68,43 @@ BEGIN
  EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
 END $$;
 
+-- COUPLE has one fan across directions, after eligibility. A predicate
+-- occurrence and a reflexive claim outrank both endpoints but answer neither.
+DO $$
+DECLARE a blake3:=pg_temp.leaf(711); b blake3:=pg_temp.leaf(712);
+        c blake3:=pg_temp.leaf(713); p blake3:=pg_temp.leaf(714);
+        x blake3:=laplace_compose(ARRAY[a,b]); y blake3:=laplace_compose(ARRAY[b,c]);
+        h1 blake3:=laplace_compose(ARRAY[x,a]); h2 blake3:=laplace_compose(ARRAY[b,x]);
+        parts blake3[]; cid blake3; row_data record;
+BEGIN
+ PERFORM pg_temp.place(ARRAY[a,b,c,p],0::smallint);
+ PERFORM pg_temp.hold(x,ARRAY[a,b],1::smallint);
+ PERFORM pg_temp.hold(y,ARRAY[b,c],1::smallint);
+ PERFORM pg_temp.hold(h1,ARRAY[x,a],2::smallint);
+ PERFORM pg_temp.hold(h2,ARRAY[b,x],2::smallint);
+ FOR row_data IN SELECT * FROM (VALUES
+      (ARRAY[a,x,b],2300,10),(ARRAY[x,p,x],2100,10),
+      (ARRAY[x,p,c],1800,180),(ARRAY[y,p,x],1600,10)) v(ids,r,d)
+ LOOP
+    parts:=row_data.ids; cid:=laplace_compose(parts);
+    PERFORM pg_temp.hold(cid,parts,2::smallint,true);
+    INSERT INTO consensus VALUES(cid,row_data.r,row_data.d,0.06,10);
+ END LOOP;
+ IF (SELECT array_agg(entity ORDER BY occ) FROM laplace_couple(ARRAY[x,x],1,'{}',-1::smallint,0,0)
+     WHERE route=0) IS DISTINCT FROM ARRAY[y,y]
+ OR (SELECT entity FROM laplace_couple(ARRAY[x],1,'{}',-1::smallint,0,0,NULL,0,NULL) WHERE route=0)
+     IS DISTINCT FROM c
+ OR (SELECT entity FROM laplace_couple(ARRAY[x],1,'{}',-1::smallint,0,0,NULL,0,c) WHERE route=0)
+     IS DISTINCT FROM y
+ OR (SELECT count(*) FROM laplace_couple(ARRAY[x],1,'{}',-1::smallint,0,0)
+     WHERE route=1 AND entity IN(h1,h2))<>2
+ OR EXISTS(SELECT FROM laplace_couple(ARRAY[x],1,ARRAY[p],-1::smallint,0,0) WHERE route=0)
+ OR EXISTS(SELECT FROM laplace_couple(ARRAY[x],0,'{}',-1::smallint,0,0))
+ OR (SELECT count(*) FROM laplace_couple(ARRAY[x],9223372036854775807,'{}',-1::smallint,0,0) WHERE route=0)<>2 THEN
+    RAISE EXCEPTION 'COUPLE lost scoped ranking, prompt exclusion, occurrence multiplicity or complete containment';
+ END IF;
+END $$;
+
 -- Best-first pull and declared chains over rated claims.
 CREATE TEMP TABLE walk_claims(label text, id blake3, parts blake3[], rating float8);
 INSERT INTO walk_claims

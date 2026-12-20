@@ -14,7 +14,8 @@ typedef struct {
     bool each,done,has_scope;const lp_id *witnesses;int nwitnesses;Oid idarr;
     uint64 limit,sent,saturated,epoch;
     size_t window,pending,bytes_pending;
-    bool selecting,defer_path,rank_edges;
+    bool selecting,defer_path,rank_edges,strand;
+    const lp_id *exclude_target;
     double k, per_hop;
     int floor,single_floor,endpoint;int64 arity;lp_mask256 bits;
     AttrNumber id,path,tier,mask,standing[4];MemoryContext tuple_context;
@@ -88,6 +89,13 @@ static bool claim_nominate(TupleTableSlot *slot,void *context)
     bytea *detoasted=(bytea *)PG_DETOAST_DATUM(path_datum);
     Geo path=geo_of(PointerGetDatum(detoasted));
     if(read->arity && lp_path_len(path.p)!=(uint64)read->arity)return true;
+    if(read->strand){
+        /* Only the other end can answer. A predicate-only occurrence, a
+         * reflexive claim or a return to the prompt cannot consume fan. */
+        if(path.p.n<2)return true;
+        lp_id first=lp_path_id(path.p,0),last=lp_path_id(path.p,path.p.n-1);
+        if(lp_id_eq(&first,&last))return true;
+    }
     if(read->opposite){
         if(!path.p.n)return true;
         lp_id first=lp_path_id(path.p,0),last=lp_path_id(path.p,path.p.n-1);
@@ -156,6 +164,10 @@ static void claim_emit_cached(ClaimRead *read,const PresenceKey *key)
         for(size_t i=0;i<geometry.p.n;i++){
             if(read->endpoint && !((i==0 && (read->endpoint&1)) || (i==geometry.p.n-1 && (read->endpoint&2))))continue;
             lp_id id=lp_path_id(geometry.p,i);int64 at=lp_idmap_find(read->wanted,&id);if(at<0)continue;
+            if(read->exclude_target){
+                lp_id target=lp_path_id(geometry.p,i==0?geometry.p.n-1:0);
+                if(lp_id_eq(&target,read->exclude_target))continue;
+            }
             ClaimKey *part=lp_idmap_at(read->wanted,(size_t)at);int dir=(read->endpoint==3 && !read->rank_edges && i>0)?1:0;
             if(part->epoch[dir]==read->epoch || part->sent[dir]>=read->limit || standing->tier<=part->floor)continue;
             part->epoch[dir]=read->epoch;
@@ -244,7 +256,9 @@ static void rank_claim_window(ClaimRead *read,bool selecting)
              * confidence rounds to 0 or 1 or k differs from the display k. */
             double score=0;
             if (st->known) {
-                score=read->rank_edges ? -lp_cost(&rt,read->k,read->per_hop) : lp_confidence(&rt,2.0);
+                score=read->rank_edges && !read->strand
+                    ? -lp_cost(&rt,read->k,read->per_hop)
+                    : lp_confidence(&rt,read->strand ? read->k : 2.0);
                 if (!isfinite(score)) ereport(ERROR,(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),errmsg("non-finite claim rank")));
             }
             ranked[i]=(RankedClaimKey){.key=keys[i],.known=st->known,.conf=score};
@@ -350,7 +364,8 @@ void lp_pg_ranked_edges(const lp_id *ids, int count, int64 prefix, const PgEdgeQ
 {
     if (!count || (q->scoped && !q->nwitnesses) || (q->middle && !q->nmiddle)) return;
     ClaimRead read={
-        .each=true,.limit=(uint64)prefix,.endpoint=q->directed?1:3,.arity=3,
+        .each=true,.limit=(uint64)prefix,.endpoint=q->directed?1:3,.arity=q->strand?0:3,
+        .strand=q->strand,.exclude_target=q->exclude_target,
         .bits=lp_pg_gin_low_mask(lp_pg_kind_mask(LP_KIND_CLAIM)),.rank_edges=true,.k=q->k,.per_hop=q->per_hop,
         .has_scope=q->scoped,.witnesses=q->witnesses,.nwitnesses=q->nwitnesses,.idarr=q->idarr,
         .refuse=(lp_id *)q->refuse,.nrefuse=q->nrefuse,.include=(lp_id *)q->middle,.ninclude=q->nmiddle,

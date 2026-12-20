@@ -417,6 +417,21 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_couple(occ @extschema@.blake3[], 
     LANGUAGE c STABLE ROWS 4096 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_couple';
 
+-- Web 15.5 and Pull 19.3. One strand fan per occurrence across both
+-- directions after witness, refusal and target checks. The shorter SQL
+-- forms use the same k=2 as claims_each and exclude no prompt. Engine
+-- supplies its firmware k and the prompt it would otherwise discard.
+-- Containment is exhaustive. Geometric nominations are a separate scope.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_couple(occ @extschema@.blake3[], fan bigint,
+    refuse @extschema@.blake3[], shape smallint, shape_n double precision, keep integer,
+    witnesses @extschema@.blake3[], k double precision, exclude_target @extschema@.blake3,
+    OUT entity @extschema@.blake3, OUT occ integer, OUT route smallint,
+    OUT rating double precision, OUT deviation double precision, OUT volatility double precision,
+    OUT via @extschema@.blake3, OUT rel @extschema@.blake3, OUT tier smallint,
+    OUT distance double precision, OUT vertices @extschema@.blake3[]) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 4096 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_couple';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_forward(ids @extschema@.blake3[], fan bigint,
     witnesses @extschema@.blake3[],
     OUT i integer, OUT j integer, OUT paths bigint, OUT runs bigint,

@@ -263,6 +263,8 @@ void lp_pg_read_attestation_pk(const lp_id *claims, int n, const lp_idmap *roots
 void lp_pg_read_attestation_pk_present(const lp_id *claims, int n, const lp_idmap *roots, PgAttrRows *out, lp_idmap *witnesses, lp_idmap *published);
 
 typedef struct { lp_id id; int16 tier; Datum coord; double distance; } PgKnnHit;
+int lp_pg_knn4d_scoped(const double query[4], int k, int16 min_tier, bool has_max_tier, int16 max_tier,
+                       const lp_id *exclude_id, const lp_id *witnesses, int nwitnesses, PgKnnHit *out);
 int lp_pg_knn4d(const double query[4], int k, bool angular, int16 min_tier, bool has_max_tier, int16 max_tier, const lp_id *exclude_id, PgKnnHit *out, MemoryContext result_ctx);
 
 typedef struct { int64 ordinal; lp_id entity; Datum path; int16 tier; int16 kind; bool hub; } PgHolderHit;
@@ -287,6 +289,9 @@ typedef struct {
     const lp_id *middle, *refuse, *witnesses;
     int nmiddle, nrefuse, nwitnesses;
     bool scoped, directed;
+    /* COUPLE accepts any tuple with two distinct ends. PULL uses triples. */
+    bool strand;
+    const lp_id *exclude_target;
     Oid idarr;
     double k, per_hop;
 } PgEdgeQuery;

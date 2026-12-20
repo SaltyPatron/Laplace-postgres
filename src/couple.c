@@ -428,7 +428,7 @@ Datum laplace_forward_suffix(PG_FUNCTION_ARGS){ return run_laplace_forward(fcinf
  * laplace_couple(occ, fan, refuse, shape, shape_n, keep): the coupling field of an admitted observation
  * (Sequence 20.2), in one call: bounded direct-AM indexed set access, zero SQL/SPI.
  *   strand       every claim holding an occurrence, refusals out before the fan (15.5): the claim's other end
- *   containment  every observation holding an occurrence (19.3), at most the fan an occurrence
+ *   containment  every in-scope observation holding an occurrence (19.3)
  *   shape        the observed curves nearest the observation's own (19.6, 19.7): nominated by the GIN (what holds the
  *                occurrences) and the GiST (what lies nearest its centroid), each realized from its children's real
  *                coordinates and measured natively under the firmware's shape; the keep nearest, with their vertices
@@ -445,10 +445,18 @@ static void emit(Field *f, const lp_id *id, int occ, int route, const lp_rating 
     if (route == ROUTE_SHAPE) o[9] = Float8GetDatum(distance); else { nl[9] = true; o[9] = 0; }
     if (vert) o[10] = PointerGetDatum(id_array_of(f->el, vert, nvert)); else { nl[10] = true; o[10] = 0; }
     set_put(f->fcinfo, f->ts, f->td, o, nl);
+    pfree(DatumGetPointer(o[0]));
+    if (route==ROUTE_STRAND) { pfree(DatumGetPointer(o[6])); pfree(DatumGetPointer(o[7])); }
+    if (vert) pfree(DatumGetPointer(o[10]));
 }
 /* An observed curve: the entity, its constituents, and its distance from the observation's own. */
 typedef struct { lp_id id; lp_id *v; int nv; double d; } Curve;
-static int by_distance(const void *a, const void *b){ double x = ((const Curve *)a)->d, y = ((const Curve *)b)->d; return x < y ? -1 : x > y; }
+static int by_distance(const void *a, const void *b){
+    const Curve *x=a, *y=b;
+    if (isfinite(x->d)!=isfinite(y->d)) return isfinite(x->d) ? -1 : 1;
+    if (isfinite(x->d) && x->d!=y->d) return x->d < y->d ? -1 : 1;
+    return memcmp(x->id.b,y->id.b,sizeof(lp_id));
+}
 typedef lp_vec(Curve) Curves;
 /* Preserve the full trajectory. A PostgreSQL allocation failure must not
  * masquerade as an absent curve. */
@@ -472,65 +480,142 @@ static double measure(int shape, double shape_n, const double *a, size_t na, con
         default: return nb > na ? lp_frechet4_sub(a, na, b, nb, NULL, NULL) : lp_frechet4(a, na, b, nb);
     }
 }
-typedef struct { int idx; lp_rating rt; lp_id target; lp_id rel; } StrandHit;
+/* A discarded curve already has keep distinct predecessors under the
+ * total (distance, ID) order. It cannot enter the final prefix. Duplicates
+ * arriving after a flush are rechecked against the retained IDs. */
 typedef struct {
-    const lp_id *occ;
-    int nocc;
-    int64 fan;
-    int *held;
-    lp_vec(StrandHit) hits;
-} StrandCollect;
-static void couple_strand_hit(const PgClaimHit *hit, void *context){
-    StrandCollect *c = context;
-    int idx = (int)hit->i - 1;
-    if (idx < 0 || idx >= c->nocc) return;
-    if (++c->held[idx] > c->fan || !hit->path) return;
-    Geo g = geo_of(hit->path);
-    lp_claim_parts claim;
-    if (!lp_claim_decode(g.p, &claim)) return;
-    lp_id ends[] = { claim.subj, claim.obj };
-    int other = lp_tuple_other(ends, lengthof(ends), &c->occ[idx]);
-    if (other < 0) return;
-    StrandHit *s = lp_vec_add(&c->hits);
-    s->idx = idx;
-    s->rt = (lp_rating){ hit->rating, hit->deviation, hit->volatility };
-    s->target = ends[other];
-    s->rel = claim.has_relation ? claim.rel : c->occ[idx];
+    Curves candidates;
+    lp_idmap *seen;
+    size_t measured, bytes, keep;
+    int shape, npa;
+    double shape_n, *pa;
+    MemoryContext owner;
+} ShapeSelection;
+
+static void rank_shapes(ShapeSelection *s){
+    Curves *cv=&s->candidates;
+    if (cv->n<=s->measured) return;
+    MemoryContext old=MemoryContextSwitchTo(s->owner);
+    lp_idmap *coords=lp_idmap_sized(sizeof(PgCoord4));
+    for (size_t i=s->measured;i<cv->n;i++)
+        for (int j=0;j<cv->v[i].nv;j++) lp_idmap_put(coords,cv->v[i].v+j,NULL);
+    lp_pg_coords_load(coords);
+    double *b=curve_scratch(cv);
+    for (size_t i=s->measured;i<cv->n;i++) {
+        CHECK_FOR_INTERRUPTS();
+        Curve *c=cv->v+i;
+        size_t nb=lp_pg_curve_points(coords,c->v,(size_t)c->nv,b);
+        c->d=nb<2 ? INFINITY : measure(s->shape,s->shape_n,s->pa,(size_t)s->npa,b,nb);
+    }
+    pfree(b);
+    lp_idmap_free(coords);
+    lp_sort(cv->v,cv->n,sizeof(Curve),by_distance);
+    lp_idmap_free(s->seen);
+    s->seen=lp_idmap_new();
+    size_t n=0;
+    while (n<cv->n && n<s->keep && isfinite(cv->v[n].d)) {
+        lp_idmap_put(s->seen,&cv->v[n].id,NULL);
+        n++;
+    }
+    for (size_t i=n;i<cv->n;i++) pfree(cv->v[i].v);
+    cv->n=s->measured=n;
+    s->bytes=0;
+    MemoryContextSwitchTo(old);
 }
+
+static void consider_shape(ShapeSelection *s,const lp_id *id,Datum path){
+    if (s->npa<2) return;
+    MemoryContext old=MemoryContextSwitchTo(s->owner);
+    size_t before=s->candidates.n;
+    nominate(&s->candidates,s->seen,id,path);
+    if (s->candidates.n>before) {
+        s->bytes+=sizeof(Curve)+(sizeof(lp_id)+sizeof(PgCoord4))*(size_t)s->candidates.v[before].nv;
+        if (s->bytes>=(size_t)work_mem*1024) rank_shapes(s);
+    }
+    MemoryContextSwitchTo(old);
+}
+
+typedef struct { Field *f; const lp_id *occ; int nocc; } StrandCollect;
+static void couple_strand_hit(const PgClaimHit *hit, void *context){
+    StrandCollect *c=context;
+    int idx=(int)hit->i-1;
+    if (idx<0 || idx>=c->nocc || !hit->path)
+        elog(ERROR,"laplace_couple: missing ranked strand");
+    Geo g=geo_of(hit->path);
+    lp_claim_parts claim;
+    if (!lp_claim_decode(g.p,&claim)) elog(ERROR,"laplace_couple: invalid ranked strand");
+    lp_id ends[]={claim.subj,claim.obj};
+    int other=lp_tuple_other(ends,lengthof(ends),&c->occ[idx]);
+    if (other<0) elog(ERROR,"laplace_couple: ranked strand has no other endpoint");
+    lp_rating rt={hit->rating,hit->deviation,hit->volatility};
+    emit(c->f,&ends[other],idx+1,ROUTE_STRAND,&rt,&c->occ[idx],
+         claim.has_relation ? &claim.rel : &c->occ[idx],0,0.0,NULL,0);
+    geo_free(&g);
+}
+
 typedef struct {
     Field *f;
     const int *orig_idx;
     int group_n;
-    int16 shape;
-    Curves *cv;
-    lp_idmap *seen;
-    bool buffer_only;
-    lp_vec(Held) buffered;
-    lp_vec(int) buffered_occ;
-    MemoryContext buf_ctx;
+    ShapeSelection *selection;
+    const lp_id *witnesses, *exclude;
+    int nwitnesses;
+    Helds pending;
+    lp_vec(int) ord;
+    MemoryContext owner, batch;
+    size_t bytes;
 } ContainCollect;
-static void couple_contain_hit(const PgHolderHit *hit, void *context){
-    ContainCollect *c = context;
-    if (hit->hub || !hit->path) return;
-    int64 gidx = hit->ordinal - 1;
-    if (gidx < 0 || gidx >= c->group_n) return;
-    int orig = c->orig_idx[gidx];
-    if (c->buffer_only) {
-        MemoryContext old = MemoryContextSwitchTo(c->buf_ctx);
-        Held h = { hit->entity, PointerGetDatum(PG_DETOAST_DATUM_COPY(hit->path)), hit->tier };
-        lp_push(&c->buffered, h);
-        lp_push(&c->buffered_occ, orig);
-        MemoryContextSwitchTo(old);
-        return;
-    }
-    emit(c->f, &hit->entity, orig + 1, ROUTE_CONTAIN, NULL, NULL, NULL, hit->tier, 0.0, NULL, 0);
-    if (c->shape >= 0) nominate(c->cv, c->seen, &hit->entity, hit->path);
+
+static void admit_container(ContainCollect *c, const Held *h, int ord){
+    emit(c->f,&h->entity,ord,ROUTE_CONTAIN,NULL,NULL,NULL,h->tier,0.0,NULL,0);
+    if (c->selection) consider_shape(c->selection,&h->entity,h->path);
 }
-typedef struct { Curves *cv; lp_idmap *seen; } KnnNominate;
+
+static void flush_containers(ContainCollect *c){
+    size_t n=c->pending.n;
+    if (!n) return;
+    MemoryContext old=MemoryContextSwitchTo(c->batch);
+    lp_id *ids=palloc_array(lp_id,n);
+    bool *allowed=palloc_array(bool,n);
+    for (size_t i=0;i<n;i++) ids[i]=c->pending.v[i].entity;
+    lp_pg_filter_witness_entities(ids,n,c->witnesses,c->nwitnesses,allowed);
+    MemoryContextSwitchTo(c->owner);
+    for (size_t i=0;i<n;i++) if (allowed[i]) admit_container(c,c->pending.v+i,c->ord.v[i]);
+    c->pending.n=c->ord.n=c->bytes=0;
+    MemoryContextSwitchTo(old);
+    MemoryContextReset(c->batch);
+}
+
+static void couple_contain_hit(const PgHolderHit *hit, void *context){
+    ContainCollect *c=context;
+    int64 idx=hit->ordinal-1;
+    if (hit->hub || !hit->path || idx<0 || idx>=c->group_n)
+        elog(ERROR,"laplace_couple: incomplete observation scan");
+    if (c->exclude && lp_id_eq(&hit->entity,c->exclude)) return;
+    int ord=c->orig_idx[idx]+1;
+    Held h={hit->entity,hit->path,hit->tier};
+    MemoryContext old=MemoryContextSwitchTo(c->owner);
+    if (!c->nwitnesses) admit_container(c,&h,ord);
+    else {
+        /* The window bounds retained proof inputs only. Every batch and the
+         * final partial batch pass through exactly the same scope check. */
+        if (c->selection) {
+            MemoryContextSwitchTo(c->batch);
+            struct varlena *copy=PG_DETOAST_DATUM_COPY(hit->path);
+            h.path=PointerGetDatum(copy);
+            c->bytes+=VARSIZE(copy);
+            MemoryContextSwitchTo(c->owner);
+        } else h.path=0;
+        lp_push(&c->pending,h);
+        lp_push(&c->ord,ord);
+        if (c->pending.n>=frontier_window_ids() || c->bytes>=(size_t)work_mem*1024)
+            flush_containers(c);
+    }
+    MemoryContextSwitchTo(old);
+}
 static void couple_knn_path(const lp_id *id, Datum path, Datum mask, void *context){
     (void)mask;
-    KnnNominate *k = context;
-    if (path) nominate(k->cv, k->seen, id, path);
+    if (path) consider_shape(context,id,path);
 }
 PG_FUNCTION_INFO_V1(laplace_couple);
 Datum laplace_couple(PG_FUNCTION_ARGS){
@@ -547,27 +632,57 @@ Datum laplace_couple(PG_FUNCTION_ARGS){
     int64 fan = PG_GETARG_INT64(1);
     int nrefuse; lp_id *refuse = ids_of(PG_GETARG_ARRAYTYPE_P(2), &nrefuse);
     int16 shape = PG_GETARG_INT16(3); double shape_n = PG_GETARG_FLOAT8(4); int32 keep = PG_GETARG_INT32(5);
-    /* strands: every claim holding an occurrence, refusals out before the fan; the strand answers with its other end */
-    if (nocc > 0 && fan > 0) {
-        StrandCollect sc = { occ, nocc, fan, palloc0(sizeof(int) * (size_t)(nocc + 1)), { 0 } };
-        lp_pg_claims_each_scoped_direct(occ, nocc, fan + 1, UINT64_C(1),
-                                        refuse, nrefuse, 0,
-                                        NULL, 0, 0, NULL, 0,
-                                        has_scope, witnesses, nwitnesses, idarr,
-                                        couple_strand_hit, &sc);
-        for (size_t r = 0; r < sc.hits.n; r++) {
-            const StrandHit *s = &sc.hits.v[r];
-            if (sc.held[s->idx] > fan) continue;
-            emit(&f, &s->target, s->idx + 1, ROUTE_STRAND, &s->rt, &occ[s->idx], &s->rel, 0, 0.0, NULL, 0);
-        }
-        pfree(sc.held);
-        lp_vec_free(&sc.hits);
+    if (fan<0 || keep<0 || shape < -1 || shape > 4)
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_couple: invalid fan, keep or shape")));
+    if (PG_NARGS()>7 && PG_ARGISNULL(7))
+        ereport(ERROR,(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),errmsg("laplace_couple: k is required")));
+    double k=PG_NARGS()>7 ? PG_GETARG_FLOAT8(7) : 2.0;
+    if (!isfinite(k)) ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_couple: nonfinite k")));
+    const lp_id *exclude=PG_NARGS()>8 && !PG_ARGISNULL(8) ? (const lp_id *)PG_GETARG_POINTER(8) : NULL;
+    if (!fan) PG_RETURN_NULL();
+    /* Web 15.5: shared endpoint rank across directions. A higher degree
+     * cannot invalidate already qualified strands. The legacy overloads
+     * use the same confidence as claims_each. Engine provides firmware k. */
+    if (nocc>0) {
+        StrandCollect sc={&f,occ,nocc};
+        PgEdgeQuery q={.strand=true,.k=k,.exclude_target=exclude,.refuse=refuse,.nrefuse=nrefuse,
+            .scoped=has_scope,.witnesses=witnesses,.nwitnesses=nwitnesses,.idarr=idarr};
+        lp_pg_ranked_edges(occ,nocc,fan,&q,couple_strand_hit,&sc);
     }
     pfree(refuse);
     /* containment: what holds each occurrence, the paths kept as the shape's GIN nominations */
-    lp_idmap *seen = lp_idmap_new(); Curves cv = { 0 };
+    ShapeSelection selection={.shape=shape,.shape_n=shape_n,.keep=(size_t)keep,.owner=CurrentMemoryContext};
+    double cen[4]={0};
+    if (shape >= 0 && keep > 0 && nocc > 0) {
+        /* the observation's own curve, and its salience-weighted centroid for the GiST */
+        PgSalience *sal = palloc(sizeof(PgSalience) * (size_t)nocc);
+        lp_pg_salience(occ, nocc, has_scope ? witnesses : NULL, has_scope ? nwitnesses : 0, sal);
+        lp_idmap *oc = lp_idmap_sized(sizeof(PgCoord4)); for (int i = 0; i < nocc; i++) lp_idmap_put(oc, &occ[i], NULL); lp_pg_coords_load(oc);
+        double *pa = palloc(sizeof(double) * 4 * (size_t)nocc), wsum = 0.0; int npa = 0;
+        for (int i = 0; i < nocc; i++) {
+            const PgCoord4 *c = lp_idmap_lookup(oc, &occ[i]);
+            if (c && c->has) {
+                memcpy(pa + 4 * npa++, c->x, 32);
+                double w = sal[i].salience;
+                if (w > 0.0) {
+                    for (int k = 0; k < 4; k++) cen[k] += w * c->x[k];
+                    wsum += w;
+                }
+            }
+        }
+        lp_idmap_free(oc);
+        pfree(sal);
+        if (wsum > 0.0) {
+            for (int k = 0; k < 4; k++) cen[k] /= wsum;
+        } else {
+            for (int i = 0; i < npa; i++) for (int k = 0; k < 4; k++) cen[k] += pa[4 * i + k] / npa;
+        }
+        selection.pa=pa;
+        selection.npa=npa;
+        selection.seen=lp_idmap_new();
+    }
     int16 max_occ_tier = 0;
-    if (nocc > 0 && fan >= 0) {
+    if (nocc > 0) {
         int16 *occ_tier = palloc(sizeof(int16) * (size_t)nocc);
         lp_pg_lookup_entity_tiers(occ, (size_t)nocc, occ_tier);
         for (int i = 0; i < nocc; i++) if (occ_tier[i] > max_occ_tier) max_occ_tier = occ_tier[i];
@@ -587,94 +702,47 @@ Datum laplace_couple(PG_FUNCTION_ARGS){
                     gn++;
                 }
             }
-            ContainCollect cc = { &f, g_orig, gn, shape, &cv, seen, has_scope, { 0 }, { 0 }, cctx };
-            lp_pg_holders_direct(g_ids, gn, NULL, 0, true, t, fan, 2, 0, 0, couple_contain_hit, &cc);
-            if (has_scope && cc.buffered.n > 0) {
-                lp_id *bids = palloc(cc.buffered.n * sizeof *bids);
-                bool *ballow = palloc(cc.buffered.n * sizeof *ballow);
-                for (size_t r = 0; r < cc.buffered.n; r++) bids[r] = cc.buffered.v[r].entity;
-                lp_pg_filter_witness_entities(bids, cc.buffered.n, witnesses, nwitnesses, ballow);
-                for (size_t r = 0; r < cc.buffered.n; r++) {
-                    if (!ballow[r]) continue;
-                    emit(&f, &cc.buffered.v[r].entity, cc.buffered_occ.v[r] + 1, ROUTE_CONTAIN, NULL, NULL, NULL, cc.buffered.v[r].tier, 0.0, NULL, 0);
-                    if (shape >= 0) nominate(&cv, seen, &cc.buffered.v[r].entity, cc.buffered.v[r].path);
-                }
-                pfree(ballow); pfree(bids);
-            }
-            lp_vec_free(&cc.buffered); lp_vec_free(&cc.buffered_occ);
-            if (cctx) MemoryContextReset(cctx);
+            ContainCollect cc={.f=&f,.orig_idx=g_orig,.group_n=gn,.selection=selection.npa>=2?&selection:NULL,
+                .witnesses=witnesses,.nwitnesses=nwitnesses,.exclude=exclude,
+                .owner=CurrentMemoryContext,.batch=cctx};
+            lp_pg_holders_direct(g_ids,gn,NULL,0,true,t,-1,2,0,0,couple_contain_hit,&cc);
+            flush_containers(&cc);
+            lp_vec_free(&cc.pending); lp_vec_free(&cc.ord);
         }
         if (cctx) MemoryContextDelete(cctx);
         pfree(g_orig); pfree(g_ids); pfree(done); pfree(occ_tier);
     }
-    if (shape >= 0 && keep > 0 && nocc > 0) {
-        /* the observation's own curve, and its salience-weighted centroid for the GiST */
-        PgSalience *sal = palloc(sizeof(PgSalience) * (size_t)nocc);
-        lp_pg_salience(occ, nocc, has_scope ? witnesses : NULL, has_scope ? nwitnesses : 0, sal);
-        lp_idmap *oc = lp_idmap_sized(sizeof(PgCoord4)); for (int i = 0; i < nocc; i++) lp_idmap_put(oc, &occ[i], NULL); lp_pg_coords_load(oc);
-        double *pa = palloc(sizeof(double) * 4 * (size_t)nocc), cen[4] = { 0 }, wsum = 0.0; int npa = 0;
-        for (int i = 0; i < nocc; i++) {
-            const PgCoord4 *c = lp_idmap_lookup(oc, &occ[i]);
-            if (c && c->has) {
-                memcpy(pa + 4 * npa++, c->x, 32);
-                double w = sal[i].salience;
-                if (w > 0.0) {
-                    for (int k = 0; k < 4; k++) cen[k] += w * c->x[k];
-                    wsum += w;
-                }
+    if (selection.npa>=2) {
+        /* the GiST's nominations: what lies nearest the centroid, at a tier that composes */
+        if (fan>PG_INT32_MAX)
+            ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("laplace_couple: GiST nomination count exceeds int32")));
+        PgKnnHit *hits=palloc_array(PgKnnHit,(int)fan);
+        int16 knn_min=Max(max_occ_tier,3);
+        int16 knn_max=max_occ_tier==PG_INT16_MAX ? PG_INT16_MAX : max_occ_tier+1;
+        int nk=lp_pg_knn4d_scoped(cen,(int)fan,knn_min,max_occ_tier>=3,knn_max,
+                                  exclude,witnesses,nwitnesses,hits);
+        if (nk>0) {
+            lp_id *knn_ids=palloc_array(lp_id,nk);
+            for (int i=0;i<nk;i++) {
+                knn_ids[i]=hits[i].id;
+                pfree(DatumGetPointer(hits[i].coord));
             }
+            lp_pg_lookup_paths(knn_ids,(size_t)nk,false,couple_knn_path,&selection);
+            pfree(knn_ids);
         }
-        lp_idmap_free(oc);
-        pfree(sal);
-        if (wsum > 0.0) {
-            for (int k = 0; k < 4; k++) cen[k] /= wsum;
-        } else {
-            for (int i = 0; i < npa; i++) for (int k = 0; k < 4; k++) cen[k] += pa[4 * i + k] / npa;
+        pfree(hits);
+        rank_shapes(&selection);
+        for (size_t i=0;i<selection.candidates.n;i++) {
+            Curve *c=selection.candidates.v+i;
+            emit(&f,&c->id,0,ROUTE_SHAPE,NULL,NULL,NULL,0,c->d,c->v,c->nv);
+            pfree(c->v);
         }
-        if (npa >= 2) {
-            /* the GiST's nominations: what lies nearest the centroid, at a tier that composes */
-            if (fan > 0) {
-                int k = fan > PG_INT32_MAX ? PG_INT32_MAX : (int)fan;
-                PgKnnHit *hits = palloc(sizeof(PgKnnHit) * (size_t)k);
-                int16 knn_min = max_occ_tier >= 3 ? max_occ_tier : 3;
-                bool knn_has_max = (max_occ_tier >= 3);
-                int16 knn_max = (int16)(max_occ_tier + 1);
-                int nk = lp_pg_knn4d(cen, k, false, knn_min, knn_has_max, knn_max, NULL, hits, CurrentMemoryContext);
-                if (nk > 0) {
-                    lp_id *knn_ids = palloc(sizeof(lp_id) * (size_t)nk);
-                    for (int i = 0; i < nk; i++) knn_ids[i] = hits[i].id;
-                    if (has_scope) {
-                        bool *kallow = palloc(sizeof(bool) * (size_t)nk);
-                        lp_pg_filter_witness_entities(knn_ids, (size_t)nk, witnesses, nwitnesses, kallow);
-                        int kkept = 0;
-                        for (int i = 0; i < nk; i++) if (kallow[i]) knn_ids[kkept++] = knn_ids[i];
-                        nk = kkept;
-                        pfree(kallow);
-                    }
-                    if (nk > 0) {
-                        KnnNominate kc = { &cv, seen };
-                        lp_pg_lookup_paths(knn_ids, (size_t)nk, false, couple_knn_path, &kc);
-                    }
-                    pfree(knn_ids);
-                }
-                pfree(hits);
-            }
-            /* every child's real coordinate, once; each curve realized and measured */
-            lp_idmap *kc = lp_idmap_sized(sizeof(PgCoord4)); for (size_t i = 0; i < cv.n; i++) for (int k = 0; k < cv.v[i].nv; k++) lp_idmap_put(kc, &cv.v[i].v[k], NULL);
-            lp_pg_coords_load(kc);
-            double *b=curve_scratch(&cv);
-            for (size_t i = 0; i < cv.n; i++) { int nb = 0;
-                nb = (int)lp_pg_curve_points(kc, cv.v[i].v, (size_t)cv.v[i].nv, b);
-                cv.v[i].d = nb < 2 ? INFINITY : measure(shape, shape_n, pa, (size_t)npa, b, (size_t)nb); }
-            pfree(b);
-            lp_idmap_free(kc);
-            lp_sort(cv.v, cv.n, sizeof(Curve), by_distance);
-            for (size_t i = 0; i < cv.n && (int)i < keep; i++) if (isfinite(cv.v[i].d)) emit(&f, &cv.v[i].id, 0, ROUTE_SHAPE, NULL, NULL, NULL, 0, cv.v[i].d, cv.v[i].v, cv.v[i].nv);
-        }
-        pfree(pa);
     }
+    if (selection.pa) pfree(selection.pa);
+    lp_idmap_free(selection.seen);
+    lp_vec_free(&selection.candidates);
     if (witnesses) pfree(witnesses);
-    lp_idmap_free(seen); lp_vec_free(&cv); pfree(occ);
+    pfree(occ);
     PG_RETURN_NULL();
 }
 

@@ -1243,6 +1243,14 @@ BEGIN
     END IF;
   END;
 
+  -- The other witness has a higher global standing and an extra holder.
+  -- Neither may consume w1's one slot or suppress its observation.
+  IF (SELECT entity FROM laplace_couple(ARRAY[w_shared],1,'{}',-1::smallint,0,0,ARRAY[w1])
+        WHERE route=0) IS DISTINCT FROM w_next1
+  OR (SELECT entity FROM laplace_couple(ARRAY[w_shared],1,'{}',-1::smallint,0,0,ARRAY[w1])
+        WHERE route=1) IS DISTINCT FROM obs_w1 THEN
+    RAISE EXCEPTION 'COUPLE applied fan before witness isolation';
+  END IF;
   IF NOT EXISTS(SELECT FROM laplace_couple(ARRAY[w_shared], 64::bigint, '{}'::blake3[], -1::smallint, 0.0::float8, 8, ARRAY[w1]) WHERE entity IN (cl_both, obs_w1))
   OR EXISTS(SELECT FROM laplace_couple(ARRAY[w_shared], 64::bigint, '{}'::blake3[], -1::smallint, 0.0::float8, 8, ARRAY[w1]) WHERE entity IN (cl_w2, obs_w2))
   OR EXISTS(SELECT FROM laplace_couple(ARRAY[w_shared], 64::bigint, '{}'::blake3[], -1::smallint, 0.0::float8, 8, '{}'::blake3[])) THEN
