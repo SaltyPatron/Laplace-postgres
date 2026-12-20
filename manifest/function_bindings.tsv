@@ -173,6 +173,7 @@ laplace_point4d_gist_picksplit	false
 laplace_point4d_gist_same	false
 laplace_point4d_gist_sortsupport	false
 laplace_point4d_gist_union	false
+laplace_posting_stats	false
 laplace_precedes	false
 laplace_predications	false
 laplace_named_predications	false

@@ -473,6 +473,13 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_salience(occ @extschema@.blake3[]
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_salience';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_posting_stats(occ @extschema@.blake3[],
+    with_masks boolean, with_counts boolean, OUT ord integer, OUT mask bigint,
+    OUT df bigint, OUT total bigint, OUT info_bits double precision) RETURNS SETOF record
+    LANGUAGE c STABLE STRICT ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_posting_stats';
+COMMENT ON FUNCTION @extschema@.laplace_posting_stats(@extschema@.blake3[], boolean, boolean)
+    IS 'One row per input occurrence. Unrequested fields and absent entity masks are NULL. Counts and information use the same population as laplace_salience_df.';
 CREATE OR REPLACE FUNCTION @extschema@.laplace_salience_df(occ @extschema@.blake3[],
     OUT ord integer, OUT id @extschema@.blake3, OUT tier smallint,
     OUT df bigint, OUT total bigint,

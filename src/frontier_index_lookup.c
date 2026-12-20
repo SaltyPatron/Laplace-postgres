@@ -688,13 +688,13 @@ static void entity_meta_visit(TupleTableSlot *slot, const PresenceKey *key, void
     m->present = (c->a_tier != InvalidAttrNumber) ? !nt : !nm;
 }
 
-void lp_pg_lookup_entity_meta(const lp_id *ids, size_t count, lp_idmap *out_map)
+static void lookup_entity_meta(const lp_id *ids, size_t count, lp_idmap *out_map, bool need_tier)
 {
     if (!count || !out_map) return;
     if (count > MaxAllocHugeSize / sizeof(PresenceKey))
         ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("Native entity meta lookup exceeds addressable memory")));
     Oid target = lp_pg_relation("entity");
-    AttrNumber a_tier = get_attnum(target, "tier");
+    AttrNumber a_tier = need_tier ? get_attnum(target, "tier") : InvalidAttrNumber;
     const char *selected_t[] = { "id", "tier", "mask" };
     const char *selected_nt[] = { "id", "mask" };
     const char *column = NULL;
@@ -703,12 +703,22 @@ void lp_pg_lookup_entity_meta(const lp_id *ids, size_t count, lp_idmap *out_map)
         a_tier != InvalidAttrNumber ? 3 : 2);
     PresenceKey *keys = palloc_extended(count * sizeof(*keys), MCXT_ALLOC_HUGE);
     for (size_t i = 0; i < count; i++) keys[i] = (PresenceKey){ .id = ids[i], .ordinal = (int64)i + 1 };
-    int16 *tiers = a_tier == InvalidAttrNumber ? palloc_extended(count * sizeof(int16), MCXT_ALLOC_HUGE) : NULL;
+    int16 *tiers = need_tier && a_tier == InvalidAttrNumber ? palloc_extended(count * sizeof(int16), MCXT_ALLOC_HUGE) : NULL;
     EntityMetaCtx ctx = { a_tier, get_attnum(target, "mask"), out_map, tiers };
     lp_pg_fi_entity_rows(parent, column, keys, count, tiers, entity_meta_visit, &ctx);
     if (tiers) pfree(tiers);
     pfree(keys);
     table_close(parent, NoLock);
+}
+
+void lp_pg_lookup_entity_meta(const lp_id *ids, size_t count, lp_idmap *out_map)
+{
+    lookup_entity_meta(ids, count, out_map, true);
+}
+
+void lp_pg_lookup_entity_masks(const lp_id *ids, size_t count, lp_idmap *out_map)
+{
+    lookup_entity_meta(ids, count, out_map, false);
 }
 
 typedef struct { AttrNumber a_rating, a_dev, a_vol, a_matches; lp_idmap *out_map; } StandingMapCtx;

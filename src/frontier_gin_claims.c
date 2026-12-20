@@ -632,21 +632,23 @@ int64 lp_pg_gin_part_rows(Relation table, Oid relid, Oid pk_oid, int64 pending, 
 
 /* Unordered candidates share the sequence reader's exact posting
  * counts. They need neither span pairs nor attestation lookups. */
-void lp_pg_salience_df(const lp_id *ids, int count, PgSalience *out)
+static void posting_stats(const lp_id *ids, int count, PgSalience *out, bool normalize)
 {
     if (count <= 0 || !out) return;
     memset(out, 0, sizeof(PgSalience) * (size_t)count);
 
-    const lp_tier0_record *t0 = lp_pg_tier0();
-    int16 *tiers = palloc(sizeof(int16) * (size_t)count);
-    lp_pg_lookup_entity_tiers(ids, (size_t)count, tiers);
+    const lp_tier0_record *t0 = normalize ? lp_pg_tier0() : NULL;
+    int16 *tiers = normalize ? palloc(sizeof(int16) * (size_t)count) : NULL;
+    if (normalize) lp_pg_lookup_entity_tiers(ids, (size_t)count, tiers);
 
     int *id_to_u = palloc(sizeof(int) * (size_t)count);
     lp_idmap *umap = lp_idmap_sized(sizeof(int));
     int nu = 0;
     for (int i = 0; i < count; i++) {
-        if (tiers[i] < 0 && lp_tier0_codepoint(t0, &ids[i]) >= 0) tiers[i] = 0;
-        out[i].tier = tiers[i];
+        if (normalize) {
+            if (tiers[i] < 0 && lp_tier0_codepoint(t0, &ids[i]) >= 0) tiers[i] = 0;
+            out[i].tier = tiers[i];
+        }
         bool fresh = false;
         size_t at = lp_idmap_put(umap, &ids[i], &fresh);
         int *slot = lp_idmap_at(umap, at);
@@ -655,14 +657,12 @@ void lp_pg_salience_df(const lp_id *ids, int count, PgSalience *out)
     }
 
     const lp_id *u_ids = lp_idmap_keys(umap);
-    int16 *u_tiers = palloc(sizeof(int16) * (size_t)nu);
-    for (int i = 0; i < count; i++) u_tiers[id_to_u[i]] = tiers[i];
-
     int64 *df = palloc0(sizeof(int64) * (size_t)nu);
     int64 total = 0;
 
     Oid phys_oid = lp_pg_relation("physicality");
-    Relation phys_parent = table_open(phys_oid, AccessShareLock);
+    const char *selected[] = {"entity", "path"}, *column;
+    Relation phys_parent = lp_pg_read_parent(phys_oid, &column, selected, 2);
     total=lp_pg_member_counts(phys_oid,u_ids,nu,df,NULL,0,NULL,NULL,0);
     table_close(phys_parent, NoLock);
 
@@ -670,17 +670,18 @@ void lp_pg_salience_df(const lp_id *ids, int count, PgSalience *out)
         if (total < df[u]) total = df[u];
     }
 
-    double *raw = palloc0(sizeof(double) * (size_t)count);
+    double *raw = normalize ? palloc0(sizeof(double) * (size_t)count) : NULL;
     double raw_sum = 0.0;
     for (int i = 0; i < count; i++) {
         int u = id_to_u[i];
         out[i].df = df[u];
         out[i].total = total;
         out[i].info_bits = -log2((double)(df[u] + 1) / (double)(total + 1));
+        if (!normalize) continue;
         out[i].span_lift = 0.0;
         out[i].loss_contrast = 0.0;
         double inv_df = 1.0 / sqrt((double)(df[u] + 1));
-        if (u_tiers[u] < 0 && df[u] == 0) inv_df *= 0.25;
+        if (tiers[i] < 0 && df[u] == 0) inv_df *= 0.25;
         raw[i] = inv_df;
         raw_sum += inv_df;
     }
@@ -688,12 +689,51 @@ void lp_pg_salience_df(const lp_id *ids, int count, PgSalience *out)
         for (int i = 0; i < count; i++) out[i].salience = raw[i] / raw_sum;
     }
 
-    pfree(raw);
+    if (raw) pfree(raw);
     pfree(df);
-    pfree(u_tiers);
     lp_idmap_free(umap);
     pfree(id_to_u);
-    pfree(tiers);
+    if (tiers) pfree(tiers);
+}
+
+void lp_pg_salience_df(const lp_id *ids, int count, PgSalience *out)
+{
+    posting_stats(ids, count, out, true);
+}
+
+/* Membership information and intrinsic masks do not need coordinate,
+ * Hilbert, or physical tier reads. Scoped clients request no global masks. */
+PG_FUNCTION_INFO_V1(laplace_posting_stats);
+Datum laplace_posting_stats(PG_FUNCTION_ARGS)
+{
+    TupleDesc td;
+    Tuplestorestate *ts = set_begin(fcinfo, "laplace_posting_stats", &td);
+    int n = 0;
+    lp_id *ids = ids_of(PG_GETARG_ARRAYTYPE_P(0), &n);
+    bool masks = PG_GETARG_BOOL(1), counts = PG_GETARG_BOOL(2);
+    if (!masks && !counts)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("request masks, posting counts, or both")));
+    PgSalience *stats = counts && n ? palloc(sizeof(*stats) * (size_t)n) : NULL;
+    lp_idmap *meta = masks ? lp_idmap_sized(sizeof(PgEntityMeta)) : NULL;
+    if (meta) lp_pg_lookup_entity_masks(ids, (size_t)n, meta);
+    if (stats) posting_stats(ids, n, stats, false);
+    for (int i = 0; i < n; i++) {
+        const PgEntityMeta *m = meta ? lp_idmap_lookup(meta, ids + i) : NULL;
+        bool nulls[5] = {false, !m || !m->present, !counts, !counts, !counts};
+        Datum row[5] = {Int32GetDatum(i + 1), 0, 0, 0, 0};
+        if (!nulls[1]) row[1] = Int64GetDatum(m->mask);
+        if (stats) {
+            row[2] = Int64GetDatum(stats[i].df);
+            row[3] = Int64GetDatum(stats[i].total);
+            row[4] = Float8GetDatum(stats[i].info_bits);
+        }
+        set_put(fcinfo, ts, td, row, nulls);
+    }
+    if (meta) lp_idmap_free(meta);
+    if (stats) pfree(stats);
+    pfree(ids);
+    PG_RETURN_NULL();
 }
 
 PG_FUNCTION_INFO_V1(laplace_salience_df);

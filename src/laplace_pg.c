@@ -1337,7 +1337,7 @@ Datum laplace_srf_support(PG_FUNCTION_ARGS) {
                 } else if (has_arr && (strcmp(fn, "laplace_text") == 0 || strcmp(fn, "laplace_physicalities") == 0 ||
                                        strcmp(fn, "laplace_standings") == 0 || strcmp(fn, "laplace_labels") == 0 ||
                                        strcmp(fn, "laplace_entity_coords") == 0 || strcmp(fn, "laplace_entity_points") == 0 ||
-                                       strcmp(fn, "laplace_present_trunks") == 0 ||
+                                       strcmp(fn, "laplace_present_trunks") == 0 || strcmp(fn, "laplace_posting_stats") == 0 ||
                                        strcmp(fn, "laplace_path_endpoints") == 0 || strcmp(fn, "laplace_holder_counts") == 0 ||
                                        strcmp(fn, "laplace_witness_trust") == 0)) {
                     est = arr_n;

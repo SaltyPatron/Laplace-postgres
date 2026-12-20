@@ -55,6 +55,21 @@ DECLARE known blake3:=laplace_compose(ARRAY[pg_temp.leaf(97),pg_temp.leaf(98),pg
         requested blake3[];
 BEGIN
  requested:=ARRAY[known,missing,known];
+ IF EXISTS (
+   SELECT FROM laplace_posting_stats(requested,true,true) s
+   FULL JOIN laplace_salience_df(requested) d USING(ord)
+   LEFT JOIN entity e ON e.id=requested[d.ord]
+   WHERE d.ord IS NULL OR s.ord IS NULL OR s.mask IS DISTINCT FROM e.mask
+     OR s.df IS DISTINCT FROM d.df OR s.total IS DISTINCT FROM d.total
+     OR s.info_bits IS DISTINCT FROM d.info_bits)
+ OR (SELECT array_agg(ord ORDER BY ord) FROM laplace_posting_stats(requested,true,false))
+      IS DISTINCT FROM ARRAY[1,2,3]
+ OR EXISTS(SELECT FROM laplace_posting_stats(requested,false,true) WHERE mask IS NOT NULL)
+ OR EXISTS(SELECT FROM laplace_posting_stats(requested,true,false)
+            WHERE df IS NOT NULL OR total IS NOT NULL OR info_bits IS NOT NULL)
+ OR EXISTS(SELECT FROM laplace_posting_stats('{}'::blake3[],true,true)) THEN
+   RAISE EXCEPTION 'posting projection changed evidence, missing keys or request positions';
+ END IF;
  IF laplace_present_mask(requested) IS DISTINCT FROM ARRAY[true,false,true]
  OR (SELECT array_agg(ordinal ORDER BY ordinal) FROM laplace_known_files(requested))
      IS DISTINCT FROM ARRAY[1,3]::bigint[] THEN
@@ -134,12 +149,24 @@ BEGIN
  RESET ROLE;
  EXECUTE format('REVOKE SELECT(coord) ON entity FROM %I',reader);
  EXECUTE format('SET LOCAL ROLE %I',reader);
+ IF (SELECT mask FROM laplace_posting_stats(ARRAY[known],true,false)) IS NULL THEN
+   RAISE EXCEPTION 'mask lookup requires unrelated coordinate access';
+ END IF;
  BEGIN
   PERFORM laplace_entities(ARRAY[known]);
  EXCEPTION WHEN insufficient_privilege THEN denied:=true;
  END;
  RESET ROLE;
  IF NOT denied THEN RAISE EXCEPTION 'stored-row reader bypassed column ACL'; END IF;
+ denied:=false;
+ EXECUTE format('REVOKE SELECT(mask) ON entity FROM %I',reader);
+ EXECUTE format('SET LOCAL ROLE %I',reader);
+ BEGIN
+  PERFORM laplace_posting_stats(ARRAY[known],true,false);
+ EXCEPTION WHEN insufficient_privilege THEN denied:=true;
+ END;
+ RESET ROLE;
+ IF NOT denied THEN RAISE EXCEPTION 'posting projection bypassed mask ACL'; END IF;
 END $$;
 -- A claim vertex is nominated through the assertion index.
 DO $$ DECLARE known blake3:=laplace_compose(ARRAY[pg_temp.leaf(97),pg_temp.leaf(98),pg_temp.leaf(98)]); BEGIN
