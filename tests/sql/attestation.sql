@@ -1200,6 +1200,36 @@ BEGIN
     RAISE EXCEPTION 'laplace_forward / suffix failed witness isolation';
   END IF;
 
+  -- The terminal has two observations and two claims. A one-row transfer
+  -- must still count both ordered observations and preserve the full suffix.
+  IF (SELECT count(*) FROM laplace_forward_suffix(ARRAY[w_prefix, w_shared], 1)
+       WHERE paths=2 AND runs=2 AND times=1 AND next IN (w_next1,w_next2)) <> 4
+  OR EXISTS(SELECT FROM laplace_forward_suffix(ARRAY[w_prefix, w_shared], 1) WHERE next=rel)
+  OR (SELECT count(*) FROM laplace_forward_suffix(ARRAY[w_prefix, w_shared], 1, ARRAY[w1])
+       WHERE paths=1 AND runs=1 AND times=1 AND next=w_next1) <> 2
+  OR EXISTS(SELECT FROM laplace_forward_suffix(ARRAY[w_prefix, w_shared], 1, ARRAY[w1]) WHERE next<>w_next1) THEN
+    RAISE EXCEPTION 'suffix transfer size changed observation membership or witness scope';
+  END IF;
+
+  DECLARE
+    repeated blake3[]:=array_fill(w_extra,ARRAY[4097]);
+    composite blake3:=laplace_compose(repeated);
+  BEGIN
+    INSERT INTO entity(id,coord,hilbert) SELECT composite,coord,hilbert FROM entity WHERE id=w_extra;
+    INSERT INTO physicality(entity,tier,path,mask) VALUES(composite,2,laplace_path(repeated),0::bigint);
+    IF (SELECT count(*) FROM laplace_fills(ARRAY[w_extra,obs_w1,w_extra])
+         WHERE entity=doc_w1 AND id IN (obs_w1,w_extra) AND times=1) <> 2
+       OR NOT EXISTS (SELECT FROM laplace_fills(ARRAY[w_extra,obs_w1]) WHERE entity=composite AND times=4097)
+       OR NOT EXISTS (SELECT FROM laplace_fills_closure(ARRAY[obs_w1],ARRAY[3::bigint])
+                       WHERE entity=doc_w1 AND times=3 AND level=1) THEN
+      RAISE EXCEPTION 'sparse parent matching lost multiplicities or counted a repeated key twice';
+    END IF;
+    IF NOT EXISTS (SELECT FROM laplace_forward_suffix(ARRAY[w_extra],1) WHERE next=w_extra AND times=4096)
+       OR NOT EXISTS (SELECT FROM laplace_forward(ARRAY[w_extra,w_extra],-1) WHERE next=w_extra AND times=4095) THEN
+      RAISE EXCEPTION 'forward scan lost run-compressed successors';
+    END IF;
+  END;
+
   IF NOT EXISTS(SELECT FROM laplace_couple(ARRAY[w_shared], 64::bigint, '{}'::blake3[], -1::smallint, 0.0::float8, 8, ARRAY[w1]) WHERE entity IN (cl_both, obs_w1))
   OR EXISTS(SELECT FROM laplace_couple(ARRAY[w_shared], 64::bigint, '{}'::blake3[], -1::smallint, 0.0::float8, 8, ARRAY[w1]) WHERE entity IN (cl_w2, obs_w2))
   OR EXISTS(SELECT FROM laplace_couple(ARRAY[w_shared], 64::bigint, '{}'::blake3[], -1::smallint, 0.0::float8, 8, '{}'::blake3[])) THEN

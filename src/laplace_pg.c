@@ -672,24 +672,25 @@ Datum laplace_middle_any(PG_FUNCTION_ARGS){
     PG_RETURN_BOOL(lp_path_middle_any(g.p, refuse, (size_t)nr));
 }
 
-/* Continuations: the ID after every run of the phrase inside the path. */
+/* Run length can greatly exceed vertex count. Size the SQL result from
+ * actual matches before converting to the PostgreSQL array representation. */
+static Datum path_neighbours(FunctionCallInfo fcinfo, bool before){
+    Geo g=geo_of(PG_GETARG_DATUM(0));
+    int np;
+    lp_id *phrase=ids_of(PG_GETARG_ARRAYTYPE_P(1),&np);
+    size_t (*find)(lp_path,const lp_id *,size_t,lp_id *,size_t)=before ? lp_path_precedes : lp_path_follows;
+    size_t n=find(g.p,phrase,(size_t)np,NULL,0);
+    if (!n) PG_RETURN_NULL();
+    if (n>(MaxAllocSize-ARR_OVERHEAD_NONULLS(1))/sizeof(lp_id))
+        ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("laplace: neighbour array exceeds PostgreSQL value size")));
+    lp_id *out=palloc(sizeof(lp_id)*n);
+    find(g.p,phrase,(size_t)np,out,n);
+    PG_RETURN_ARRAYTYPE_P(id_array(fcinfo,out,(int)n));
+}
 PG_FUNCTION_INFO_V1(laplace_follows);
-Datum laplace_follows(PG_FUNCTION_ARGS){
-    Geo g = geo_of(PG_GETARG_DATUM(0)); int np; lp_id *phrase = ids_of(PG_GETARG_ARRAYTYPE_P(1), &np);
-    size_t cap = g.p.n * 4 + 16; lp_id *out = palloc(sizeof(lp_id) * cap);
-    size_t k = lp_path_follows(g.p, phrase, (size_t)np, out, cap);
-    if (k == 0) PG_RETURN_NULL();
-    PG_RETURN_ARRAYTYPE_P(id_array(fcinfo, out, (int)(k < cap ? k : cap)));
-}
-/* Antecedents: the ID before every run of the phrase inside the path. */
+Datum laplace_follows(PG_FUNCTION_ARGS){ return path_neighbours(fcinfo,false); }
 PG_FUNCTION_INFO_V1(laplace_precedes);
-Datum laplace_precedes(PG_FUNCTION_ARGS){
-    Geo g = geo_of(PG_GETARG_DATUM(0)); int np; lp_id *phrase = ids_of(PG_GETARG_ARRAYTYPE_P(1), &np);
-    size_t cap = g.p.n * 4 + 16; lp_id *out = palloc(sizeof(lp_id) * cap);
-    size_t k = lp_path_precedes(g.p, phrase, (size_t)np, out, cap);
-    if (k == 0) PG_RETURN_NULL();
-    PG_RETURN_ARRAYTYPE_P(id_array(fcinfo, out, (int)(k < cap ? k : cap)));
-}
+Datum laplace_precedes(PG_FUNCTION_ARGS){ return path_neighbours(fcinfo,true); }
 
 /* ---------------------------------------------------------------- 4D geometry on real coordinates */
 PG_FUNCTION_INFO_V1(laplace_distance4d);

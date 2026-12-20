@@ -16,20 +16,31 @@ typedef struct {
     Tuplestorestate *ts;
     TupleDesc td;
     lp_id *unique_ids;
-    int n_unique;
+    lp_idmap *wanted;
     uint64_t *times;
+    size_t *matched;
 } FillsVisit;
 static void fills_hit(const PgHolderHit *hit, void *context){
     FillsVisit *v = context;
     if (hit->hub || !hit->path) return;
     Geo g = geo_of(hit->path);
-    lp_path_times(g.p, v->unique_ids, (size_t)v->n_unique, v->times);
-    for (int i = 0; i < v->n_unique; i++) {
-        if (!v->times[i]) continue;
+    size_t n=0;
+    for (size_t k=0;k<g.p.n;k++) {
+        lp_id id=lp_path_id(g.p,k);
+        int64 at=lp_idmap_find(v->wanted,&id);
+        if (at<0) continue;
+        if (!v->times[at]) v->matched[n++]=(size_t)at;
+        v->times[at]+=lp_path_run(g.p,k);
+    }
+    geo_free(&g);
+    for (size_t k=0;k<n;k++) {
+        size_t i=v->matched[k];
         Datum o[4] = { id_datum(&hit->entity), id_datum(&v->unique_ids[i]),
                        Int64GetDatum((int64)v->times[i]), Int16GetDatum(hit->tier) };
         bool nl[4] = { false, false, false, false };
         set_put(v->fcinfo, v->ts, v->td, o, nl);
+        pfree(DatumGetPointer(o[0])); pfree(DatumGetPointer(o[1]));
+        v->times[i]=0;
     }
 }
 PG_FUNCTION_INFO_V1(laplace_fills);
@@ -45,9 +56,11 @@ Datum laplace_fills(PG_FUNCTION_ARGS){
     for (int i = 0; i < n_unique; i++) if (tiers[i] >= 0 && tiers[i] < min_tier) min_tier = tiers[i];
     pfree(tiers);
     if (min_tier == INT16_MAX) { pfree(ids); PG_RETURN_NULL(); }
-    FillsVisit ctx = { fcinfo, ts, td, ids, n_unique, palloc(sizeof(uint64_t) * (size_t)n_unique) };
+    FillsVisit ctx={fcinfo,ts,td,ids,lp_idmap_new(),palloc0(sizeof(uint64_t)*(size_t)n_unique),
+                    palloc(sizeof(size_t)*(size_t)n_unique)};
+    for (int i=0;i<n_unique;i++) lp_idmap_put(ctx.wanted,ids+i,NULL);
     lp_pg_holders_direct(ids, n_unique, NULL, 0, false, min_tier, -1, 3, 0, 0, fills_hit, &ctx);
-    pfree(ctx.times); pfree(ids);
+    lp_idmap_free(ctx.wanted); pfree(ctx.matched); pfree(ctx.times); pfree(ids);
     PG_RETURN_NULL();
 }
 
@@ -84,24 +97,7 @@ static void forward_seg_hit(const PgHolderHit *hit, void *context){
     lp_push(c->dst, ((Held){ hit->entity, copied, hit->tier }));
     MemoryContextSwitchTo(old);
 }
-typedef struct {
-    Helds *dst;
-    const lp_id *seg;
-    int np;
-    MemoryContext keepctx;
-} ForwardHubClaimCtx;
-static void forward_hub_claim_hit(const PgClaimHit *hit, void *context){
-    ForwardHubClaimCtx *c = context;
-    if (!hit->path) return;
-    if (c->np > 1) {
-        Geo g = geo_of(hit->path);
-        if (!lp_path_holds(g.p, c->seg, (size_t)c->np, true)) return;
-    }
-    MemoryContext old = MemoryContextSwitchTo(c->keepctx);
-    Datum copied = PointerGetDatum(PG_DETOAST_DATUM_COPY(hit->path));
-    lp_push(c->dst, ((Held){ hit->entity, copied, 0 }));
-    MemoryContextSwitchTo(old);
-}
+
 static void filter_forward_held(Helds *groups, size_t ng, const lp_id *witnesses, int nwitnesses){
     size_t total = 0;
     for (size_t g = 0; g < ng; g++) total += groups[g].n;
@@ -147,37 +143,158 @@ static inline bool couple_is_ws_id(const lp_tier0_record *t0, const lp_layout *f
     return cp >= 0 && lp_flags_get(fl, (uint32_t)cp, ws_f) != 0;
 }
 
-/* Single-pass lexical continuation scan for collect_continuations_native: for each match of phrase[0..np-1] in p,
- * steps past any immediate White_Space vertices to emit at most 1 non-whitespace continuation per match (never
- * double-counting a match), and sets *reaches_end when a match reaches the terminal end of p (allowing upward
- * physicality container ascent). */
-static size_t path_follows_lexical_and_end(lp_path p, const lp_id *phrase, size_t np,
-                                           const lp_tier0_record *t0, const lp_layout *fl, const lp_field *ws_f,
-                                           lp_id *out, size_t cap, bool *reaches_end){
-    if (!np) return 0;
-    size_t plen = lp_path_len(p);
-    if (plen < np || plen > 4096) return 0;
-    lp_id stack_seq[128];
-    lp_id *seq = plen <= 128 ? stack_seq : palloc(sizeof(lp_id) * plen);
-    size_t n = lp_path_expand(p, seq, plen);
-    size_t emitted = 0;
-    for (size_t pos = 0; pos + np <= n; pos++) {
-        bool match = true;
-        for (size_t k = 0; k < np; k++) {
-            if (!lp_id_eq(&seq[pos + k], &phrase[k])) { match = false; break; }
+typedef lp_vec(lp_id) Followers;
+typedef struct {
+    const lp_tier0_record *t0;
+    const lp_layout *flags;
+    const lp_field *white;
+} LexicalSkip;
+static bool skip_whitespace(void *ctx, const lp_id *id){
+    const LexicalSkip *s=ctx;
+    return couple_is_ws_id(s->t0,s->flags,s->white,id);
+}
+
+/* A run can yield more matches than there are vertices. The native
+ * operation reports the actual cardinality even when the buffer is short. */
+static size_t path_successors(lp_path p,const lp_id *phrase,size_t np,
+                              LexicalSkip *skip, Followers *out,bool *reaches_end){
+    size_t count=lp_path_follows_ex(p,phrase,np,skip ? skip_whitespace : NULL,skip,
+                                    out->v,out->cap,reaches_end);
+    if (count>out->cap) {
+        lp_vec_reserve(out,count);
+        count=lp_path_follows_ex(p,phrase,np,skip ? skip_whitespace : NULL,skip,
+                                 out->v,out->cap,reaches_end);
+    }
+    return count;
+}
+
+typedef struct {
+    int64 paths,runs;
+    lp_idmap *counts;
+} SuffixCounts;
+typedef struct {
+    const lp_id *ids,*witnesses;
+    const int16 *tiers;
+    int n,start,nwitnesses;
+    SuffixCounts *suffix;
+    lp_idmap *wanted;
+    uint64 epoch;
+    Followers out;
+    MemoryContext owner,batch;
+    Helds pending;
+    size_t window,bytes;
+} SuffixScan;
+
+/* The shortest nonblank suffix is a necessary subset of every longer
+ * suffix. Read its observation posting set once. Mark membership once per
+ * path, then extend left until a necessary constituent is absent. */
+static void count_suffixes(SuffixScan *scan, Datum path, int16 tier){
+    Geo g=geo_of(path);
+    ++scan->epoch;
+    for (size_t k=0;k<g.p.n;k++) {
+        lp_id id=lp_path_id(g.p,k);
+        uint64 *stamp=lp_idmap_lookup(scan->wanted,&id);
+        if (stamp) *stamp=scan->epoch;
+    }
+    MemoryContext old=MemoryContextSwitchTo(scan->owner);
+    bool can_follow=true;
+    for (int i=scan->start;i>=0;i--) {
+        if (tier<=scan->tiers[i] ||
+            *(const uint64 *)lp_idmap_lookup(scan->wanted,scan->ids+i)!=scan->epoch) break;
+        SuffixCounts *s=scan->suffix+i;
+        s->paths++;
+        if (!can_follow) continue;
+        size_t found=path_successors(g.p,scan->ids+i,(size_t)(scan->n-i),NULL,&scan->out,NULL);
+        if (!found) { can_follow=false; continue; }
+        s->runs++;
+        if (!s->counts) s->counts=lp_idmap_sized(sizeof(int64));
+        for (size_t x=0;x<found;x++) (*(int64 *)lp_idmap_get(s->counts,scan->out.v+x,NULL))++;
+    }
+    MemoryContextSwitchTo(old);
+    geo_free(&g);
+}
+
+static void flush_suffixes(SuffixScan *scan){
+    if (!scan->pending.n) return;
+    MemoryContext old=MemoryContextSwitchTo(scan->batch);
+    if (scan->nwitnesses)
+        filter_forward_held(&scan->pending,1,scan->witnesses,scan->nwitnesses);
+    for (size_t k=0;k<scan->pending.n;k++) {
+        CHECK_FOR_INTERRUPTS();
+        Held *h=scan->pending.v+k;
+        count_suffixes(scan,h->path,h->tier);
+    }
+    MemoryContextSwitchTo(old);
+    MemoryContextReset(scan->batch);
+    scan->pending.n=0;
+    scan->bytes=0;
+}
+
+static void suffix_observation(const PgHolderHit *hit,void *context){
+    SuffixScan *scan=context;
+    if (!hit->path || hit->hub)
+        ereport(ERROR,(errmsg("laplace_forward_suffix: incomplete observation scan")));
+    if (!scan->nwitnesses) {
+        CHECK_FOR_INTERRUPTS();
+        count_suffixes(scan,hit->path,hit->tier);
+        return;
+    }
+    MemoryContext old=MemoryContextSwitchTo(scan->batch);
+    struct varlena *copy=PG_DETOAST_DATUM_COPY(hit->path);
+    scan->bytes+=VARSIZE(copy)+sizeof(Held);
+    MemoryContextSwitchTo(scan->owner);
+    lp_push(&scan->pending,((Held){hit->entity,PointerGetDatum(copy),hit->tier}));
+    MemoryContextSwitchTo(old);
+    if (scan->pending.n>=scan->window || scan->bytes>=(size_t)work_mem*1024)
+        flush_suffixes(scan);
+}
+
+static void forward_suffixes(FunctionCallInfo fcinfo,Tuplestorestate *ts,TupleDesc td,
+                             const lp_id *ids,int n,const int16 *tiers,const int *w_at,
+                             const lp_id *witnesses,int nwitnesses,int64 fan){
+    if (fan < -1) ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                                errmsg("laplace_forward_suffix: invalid fan")));
+    int start=n-1;
+    int16 floor=-1;
+    while (start>=0 && w_at[start]<0) { floor=Max(floor,tiers[start]); start--; }
+    if (start<0) return;
+    floor=Max(floor,tiers[start]);
+    SuffixScan scan={.ids=ids,.tiers=tiers,.n=n,.start=start,.owner=CurrentMemoryContext,
+        .witnesses=witnesses,.nwitnesses=nwitnesses,.wanted=lp_idmap_sized(sizeof(uint64)),
+        .window=frontier_window_ids(),.suffix=palloc0(sizeof(SuffixCounts)*(size_t)(start+1))};
+    /* fan governs witness proof batches only. All observations contribute. */
+    if (fan>0 && (uint64)fan<scan.window) scan.window=(size_t)fan;
+    scan.batch=AllocSetContextCreate(scan.owner,"laplace suffix witnesses",ALLOCSET_DEFAULT_SIZES);
+    for (int i=0;i<=start;i++) lp_idmap_put(scan.wanted,ids+i,NULL);
+    lp_pg_holders_direct(ids+start,1,ids+start,n-start,false,floor,-1,2,0,0,suffix_observation,&scan);
+    flush_suffixes(&scan);
+    MemoryContextDelete(scan.batch);
+    lp_vec_free(&scan.pending);
+    lp_vec_free(&scan.out);
+    lp_idmap_free(scan.wanted);
+    lp_vec(ForwardSuffixRow) rows={0};
+    for (int i=0;i<=start;i++) {
+        SuffixCounts *s=scan.suffix+i;
+        if (!s->counts) continue;
+        rows.n=0;
+        for (size_t k=0;k<lp_idmap_count(s->counts);k++) {
+            ForwardSuffixRow row={i+1,n,s->paths,s->runs,*(int64 *)lp_idmap_at(s->counts,k),
+                                  *lp_idmap_key(s->counts,k)};
+            lp_push(&rows,row);
         }
-        if (!match) continue;
-        size_t after = pos + np;
-        while (after < n && couple_is_ws_id(t0, fl, ws_f, &seq[after])) after++;
-        if (after >= n) {
-            if (reaches_end) *reaches_end = true;
-        } else {
-            if (emitted < cap) out[emitted] = seq[after];
-            emitted++;
+        lp_idmap_free(s->counts);
+        lp_sort(rows.v,rows.n,sizeof *rows.v,cmp_forward_suffix);
+        for (size_t k=0;k<rows.n;k++) {
+            ForwardSuffixRow *r=rows.v+k;
+            Datum v[]={Int32GetDatum(r->i),Int32GetDatum(r->j),Int64GetDatum(r->paths),
+                       Int64GetDatum(r->runs),id_datum(&r->next),Int64GetDatum(r->times)};
+            bool nl[6]={false};
+            set_put(fcinfo,ts,td,v,nl);
+            pfree(DatumGetPointer(v[4]));
         }
     }
-    if (seq != stack_seq) pfree(seq);
-    return emitted;
+    lp_vec_free(&rows);
+    pfree(scan.suffix);
 }
 
 static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
@@ -197,17 +314,18 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
     int16 *tier = palloc(sizeof(int16) * (size_t)n);
     for (int i = 0; i < n; i++) tier[i] = -1;
     lp_pg_lookup_entity_tiers(ids, (size_t)n, tier);
-    lp_idmap *followed = lp_idmap_sized(sizeof(int64)); lp_vec(lp_id) out = { 0 };
+    lp_idmap *followed = lp_idmap_sized(sizeof(int64)); Followers out = { 0 };
     MemoryContext keepctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_forward held", ALLOCSET_DEFAULT_SIZES),
                   wordctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_forward words", ALLOCSET_DEFAULT_SIZES);
-    lp_id *w_ids = palloc(sizeof(lp_id) * (size_t)n);
+    lp_idmap *words_by_id=lp_idmap_new();
     int *w_at = palloc(sizeof(int) * (size_t)n), nw = 0;
     for (int i = 0; i < n; i++) {
         bool is_word_seg = tier[i] > 0 || !couple_is_ws_id(t0, fl, ws_f, &ids[i]);
         w_at[i] = -1; if (!is_word_seg) continue;
-        for (int k = 0; k < nw; k++) if (lp_id_eq(&w_ids[k], &ids[i])) { w_at[i] = k; break; }
-        if (w_at[i] < 0) { w_at[i] = nw; w_ids[nw++] = ids[i]; }
+        w_at[i]=(int)lp_idmap_put(words_by_id,ids+i,NULL);
     }
+    nw=(int)lp_idmap_count(words_by_id);
+    const lp_id *w_ids=lp_idmap_keys(words_by_id);
     Helds *w_held = palloc0(sizeof(Helds) * (size_t)(nw ? nw : 1));
     bool *w_hub = palloc0(sizeof(bool) * (size_t)(nw ? nw : 1));
     if (!suffix_only && nw > 0) {
@@ -217,68 +335,7 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
     }
     Helds held[2] = { { 0 }, { 0 } };
     if (suffix_only) {
-        lp_vec(ForwardSuffixRow) srows = { 0 };
-        int cur = 0, have = 0, j = n - 1, floor = -1, words = 0;
-        for (int i = n - 1; i >= 0; i--) {
-            CHECK_FOR_INTERRUPTS();
-            words += (tier[i] > 0 || !couple_is_ws_id(t0, fl, ws_f, &ids[i]));
-            if (tier[i] > floor) floor = tier[i];
-            int next = cur ^ 1, np = j - i + 1; held[next].n = 0;
-            if (!words) { have = 0; continue; }
-            if (!have) {
-                int probe = i; for (int k = i; k <= j; k++) if (tier[k] == floor) { probe = k; break; }
-                ForwardSegCtx sctx = { &held[next], false, keepctx };
-                lp_pg_holders_direct(ids + probe, 1, ids + i, np, true, (int16)floor, fan, 2, 0, 0, forward_seg_hit, &sctx);
-                if (sctx.is_hub) {
-                    /* Deterministic standing-ranked fallback on mega-hubs (e.g. chess startpos P0)
-                     * instead of discarding all continuations and returning 0 rows. */
-                    held[next].n = 0;
-                    Oid idarr = get_fn_expr_argtype(fcinfo->flinfo, 0);
-                    ForwardHubClaimCtx hctx = { &held[next], ids + i, np, keepctx };
-                    lp_pg_claims_each_scoped_direct(ids + probe, 1, fan, UINT64_C(1),
-                                                    NULL, 0, 0, NULL, 0, 0, NULL, 0,
-                                                    has_scope, witnesses, nwitnesses, idarr,
-                                                    forward_hub_claim_hit, &hctx);
-                    have = (held[next].n > 0);
-                } else {
-                    if (has_scope) filter_forward_held(&held[next], 1, witnesses, nwitnesses);
-                    have = 1;
-                }
-                if (!have) { cur = next; continue; }
-            } else {
-                for (size_t r = 0; r < held[cur].n; r++) {
-                    const Held *h = &held[cur].v[r]; Geo g = geo_of(h->path);
-                    if (h->tier > floor && lp_path_holds(g.p, ids + i, (size_t)np, true)) lp_push(&held[next], *h);
-                }
-            }
-            if (held[next].n == 0) break;
-            uint64 paths = held[next].n; int64 runs = 0;
-            lp_idmap_clear(followed);
-            for (size_t r = 0; r < held[next].n; r++) {
-                Geo g = geo_of(held[next].v[r].path); size_t cap = g.p.n * 2 + 8; lp_vec_reserve(&out, cap);
-                size_t found = lp_path_follows(g.p, ids + i, (size_t)np, out.v, cap);
-                if (!found) continue;
-                runs++; if (found > cap) found = cap;
-                for (size_t x = 0; x < found; x++) (*(int64 *)lp_idmap_get(followed, &out.v[x], NULL))++;
-            }
-            for (size_t x = 0; x < lp_idmap_count(followed); x++) {
-                ForwardSuffixRow sr = { i + 1, j + 1, (int64)paths, runs, *(int64 *)lp_idmap_at(followed, x), *lp_idmap_key(followed, x) };
-                lp_push(&srows, sr);
-            }
-            cur = next;
-        }
-        lp_sort(srows.v, srows.n, sizeof(ForwardSuffixRow), cmp_forward_suffix);
-        for (size_t k = 0; k < srows.n; k++) {
-            Datum v[6] = {
-                Int32GetDatum(srows.v[k].i), Int32GetDatum(srows.v[k].j),
-                Int64GetDatum(srows.v[k].paths), Int64GetDatum(srows.v[k].runs),
-                id_datum(&srows.v[k].next), Int64GetDatum(srows.v[k].times)
-            };
-            bool nl[6] = { false };
-            set_put(fcinfo, ts, td, v, nl);
-            pfree(DatumGetPointer(v[4]));
-        }
-        lp_vec_free(&srows);
+        forward_suffixes(fcinfo,ts,td,ids,n,tier,w_at,witnesses,nwitnesses,fan);
     } else {
         for (int i = 0; i < n; i++) {
             CHECK_FOR_INTERRUPTS();
@@ -327,10 +384,11 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
                 uint64 paths = held[next].n; int64 runs = 0; bool unfollowed = paths == 0;
                 lp_idmap_clear(followed);
                 for (size_t r = 0; r < held[next].n; r++) {
-                    Geo g = geo_of(held[next].v[r].path); size_t cap = g.p.n * 2 + 8; lp_vec_reserve(&out, cap);
-                    size_t found = lp_path_follows(g.p, ids + i, (size_t)np, out.v, cap);
+                    Geo g = geo_of(held[next].v[r].path);
+                    size_t found=path_successors(g.p,ids+i,(size_t)np,NULL,&out,NULL);
+                    geo_free(&g);
                     if (!found) { unfollowed = true; continue; }
-                    runs++; if (found > cap) found = cap;
+                    runs++;
                     for (size_t x = 0; x < found; x++) (*(int64 *)lp_idmap_get(followed, &out.v[x], NULL))++;
                 }
                 Datum v[6]; bool nl[6] = { false, false, false, false, false, false };
@@ -342,7 +400,7 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
         }
     }
     for (int k = 0; k < nw; k++) lp_vec_free(&w_held[k]);
-    pfree(w_held); pfree(w_hub); pfree(w_ids); pfree(w_at); pfree(tier); pfree(ids);
+    pfree(w_held); pfree(w_hub); lp_idmap_free(words_by_id); pfree(w_at); pfree(tier); pfree(ids);
     if (witnesses) pfree(witnesses);
     MemoryContextDelete(keepctx); MemoryContextDelete(wordctx);
     lp_idmap_free(followed); lp_vec_free(&out); lp_vec_free(&held[0]); lp_vec_free(&held[1]);
@@ -381,11 +439,24 @@ static void emit(Field *f, const lp_id *id, int occ, int route, const lp_rating 
 typedef struct { lp_id id; lp_id *v; int nv; double d; } Curve;
 static int by_distance(const void *a, const void *b){ double x = ((const Curve *)a)->d, y = ((const Curve *)b)->d; return x < y ? -1 : x > y; }
 typedef lp_vec(Curve) Curves;
-/* A nominated curve, once: its constituents, when there are between 2 and 1024 of them. */
+/* Preserve the full trajectory. A PostgreSQL allocation failure must not
+ * masquerade as an absent curve. */
+static size_t curve_length(lp_path p){
+    uint64 n=lp_path_len(p);
+    if (n>(MaxAllocSize-VARHDRSZ-9)/(4*sizeof(double)))
+        ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("laplace: realized curve exceeds PostgreSQL value size")));
+    return (size_t)n;
+}
+static double *curve_scratch(const Curves *curves){
+    size_t longest=1;
+    for (size_t i=0;i<curves->n;i++) longest=Max(longest,(size_t)curves->v[i].nv);
+    return palloc(sizeof(double)*4*longest);
+}
 static void nominate(Curves *cv, lp_idmap *seen, const lp_id *id, Datum path){
     bool fresh; lp_idmap_put(seen, id, &fresh); if (!fresh) return;
-    Geo g = geo_of(path); size_t n = lp_path_len(g.p); if (n < 2 || n > 1024) return;
+    Geo g = geo_of(path); size_t n=curve_length(g.p); if (n<2) { geo_free(&g); return; }
     Curve *c = lp_vec_add(cv); c->id = *id; c->v = palloc(sizeof(lp_id) * n); c->nv = (int)lp_path_expand(g.p, c->v, n);
+    geo_free(&g);
 }
 static double measure(int shape, double shape_n, const double *a, size_t na, const double *b, size_t nb){
     switch (shape) {
@@ -586,7 +657,7 @@ Datum laplace_couple(PG_FUNCTION_ARGS){
             /* every child's real coordinate, once; each curve realized and measured */
             lp_idmap *kc = lp_idmap_sized(sizeof(PgCoord4)); for (size_t i = 0; i < cv.n; i++) for (int k = 0; k < cv.v[i].nv; k++) lp_idmap_put(kc, &cv.v[i].v[k], NULL);
             lp_pg_coords_load(kc);
-            double *b = palloc(sizeof(double) * 4 * 1024);
+            double *b=curve_scratch(&cv);
             for (size_t i = 0; i < cv.n; i++) { int nb = 0;
                 nb = (int)lp_pg_curve_points(kc, cv.v[i].v, (size_t)cv.v[i].nv, b);
                 cv.v[i].d = nb < 2 ? INFINITY : measure(shape, shape_n, pa, (size_t)npa, b, (size_t)nb); }
@@ -604,7 +675,7 @@ Datum laplace_couple(PG_FUNCTION_ARGS){
 
 /* ---------------------------------------------------------------- CURVES, the shape a trajectory realizes
  * laplace_curves(ids): each entity's realized curve, the LINESTRING ZM through its constituents' real coordinates in
- * path order, every repetition kept, as COUPLE realizes the curves it measures (2 to 1024 constituents; a missing
+ * path order, every repetition kept, as COUPLE realizes the curves it measures (at least two constituents, a missing
  * coordinate invalidates the curve). The curve is what the shape measures (laplace_frechet4d, laplace_hausdorff4d,
  * laplace_dtw4d, laplace_edr4d) are given; the packed path's carrier doubles are identity, never shape. One row an
  * input occurrence, in input order; curve_ewkb is null for an atom, an absent entity, or fewer than two realized
@@ -613,9 +684,10 @@ typedef struct { lp_id *v; int nv; } CurveSlot;
 typedef struct { lp_idmap *slots; MemoryContext keep; } CurveRead;
 static void curve_path(const lp_id *id, Datum path, Datum mask, void *context){
     (void)mask; CurveRead *r = context; CurveSlot *s = lp_idmap_lookup(r->slots, id); if (!s || s->v) return;
-    Geo g = geo_of(path); size_t n = lp_path_len(g.p); if (n < 2 || n > 1024) return;
+    Geo g = geo_of(path); size_t n=curve_length(g.p); if (n<2) { geo_free(&g); return; }
     MemoryContext previous = MemoryContextSwitchTo(r->keep);
     s->v = palloc(sizeof(lp_id) * n); s->nv = (int)lp_path_expand(g.p, s->v, n);
+    geo_free(&g);
     MemoryContextSwitchTo(previous);
 }
 PG_FUNCTION_INFO_V1(laplace_curves);
@@ -812,11 +884,8 @@ Datum laplace_roles_of(PG_FUNCTION_ARGS){
 /* ---------------------------------------------------------------- multi-tier upward multiplicity closure (fills.c) */
 typedef struct { int64 times; int16 tier; int32 level; } FillsAcc;
 typedef struct {
-    const lp_id *front_ids;
+    lp_idmap *front;
     const int16 *front_tiers;
-    const int64 *front_delta;
-    size_t nf;
-    uint64_t *times_buf;
     int32 level;
     lp_idmap *level_seen;
     lp_idmap *acc;        /* lp_id -> FillsAcc */
@@ -841,13 +910,15 @@ static void fills_closure_hit(const PgHolderHit *hit, void *context){
     if (!fresh_lvl) return;
 
     Geo g = geo_of(hit->path);
-    lp_path_times(g.p, c->front_ids, c->nf, c->times_buf);
-    int64 gain = 0;
-    for (size_t i = 0; i < c->nf; i++) {
-        if (!c->times_buf[i]) continue;
-        if (c->front_tiers[i] >= 0 && hit->tier <= c->front_tiers[i]) continue;
-        gain = sat_add_i64(gain, sat_mul_i64(c->front_delta[i], c->times_buf[i]));
+    int64 gain=0;
+    for (size_t k=0;k<g.p.n;k++) {
+        lp_id part=lp_path_id(g.p,k);
+        int64 i=lp_idmap_find(c->front,&part);
+        if (i<0 || (c->front_tiers[i]>=0 && hit->tier<=c->front_tiers[i])) continue;
+        int64 delta=*(int64 *)lp_idmap_at(c->front,(size_t)i);
+        gain=sat_add_i64(gain,sat_mul_i64(delta,lp_path_run(g.p,k)));
     }
+    geo_free(&g);
     if (gain <= 0) return;
 
     bool fresh;
@@ -903,28 +974,22 @@ Datum laplace_fills_closure(PG_FUNCTION_ARGS){
             size_t nf = lp_idmap_count(front);
             const lp_id *fids = lp_idmap_keys(front);
             int16 *ftiers = palloc(sizeof(int16) * nf);
-            int64 *fdelta = palloc(sizeof(int64) * nf);
-            uint64_t *tbuf = palloc(sizeof(uint64_t) * nf);
+            if (nf>PG_INT32_MAX) ereport(ERROR,(errmsg("laplace_fills_closure: frontier exceeds GIN ordinal range")));
             lp_pg_lookup_entity_tiers(fids, nf, ftiers);
             int16 min_tier = INT16_MAX;
             for (size_t i = 0; i < nf; i++) {
-                fdelta[i] = *(int64 *)lp_idmap_at(front, i);
                 if (ftiers[i] >= 0 && ftiers[i] < min_tier) min_tier = ftiers[i];
             }
             if (min_tier != INT16_MAX) {
                 lp_idmap_clear(next);
                 lp_idmap_clear(level_seen);
-                FillsClosureCtx ctx = { fids, ftiers, fdelta, nf, tbuf, lvl, level_seen, acc, next };
+                FillsClosureCtx ctx = { front, ftiers, lvl, level_seen, acc, next };
                 lp_pg_holders_direct(fids, (int)nf, NULL, 0, false, min_tier, -1, 3, 0, 0, fills_closure_hit, &ctx);
-                lp_idmap_clear(front);
-                const lp_id *nx = lp_idmap_keys(next);
-                size_t nxn = lp_idmap_count(next);
-                for (size_t i = 0; i < nxn; i++)
-                    *(int64 *)lp_idmap_get(front, &nx[i], NULL) = *(int64 *)lp_idmap_at(next, i);
+                lp_idmap *previous=front; front=next; next=previous;
             } else {
                 lp_idmap_clear(front);
             }
-            pfree(ftiers); pfree(fdelta); pfree(tbuf);
+            pfree(ftiers);
         }
         for (size_t i = 0; i < lp_idmap_count(acc); i++) {
             const FillsAcc *a = lp_idmap_at(acc, i);
@@ -989,24 +1054,29 @@ static void comp_accum(lp_idmap *acc, const lp_id *id, int32 span, int64 times, 
 typedef struct {
     const lp_id *anchors;
     int nanchors;
-    lp_idmap *by_target; /* target -> uint64 anchor_mask */
+    lp_idmap *by_target; /* target -> number of distinct anchors */
     lp_idmap *score_sum; /* target -> double */
+    lp_idmap *pairs;
 } CompCoupleCtx;
 
 static void comp_couple_hit(const PgClaimHit *hit, void *context){
     CompCoupleCtx *c = context;
     int idx = (int)hit->i - 1;
-    if (idx < 0 || idx >= c->nanchors || idx >= 64 || !hit->path) return;
-    Geo g = geo_of(hit->path);
-    lp_id part[64];
-    size_t np = lp_path_expand(g.p, part, 64);
-    if (np < 2 || np > 64) return;
-    int other = lp_tuple_other(part, np, &c->anchors[idx]);
-    if (other < 0) return;
+    if (idx<0 || idx>=c->nanchors || !hit->path) return;
+    Geo g=geo_of(hit->path);
+    if (g.p.n<2) { geo_free(&g); return; }
+    lp_id part[]={lp_path_id(g.p,0),lp_path_id(g.p,g.p.n-1)};
+    geo_free(&g);
+    int other=lp_tuple_other(part,2,&c->anchors[idx]);
+    if (other<0) return;
     lp_rating rt = { hit->rating, hit->deviation, hit->volatility };
     double conf = lp_confidence(&rt, 2.0);
     if (conf < 0.05) conf = 0.05;
-    *(uint64 *)lp_idmap_get(c->by_target, &part[other], NULL) |= (UINT64_C(1) << idx);
+    lp_id pair[2]={c->anchors[idx],part[other]},key;
+    lp_id_compose(pair,2,&key);
+    bool fresh;
+    lp_idmap_put(c->pairs,&key,&fresh);
+    if (fresh) (*(int *)lp_idmap_get(c->by_target,&part[other],NULL))++;
     *(double *)lp_idmap_get(c->score_sum, &part[other], NULL) += conf;
 }
 
@@ -1031,20 +1101,16 @@ static void sibling_lead_visit(const lp_id *id, Datum path, Datum mask, void *co
     SiblingLeadCtx *c = context;
     if (!path) return;
     Geo g = geo_of(path);
-    size_t plen = lp_path_len(g.p);
-    if (plen == 0 || plen > 4096) return;
-    lp_id stack_seq[128];
-    lp_id *seq = plen <= 128 ? stack_seq : palloc(sizeof(lp_id) * plen);
-    size_t n = lp_path_expand(g.p, seq, plen);
-    for (size_t k = 0; k < n; k++) {
-        if (!couple_is_ws_id(c->t0, c->fl, c->ws_f, &seq[k])) {
-            bool fresh = false;
-            lp_id *dst = lp_idmap_get(c->first_word, id, &fresh);
-            if (fresh) *dst = seq[k];
+    for (size_t k=0;k<g.p.n;k++) {
+        lp_id word=lp_path_id(g.p,k);
+        if (!couple_is_ws_id(c->t0,c->fl,c->ws_f,&word)) {
+            bool fresh=false;
+            lp_id *dst=lp_idmap_get(c->first_word,id,&fresh);
+            if (fresh) *dst=word;
             break;
         }
     }
-    if (seq != stack_seq) pfree(seq);
+    geo_free(&g);
 }
 
 /* Inspect suffix + multi-tier upward/downward physicality continuations + sub-trajectory 4D Fréchet for ids[0..n-1]. */
@@ -1059,10 +1125,11 @@ static void collect_continuations_native(const lp_id *ids, int n, int64 fan, boo
     for (int i = 0; i < n; i++) tier[i] = -1;
     lp_pg_lookup_entity_tiers(ids, (size_t)n, tier);
 
+    LexicalSkip skip={t0,fl,ws_f};
     Helds held[2] = { { 0 }, { 0 } };
     lp_idmap *followed = lp_idmap_sized(sizeof(int64));
     lp_idmap *ascend = lp_idmap_sized(sizeof(int32)); /* boundary container id -> span */
-    lp_vec(lp_id) out = { 0 };
+    Followers out = { 0 };
     Curves sub_cv = { 0 };
     lp_idmap *sub_seen = lp_idmap_new();
 
@@ -1095,7 +1162,7 @@ static void collect_continuations_native(const lp_id *ids, int n, int64 fan, boo
             lp_pg_holders_direct(ids + probe, 1, ids + i, np, true, (int16)floor, fan, 2, 0, 0, forward_seg_hit, &sctx);
             have = !sctx.is_hub;
             if (!have) { cur = next; continue; }
-            for (size_t r = 0; r < held[next].n && sub_cv.n < 128; r++)
+            for (size_t r = 0; r < held[next].n; r++)
                 nominate(&sub_cv, sub_seen, &held[next].v[r].entity, held[next].v[r].path);
         } else {
             for (size_t r = 0; r < held[cur].n; r++) {
@@ -1109,14 +1176,12 @@ static void collect_continuations_native(const lp_id *ids, int n, int64 fan, boo
         lp_idmap_clear(followed);
         for (size_t r = 0; r < held[next].n; r++) {
             Geo g = geo_of(held[next].v[r].path);
-            size_t cap = g.p.n * 2 + 16;
-            lp_vec_reserve(&out, cap);
             bool reaches_end = false;
-            size_t found = path_follows_lexical_and_end(g.p, ids + i, (size_t)np, t0, fl, ws_f, out.v, cap, &reaches_end);
-            if (found > cap) found = cap;
+            size_t found=path_successors(g.p,ids+i,(size_t)np,&skip,&out,&reaches_end);
+            geo_free(&g);
             for (size_t x = 0; x < found; x++)
                 (*(int64 *)lp_idmap_get(followed, &out.v[x], NULL))++;
-            if (reaches_end && lp_idmap_count(ascend) < 64) {
+            if (reaches_end) {
                 bool fresh = false;
                 int32 *sp = lp_idmap_get(ascend, &held[next].v[r].entity, &fresh);
                 if (fresh || span + 1 > *sp) *sp = span + 1;
@@ -1131,31 +1196,42 @@ static void collect_continuations_native(const lp_id *ids, int n, int64 fan, boo
 
     /* Multi-tier upward physicality ascent + downward sibling branch inspection when match reaches container end */
     if (lp_idmap_count(ascend) > 0) {
-        size_t na = Min(lp_idmap_count(ascend), (size_t)32);
-        lp_id *a_ids = palloc(sizeof(lp_id) * na);
-        for (size_t k = 0; k < na; k++) a_ids[k] = *lp_idmap_key(ascend, k);
+        size_t na=lp_idmap_count(ascend);
+        const lp_id *a_ids=lp_idmap_keys(ascend);
         Helds parents = { 0 };
         ForwardSegCtx pctx = { &parents, false, work_ctx };
-        lp_pg_holders_direct(a_ids, (int)na, NULL, 0, true, -1, Min(fan, INT64_C(256)), 2, 0, 0, forward_seg_hit, &pctx);
+        /* A parent holding multiple boundary IDs contributes once, with
+         * each matching occurrence counted on its original path. */
+        if (na>PG_INT32_MAX) ereport(ERROR,(errmsg("laplace: too many ascent operands for GIN")));
+        lp_pg_holders_direct(a_ids,(int)na,NULL,0,false,-1,-1,2,0,0,forward_seg_hit,&pctx);
         lp_idmap *sib_counts = lp_idmap_sized(sizeof(int64));
         lp_idmap *sib_span = lp_idmap_sized(sizeof(int32));
         for (size_t r = 0; r < parents.n; r++) {
-            if (sub_cv.n < 128)
-                nominate(&sub_cv, sub_seen, &parents.v[r].entity, parents.v[r].path);
+            nominate(&sub_cv, sub_seen, &parents.v[r].entity, parents.v[r].path);
             Geo g = geo_of(parents.v[r].path);
-            size_t cap = g.p.n * 2 + 8;
-            lp_vec_reserve(&out, cap);
-            for (size_t k = 0; k < na; k++) {
-                int32 bspan = *(int32 *)lp_idmap_at(ascend, k);
-                size_t found = path_follows_lexical_and_end(g.p, &a_ids[k], 1, t0, fl, ws_f, out.v, cap, NULL);
-                if (found > cap) found = cap;
-                for (size_t x = 0; x < found; x++) {
-                    (*(int64 *)lp_idmap_get(sib_counts, &out.v[x], NULL))++;
-                    bool fresh = false;
-                    int32 *sp = lp_idmap_get(sib_span, &out.v[x], &fresh);
-                    if (fresh || bspan > *sp) *sp = bspan;
+            lp_id next_word={{0}};
+            bool have_next=false;
+            for (size_t k=g.p.n;k--;) {
+                lp_id child=lp_path_id(g.p,k);
+                uint64 run=lp_path_run(g.p,k);
+                bool blank=skip_whitespace(&skip,&child);
+                const int32 *span=lp_idmap_lookup(ascend,&child);
+                if (span) {
+                    /* A run contributes its last successor and, unless
+                     * skipped, each of its internal repeated successors. */
+                    for (int internal=0;internal<2;internal++) {
+                        if (internal ? (blank || run<2) : !have_next) continue;
+                        const lp_id *id=internal ? &child : &next_word;
+                        int64 times=internal ? (int64)run-1 : blank ? (int64)run : 1;
+                        *(int64 *)lp_idmap_get(sib_counts,id,NULL)+=times;
+                        bool fresh=false;
+                        int32 *sp=lp_idmap_get(sib_span,id,&fresh);
+                        if (fresh || *span>*sp) *sp=*span;
+                    }
                 }
+                if (!blank) { next_word=child; have_next=true; }
             }
+            geo_free(&g);
         }
         size_t nsib = lp_idmap_count(sib_counts);
         if (nsib > 0) {
@@ -1180,7 +1256,6 @@ static void collect_continuations_native(const lp_id *ids, int n, int64 fan, boo
         lp_idmap_free(sib_span);
         lp_idmap_free(sib_counts);
         lp_vec_free(&parents);
-        pfree(a_ids);
     }
     lp_idmap_free(ascend);
 
@@ -1195,11 +1270,11 @@ static void collect_continuations_native(const lp_id *ids, int n, int64 fan, boo
                 if (best_s < 0 || sal[i].salience > sal[best_s].salience) best_s = i;
             }
         }
-        if (best_s >= 0 && sub_cv.n < 64) {
+        if (best_s >= 0) {
             Helds sh = { 0 };
             ForwardSegCtx sctx = { &sh, false, work_ctx };
-            lp_pg_holders_direct(&ids[best_s], 1, NULL, 0, true, tier[best_s], 96, 2, 0, 0, forward_seg_hit, &sctx);
-            for (size_t r = 0; r < sh.n && sub_cv.n < 128; r++)
+            lp_pg_holders_direct(&ids[best_s], 1, NULL, 0, true, tier[best_s], fan, 2, 0, 0, forward_seg_hit, &sctx);
+            for (size_t r = 0; r < sh.n; r++)
                 nominate(&sub_cv, sub_seen, &sh.v[r].entity, sh.v[r].path);
             lp_vec_free(&sh);
         }
@@ -1212,9 +1287,9 @@ static void collect_continuations_native(const lp_id *ids, int n, int64 fan, boo
         double *qa = palloc(sizeof(double) * 4 * (size_t)n);
         size_t nqa = lp_pg_curve_points(kc, ids, (size_t)n, qa);
         if (nqa == (size_t)n && nqa >= 2 && sub_cv.n > 0) {
-            double *cb = palloc(sizeof(double) * 4 * 1024);
+            double *cb=curve_scratch(&sub_cv);
             for (size_t i = 0; i < sub_cv.n; i++) {
-                size_t nv_cap = sub_cv.v[i].nv < 1024 ? (size_t)sub_cv.v[i].nv : 1024u;
+                size_t nv_cap=(size_t)sub_cv.v[i].nv;
                 size_t ncb = lp_pg_curve_points(kc, sub_cv.v[i].v, nv_cap, cb);
                 if (ncb != nv_cap || ncb <= nqa) continue;
                 size_t ms = 0, me = 0;
@@ -1233,33 +1308,23 @@ static void collect_continuations_native(const lp_id *ids, int n, int64 fan, boo
         pfree(qa);
         lp_idmap_free(kc);
 
-        /* Multi-anchor spider-colony strand convergence when >= 2 salient anchors exist */
+        /* One indexed endpoint probe for every distinct witnessed anchor.
+         * Count independent anchor IDs without a fixed-width bitmap. */
         if (include_coupled) {
-            int top_idx[4] = { -1, -1, -1, -1 }, ntop = 0;
-            for (int slot = 0; slot < 4; slot++) {
-                int pick = -1;
-                for (int i = 0; i < n; i++) {
-                    if (sal[i].df <= 0 || sal[i].info_bits < 8.0 || couple_is_ws_id(t0, fl, ws_f, &ids[i])) continue;
-                    bool dup = false;
-                    for (int s = 0; s < ntop; s++) if (lp_id_eq(&ids[top_idx[s]], &ids[i])) { dup = true; break; }
-                    if (dup) continue;
-                    if (pick < 0 || sal[i].salience > sal[pick].salience) pick = i;
-                }
-                if (pick < 0) break;
-                top_idx[ntop++] = pick;
-            }
-            if (ntop >= 2) {
-                lp_id anchors[4];
-                for (int s = 0; s < ntop; s++) anchors[s] = ids[top_idx[s]];
-                lp_idmap *by_t = lp_idmap_sized(sizeof(uint64));
-                lp_idmap *sc_t = lp_idmap_sized(sizeof(double));
-                CompCoupleCtx cctx = { anchors, ntop, by_t, sc_t };
-                lp_pg_claims_each_direct(anchors, ntop, 512, lp_pg_kind_mask(LP_KIND_CLAIM),
-                                         NULL, 0, 0, NULL, 0, 0, NULL, 0, comp_couple_hit, &cctx);
-                for (size_t x = 0; x < lp_idmap_count(by_t); x++) {
-                    uint64 m = *(uint64 *)lp_idmap_at(by_t, x);
-                    int deg = __builtin_popcountll(m);
-                    if (deg < 2) continue;
+            lp_idmap *anchors=lp_idmap_new();
+            for (int i=0;i<n;i++)
+                if (sal[i].df>0 && !couple_is_ws_id(t0,fl,ws_f,ids+i)) lp_idmap_put(anchors,ids+i,NULL);
+            int count=(int)lp_idmap_count(anchors);
+            if (count>=2) {
+                lp_idmap *by_t=lp_idmap_sized(sizeof(int));
+                lp_idmap *sc_t=lp_idmap_sized(sizeof(double));
+                CompCoupleCtx cctx={lp_idmap_keys(anchors),count,by_t,sc_t,lp_idmap_new()};
+                lp_pg_claims_each_direct(cctx.anchors,count,-1,lp_pg_kind_mask(LP_KIND_CLAIM),
+                                         NULL,0,3,NULL,0,0,NULL,0,comp_couple_hit,&cctx);
+                for (size_t x=0;x<lp_idmap_count(by_t);x++) {
+                    int deg=*(int *)lp_idmap_at(by_t,x);
+                    if (deg<2) continue;
+                    if (deg>PG_INT32_MAX/4) ereport(ERROR,(errmsg("laplace: coupled span exceeds integer range")));
                     const lp_id *cand = lp_idmap_key(by_t, x);
                     bool in_prompt = false;
                     for (int i = 0; i < n; i++) if (lp_id_eq(&ids[i], cand)) { in_prompt = true; break; }
@@ -1271,7 +1336,9 @@ static void collect_continuations_native(const lp_id *ids, int n, int64 fan, boo
                 }
                 lp_idmap_free(sc_t);
                 lp_idmap_free(by_t);
+                lp_idmap_free(cctx.pairs);
             }
+            lp_idmap_free(anchors);
         }
         pfree(sal);
     }

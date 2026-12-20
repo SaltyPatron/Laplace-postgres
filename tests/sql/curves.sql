@@ -18,6 +18,25 @@ FROM (SELECT ARRAY[laplace_id('dog'),laplace_id('dog'),laplace_id('cat')] AS par
   ST_GeomFromEWKB((SELECT laplace_centroid4d_ewkb(p) FROM unnest(ARRAY[
     laplace_coord('dog'),laplace_coord('dog'),laplace_coord('cat')]) p)) AS point) composed;
 INSERT INTO entity(id,coord,hilbert) SELECT id,coord,hilbert FROM curve_fixture ON CONFLICT DO NOTHING;
+-- One repeated ID occupies far fewer packed vertices than positions.
+DO $$ DECLARE
+  word blake3:=laplace_id('dog');
+  parts blake3[]:=array_fill(word,ARRAY[4097]);
+  composite blake3:=laplace_compose(parts);
+  packed geometry:=laplace_path(parts);
+  got bytea;
+BEGIN
+  IF laplace_follows(packed,ARRAY[word]) IS DISTINCT FROM parts[2:4097]
+     OR laplace_precedes(packed,ARRAY[word]) IS DISTINCT FROM parts[1:4096] THEN
+    RAISE EXCEPTION 'neighbour counts lost compressed occurrences';
+  END IF;
+  INSERT INTO entity(id,coord,hilbert) VALUES(composite,laplace_coord('dog'),laplace_hilbert('dog')) ON CONFLICT DO NOTHING;
+  INSERT INTO physicality(entity,tier,path) VALUES(composite,laplace_tier('dog')+1,packed) ON CONFLICT DO NOTHING;
+  SELECT curve_ewkb INTO got FROM laplace_curves(ARRAY[composite]);
+  IF ST_NPoints(ST_GeomFromEWKB(got)) IS DISTINCT FROM cardinality(parts) THEN
+    RAISE EXCEPTION 'curve projection lost repeated coordinates';
+  END IF;
+END $$;
 INSERT INTO physicality(entity,tier,path) SELECT id,tier,path FROM curve_fixture ON CONFLICT DO NOTHING;
 CREATE FUNCTION pg_temp.cp_point(cp integer) RETURNS geometry LANGUAGE SQL IMMUTABLE
 BEGIN ATOMIC SELECT ST_GeomFromEWKB(laplace_cp_coord_ewkb(cp)); END;
