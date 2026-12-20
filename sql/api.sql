@@ -692,6 +692,11 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_lexical_translations(
     LANGUAGE c STABLE ROWS 24 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_lexical_translations';
 
+-- Completion counts are observed ordered occurrences and distinct supporting
+-- paths for each handle. The shortest matching lexical suffix supplies the
+-- occurrence, longer matches refine its span. At a container boundary the
+-- sibling is returned at its own structural level. Form and claim evidence
+-- have separate operators and supply no synthetic occurrence counts.
 CREATE OR REPLACE FUNCTION @extschema@.laplace_completions(
     prompt text,
     lim integer DEFAULT 16,
@@ -703,6 +708,9 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_completions(
     LANGUAGE c STABLE ROWS 16 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_completions';
 
+-- breadth is a label batch size. It cannot discard a holder or a successor.
+-- steps limits emitted rows, spread selects from aggregated counts, and a
+-- positive max_stride explicitly restricts the ordered input suffix.
 CREATE OR REPLACE FUNCTION @extschema@.laplace_walk_continuations(
     topic bytea,
     steps integer DEFAULT 8,

@@ -419,9 +419,13 @@ typedef struct {
     int32 best_span;
     int64 total_times;
     int64 total_paths;
+    uint64 last_path;
 } PgCompAcc;
-void lp_pg_collect_continuations(const lp_id *ids, int n, int64 fan, bool include_coupled,
-                                 MemoryContext work_ctx, lp_idmap *acc);
+typedef lp_vec(lp_id) PgSegments;
+bool lp_pg_continuation_label(const PgLabelEntry *entry);
+void lp_pg_continuation_text(text *prompt, PgSegments *parts);
+void lp_pg_continuation_topic(const lp_id *topic, PgSegments *parts);
+void lp_pg_collect_continuations(const lp_id *ids, int n, lp_idmap *acc);
 
 /* Shared extension helpers replacing per-file wheels (JSON escaper, bytea[] unpacker, distinct witness counts). */
 void lp_pg_append_json_escaped(StringInfo out, const char *s, int len);

@@ -65,7 +65,6 @@ bool lp_pg_q_is_meta_rel(const char *s, int len);
 lp_id *lp_pg_q_parse_bytea_ids(ArrayType *arr, int *out_n, const char *fn);
 int lp_pg_q_text_ids_from_names(const char *const *names, size_t count, lp_id *out);
 bool lp_pg_q_hex_to_id(const char *hex, int len, lp_id *out);
-void lp_pg_q_expand_seq_visit(const lp_id *id, Datum path, Datum mask, void *ctx);
 void lp_pg_q_path3_visit(const lp_id *id, Datum path, Datum mask, void *ctx);
 void lp_pg_q_claim_hit(const PgClaimHit *hit, void *ctx);
 void lp_pg_q_expand_lang_codes(const char *lang, int lang_len, lp_idmap *out_set);

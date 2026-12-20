@@ -207,34 +207,27 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
         lp_id_hex(&root_id, root_hex);
 
         /* Decompose prompt into witnessed UAX #29 word/segment parts */
+        PgSegments ordered = { 0 };
+        if (plen==32 && pg_strncasecmp(root_hex,VARDATA_ANY(t_prompt),32)==0)
+            lp_pg_continuation_topic(&root_id,&ordered);
+        else lp_pg_continuation_text(t_prompt,&ordered);
+        if (!ordered.n) lp_push(&ordered, root_id);
+        /* Claim and route probes use witnessed keys. Ordered suffixes also
+         * retain separators, repeated positions and unknown obligations. */
         QIdVec parts = { 0 };
-        size_t nseg = 0;
-        trunk_of(t_prompt, NULL, 0, &nseg);
-        if (nseg > 0) {
-            lp_ref *refs = (lp_ref *)MemoryContextAlloc(fctx, sizeof(lp_ref) * nseg);
-            size_t got = 0;
-            trunk_of(t_prompt, refs, nseg, &got);
-            lp_id *cand_ids = (lp_id *)palloc(sizeof(lp_id) * got);
-            for (size_t i = 0; i < got; i++) cand_ids[i] = refs[i].id;
-            lp_pg_lookup_entity_meta(cand_ids, got, meta_map);
-            const lp_tier0_record *t0 = lp_pg_tier0();
-            const lp_layout *fl = lp_pg_flags();
-            const lp_field *ws_f = fl ? lp_flags_field(fl, "White_Space") : NULL;
-            for (size_t i = 0; i < got; i++) {
-                int64_t cp = t0 ? lp_tier0_codepoint(t0, &cand_ids[i]) : -1;
-                if (cp >= 0 && ws_f && lp_flags_get(fl, (uint32_t)cp, ws_f)) continue;
-                const PgEntityMeta *em = (const PgEntityMeta *)lp_idmap_lookup(meta_map, &cand_ids[i]);
-                if ((em && em->present) || cp >= 0)
-                    lp_push(&parts, cand_ids[i]);
-            }
-            pfree(cand_ids);
+        lp_pg_lookup_entity_meta(ordered.v, ordered.n, meta_map);
+        const lp_tier0_record *t0 = lp_pg_tier0();
+        const lp_layout *fl = lp_pg_flags();
+        const lp_field *ws_f = fl ? lp_flags_field(fl, "White_Space") : NULL;
+        for (size_t i=0; i<ordered.n; i++) {
+            const lp_id *key=ordered.v+i;
+            int64_t cp=t0 ? lp_tier0_codepoint(t0,key) : -1;
+            if (cp>=0 && ws_f && lp_flags_get(fl,(uint32_t)cp,ws_f)) continue;
+            const PgEntityMeta *em=lp_idmap_lookup(meta_map,key);
+            if ((em && em->present) || cp>=0) lp_push(&parts,*key);
         }
-        if (parts.n == 0)
-            lp_pg_lookup_paths(&root_id, 1, false, lp_pg_q_expand_seq_visit, &parts);
-        if (parts.n == 0)
-            lp_push(&parts, root_id);
-
-        int ordered_ctx_cnt = (int)parts.n;
+        if (!parts.n) lp_push(&parts,root_id);
+        int ordered_ctx_cnt = (int)ordered.n;
         int stride_start = (max_stride > 0 && ordered_ctx_cnt > max_stride) ? (ordered_ctx_cnt - max_stride) : 0;
         int stride_cnt = ordered_ctx_cnt - stride_start;
 
@@ -257,7 +250,8 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
 
         /* 3. Forward trajectory suffix continuations */
         lp_idmap *acc = lp_idmap_sized(sizeof(PgCompAcc));
-        lp_pg_collect_continuations(parts.v + stride_start, stride_cnt, fanout, false, fctx, acc);
+        lp_pg_collect_continuations(ordered.v + stride_start, stride_cnt, acc);
+        lp_vec_free(&ordered);
 
         int64 total_seq_occ = 0;
         int total_cov_occ = 0;
@@ -346,7 +340,7 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
         }
 
         if (lp_idmap_count(req_labels) > 0)
-            lp_pg_realize_labels_map(lp_idmap_keys(req_labels), lp_idmap_count(req_labels), 256, false, fctx, lmap);
+            lp_pg_realize_labels_map(lp_idmap_keys(req_labels), lp_idmap_count(req_labels), 0, false, fctx, lmap);
 
         int cand_total = (int)lp_idmap_count(pool_map);
 

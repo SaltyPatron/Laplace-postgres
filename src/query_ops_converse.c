@@ -107,6 +107,49 @@ static void q_emit_dedup_replies(FunctionCallInfo fcinfo, Tuplestorestate *ts, T
     }
 }
 
+/* Only the final tie-break in cmp_qreply_rank needs a label. At a
+ * requested boundary, resolve the complete tie before ordering by UTF-8.
+ * Duplicate and opaque labels each require advancing to the next group. */
+static int cmp_completion_support(const void *pa,const void *pb){
+    const PgCompAcc *a=*(const PgCompAcc *const *)pa,*b=*(const PgCompAcc *const *)pb;
+    if (a->total_paths!=b->total_paths) return a->total_paths>b->total_paths ? -1 : 1;
+    if (a->total_times!=b->total_times) return a->total_times>b->total_times ? -1 : 1;
+    return 0;
+}
+
+static void completion_replies(lp_idmap *acc,lp_idmap *labels,int32 lim,
+                               MemoryContext ctx,QReplyVec *replies){
+    size_t n=lp_idmap_count(acc);
+    if (!n) return;
+    const PgCompAcc **rank=MemoryContextAlloc(ctx,n*sizeof *rank);
+    for (size_t i=0;i<n;i++) rank[i]=lp_idmap_at(acc,i);
+    lp_sort(rank,n,sizeof *rank,cmp_completion_support);
+    lp_strmap *seen=lp_strmap_sized(sizeof(bool));
+    PG_TRY(); {
+        for (size_t start=0;start<n && replies->n<(size_t)lim;) {
+            size_t end=start+Min(n-start,(size_t)lim-replies->n);
+            while (end<n && !cmp_completion_support(rank+end-1,rank+end)) end++;
+            lp_id *ids=MemoryContextAlloc(ctx,(end-start)*sizeof *ids);
+            for (size_t i=start;i<end;i++) ids[i-start]=rank[i]->id;
+            lp_pg_realize_labels_map(ids,end-start,0,false,ctx,labels);
+            pfree(ids);
+            for (size_t i=start;i<end;i++) {
+                const PgCompAcc *a=rank[i];
+                const PgLabelEntry *le=lp_idmap_lookup(labels,&a->id);
+                if (!lp_pg_continuation_label(le)) continue;
+                bool fresh;
+                lp_strmap_get(seen,(const uint8_t *)le->text,(size_t)le->len,&fresh);
+                if (!fresh) continue;
+                QReplyCand rc={le->text,le->len,(double)a->total_times,a->total_paths,(double)a->total_paths,0,0.0};
+                lp_push(replies,rc);
+            }
+            start=end;
+        }
+    } PG_FINALLY(); {
+        lp_strmap_free(seen);
+    } PG_END_TRY();
+}
+
 PG_FUNCTION_INFO_V1(laplace_converse_intent);
 Datum laplace_converse_intent(PG_FUNCTION_ARGS)
 {
@@ -244,7 +287,7 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
                 lp_id peer = lp_id_eq(&col.rows.v[i].subj, &topic) ? col.rows.v[i].obj : col.rows.v[i].subj;
                 lp_idmap_put(req, &peer, NULL);
             }
-            lp_pg_q_resolve_labels_with_ili(lp_idmap_keys(req), lp_idmap_count(req), lang_str, lang_len, 256, qctx, lmap, ili_map);
+            lp_pg_q_resolve_labels_with_ili(lp_idmap_keys(req), lp_idmap_count(req), lang_str, lang_len, 0, qctx, lmap, ili_map);
             lp_idmap_free(req);
 
             for (size_t i = 0; i < col.rows.n; i++) {
@@ -293,7 +336,7 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
                 lp_idmap_put(req, &xcol.rows.v[i].rel, NULL);
                 lp_idmap_put(req, &xcol.rows.v[i].obj, NULL);
             }
-            lp_pg_q_resolve_labels_with_ili(lp_idmap_keys(req), lp_idmap_count(req), lang_str, lang_len, 512, qctx, lmap, ili_map);
+            lp_pg_q_resolve_labels_with_ili(lp_idmap_keys(req), lp_idmap_count(req), lang_str, lang_len, 0, qctx, lmap, ili_map);
             lp_idmap_free(req);
 
             for (size_t i = 0; i < dcol.rows.n; i++) {
@@ -345,7 +388,7 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
 
             lp_idmap *req = lp_idmap_new();
             for (int64 i = 0; i < nclosed; i++) lp_idmap_put(req, &closed[i], NULL);
-            lp_pg_q_resolve_labels_with_ili(lp_idmap_keys(req), lp_idmap_count(req), lang_str, lang_len, 256, qctx, lmap, ili_map);
+            lp_pg_q_resolve_labels_with_ili(lp_idmap_keys(req), lp_idmap_count(req), lang_str, lang_len, 0, qctx, lmap, ili_map);
             lp_idmap_free(req);
 
             for (int64 i = 0; i < nclosed; i++) {
@@ -411,7 +454,7 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
             lp_idmap_put(req, &topic2, NULL);
             for (int64 i = 0; i < nclosed; i++) lp_idmap_put(req, &closed[i], NULL);
             for (int64 i = 0; i < nclosedb; i++) lp_idmap_put(req, &closedb[i], NULL);
-            lp_pg_q_resolve_labels_with_ili(lp_idmap_keys(req), lp_idmap_count(req), NULL, 0, 256, qctx, lmap, ili_map);
+            lp_pg_q_resolve_labels_with_ili(lp_idmap_keys(req), lp_idmap_count(req), NULL, 0, 0, qctx, lmap, ili_map);
 
             lp_idmap *cmap = lp_idmap_sized(sizeof(PgCoord4));
             if (is_astar && use_geometry) {
@@ -489,7 +532,7 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
 
             lp_idmap *req = lp_idmap_new();
             for (int64 i = 0; i < nclosed; i++) lp_idmap_put(req, &closed[i], NULL);
-            lp_pg_q_resolve_labels_with_ili(lp_idmap_keys(req), lp_idmap_count(req), NULL, 0, 256, qctx, lmap, ili_map);
+            lp_pg_q_resolve_labels_with_ili(lp_idmap_keys(req), lp_idmap_count(req), NULL, 0, 0, qctx, lmap, ili_map);
             lp_idmap_free(req);
 
             for (int64 i = 0; i < nclosed; i++) {
@@ -530,7 +573,7 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
                 lp_idmap_put(req, &col.rows.v[i].rel, NULL);
                 lp_idmap_put(req, &col.rows.v[i].obj, NULL);
             }
-            lp_pg_q_resolve_labels_with_ili(lp_idmap_keys(req), lp_idmap_count(req), NULL, 0, 256, qctx, lmap, ili_map);
+            lp_pg_q_resolve_labels_with_ili(lp_idmap_keys(req), lp_idmap_count(req), NULL, 0, 0, qctx, lmap, ili_map);
             lp_idmap_free(req);
 
             for (size_t i = 0; i < col.rows.n; i++) {
@@ -563,33 +606,16 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
             lp_idmap_free(seeds);
             q_emit_dedup_replies(fcinfo, ts, td, &replies, lim);
         } else if (is_complete) {
-            QIdVec seq = { 0 };
+            PgSegments seq = { 0 };
             for (int i = 0; i < n_ctx; i++) lp_push(&seq, ctx_ids[i]);
-            size_t before = seq.n;
-            lp_pg_lookup_paths(&topic, 1, false, lp_pg_q_expand_seq_visit, &seq);
-            if (seq.n == before) lp_push(&seq, topic);
+            lp_pg_continuation_topic(&topic, &seq);
 
             lp_idmap *acc = lp_idmap_sized(sizeof(PgCompAcc));
-            lp_pg_collect_continuations(seq.v, (int)seq.n, -1, false, qctx, acc);
+            lp_pg_collect_continuations(seq.v, (int)seq.n, acc);
             lp_vec_free(&seq);
 
-            size_t ncand = lp_idmap_count(acc);
-            if (ncand > 0) {
-                lp_pg_realize_labels_map(lp_idmap_keys(acc), ncand, 256, false, qctx, lmap);
-                for (size_t i = 0; i < ncand; i++) {
-                    const PgCompAcc *a = (const PgCompAcc *)lp_idmap_at(acc, i);
-                    char hx[33]; int llen = 0;
-                    const char *lbl = lp_pg_q_best_label(&a->id, lmap, NULL, hx, &llen);
-                    bool blank = true;
-                    for (int k = 0; k < llen; k++) if ((unsigned char)lbl[k] > 0x20u) { blank = false; break; }
-                    if (blank) continue;
-                    char *cp = MemoryContextAlloc(qctx, (Size)(llen + 1));
-                    memcpy(cp, lbl, (Size)llen); cp[llen] = '\0';
-                    QReplyCand rc = { cp, llen, (double)a->total_times, a->total_paths, (double)a->total_paths, 0, 0.0 };
-                    lp_push(&replies, rc);
-                }
-                q_emit_dedup_replies(fcinfo, ts, td, &replies, lim);
-            }
+            completion_replies(acc,lmap,lim,qctx,&replies);
+            q_emit_dedup_replies(fcinfo,ts,td,&replies,lim);
             lp_idmap_free(acc);
         }
     }

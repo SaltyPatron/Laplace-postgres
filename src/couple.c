@@ -149,10 +149,11 @@ typedef struct {
     const lp_tier0_record *t0;
     const lp_layout *flags;
     const lp_field *white;
+    lp_idmap *blanks,*checked;
 } LexicalSkip;
 static bool skip_whitespace(void *ctx, const lp_id *id){
     const LexicalSkip *s=ctx;
-    return couple_is_ws_id(s->t0,s->flags,s->white,id);
+    return couple_is_ws_id(s->t0,s->flags,s->white,id) || lp_idmap_find(s->blanks,id)>=0;
 }
 
 /* A run can yield more matches than there are vertices. The native
@@ -184,19 +185,39 @@ typedef struct {
     MemoryContext owner,batch;
     Helds pending;
     size_t window,bytes;
+    LexicalSkip *skip;
+    lp_idmap *observed,*ascend;
 } SuffixScan;
+
+/* Each adjacent occurrence contributes once. Longer matching suffixes
+ * refine span only. Count a supporting path once even with repeated runs.
+ * Neither a form distance nor a claim confidence is an occurrence. */
+static void observed_successor(SuffixScan *scan,const lp_id *id,int32 span,int64 times){
+    bool fresh;
+    PgCompAcc *a=lp_idmap_get(scan->observed,id,&fresh);
+    if (fresh) *a=(PgCompAcc){.id=*id};
+    a->best_span=Max(a->best_span,span);
+    if (!times) return;
+    if (times>PG_INT64_MAX-a->total_times)
+        ereport(ERROR,(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),errmsg("continuation frequency exceeds bigint")));
+    a->total_times+=times;
+    if (a->last_path!=scan->epoch) {
+        a->last_path=scan->epoch;
+        a->total_paths++;
+    }
+}
 
 /* The shortest nonblank suffix is a necessary subset of every longer
  * suffix. Read its observation posting set once. Mark membership once per
  * path, then extend left until a necessary constituent is absent. */
-static void count_suffixes(SuffixScan *scan, Datum path, int16 tier){
+static void count_suffixes(SuffixScan *scan, const lp_id *entity, Datum path, int16 tier){
     Geo g=geo_of(path);
     ++scan->epoch;
     /* For a one-constituent suffix the membership walk already sees
      * every immediate successor. Keep runs compressed for that count. */
     int first=scan->start;
-    bool single=first==scan->n-1, can_follow=!single;
-    SuffixCounts *terminal=scan->suffix+first;
+    bool single=!scan->observed && first==scan->n-1, can_follow=!single;
+    SuffixCounts *terminal=single ? scan->suffix+first : NULL;
     MemoryContext old=MemoryContextSwitchTo(scan->owner);
     for (size_t k=0;k<g.p.n;k++) {
         lp_id id=lp_path_id(g.p,k);
@@ -219,6 +240,23 @@ static void count_suffixes(SuffixScan *scan, Datum path, int16 tier){
     for (int i=first;i>=0;i--) {
         if (tier<=scan->tiers[i] ||
             *(const uint64 *)lp_idmap_lookup(scan->wanted,scan->ids+i)!=scan->epoch) break;
+        if (scan->observed) {
+            bool end=false;
+            size_t found=path_successors(g.p,scan->ids+i,(size_t)(scan->n-i),
+                                         scan->skip,&scan->out,&end);
+            /* Every longer exact suffix contains this one, including
+             * suffixes ending exactly at the container boundary. */
+            if (!found && !end) break;
+            int32 span=scan->n-i;
+            if (end) {
+                bool fresh;
+                int32 *best=lp_idmap_get(scan->ascend,entity,&fresh);
+                if (fresh || *best<span) *best=span;
+            }
+            for (size_t x=0;x<found;x++)
+                observed_successor(scan,scan->out.v+x,span-1,i==scan->start);
+            continue;
+        }
         SuffixCounts *s=scan->suffix+i;
         s->paths++;
         if (!can_follow) continue;
@@ -240,7 +278,7 @@ static void flush_suffixes(SuffixScan *scan){
     for (size_t k=0;k<scan->pending.n;k++) {
         CHECK_FOR_INTERRUPTS();
         Held *h=scan->pending.v+k;
-        count_suffixes(scan,h->path,h->tier);
+        count_suffixes(scan,&h->entity,h->path,h->tier);
     }
     MemoryContextSwitchTo(old);
     MemoryContextReset(scan->batch);
@@ -254,7 +292,7 @@ static void suffix_observation(const PgHolderHit *hit,void *context){
         ereport(ERROR,(errmsg("laplace_forward_suffix: incomplete observation scan")));
     if (!scan->nwitnesses) {
         CHECK_FOR_INTERRUPTS();
-        count_suffixes(scan,hit->path,hit->tier);
+        count_suffixes(scan,&hit->entity,hit->path,hit->tier);
         return;
     }
     MemoryContext old=MemoryContextSwitchTo(scan->batch);
@@ -265,6 +303,14 @@ static void suffix_observation(const PgHolderHit *hit,void *context){
     MemoryContextSwitchTo(old);
     if (scan->pending.n>=scan->window || scan->bytes>=(size_t)work_mem*1024)
         flush_suffixes(scan);
+}
+
+static void scan_suffixes(SuffixScan *scan,int16 floor){
+    for (int i=0;i<=scan->start;i++) lp_idmap_put(scan->wanted,scan->ids+i,NULL);
+    const lp_id *key=scan->ids+scan->start;
+    lp_pg_holders_direct(key,1,key+1,scan->n-scan->start-1,false,floor,-1,2,0,0,
+                         suffix_observation,scan);
+    flush_suffixes(scan);
 }
 
 static void forward_suffixes(FunctionCallInfo fcinfo,Tuplestorestate *ts,TupleDesc td,
@@ -283,9 +329,7 @@ static void forward_suffixes(FunctionCallInfo fcinfo,Tuplestorestate *ts,TupleDe
     /* fan governs witness proof batches only. All observations contribute. */
     if (fan>0 && (uint64)fan<scan.window) scan.window=(size_t)fan;
     scan.batch=AllocSetContextCreate(scan.owner,"laplace suffix witnesses",ALLOCSET_DEFAULT_SIZES);
-    for (int i=0;i<=start;i++) lp_idmap_put(scan.wanted,ids+i,NULL);
-    lp_pg_holders_direct(ids+start,1,ids+start+1,n-start-1,false,floor,-1,2,0,0,suffix_observation,&scan);
-    flush_suffixes(&scan);
+    scan_suffixes(&scan,floor);
     MemoryContextDelete(scan.batch);
     lp_vec_free(&scan.pending);
     lp_vec_free(&scan.out);
@@ -1121,350 +1165,169 @@ Datum laplace_fills_closure(PG_FUNCTION_ARGS){
     PG_RETURN_NULL();
 }
 
-/* ---------------------------------------------------------------- zero-SPI completions & branch continuations
- * Uses UAX #29 segmentation + physicality branch inspection + sub-trajectory 4D Fréchet (lp_frechet4_sub) + salience
- * coupling inside PostgreSQL shared buffers, eliminating C# inline SQL CTE pyramids and ASCII space hacks. */
-typedef struct {
-    lp_id id;
-    int32 best_span;
-    int64 total_times;
-    int64 total_paths;
-} CompAcc;
-
-static bool is_ili_str_local(const char *s, int len){
-    if (len < 2 || s[0] != 'i') return false;
-    for (int i = 1; i < len; i++) if (s[i] < '0' || s[i] > '9') return false;
-    return true;
-}
-
-static bool is_blank_str_local(const char *s, int len){
-    for (int i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (c > 0x20u) return false;
+/* Ordered continuation operators. */
+/* A blank composed segment (for example an entire run of spaces) is
+ * itself a handle. Check its packed children in one batch, using the
+ * same Unicode property as the scalar path. No surface label is needed. */
+static void blank_segment(const lp_id *id,Datum path,Datum mask,void *ctx){
+    LexicalSkip *skip=ctx;
+    (void)mask;
+    if (!path) return;
+    Geo g=geo_of(path);
+    bool blank=g.p.n>0;
+    for (size_t i=0;blank && i<g.p.n;i++) {
+        lp_id child=lp_path_id(g.p,i);
+        blank=couple_is_ws_id(skip->t0,skip->flags,skip->white,&child);
     }
-    return true;
-}
-
-static void comp_accum(lp_idmap *acc, const lp_id *id, int32 span, int64 times, int64 paths){
-    bool fresh = false;
-    CompAcc *a = lp_idmap_get(acc, id, &fresh);
-    if (fresh) {
-        a->id = *id;
-        a->best_span = span;
-        a->total_times = times;
-        a->total_paths = paths;
-    } else {
-        if (span > a->best_span) a->best_span = span;
-        a->total_times = sat_add_i64(a->total_times, times);
-        a->total_paths = sat_add_i64(a->total_paths, paths);
-    }
-}
-
-typedef struct {
-    const lp_id *anchors;
-    int nanchors;
-    lp_idmap *by_target; /* target -> number of distinct anchors */
-    lp_idmap *score_sum; /* target -> double */
-    lp_idmap *pairs;
-} CompCoupleCtx;
-
-static void comp_couple_hit(const PgClaimHit *hit, void *context){
-    CompCoupleCtx *c = context;
-    int idx = (int)hit->i - 1;
-    if (idx<0 || idx>=c->nanchors || !hit->path) return;
-    Geo g=geo_of(hit->path);
-    if (g.p.n<2) { geo_free(&g); return; }
-    lp_id part[]={lp_path_id(g.p,0),lp_path_id(g.p,g.p.n-1)};
+    if (blank) lp_idmap_put(skip->blanks,id,NULL);
     geo_free(&g);
-    int other=lp_tuple_other(part,2,&c->anchors[idx]);
-    if (other<0) return;
-    lp_rating rt = { hit->rating, hit->deviation, hit->volatility };
-    double conf = lp_confidence(&rt, 2.0);
-    if (conf < 0.05) conf = 0.05;
-    lp_id pair[2]={c->anchors[idx],part[other]},key;
-    lp_id_compose(pair,2,&key);
-    bool fresh;
-    lp_idmap_put(c->pairs,&key,&fresh);
-    if (fresh) (*(int *)lp_idmap_get(c->by_target,&part[other],NULL))++;
-    *(double *)lp_idmap_get(c->score_sum, &part[other], NULL) += conf;
+}
+
+static bool discover_blanks(LexicalSkip *skip,const lp_id *ids,size_t n){
+    size_t before=lp_idmap_count(skip->blanks);
+    lp_vec(lp_id) pending={0};
+    for (size_t i=0;i<n;i++) {
+        if (lp_tier0_codepoint(skip->t0,ids+i)>=0) continue;
+        bool fresh;
+        lp_idmap_put(skip->checked,ids+i,&fresh);
+        if (fresh) lp_push(&pending,ids[i]);
+    }
+    if (pending.n) lp_pg_lookup_paths(pending.v,pending.n,false,blank_segment,skip);
+    lp_vec_free(&pending);
+    return before!=lp_idmap_count(skip->blanks);
+}
+
+bool lp_pg_continuation_label(const PgLabelEntry *entry){
+    if (!entry || entry->is_hex || entry->len<=0) return false;
+    const lp_layout *flags=lp_pg_flags();
+    const lp_field *white=lp_flags_field(flags,"White_Space");
+    size_t pos=0;
+    uint32_t cp;
+    while (lp_utf8_next((const uint8_t *)entry->text,(size_t)entry->len,&pos,&cp))
+        if (!lp_flags_get(flags,cp,white)) return true;
+    return false;
+}
+
+/* Continuation input uses UAX #29 occurrences, including separators.
+ * The immediate children of a single word are its spelling. Looking for
+ * that spelling as a sentence suffix answers a different question. */
+static void continuation_segment(void *ctx, size_t off, size_t len, const lp_ref *ref){
+    PgSegments *parts=ctx;
+    (void)off; (void)len;
+    if (parts->n>=PG_INT32_MAX)
+        ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("continuation exceeds indexed ordinal range")));
+    lp_push(parts,ref->id);
+}
+
+void lp_pg_continuation_text(text *prompt, PgSegments *parts){
+    lp_text_segments(lp_pg_text_context(),(const uint8_t *)VARDATA_ANY(prompt),
+                     VARSIZE_ANY_EXHDR(prompt),continuation_segment,parts);
+}
+
+void lp_pg_continuation_topic(const lp_id *topic, PgSegments *parts){
+    /* Only the input handle needs segmentation. Confirm its identity on a
+     * round trip before using text positions. An opaque or differently
+     * nested composition remains one handle, including in a mixed context. */
+    size_t base=parts->n;
+    lp_idmap *input=lp_idmap_sized(sizeof(PgLabelEntry));
+    PG_TRY(); {
+        lp_pg_realize_labels_map(topic,1,0,false,CurrentMemoryContext,input);
+        const PgLabelEntry *e=lp_idmap_lookup(input,topic);
+        if (e && !e->is_hex && e->len>0) {
+            lp_ref root=lp_text_segments(lp_pg_text_context(),(const uint8_t *)e->text,
+                                         e->len,continuation_segment,parts);
+            if (!lp_id_eq(&root.id,topic)) parts->n=base;
+        }
+        if (parts->n==base) {
+            if (base>=PG_INT32_MAX)
+                ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("continuation exceeds indexed ordinal range")));
+            lp_push(parts,*topic);
+        }
+    } PG_FINALLY(); {
+        lp_idmap_free(input);
+    } PG_END_TRY();
 }
 
 static int cmp_comp_acc(const void *pa, const void *pb){
-    const CompAcc *a = pa, *b = pb;
-    if (a->best_span != b->best_span) return a->best_span > b->best_span ? -1 : 1;
-    if (a->total_times != b->total_times) return a->total_times > b->total_times ? -1 : 1;
-    if (a->total_paths != b->total_paths) return a->total_paths > b->total_paths ? -1 : 1;
-    return memcmp(a->id.b, b->id.b, sizeof(lp_id));
+    const PgCompAcc *a=pa, *b=pb;
+    if (a->best_span!=b->best_span) return a->best_span>b->best_span ? -1 : 1;
+    if (a->total_times!=b->total_times) return a->total_times>b->total_times ? -1 : 1;
+    if (a->total_paths!=b->total_paths) return a->total_paths>b->total_paths ? -1 : 1;
+    return memcmp(a->id.b,b->id.b,sizeof(lp_id));
 }
 
-/* Downward branch inspection helper: extracts the leading non-whitespace constituent of a higher-tier sibling. */
-typedef struct {
-    const lp_tier0_record *t0;
-    const lp_layout *fl;
-    const lp_field *ws_f;
-    lp_idmap *first_word;
-} SiblingLeadCtx;
-
-static void sibling_lead_visit(const lp_id *id, Datum path, Datum mask, void *context){
-    (void)mask;
-    SiblingLeadCtx *c = context;
-    if (!path) return;
-    Geo g = geo_of(path);
-    for (size_t k=0;k<g.p.n;k++) {
-        lp_id word=lp_path_id(g.p,k);
-        if (!couple_is_ws_id(c->t0,c->fl,c->ws_f,&word)) {
-            bool fresh=false;
-            lp_id *dst=lp_idmap_get(c->first_word,id,&fresh);
-            if (fresh) *dst=word;
-            break;
+/* An exact match ending at a container boundary can continue in its
+ * parent. Read the union once, in reverse, keeping runs compressed.
+ * Preserve the sibling handle at this level of composition. */
+static void parent_successors(const PgHolderHit *hit,void *ctx){
+    SuffixScan *scan=ctx;
+    if (!hit->path || hit->hub) ereport(ERROR,(errmsg("incomplete parent scan")));
+    Geo g=geo_of(hit->path);
+    lp_id after={{0}};
+    bool have=false;
+    MemoryContext old=MemoryContextSwitchTo(scan->owner);
+    ++scan->epoch;
+    for (size_t k=g.p.n;k--;) {
+        lp_id child=lp_path_id(g.p,k);
+        bool blank=skip_whitespace(scan->skip,&child);
+        const int32 *span=lp_idmap_lookup(scan->ascend,&child);
+        if (span) {
+            int64 run=lp_path_run(g.p,k);
+            if (have) observed_successor(scan,&after,*span,blank ? run : 1);
+            if (!blank && run>1) observed_successor(scan,&child,*span,run-1);
         }
+        if (!blank) { after=child; have=true; }
     }
+    MemoryContextSwitchTo(old);
     geo_free(&g);
 }
 
-/* Inspect suffix + multi-tier upward/downward physicality continuations + sub-trajectory 4D Fréchet for ids[0..n-1]. */
-static void collect_continuations_native(const lp_id *ids, int n, int64 fan, bool include_coupled,
-                                         MemoryContext work_ctx, lp_idmap *acc){
-    if (n <= 0) return;
-    const lp_tier0_record *t0 = lp_pg_tier0();
-    const lp_layout *fl = lp_pg_flags();
-    const lp_field *ws_f = fl ? lp_flags_field(fl, "White_Space") : NULL;
-
-    int16 *tier = palloc(sizeof(int16) * (size_t)n);
-    for (int i = 0; i < n; i++) tier[i] = -1;
-    lp_pg_lookup_entity_tiers(ids, (size_t)n, tier);
-
-    LexicalSkip skip={t0,fl,ws_f};
-    Helds held[2] = { { 0 }, { 0 } };
-    lp_idmap *followed = lp_idmap_sized(sizeof(int64));
-    lp_idmap *ascend = lp_idmap_sized(sizeof(int32)); /* boundary container id -> span */
-    Followers out = { 0 };
-    Curves sub_cv = { 0 };
-    lp_idmap *sub_seen = lp_idmap_new();
-
-    /* Whole-sequence composite handle itself is a boundary candidate for upward physicality ascent */
-    if (n == 1) {
-        *(int32 *)lp_idmap_get(ascend, &ids[0], NULL) = 1;
-    } else {
-        int end_trim = n;
-        while (end_trim > 0 && couple_is_ws_id(t0, fl, ws_f, &ids[end_trim - 1])) end_trim--;
-        if (end_trim >= 2) {
-            lp_id comp;
-            lp_id_compose(ids, (size_t)end_trim, &comp);
-            *(int32 *)lp_idmap_get(ascend, &comp, NULL) = end_trim;
-        }
-    }
-
-    int cur = 0, have = 0, j = n - 1, floor = -1, words = 0;
-    int32 max_suffix_span = -1;
-    for (int i = n - 1; i >= 0; i--) {
-        CHECK_FOR_INTERRUPTS();
-        words += (tier[i] > 0 || !couple_is_ws_id(t0, fl, ws_f, &ids[i]));
-        if (tier[i] > floor) floor = tier[i];
-        int next = cur ^ 1, np = j - i + 1;
-        held[next].n = 0;
-        if (!words) { have = 0; continue; }
-        if (!have) {
-            int probe = i;
-            for (int k = i; k <= j; k++) if (tier[k] == floor) { probe = k; break; }
-            ForwardSegCtx sctx = { &held[next], false, work_ctx };
-            lp_pg_holders_direct(ids + probe, 1, ids + i, np, true, (int16)floor, fan, 2, 0, 0, forward_seg_hit, &sctx);
-            have = !sctx.is_hub;
-            if (!have) { cur = next; continue; }
-            for (size_t r = 0; r < held[next].n; r++)
-                nominate(&sub_cv, sub_seen, &held[next].v[r].entity, held[next].v[r].path);
-        } else {
-            for (size_t r = 0; r < held[cur].n; r++) {
-                const Held *h = &held[cur].v[r]; Geo g = geo_of(h->path);
-                if (h->tier > floor && lp_path_holds(g.p, ids + i, (size_t)np, true)) lp_push(&held[next], *h);
+void lp_pg_collect_continuations(const lp_id *ids, int n, lp_idmap *acc){
+    if (n<=0) return;
+    const lp_layout *fl=lp_pg_flags();
+    LexicalSkip skip={.t0=lp_pg_tier0(),.flags=fl,.white=fl ? lp_flags_field(fl,"White_Space") : NULL};
+    if (!skip.t0 || !skip.white) ereport(ERROR,(errmsg("continuations require the Unicode ROM and White_Space field")));
+    skip.blanks=lp_idmap_new(); skip.checked=lp_idmap_new();
+    discover_blanks(&skip,ids,(size_t)n);
+    int start=n-1;
+    while (start>=0 && skip_whitespace(&skip,ids+start)) start--;
+    if (start<0) { lp_idmap_free(skip.checked); lp_idmap_free(skip.blanks); return; }
+    int16 *tiers=palloc(sizeof(int16)*(size_t)n);
+    lp_pg_lookup_entity_tiers(ids,(size_t)n,tiers);
+    SuffixScan scan={.ids=ids,.tiers=tiers,.n=n,.start=start,.owner=CurrentMemoryContext,
+                     .wanted=lp_idmap_sized(sizeof(uint64)),.skip=&skip,.observed=acc,
+                     .ascend=lp_idmap_sized(sizeof(int32))};
+    PG_TRY(); {
+        /* Each extra pass requires a previously unseen blank segment.
+         * New boundaries can expose another separator or parent. Do not
+         * retain counts from a pass whose successor set changed. */
+        do {
+            lp_idmap_clear(acc);
+            lp_idmap_clear(scan.ascend);
+            /* A singleton is already the exact key of the suffix scan.
+             * Re-adding it here would count all its direct successors twice. */
+            if (start>0) {
+                lp_id comp;
+                lp_id_compose(ids,(size_t)start+1,&comp);
+                *(int32 *)lp_idmap_get(scan.ascend,&comp,NULL)=start+1;
             }
-        }
-        if (held[next].n == 0) break;
-        int64 paths = (int64)held[next].n;
-        int32 span = j - i;
-        lp_idmap_clear(followed);
-        for (size_t r = 0; r < held[next].n; r++) {
-            Geo g = geo_of(held[next].v[r].path);
-            bool reaches_end = false;
-            size_t found=path_successors(g.p,ids+i,(size_t)np,&skip,&out,&reaches_end);
-            geo_free(&g);
-            for (size_t x = 0; x < found; x++)
-                (*(int64 *)lp_idmap_get(followed, &out.v[x], NULL))++;
-            if (reaches_end) {
-                bool fresh = false;
-                int32 *sp = lp_idmap_get(ascend, &held[next].v[r].entity, &fresh);
-                if (fresh || span + 1 > *sp) *sp = span + 1;
-            }
-        }
-        for (size_t x = 0; x < lp_idmap_count(followed); x++) {
-            if (span > max_suffix_span) max_suffix_span = span;
-            comp_accum(acc, lp_idmap_key(followed, x), span, *(int64 *)lp_idmap_at(followed, x), paths);
-        }
-        cur = next;
-    }
-
-    /* Multi-tier upward physicality ascent + downward sibling branch inspection when match reaches container end */
-    if (lp_idmap_count(ascend) > 0) {
-        size_t na=lp_idmap_count(ascend);
-        const lp_id *a_ids=lp_idmap_keys(ascend);
-        Helds parents = { 0 };
-        ForwardSegCtx pctx = { &parents, false, work_ctx };
-        /* A parent holding multiple boundary IDs contributes once, with
-         * each matching occurrence counted on its original path. */
-        if (na>PG_INT32_MAX) ereport(ERROR,(errmsg("laplace: too many ascent operands for GIN")));
-        lp_pg_holders_direct(a_ids,(int)na,NULL,0,false,-1,-1,2,0,0,forward_seg_hit,&pctx);
-        lp_idmap *sib_counts = lp_idmap_sized(sizeof(int64));
-        lp_idmap *sib_span = lp_idmap_sized(sizeof(int32));
-        for (size_t r = 0; r < parents.n; r++) {
-            nominate(&sub_cv, sub_seen, &parents.v[r].entity, parents.v[r].path);
-            Geo g = geo_of(parents.v[r].path);
-            lp_id next_word={{0}};
-            bool have_next=false;
-            for (size_t k=g.p.n;k--;) {
-                lp_id child=lp_path_id(g.p,k);
-                uint64 run=lp_path_run(g.p,k);
-                bool blank=skip_whitespace(&skip,&child);
-                const int32 *span=lp_idmap_lookup(ascend,&child);
-                if (span) {
-                    /* A run contributes its last successor and, unless
-                     * skipped, each of its internal repeated successors. */
-                    for (int internal=0;internal<2;internal++) {
-                        if (internal ? (blank || run<2) : !have_next) continue;
-                        const lp_id *id=internal ? &child : &next_word;
-                        int64 times=internal ? (int64)run-1 : blank ? (int64)run : 1;
-                        *(int64 *)lp_idmap_get(sib_counts,id,NULL)+=times;
-                        bool fresh=false;
-                        int32 *sp=lp_idmap_get(sib_span,id,&fresh);
-                        if (fresh || *span>*sp) *sp=*span;
-                    }
-                }
-                if (!blank) { next_word=child; have_next=true; }
-            }
-            geo_free(&g);
-        }
-        size_t nsib = lp_idmap_count(sib_counts);
-        if (nsib > 0) {
-            lp_id *sib_ids = palloc(sizeof(lp_id) * nsib);
-            for (size_t x = 0; x < nsib; x++) sib_ids[x] = *lp_idmap_key(sib_counts, x);
-            lp_idmap *first_word = lp_idmap_sized(sizeof(lp_id));
-            SiblingLeadCtx slc = { t0, fl, ws_f, first_word };
-            lp_pg_lookup_paths(sib_ids, nsib, false, sibling_lead_visit, &slc);
-            for (size_t x = 0; x < nsib; x++) {
-                const lp_id *sid = &sib_ids[x];
-                int64 cnt = *(int64 *)lp_idmap_at(sib_counts, x);
-                int32 sp = *(int32 *)lp_idmap_lookup(sib_span, sid);
-                if (sp > max_suffix_span) max_suffix_span = sp;
-                comp_accum(acc, sid, sp, cnt, (int64)parents.n);
-                const lp_id *lead = lp_idmap_lookup(first_word, sid);
-                if (lead && !lp_id_eq(lead, sid))
-                    comp_accum(acc, lead, sp, cnt, (int64)parents.n);
-            }
-            lp_idmap_free(first_word);
-            pfree(sib_ids);
-        }
-        lp_idmap_free(sib_span);
-        lp_idmap_free(sib_counts);
-        lp_vec_free(&parents);
-    }
-    lp_idmap_free(ascend);
-
-    /* Sub-trajectory 4D Fréchet inspection over physicalities when exact suffix match is short/absent (typos/case/fuzzy) */
-    if (max_suffix_span < 2 && n >= 2) {
-        PgSalience *sal = palloc(sizeof(PgSalience) * (size_t)n);
-        lp_pg_salience_df(ids, n, sal);
-        /* Nominate containers of the most salient constituent + GiST 4D centroid neighbors */
-        int best_s = -1;
-        for (int i = 0; i < n; i++) {
-            if (sal[i].df > 0 && !couple_is_ws_id(t0, fl, ws_f, &ids[i])) {
-                if (best_s < 0 || sal[i].salience > sal[best_s].salience) best_s = i;
-            }
-        }
-        if (best_s >= 0) {
-            Helds sh = { 0 };
-            ForwardSegCtx sctx = { &sh, false, work_ctx };
-            lp_pg_holders_direct(&ids[best_s], 1, NULL, 0, true, tier[best_s], fan, 2, 0, 0, forward_seg_hit, &sctx);
-            for (size_t r = 0; r < sh.n; r++)
-                nominate(&sub_cv, sub_seen, &sh.v[r].entity, sh.v[r].path);
-            lp_vec_free(&sh);
-        }
-        lp_idmap *kc = lp_idmap_sized(sizeof(PgCoord4));
-        for (int i = 0; i < n; i++) lp_idmap_put(kc, &ids[i], NULL);
-        for (size_t i = 0; i < sub_cv.n; i++)
-            for (int k = 0; k < sub_cv.v[i].nv; k++) lp_idmap_put(kc, &sub_cv.v[i].v[k], NULL);
-        lp_pg_coords_load(kc);
-
-        double *qa = palloc(sizeof(double) * 4 * (size_t)n);
-        size_t nqa = lp_pg_curve_points(kc, ids, (size_t)n, qa);
-        if (nqa == (size_t)n && nqa >= 2 && sub_cv.n > 0) {
-            double *cb=curve_scratch(&sub_cv);
-            for (size_t i = 0; i < sub_cv.n; i++) {
-                size_t nv_cap=(size_t)sub_cv.v[i].nv;
-                size_t ncb = lp_pg_curve_points(kc, sub_cv.v[i].v, nv_cap, cb);
-                if (ncb != nv_cap || ncb <= nqa) continue;
-                size_t ms = 0, me = 0;
-                double df = lp_frechet4_sub(qa, nqa, cb, ncb, &ms, &me);
-                /* Tight DUCET/B4 neighborhood (< 0.12 chord bottleneck) aligns typos, case variants & inflections */
-                if (df <= 0.12 && me + 1 < ncb) {
-                    int after = (int)me + 1;
-                    while (after < sub_cv.v[i].nv && couple_is_ws_id(t0, fl, ws_f, &sub_cv.v[i].v[after])) after++;
-                    if (after < sub_cv.v[i].nv) {
-                        comp_accum(acc, &sub_cv.v[i].v[after], (int32)(nqa - 1), 1, 1);
-                    }
-                }
-            }
-            pfree(cb);
-        }
-        pfree(qa);
-        lp_idmap_free(kc);
-
-        /* One indexed endpoint probe for every distinct witnessed anchor.
-         * Count independent anchor IDs without a fixed-width bitmap. */
-        if (include_coupled) {
-            lp_idmap *anchors=lp_idmap_new();
-            for (int i=0;i<n;i++)
-                if (sal[i].df>0 && !couple_is_ws_id(t0,fl,ws_f,ids+i)) lp_idmap_put(anchors,ids+i,NULL);
-            int count=(int)lp_idmap_count(anchors);
-            if (count>=2) {
-                lp_idmap *by_t=lp_idmap_sized(sizeof(int));
-                lp_idmap *sc_t=lp_idmap_sized(sizeof(double));
-                CompCoupleCtx cctx={lp_idmap_keys(anchors),count,by_t,sc_t,lp_idmap_new()};
-                lp_pg_claims_each_direct(cctx.anchors,count,-1,lp_pg_kind_mask(LP_KIND_CLAIM),
-                                         NULL,0,3,NULL,0,0,NULL,0,comp_couple_hit,&cctx);
-                for (size_t x=0;x<lp_idmap_count(by_t);x++) {
-                    int deg=*(int *)lp_idmap_at(by_t,x);
-                    if (deg<2) continue;
-                    if (deg>PG_INT32_MAX/4) ereport(ERROR,(errmsg("laplace: coupled span exceeds integer range")));
-                    const lp_id *cand = lp_idmap_key(by_t, x);
-                    bool in_prompt = false;
-                    for (int i = 0; i < n; i++) if (lp_id_eq(&ids[i], cand)) { in_prompt = true; break; }
-                    if (in_prompt || couple_is_ws_id(t0, fl, ws_f, cand)) continue;
-                    double sc = *(double *)lp_idmap_lookup(sc_t, cand);
-                    int64 wt = (int64)llround(sc * 100.0);
-                    if (wt < 1) wt = 1;
-                    comp_accum(acc, cand, deg * 4, wt, deg);
-                }
-                lp_idmap_free(sc_t);
-                lp_idmap_free(by_t);
-                lp_idmap_free(cctx.pairs);
-            }
-            lp_idmap_free(anchors);
-        }
-        pfree(sal);
-    }
-
-    lp_idmap_free(sub_seen);
-    lp_vec_free(&sub_cv);
-    lp_vec_free(&out);
-    lp_idmap_free(followed);
-    lp_vec_free(&held[0]);
-    lp_vec_free(&held[1]);
-    pfree(tier);
-}
-
-void lp_pg_collect_continuations(const lp_id *ids, int n, int64 fan, bool include_coupled,
-                                 MemoryContext work_ctx, lp_idmap *acc)
-{
-    collect_continuations_native(ids, n, fan, include_coupled, work_ctx, acc);
+            int16 floor=tiers[start];
+            for (int i=start+1;i<n;i++) floor=Max(floor,tiers[i]);
+            scan_suffixes(&scan,floor);
+            size_t na=lp_idmap_count(scan.ascend);
+            if (na>PG_INT32_MAX)
+                ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("too many ascent operands for GIN")));
+            if (na) lp_pg_holders_direct(lp_idmap_keys(scan.ascend),(int)na,NULL,0,false,-1,-1,2,0,0,
+                                         parent_successors,&scan);
+        } while (discover_blanks(&skip,lp_idmap_keys(acc),lp_idmap_count(acc)));
+    } PG_FINALLY(); {
+        lp_idmap_free(skip.checked);
+        lp_idmap_free(skip.blanks);
+        lp_idmap_free(scan.ascend);
+        lp_idmap_free(scan.wanted);
+        lp_vec_free(&scan.out);
+        pfree(tiers);
+    } PG_END_TRY();
 }
 
 PG_FUNCTION_INFO_V1(laplace_completions);
@@ -1477,38 +1340,37 @@ Datum laplace_completions(PG_FUNCTION_ARGS){
     if (lim <= 0 || VARSIZE_ANY_EXHDR(prompt) <= 0) PG_RETURN_NULL();
 
     MemoryContext cctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_completions", ALLOCSET_DEFAULT_SIZES);
-    lp_idmap *acc = lp_idmap_sized(sizeof(CompAcc));
+    lp_idmap *acc = lp_idmap_sized(sizeof(PgCompAcc));
     lp_idmap *labels = lp_idmap_sized(sizeof(PgLabelEntry));
 
     PG_TRY(); {
-        size_t np = 0;
-        trunk_of(prompt, NULL, 0, &np);
-        if (np > 0) {
-            lp_ref *parts = MemoryContextAlloc(cctx, sizeof(lp_ref) * np);
-            size_t got = 0;
-            trunk_of(prompt, parts, np, &got);
-            lp_id *ids = MemoryContextAlloc(cctx, sizeof(lp_id) * Max(got, (size_t)1));
-            for (size_t i = 0; i < got; i++) ids[i] = parts[i].id;
-            collect_continuations_native(ids, (int)got, -1, true, cctx, acc);
-        }
+        PgSegments parts={0};
+        lp_pg_continuation_text(prompt,&parts);
+        lp_pg_collect_continuations(parts.v,(int)parts.n,acc);
+        lp_vec_free(&parts);
 
         size_t ncand = lp_idmap_count(acc);
         if (ncand > 0) {
-            CompAcc *rows = MemoryContextAlloc(cctx, sizeof(CompAcc) * ncand);
-            for (size_t i = 0; i < ncand; i++) rows[i] = *(const CompAcc *)lp_idmap_at(acc, i);
-            lp_sort(rows, ncand, sizeof(CompAcc), cmp_comp_acc);
+            PgCompAcc *rows = MemoryContextAlloc(cctx, sizeof(PgCompAcc) * ncand);
+            for (size_t i = 0; i < ncand; i++) rows[i] = *(const PgCompAcc *)lp_idmap_at(acc, i);
+            lp_sort(rows, ncand, sizeof(PgCompAcc), cmp_comp_acc);
 
             /* Blank and unresolved labels do not count toward the requested rows. */
             size_t lcap = ncand;
-            lp_id *lids = MemoryContextAlloc(cctx, sizeof(lp_id) * lcap);
-            for (size_t i = 0; i < lcap; i++) lids[i] = rows[i].id;
-            lp_pg_realize_labels_map(lids, lcap, 256, false, cctx, labels);
-
-            int32 emitted = 0;
-            for (size_t i = 0; i < lcap && emitted < lim; i++) {
-                const PgLabelEntry *le = lp_idmap_lookup(labels, &rows[i].id);
-                if (!le || le->is_hex || le->len <= 0) continue;
-                if (is_blank_str_local(le->text, le->len) || is_ili_str_local(le->text, le->len)) continue;
+            size_t batch=Min(lcap,(size_t)lim), loaded=0;
+            lp_id *lids=MemoryContextAlloc(cctx,sizeof(lp_id)*batch);
+            /* Realize ranked pages until enough eligible rows have been emitted.
+             * Page width never suppresses an observation or a later eligible label. */
+            int32 emitted=0;
+            for (size_t i=0; i<lcap && emitted<lim; i++) {
+                if (i==loaded) {
+                    size_t take=Min(batch,lcap-i);
+                    for (size_t j=0;j<take;j++) lids[j]=rows[i+j].id;
+                    lp_pg_realize_labels_map(lids,take,0,false,cctx,labels);
+                    loaded+=take;
+                }
+                const PgLabelEntry *le=lp_idmap_lookup(labels,&rows[i].id);
+                if (!lp_pg_continuation_label(le)) continue;
                 text *t_lbl = cstring_to_text_with_len(le->text, le->len);
                 Datum v[5] = {
                     PointerGetDatum(bytes_datum(rows[i].id.b, sizeof(lp_id))),
@@ -1530,22 +1392,6 @@ Datum laplace_completions(PG_FUNCTION_ARGS){
         MemoryContextDelete(cctx);
     } PG_END_TRY();
     PG_RETURN_NULL();
-}
-
-typedef struct { lp_id *ids; int n; MemoryContext ctx; } TopicPartsCtx;
-static void topic_parts_visit(const lp_id *id, Datum path, Datum mask, void *context){
-    (void)id; (void)mask;
-    TopicPartsCtx *c = context;
-    if (!path || c->ids) return;
-    Geo g = geo_of(path);
-    size_t len = lp_path_len(g.p);
-    if (!len) return;
-    if (len > MaxAllocSize / sizeof(lp_id))
-        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("topic exceeds PostgreSQL allocation size")));
-    MemoryContext old = MemoryContextSwitchTo(c->ctx);
-    c->ids = palloc(sizeof(lp_id) * len);
-    c->n = (int)lp_path_expand(g.p, c->ids, len);
-    MemoryContextSwitchTo(old);
 }
 
 typedef struct {
@@ -1585,32 +1431,33 @@ Datum laplace_walk_continuations(PG_FUNCTION_ARGS){
     uint64 seed = has_seed ? (uint64)PG_GETARG_INT64(5) : 0;
 
     MemoryContext wctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_walk_continuations", ALLOCSET_DEFAULT_SIZES);
-    lp_idmap *acc = lp_idmap_sized(sizeof(CompAcc));
+    lp_idmap *acc = lp_idmap_sized(sizeof(PgCompAcc));
     lp_idmap *labels = lp_idmap_sized(sizeof(PgLabelEntry));
 
     PG_TRY(); {
-        TopicPartsCtx tp = { NULL, 0, wctx };
-        lp_pg_lookup_paths(&topic, 1, false, topic_parts_visit, &tp);
-        const lp_id *seq = tp.n > 0 ? tp.ids : &topic;
-        int seq_n = tp.n > 0 ? tp.n : 1;
+        PgSegments parts={0};
+        lp_pg_continuation_topic(&topic,&parts);
+        const lp_id *seq=parts.v;
+        int seq_n=(int)parts.n;
         if (max_stride > 0 && seq_n > max_stride) {
             seq += (seq_n - max_stride);
             seq_n = max_stride;
         }
-        collect_continuations_native(seq, seq_n, (int64)breadth, false, wctx, acc);
+        lp_pg_collect_continuations(seq, seq_n, acc);
+        lp_vec_free(&parts);
 
         size_t ncand = lp_idmap_count(acc);
         if (ncand > 0) {
             int64 max_t = 0;
             for (size_t i = 0; i < ncand; i++) {
-                const CompAcc *a = lp_idmap_at(acc, i);
+                const PgCompAcc *a = lp_idmap_at(acc, i);
                 if (a->total_times > max_t) max_t = a->total_times;
             }
             double floor_t = (double)max_t * (1.0 - spread);
             WalkContRow *rows = MemoryContextAlloc(wctx, sizeof(WalkContRow) * ncand);
             size_t nr = 0;
             for (size_t i = 0; i < ncand; i++) {
-                const CompAcc *a = lp_idmap_at(acc, i);
+                const PgCompAcc *a = lp_idmap_at(acc, i);
                 if (max_t > 0 && (double)a->total_times + 1e-9 < floor_t) continue;
                 uint64 tie = 0;
                 if (has_seed) {
@@ -1624,22 +1471,21 @@ Datum laplace_walk_continuations(PG_FUNCTION_ARGS){
             if (nr > 0) {
                 lp_sort(rows, nr, sizeof(WalkContRow), cmp_walk_cont);
                 size_t lcap = nr;
-                lp_id *lids = MemoryContextAlloc(wctx, sizeof(lp_id) * lcap);
-                for (size_t i = 0; i < lcap; i++) lids[i] = rows[i].id;
-                lp_pg_realize_labels_map(lids, lcap, 256, false, wctx, labels);
-
-                int32 emitted = 0;
-                for (size_t i = 0; i < lcap && emitted < steps; i++) {
-                    const PgLabelEntry *le = lp_idmap_lookup(labels, &rows[i].id);
-                    const char *txt = NULL; int tlen = 0; char hex[33];
-                    if (le && le->len > 0 && !is_blank_str_local(le->text, le->len)) {
-                        txt = le->text; tlen = le->len;
-                    } else if (!le || le->is_hex) {
-                        lp_id_hex(&rows[i].id, hex); txt = hex; tlen = 32;
-                    } else {
-                        continue;
+                size_t batch=Min(lcap,(size_t)breadth), loaded=0;
+                lp_id *lids=MemoryContextAlloc(wctx,sizeof(lp_id)*batch);
+                /* Realize ranked pages until enough eligible rows have been emitted.
+                 * Page width never suppresses an observation or a later eligible label. */
+                int32 emitted=0;
+                for (size_t i=0; i<lcap && emitted<steps; i++) {
+                    if (i==loaded) {
+                        size_t take=Min(batch,lcap-i);
+                        for (size_t j=0;j<take;j++) lids[j]=rows[i+j].id;
+                        lp_pg_realize_labels_map(lids,take,0,false,wctx,labels);
+                        loaded+=take;
                     }
-                    text *t_rep = cstring_to_text_with_len(txt, tlen);
+                    const PgLabelEntry *le=lp_idmap_lookup(labels,&rows[i].id);
+                    if (!lp_pg_continuation_label(le)) continue;
+                    text *t_rep=cstring_to_text_with_len(le->text,le->len);
                     Datum v[3] = {
                         PointerGetDatum(t_rep),
                         Float8GetDatum((double)rows[i].times),

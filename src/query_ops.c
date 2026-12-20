@@ -69,20 +69,6 @@ bool lp_pg_q_hex_to_id(const char *hex, int len, lp_id *out)
     return true;
 }
 
-void lp_pg_q_expand_seq_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
-{
-    (void)id; (void)mask;
-    QIdVec *dst = (QIdVec *)ctx;
-    if (!path) return;
-    Geo g = geo_of(path);
-    size_t pl = lp_path_len(g.p);
-    if (!pl) return;
-    if (pl > (size_t)PG_INT32_MAX - dst->n)
-        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("continuation exceeds indexed ordinal range")));
-    lp_vec_reserve(dst, dst->n + pl);
-    dst->n += lp_path_expand(g.p, dst->v + dst->n, pl);
-}
-
 void lp_pg_q_path3_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
 {
     (void)mask;
