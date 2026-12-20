@@ -834,7 +834,12 @@ typedef struct {
 
 static void role_batch_hit(const PgHolderHit *hit, void *context){
     RoleBatchCollect *c = context;
-    if (hit->hub || !hit->path) return;
+    /* There is no completeness column in the role API. An over-budget
+     * pair cannot be represented by zero votes without changing the winner. */
+    if (hit->hub) ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+        errmsg("laplace_roles_of: fan cannot cover every matching observation"),
+        errhint("Use NULL fan for the complete evidence set.")));
+    if (!hit->path) elog(ERROR,"laplace_roles_of: missing observation path");
     if (hit->ordinal < 1 || hit->ordinal > (int64)c->nslots) return;
     int slot = (int)(hit->ordinal - 1);
     if (!c->slot_seen[slot]) c->slot_seen[slot] = lp_idmap_new();

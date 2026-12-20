@@ -82,6 +82,14 @@ BEGIN
  PERFORM pg_temp.hold(y,ARRAY[b,c],1::smallint);
  PERFORM pg_temp.hold(h1,ARRAY[x,a],2::smallint);
  PERFORM pg_temp.hold(h2,ARRAY[b,x],2::smallint);
+ IF (SELECT count(*) FROM laplace_roles_of(ARRAY[x,x],ARRAY[x,x],NULL,2::smallint))<>4 THEN
+    RAISE EXCEPTION 'role vote lost a holder or a duplicate pair';
+ END IF;
+ BEGIN
+    PERFORM laplace_roles_of(ARRAY[x],ARRAY[x],1,2::smallint);
+    RAISE EXCEPTION 'incomplete role evidence presented as an empty set';
+ EXCEPTION WHEN program_limit_exceeded THEN NULL;
+ END;
  FOR row_data IN SELECT * FROM (VALUES
       (ARRAY[a,x,b],2300,10),(ARRAY[x,p,x],2100,10),
       (ARRAY[x,p,c],1800,180),(ARRAY[y,p,x],1600,10)) v(ids,r,d)

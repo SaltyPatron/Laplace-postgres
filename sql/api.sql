@@ -176,6 +176,8 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_forward_suffix(ids @extschema@.bl
     LANGUAGE c STABLE STRICT ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_forward_suffix';
 
+-- A role vote is an aggregate. A finite fan is an assertion that each
+-- requested holder class fits, with error 54000 on overflow. NULL reads all.
 CREATE OR REPLACE FUNCTION @extschema@.laplace_roles_of(left_ids @extschema@.blake3[], right_ids @extschema@.blake3[], fan bigint DEFAULT NULL,
     OUT ordinal bigint, OUT entity @extschema@.blake3, OUT path @extschema:postgis@.geometry) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
