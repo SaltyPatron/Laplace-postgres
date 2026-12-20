@@ -214,6 +214,11 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_coords(ids @extschema@.bla
     LANGUAGE c STABLE STRICT ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_entity_coords';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_points(ids @extschema@.blake3[],
+    OUT ordinal bigint, OUT id @extschema@.blake3, OUT x double precision, OUT y double precision, OUT z double precision, OUT m double precision) RETURNS SETOF record
+    LANGUAGE c STABLE STRICT ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_entity_points';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_present_trunks(ids @extschema@.blake3[],
     OUT ordinal bigint, OUT id @extschema@.blake3) RETURNS SETOF record
     LANGUAGE c STABLE STRICT ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE

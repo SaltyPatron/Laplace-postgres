@@ -69,6 +69,15 @@ BEGIN
     IS DISTINCT FROM ARRAY[1,3]::bigint[] THEN
   RAISE EXCEPTION 'stored-row request positions or absent IDs changed';
  END IF;
+ IF (SELECT array_agg(ordinal ORDER BY ordinal) FROM laplace_entity_points(requested))
+    IS DISTINCT FROM ARRAY[1,3]::bigint[]
+ OR EXISTS (SELECT FROM laplace_entity_points(requested) p
+            FULL JOIN laplace_entity_coords(requested) c USING (ordinal)
+            WHERE (p.id,p.x,p.y,p.z,p.m) IS DISTINCT FROM (c.id,c.x,c.y,c.z,c.m))
+ OR EXISTS (SELECT FROM laplace_entity_points(ARRAY[]::blake3[]))
+ OR EXISTS (SELECT FROM laplace_entity_points(NULL)) THEN
+  RAISE EXCEPTION 'point-only lookup changed form or input positions';
+ END IF;
  IF EXISTS(SELECT FROM laplace_entities(requested) r JOIN entity e ON e.id=r.id
            LEFT JOIN LATERAL (SELECT max(tier) AS tier FROM physicality WHERE entity=e.id) ph ON true
            WHERE r.tier<>ph.tier OR r.hilbert<>e.hilbert OR r.mask<>e.mask

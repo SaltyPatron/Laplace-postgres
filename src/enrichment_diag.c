@@ -500,7 +500,7 @@ Datum laplace_merge_diagnostics(PG_FUNCTION_ARGS)
         }
         if (e_probe.n > 0) {
             struct { MemoryContext ctx; lp_idmap *map; } ectx = {diag_ctx, erec_map};
-            lp_pg_lookup_entity_coords(e_probe.v, e_probe.n, diag_entity_rec_cb, &ectx);
+            lp_pg_lookup_entity_coords_ex(e_probe.v, e_probe.n, false, diag_entity_rec_cb, &ectx);
         }
         lp_vec_free(&e_probe);
 

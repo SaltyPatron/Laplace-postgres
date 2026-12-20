@@ -70,6 +70,7 @@ laplace_edr4d	false
 laplace_enrich_stage	false
 laplace_entities	false
 laplace_entity_coords	false
+laplace_entity_points	false
 laplace_entity_tier_count	false
 laplace_entity_tier_sample	false
 laplace_estate_summary	false

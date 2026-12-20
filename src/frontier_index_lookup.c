@@ -776,6 +776,34 @@ Datum laplace_entity_coords(PG_FUNCTION_ARGS)
     return (Datum)0;
 }
 
+/* Form readers only need the point. Resolving tier here would copy every
+ * matching tuple and visit physicality for each batch of entity hits. */
+static void sql_entity_point_emit(int64 ordinal, const lp_id *id, int16 tier, Datum coord, int64 hilbert, void *context)
+{
+    PresenceOutput *out = context;
+    Geo g = geo_of(coord);
+    const double *p = xyzm(&g);
+    Datum v[6] = {Int64GetDatum(ordinal + 1), id_datum(id),
+                  Float8GetDatum(p[0]), Float8GetDatum(p[1]), Float8GetDatum(p[2]), Float8GetDatum(p[3])};
+    bool n[6] = {false};
+    (void)tier;
+    (void)hilbert;
+    set_put(out->fcinfo, out->output, out->descriptor, v, n);
+    pfree(DatumGetPointer(v[1]));
+}
+
+PG_FUNCTION_INFO_V1(laplace_entity_points);
+Datum laplace_entity_points(PG_FUNCTION_ARGS)
+{
+    PresenceOutput out = {.fcinfo = fcinfo};
+    out.output = set_begin(fcinfo, "laplace_entity_points", &out.descriptor);
+    int count;
+    lp_id *ids = ids_of(PG_GETARG_ARRAYTYPE_P(0), &count);
+    if (count > 0) lp_pg_lookup_entity_coords_ex(ids, (size_t)count, false, sql_entity_point_emit, &out);
+    pfree(ids);
+    return (Datum)0;
+}
+
 void lp_pg_read_attestation_pk(const lp_id *claims, int n, const lp_idmap *roots, PgAttrRows *out, lp_idmap *witnesses)
 {
     lp_pg_read_attestation_pk_present(claims, n, roots, out, witnesses, NULL);
