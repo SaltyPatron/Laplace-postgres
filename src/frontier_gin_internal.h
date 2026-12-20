@@ -30,6 +30,8 @@
 typedef struct { uint64 epoch, held[2]; int head; } HolderKey;
 typedef struct { uint64 epoch[2], sent[2], nom_epoch[2], nominated[2]; int head, floor; } ClaimKey;
 typedef bool (*ContainerVisit)(TupleTableSlot *slot, void *context);
+void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
+                         const lp_id *scope, int nscope, double *contrast);
 
 static inline Datum lp_pg_gin_path_member_key(const lp_id *id)
 {

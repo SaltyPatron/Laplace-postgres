@@ -72,6 +72,8 @@ add_library(laplace_pg MODULE
   src/frontier_gin_held.c
   src/frontier_gin_claims.c
   src/frontier_gin_salience.c
+  src/frontier_gin_loss.c
+  src/frontier_witness.c
   src/enrichment.c
   src/enrichment_merge.c
   src/enrichment_diag.c

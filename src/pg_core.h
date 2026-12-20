@@ -285,6 +285,8 @@ void lp_pg_solve_scoped_standings(const lp_id *claims, int n, Oid idarr,
                                   const lp_id *witnesses, int nwitnesses, lp_idmap *out);
 void lp_pg_filter_witness_entities(const lp_id *entities, size_t count,
                                    const lp_id *witnesses, int nwitnesses, bool *allowed);
+void lp_pg_filter_witness_ancestors(const lp_id *entities, size_t count,
+                                    const lp_id *witnesses, int nwitnesses, bool *allowed);
 void lp_pg_truncate_rel(Oid rel1, Oid rel2);
 
 typedef struct PgSalience {

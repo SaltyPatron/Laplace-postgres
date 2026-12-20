@@ -236,6 +236,21 @@ BEGIN
     RAISE EXCEPTION 'explicit empty scope leaked loss_contrast=%', lc_iso;
   END IF;
 
+  -- An indirectly attested loss above a deep chain. The witness also
+  -- has an unrelated spelling path, which cannot prove a negative.
+  w_f := pg_temp.make_word('saldeep');
+  claim_id := pg_temp.put_node(ARRAY[w_f,w_good],ARRAY[m_loss,1],c_mask);
+  FOR i IN 1..7 LOOP
+    claim_id := pg_temp.put_node(ARRAY[claim_id,sp]);
+  END LOOP;
+  INSERT INTO attestation(claim,witness,lineage,games,tokens,score,"position",trust)
+    VALUES (claim_id,w_tc,NULL,1,1,0,1,1);
+  SELECT loss_contrast INTO lc_bad FROM laplace_salience(ARRAY[w_f],ARRAY[w_tc]);
+  SELECT loss_contrast INTO lc_iso FROM laplace_salience(ARRAY[w_f],ARRAY[w_empty]);
+  IF lc_bad IS DISTINCT FROM 0.5 OR lc_iso IS DISTINCT FROM 0.0 THEN
+    RAISE EXCEPTION 'deep witness provenance lost or leaked (%, %)', lc_bad, lc_iso;
+  END IF;
+
   -- Salience-weighted centroid in laplace_couple GiST k=1 (using target_t3 placed at salience centroid without changing df)
   t_b := pg_temp.make_word(repeat(chr(9889), 12) || 'asllight' || repeat(chr(9889), 12));
   t_a := pg_temp.put_node(
@@ -272,6 +287,51 @@ BEGIN
     FROM pg_stat_xact_all_tables WHERE relname LIKE 'physicality%';
   IF seq_after <> seq_before THEN
     RAISE EXCEPTION 'laplace_salience triggered physicality seq_scan (% -> %)', seq_before, seq_after;
+  END IF;
+END $$;
+
+-- Neither a high posting count nor earlier out-of-scope testimony can
+-- erase the only admissible negative. Vary work_mem across a sort spill.
+DO $$
+DECLARE
+  common blake3 := pg_temp.make_word('salcommon');
+  rare blake3 := pg_temp.make_word('salrare');
+  other blake3 := pg_temp.make_word('saloutside');
+  target blake3 := pg_temp.make_word('salinside');
+  bits bigint := laplace_mask_slot('kind','claim');
+  initial_mem text := current_setting('work_mem');
+  before_seq bigint;
+  losses double precision[];
+  resident double precision[];
+BEGIN
+  CREATE TEMP TABLE sal_claims ON COMMIT DROP AS
+    SELECT i, parts, laplace_compose(parts) AS claim,
+           ST_GeomFromEWKB((SELECT laplace_centroid4d_ewkb(
+             coalesce(e.coord, ST_GeomFromEWKB(laplace_cp_coord_ewkb(laplace_codepoint(x)))))
+             FROM unnest(parts) x LEFT JOIN entity e ON e.id=x)) AS point
+    FROM (SELECT i, ARRAY[common,laplace_cp_id(20000+i)] ||
+            CASE WHEN i>4032 THEN ARRAY[rare] ELSE '{}'::blake3[] END AS parts
+          FROM generate_series(1,4097) i) input;
+  INSERT INTO entity(id,coord,hilbert,mask)
+    SELECT claim,point,laplace_hilbert4(point),bits FROM sal_claims;
+  INSERT INTO physicality(entity,tier,path,mask)
+    SELECT claim,3::smallint,laplace_path(parts),bits FROM sal_claims ORDER BY i;
+  INSERT INTO attestation(claim,witness,lineage,games,tokens,score,"position",trust)
+    SELECT claim,CASE WHEN i=4097 THEN target ELSE other END,NULL,1,1,
+           CASE WHEN i=4097 THEN 0.0 ELSE 1.0 END,i,1.0 FROM sal_claims;
+  SELECT coalesce(sum(seq_scan),0) INTO before_seq FROM pg_stat_xact_all_tables WHERE relname LIKE 'physicality%';
+  PERFORM set_config('work_mem','64kB',true);
+  SELECT array_agg(loss_contrast ORDER BY id) INTO losses
+    FROM laplace_salience(ARRAY[common,rare], ARRAY[target]);
+  PERFORM set_config('work_mem','16MB',true);
+  SELECT array_agg(loss_contrast ORDER BY id) INTO resident
+    FROM laplace_salience(ARRAY[common,rare], ARRAY[target]);
+  PERFORM set_config('work_mem',initial_mem,true);
+  IF losses IS DISTINCT FROM ARRAY[0.5,0.5]::double precision[] OR resident IS DISTINCT FROM losses THEN
+    RAISE EXCEPTION 'late loss evidence changed by degree or memory (%, %)', losses, resident;
+  END IF;
+  IF (SELECT coalesce(sum(seq_scan),0) FROM pg_stat_xact_all_tables WHERE relname LIKE 'physicality%') <> before_seq THEN
+    RAISE EXCEPTION 'wide loss probe used a sequential physicality scan';
   END IF;
 END $$;
 

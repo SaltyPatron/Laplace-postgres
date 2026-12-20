@@ -2,9 +2,8 @@
  * (lp_pg_salience, laplace_salience). */
 #include "frontier_gin_internal.h"
 
-/* Microsecond trajectory salience over physicality_paths GIN + LineStringZM
- * (continuous self-information I(e), local span contraction / PMI, and
- * M-outcome / attestation WIN vs LOSS differential), zero heap/TOAST scans. */
+/* Form and posting statistics feed salience. Outcome evidence uses
+ * indexed, visible trajectory rows independently of posting estimates. */
 static bool sal_is_glue(const lp_tier0_record *t0, const lp_layout *flags,
                         const lp_field *gc, const lp_field *ws, int32 ws_yes,
                         bool has_crlf, const lp_id *crlf, const lp_id *id)
@@ -49,7 +48,6 @@ static int64 sal_tbm_intersect_count(const TIDBitmap *a, const TIDBitmap *b, Siz
 }
 
 typedef struct { int ua, ub; int64 co; bool stored; } SalPair;
-typedef struct { lp_id entity; Datum path; } SalHolder;
 
 static uint32 sal_simple_lower(uint32 cp)
 {
@@ -127,55 +125,6 @@ static void sal_t1_path_visit(const lp_id *id, Datum path, Datum mask, void *con
 
     if (verts != stack_v) pfree(verts);
     if ((Pointer)det != DatumGetPointer(path)) pfree(det);
-}
-enum { SAL_LOSS_PER_KEY = 64 };
-typedef struct {
-    lp_idmap *wanted;
-    lp_idmap *holders;
-    lp_mask bits;
-    AttrNumber id_att, path_att, mask_att;
-    MemoryContext hctx;
-    size_t saturated;
-} SalLossCollect;
-
-static bool sal_loss_visit(TupleTableSlot *slot, void *context)
-{
-    SalLossCollect *lc = context;
-    bool missing = false;
-    if (lc->bits) {
-        Datum mv = slot_getattr(slot, lc->mask_att, &missing);
-        if (missing || (lp_pg_phys_mask_w0(mv) & lc->bits) != lc->bits) return true;
-    }
-    Datum ev = slot_getattr(slot, lc->id_att, &missing);
-    if (missing) return true;
-    const lp_id *eid = (const lp_id *)DatumGetPointer(ev);
-    Datum pv = slot_getattr(slot, lc->path_att, &missing);
-    if (missing) return true;
-    bytea *det = (bytea *)PG_DETOAST_DATUM(pv);
-    Geo g = geo_of(PointerGetDatum(det));
-    bool any_active = false;
-    for (size_t i = 0; i < g.p.n; i++) {
-        lp_id cid = lp_path_id(g.p, i);
-        int64 at = lp_idmap_find(lc->wanted, &cid);
-        if (at >= 0) {
-            HolderKey *hk = lp_idmap_at(lc->wanted, (size_t)at);
-            if (hk->held[0] >= SAL_LOSS_PER_KEY) continue;
-            any_active = true;
-            if (++hk->held[0] == SAL_LOSS_PER_KEY) lc->saturated++;
-        }
-    }
-    if (!any_active) return lc->saturated < lp_idmap_count(lc->wanted);
-    bool fresh = false;
-    size_t h_at = lp_idmap_put(lc->holders, eid, &fresh);
-    if (fresh) {
-        Size sz = VARSIZE_ANY(det);
-        bytea *copy = MemoryContextAlloc(lc->hctx, sz);
-        memcpy(copy, det, sz);
-        SalHolder *sh = lp_idmap_at(lc->holders, h_at);
-        sh->entity = *eid;
-        sh->path = PointerGetDatum(copy);
-    }
-    return lc->saturated < lp_idmap_count(lc->wanted);
 }
 
 void lp_pg_salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope, PgSalience *out)
@@ -631,198 +580,8 @@ void lp_pg_salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope, 
         eff_info[u] = -log2((double)(eff_df[u] + 1) / (double)(total + 1));
     }
 
-    /* Loss contrast over bounded claim & physicality_assertions holders + attestation fallback. */
-    if (ng > 0 && (!scope || nscope > 0)) {
-        const char *selected[] = { "entity", "path", "mask" }, *path_col = NULL;
-        Relation loss_parent = lp_pg_read_parent(phys_oid, &path_col, selected, lengthof(selected));
-        AttrNumber id_att = get_attnum(phys_oid, "entity");
-        AttrNumber p_att = get_attnum(phys_oid, "path");
-        AttrNumber m_att = get_attnum(phys_oid, "mask");
-        MemoryContext hctx = AllocSetContextCreate(CurrentMemoryContext, "SalienceLoss", ALLOCSET_DEFAULT_SIZES);
-        lp_idmap *wanted_c = lp_idmap_sized(sizeof(HolderKey));
-        lp_idmap *wanted_a = lp_idmap_sized(sizeof(HolderKey));
-        lp_idmap *holders = lp_idmap_sized(sizeof(SalHolder));
-        lp_idmap *scope_map = nscope > 0 ? lp_idmap_new() : NULL;
-        double *win_w = palloc0(sizeof(double) * (size_t)nu);
-        double *loss_w = palloc0(sizeof(double) * (size_t)nu);
-
-        PG_TRY(); {
-            for (int u = 0; u < nu; u++) {
-                if (u_glue[u] || df[u] <= 0 || df[u] > 4096) continue;
-                bool fr;
-                HolderKey *kc = lp_idmap_get(wanted_c, &u_ids[u], &fr);
-                if (fr) memset(kc, 0, sizeof(*kc));
-                HolderKey *ka = lp_idmap_get(wanted_a, &u_ids[u], &fr);
-                if (fr) memset(ka, 0, sizeof(*ka));
-            }
-            if (scope_map) for (int s = 0; s < nscope; s++) lp_idmap_put(scope_map, &scope[s], NULL);
-
-            if (lp_idmap_count(wanted_c) > 0) {
-                uint64 nom_cap = (UINT64_C(2) << 60) | SAL_LOSS_PER_KEY;
-                SalLossCollect lc = { wanted_c, holders, lp_pg_kind_mask(LP_KIND_CLAIM), id_att, p_att, m_att, hctx, 0 };
-                lp_pg_gin_scan_container_rows(loss_parent, path_col, wanted_c, 3, NULL, false, 0, NULL, lc.bits, false, nom_cap, min_active_tier, -1, sal_loss_visit, &lc);
-
-                lc.wanted = wanted_a;
-                lc.saturated = 0;
-                lc.bits = 0;
-                lp_pg_gin_scan_container_rows(loss_parent, path_col, wanted_a, 3, NULL, false, 0, NULL, 0, true, nom_cap, min_active_tier, -1, sal_loss_visit, &lc);
-            }
-
-            size_t nh = lp_idmap_count(holders);
-            if (nh > 0) {
-                bool *h_allow = palloc(sizeof(bool) * nh);
-                bool *h_has_path_out = palloc0(sizeof(bool) * nh);
-                for (size_t h = 0; h < nh; h++) {
-                    SalHolder *sh = lp_idmap_at(holders, h);
-                    Geo g = geo_of(sh->path);
-                    if (g.p.n == 0) continue;
-                    lp_vertex stack_v[64];
-                    lp_vertex *verts = g.p.n <= 64 ? stack_v : palloc(sizeof(lp_vertex) * g.p.n);
-                    size_t nv = lp_path_decode(g.p, verts, g.p.n);
-                    for (size_t v = 0; v < nv; v++) {
-                        if (verts[v].said == LP_SAID_RECORD || verts[v].said == LP_SAID_CLAIM || verts[v].outcome != 0) {
-                            h_has_path_out[h] = true;
-                            break;
-                        }
-                    }
-                    if (verts != stack_v) pfree(verts);
-                }
-                if (nscope > 0) {
-                    lp_id *h_ids = palloc(sizeof(lp_id) * nh);
-                    size_t *h_map = palloc(sizeof(size_t) * nh);
-                    size_t n_filter = 0;
-                    for (size_t h = 0; h < nh; h++) {
-                        if (h_has_path_out[h]) {
-                            h_ids[n_filter] = ((SalHolder *)lp_idmap_at(holders, h))->entity;
-                            h_map[n_filter] = h;
-                            n_filter++;
-                        } else {
-                            h_allow[h] = true;
-                        }
-                    }
-                    if (n_filter > 0) {
-                        bool *f_allow = palloc(sizeof(bool) * n_filter);
-                        lp_pg_filter_witness_entities(h_ids, n_filter, scope, nscope, f_allow);
-                        for (size_t i = 0; i < n_filter; i++) h_allow[h_map[i]] = f_allow[i];
-                        pfree(f_allow);
-                    }
-                    pfree(h_map);
-                    pfree(h_ids);
-                } else {
-                    for (size_t h = 0; h < nh; h++) h_allow[h] = true;
-                }
-                pfree(h_has_path_out);
-
-                lp_id *all_claims = palloc(sizeof(lp_id) * nh);
-                int n_all = 0;
-                lp_idmap *h_claim_map = lp_idmap_sized(sizeof(size_t));
-                for (size_t h = 0; h < nh; h++) {
-                    if (!h_allow[h]) continue;
-                    SalHolder *sh = lp_idmap_at(holders, h);
-                    all_claims[n_all++] = sh->entity;
-                    size_t at = lp_idmap_put(h_claim_map, &sh->entity, NULL);
-                    *(size_t *)lp_idmap_at(h_claim_map, at) = h;
-                }
-
-                double *h_trust = palloc0(sizeof(double) * nh);
-                double *h_att_win = palloc0(sizeof(double) * nh);
-                double *h_att_loss = palloc0(sizeof(double) * nh);
-                if (n_all > 0) {
-                    PgAttrRows att_rows = { 0 };
-                    lp_pg_read_attestation_pk(all_claims, n_all, scope_map, &att_rows, NULL);
-                    for (size_t r = 0; r < att_rows.n; r++) {
-                        PgAttrRow *ar = &att_rows.v[r];
-                        int64 hm = lp_idmap_find(h_claim_map, &ar->claim);
-                        if (hm < 0) continue;
-                        size_t h = *(size_t *)lp_idmap_at(h_claim_map, (size_t)hm);
-                        double mean_s = (ar->games > 0.0) ? (ar->score / ar->games) : 0.5;
-                        if (mean_s < 0.0) mean_s = 0.0;
-                        if (mean_s > 1.0) mean_s = 1.0;
-                        double w = ar->trust > 0.0 ? ar->trust : 1.0;
-                        h_trust[h] += w;
-                        h_att_win[h] += w * mean_s;
-                        h_att_loss[h] += w * (1.0 - mean_s);
-                    }
-                    lp_vec_free(&att_rows);
-                }
-
-                for (size_t h = 0; h < nh; h++) {
-                    if (!h_allow[h]) continue;
-                    SalHolder *sh = lp_idmap_at(holders, h);
-                    Geo g = geo_of(sh->path);
-                    lp_vertex stack_v[64];
-                    lp_vertex *verts = g.p.n <= 64 ? stack_v : palloc(sizeof(lp_vertex) * g.p.n);
-                    size_t nv = lp_path_decode(g.p, verts, g.p.n);
-
-                    double p_sum = 0.0, p_cnt = 0.0;
-                    for (size_t v = 0; v < nv; v++) {
-                        if (verts[v].said == LP_SAID_RECORD || verts[v].said == LP_SAID_CLAIM || verts[v].outcome != 0) {
-                            double sc = lp_outcome_score(verts[v].outcome, verts[v].spare);
-                            double run = verts[v].run ? (double)verts[v].run : 1.0;
-                            p_sum += sc * run;
-                            p_cnt += run;
-                        }
-                    }
-
-                    bool seen_u_stack[64];
-                    bool *seen_u = nu <= 64 ? seen_u_stack : palloc0(sizeof(bool) * (size_t)nu);
-                    if (nu <= 64) memset(seen_u, 0, sizeof(bool) * (size_t)nu);
-
-                    if (p_cnt > 0.0) {
-                        double p_mean = p_sum / p_cnt;
-                        double hw = h_trust[h] > 0.0 ? h_trust[h] : 1.0;
-                        for (size_t v = 0; v < nv; v++) {
-                            int64 u_at = lp_idmap_find(umap, &verts[v].id);
-                            if (u_at < 0) continue;
-                            int u = *(int *)lp_idmap_at(umap, (size_t)u_at);
-                            if (u_glue[u] || seen_u[u]) continue;
-                            seen_u[u] = true;
-                            double u_score = p_mean;
-                            if (verts[v].said == LP_SAID_RECORD || verts[v].said == LP_SAID_CLAIM || verts[v].outcome != 0)
-                                u_score = lp_outcome_score(verts[v].outcome, verts[v].spare);
-                            if (u_score < 0.0) u_score = 0.0;
-                            if (u_score > 1.0) u_score = 1.0;
-                            win_w[u] += hw * u_score;
-                            loss_w[u] += hw * (1.0 - u_score);
-                        }
-                    } else if (h_att_win[h] + h_att_loss[h] > 0.0) {
-                        for (size_t v = 0; v < nv; v++) {
-                            int64 u_at = lp_idmap_find(umap, &verts[v].id);
-                            if (u_at < 0) continue;
-                            int u = *(int *)lp_idmap_at(umap, (size_t)u_at);
-                            if (u_glue[u] || seen_u[u]) continue;
-                            seen_u[u] = true;
-                            win_w[u] += h_att_win[h];
-                            loss_w[u] += h_att_loss[h];
-                        }
-                    }
-
-                    if (seen_u != seen_u_stack) pfree(seen_u);
-                    if (verts != stack_v) pfree(verts);
-                }
-
-                lp_idmap_free(h_claim_map);
-                pfree(all_claims);
-                pfree(h_trust);
-                pfree(h_att_win);
-                pfree(h_att_loss);
-                pfree(h_allow);
-            }
-
-            for (int u = 0; u < nu; u++) {
-                double d = win_w[u] + loss_w[u];
-                loss_c[u] = d > 0.0 ? (loss_w[u] - win_w[u]) / (d + 1.0) : 0.0;
-            }
-        } PG_FINALLY(); {
-            pfree(win_w); pfree(loss_w);
-            if (scope_map) lp_idmap_free(scope_map);
-            lp_idmap_free(holders);
-            lp_idmap_free(wanted_a);
-            lp_idmap_free(wanted_c);
-            MemoryContextDelete(hctx);
-            table_close(loss_parent, NoLock);
-        } PG_END_TRY();
-    }
+    if (ng > 0 && (!scope || nscope > 0))
+        lp_pg_salience_loss(phys_oid, u_ids, nu, u_glue, scope, nscope, loss_c);
 
     table_close(phys_parent, NoLock);
 

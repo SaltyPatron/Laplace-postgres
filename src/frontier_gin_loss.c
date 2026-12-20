@@ -1,0 +1,188 @@
+/* Evidence for salience. GIN finds the union of claims and asserted paths.
+ * Sort only matching prompt positions and outcomes, so work_mem can spill
+ * without retaining whole detoasted trajectories or truncating a posting. */
+#include "frontier_gin_internal.h"
+#include "catalog/pg_operator_d.h"
+#include "utils/tuplesort.h"
+
+typedef struct { int u; double score; } LossHit;
+typedef struct {
+    lp_id id;                  /* leading bytes group the two routes by identity */
+    uint8 route;
+    bool scored;
+    int n;
+    LossHit hits[FLEXIBLE_ARRAY_MEMBER];
+} LossProjection;
+
+typedef struct {
+    Tuplesortstate *sort;
+    lp_idmap *wanted;
+    lp_mask bits;
+    AttrNumber id, path, mask;
+    bool *seen;
+} LossScan;
+
+static bool loss_project(TupleTableSlot *slot, void *context)
+{
+    LossScan *s = context;
+    bool missing;
+    if (s->bits) {
+        Datum m = slot_getattr(slot, s->mask, &missing);
+        if (missing || (lp_pg_phys_mask_w0(m) & s->bits) != s->bits) return true;
+    }
+    Datum id = slot_getattr(slot, s->id, &missing);
+    if (missing) ereport(ERROR, (errmsg("Native loss holder is null")));
+    Datum path = slot_getattr(slot, s->path, &missing);
+    if (missing) ereport(ERROR, (errmsg("Native loss path is null")));
+    Geo g = geo_of(path);
+    lp_vertex *v = palloc_array(lp_vertex, g.p.n);
+    size_t nv = lp_path_decode(g.p, v, g.p.n);
+    if (nv != g.p.n) ereport(ERROR, (errmsg("Native loss path decode failed")));
+    LossProjection *p = palloc0(add_size(offsetof(LossProjection, hits),
+        mul_size(sizeof(LossHit), Min(nv, lp_idmap_count(s->wanted)))));
+    p->id = *(const lp_id *)DatumGetPointer(id);
+    p->route = s->bits ? 0 : 1;
+    double sum = 0, weight = 0;
+    for (size_t i = 0; i < nv; i++) {
+        bool marked = v[i].said == LP_SAID_RECORD || v[i].said == LP_SAID_CLAIM || v[i].outcome != 0;
+        double score = marked ? lp_outcome_score(v[i].outcome, v[i].spare) : 0;
+        if (marked) {
+            double run = v[i].run ? (double)v[i].run : 1.0;
+            sum += score * run;
+            weight += run;
+        }
+        const int *u = lp_idmap_lookup(s->wanted, &v[i].id);
+        if (!u || s->seen[*u]) continue;
+        s->seen[*u] = true;
+        LossHit *hit = &p->hits[p->n++];
+        hit->u = *u;
+        hit->score = marked ? score : NAN;
+    }
+    if (!p->n) return true;
+    p->scored = weight > 0;
+    for (int i = 0; i < p->n; i++) {
+        LossHit *hit = &p->hits[i];
+        s->seen[hit->u] = false;
+        if (isnan(hit->score)) hit->score = p->scored ? sum / weight : 0;
+        hit->score = Min(1.0, Max(0.0, hit->score));
+    }
+    size_t bytes = offsetof(LossProjection, hits) + p->n * sizeof(LossHit);
+    tuplesort_putdatum(s->sort, PointerGetDatum(bytes_datum((const uint8 *)p, bytes)), false);
+    return true;              /* the GIN visitor resets its per-tuple context */
+}
+
+typedef struct {
+    LossProjection *p;
+    double trust, win, loss;
+    bool allowed;
+} LossRow;
+
+static void loss_reduce(lp_idmap *batch, lp_idmap *roots, const lp_id *scope, int nscope,
+                        double *win, double *loss)
+{
+    int n = (int)lp_idmap_count(batch);
+    PgAttrRows rows = {0};
+    lp_pg_read_attestation_pk(lp_idmap_keys(batch), n, roots, &rows, NULL);
+    for (size_t i = 0; i < rows.n; i++) {
+        PgAttrRow *a = &rows.v[i];
+        LossRow *r = lp_idmap_lookup(batch, &a->claim);
+        if (!r) ereport(ERROR, (errmsg("Unexpected claim in salience frontier")));
+        double mean = a->games > 0 ? a->score / a->games : 0.5;
+        mean = Min(1.0, Max(0.0, mean));
+        double w = a->trust > 0 ? a->trust : 1.0;
+        r->trust += w;
+        r->win += w * mean;
+        r->loss += w * (1.0 - mean);
+    }
+    lp_vec_free(&rows);
+    if (nscope > 0) {
+        lp_id *check = palloc_array(lp_id, n);
+        bool *allowed = palloc_array(bool, n);
+        int m = 0;
+        for (int i = 0; i < n; i++) {
+            LossRow *r = lp_idmap_at(batch, i);
+            if (r->p->scored && !r->trust) check[m++] = r->p->id;
+        }
+        if (m) lp_pg_filter_witness_ancestors(check, m, scope, nscope, allowed);
+        for (int i = 0; i < m; i++)
+            ((LossRow *)lp_idmap_lookup(batch, &check[i]))->allowed = allowed[i];
+    }
+    for (int i = 0; i < n; i++) {
+        LossRow *r = lp_idmap_at(batch, i);
+        if (nscope > 0 && !r->trust && !r->allowed) continue;
+        for (int j = 0; j < r->p->n; j++) {
+            LossHit h = r->p->hits[j];
+            double w = r->trust > 0 ? r->trust : 1.0;
+            win[h.u] += r->p->scored ? w * h.score : r->win;
+            loss[h.u] += r->p->scored ? w * (1.0 - h.score) : r->loss;
+        }
+    }
+}
+
+void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
+                         const lp_id *scope, int nscope, double *contrast)
+{
+    const char *selected[] = {"entity", "path", "mask"}, *column = NULL;
+    Relation parent = lp_pg_read_parent(phys, &column, selected, lengthof(selected));
+    MemoryContext caller = CurrentMemoryContext;
+    MemoryContext work = AllocSetContextCreate(caller, "Salience evidence", ALLOCSET_DEFAULT_SIZES);
+    MemoryContextSwitchTo(work);
+    MemoryContext buf = AllocSetContextCreate(work, "Salience batch", ALLOCSET_DEFAULT_SIZES);
+    LossScan s = {
+        .sort = tuplesort_begin_datum(BYTEAOID, ByteaLessOperator, InvalidOid, false, work_mem, NULL, TUPLESORT_NONE),
+        .wanted = lp_idmap_sized(sizeof(int)), .bits = lp_pg_kind_mask(LP_KIND_CLAIM),
+        .id = get_attnum(phys, "entity"), .path = get_attnum(phys, "path"), .mask = get_attnum(phys, "mask"),
+        .seen = palloc0_array(bool, n)
+    };
+    lp_idmap *batch = lp_idmap_sized(sizeof(LossRow));
+    lp_idmap *roots = nscope > 0 ? lp_idmap_new() : NULL;
+    PG_TRY(); {
+        double *win = palloc0_array(double, n), *loss = palloc0_array(double, n);
+        for (int i = 0; i < n; i++)
+            if (!glue[i]) *(int *)lp_idmap_get(s.wanted, &ids[i], NULL) = i;
+        for (int i = 0; i < nscope; i++) lp_idmap_put(roots, &scope[i], NULL);
+        /* Posting predictions are ranking inputs. Neither they nor the
+         * child's tier establish absence of an outcome on a parent. */
+        lp_pg_gin_scan_container_rows(parent, column, s.wanted, 3, NULL, false, 0, NULL,
+                                      s.bits, false, 0, -1, -1, loss_project, &s);
+        s.bits = 0;
+        lp_pg_gin_scan_container_rows(parent, column, s.wanted, 3, NULL, false, 0, NULL,
+                                      0, true, 0, -1, -1, loss_project, &s);
+        tuplesort_performsort(s.sort);
+        MemoryContextSwitchTo(buf);
+        lp_id last = {0};
+        bool have_last = false, missing;
+        Datum value;
+        size_t bytes = 0;
+        while (tuplesort_getdatum(s.sort, true, false, &value, &missing, NULL)) {
+            if (missing) ereport(ERROR, (errmsg("Missing salience projection")));
+            bytea *record = DatumGetByteaPP(value);
+            const char *data = VARDATA_ANY(record);
+            if (have_last && !memcmp(last.b, data, sizeof(last))) continue;
+            Size len = VARSIZE_ANY_EXHDR(record);
+            LossProjection *p = palloc(len);
+            memcpy(p, data, len);
+            last = p->id;
+            have_last = true;
+            LossRow *r = lp_idmap_get(batch, &last, NULL);
+            *r = (LossRow){.p = p};
+            bytes += len + sizeof(LossRow) + sizeof(lp_id);
+            if (bytes >= (size_t)work_mem * 1024 || lp_idmap_count(batch) == INT_MAX) {
+                loss_reduce(batch, roots, scope, nscope, win, loss);
+                lp_idmap_clear(batch);
+                MemoryContextReset(buf);
+                bytes = 0;
+            }
+        }
+        if (lp_idmap_count(batch)) loss_reduce(batch, roots, scope, nscope, win, loss);
+        for (int i = 0; i < n; i++) contrast[i] = (loss[i] - win[i]) / (loss[i] + win[i] + 1.0);
+    } PG_FINALLY(); {
+        MemoryContextSwitchTo(caller);
+        tuplesort_end(s.sort);
+        lp_idmap_free(roots);
+        lp_idmap_free(batch);
+        lp_idmap_free(s.wanted);
+        MemoryContextDelete(work);
+        table_close(parent, NoLock);
+    } PG_END_TRY();
+}
