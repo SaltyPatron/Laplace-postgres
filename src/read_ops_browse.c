@@ -86,8 +86,31 @@ static inline bool browse_mask_ok(const BrowseFilter *f, int64 mask)
 }
 
 typedef struct {
+    const uint8_t *text;
+    const lp_layout *flags;
+    const lp_field *whitespace;
+    uint32_t yes;
+    lp_idmap *cands;
+} BrowseSegments;
+
+/* A trunk's children can be codepoints or whole sentences. Word occurrences
+ * come from the decomposer at every height. Layout stays in the root ID. */
+static void browse_segment(void *sink, size_t offset, size_t length, const lp_ref *value)
+{
+    BrowseSegments *s = sink;
+    size_t pos = 0;
+    uint32_t cp;
+    while (pos < length && lp_utf8_next(s->text + offset, length, &pos, &cp)) {
+        if (lp_flags_get(s->flags, cp, s->whitespace) == s->yes) continue;
+        bool fresh;
+        BrowseCand *bc = lp_idmap_get(s->cands, &value->id, &fresh);
+        if (fresh) *bc = (BrowseCand){.id=value->id, .match_kind=BROWSE_KIND_CONSTITUENT};
+        break;
+    }
+}
+
+typedef struct {
     lp_idmap *cands; /* lp_id -> BrowseCand */
-    double sal_score;
     const BrowseFilter *filter;
 } BrowseHolderCollect;
 
@@ -102,9 +125,43 @@ static void browse_holder_hit(const PgHolderHit *hit, void *context)
         memset(bc, 0, sizeof(*bc));
         bc->id = hit->entity;
         bc->tier = hit->tier;
-        bc->sal_score = c->sal_score;
         bc->match_kind = BROWSE_KIND_MEMBER;
     }
+}
+
+static void browse_discover_holders(lp_idmap *cands, const BrowseFilter *filter)
+{
+    size_t n = lp_idmap_count(cands);
+    if (n > INT_MAX || n > MaxAllocSize / sizeof(lp_id))
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("Browse input exceeds key array capacity")));
+    /* Holder insertion can grow the candidate map. Keep its input independent. */
+    lp_id *ids = palloc(n * sizeof(*ids));
+    memcpy(ids, lp_idmap_keys(cands), n * sizeof(*ids));
+    /* Only constituents are ordered by salience. For a single word every
+     * holder has the same match class, so no posting count is needed. */
+    bool rank_constituents = false;
+    for (size_t i = 0; i < n; i++) {
+        const BrowseCand *bc = lp_idmap_at(cands, i);
+        if (bc->match_kind == BROWSE_KIND_CONSTITUENT) {
+            rank_constituents = true;
+            break;
+        }
+    }
+    if (rank_constituents) {
+        PgSalience *sal = palloc0_array(PgSalience, n);
+        lp_pg_salience(ids, (int)n, NULL, 0, sal);
+        for (size_t j = 0; j < n; j++) {
+            BrowseCand *candidate = lp_idmap_lookup(cands, &ids[j]);
+            if (candidate->match_kind == BROWSE_KIND_CONSTITUENT)
+                candidate->sal_score = sal[j].salience;
+        }
+        pfree(sal);
+    }
+    /* One union, one visit per holder. Pagination is applied to the sorted
+     * qualified set and cannot affect which paths enter it. */
+    BrowseHolderCollect hc = {cands, filter};
+    lp_pg_holders_direct(ids, (int)n, NULL, 0, false, -1, -1, 3, 0, 0, browse_holder_hit, &hc);
+    pfree(ids);
 }
 
 static bool ascii_is_ws_only(const char *s, size_t len)
@@ -308,22 +365,18 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                 BrowseCand *bc = lp_idmap_get(cand_map, &hex_id, NULL);
                 memset(bc, 0, sizeof(*bc));
                 bc->id = hex_id;
-                bc->sal_score = 1e6;
                 bc->match_kind = BROWSE_KIND_EXACT;
             } else {
                 lp_text *tx = lp_pg_text_context();
-                lp_id exact_id = { { 0 } };
-                bool has_exact = lp_text_id(tx, prefix, (size_t)prefix_len, &exact_id);
-                lp_vec(lp_id) lookup_ids = { 0 };
-
-                if (has_exact) {
-                    BrowseCand *bc = lp_idmap_get(cand_map, &exact_id, NULL);
-                    memset(bc, 0, sizeof(*bc));
-                    bc->id = exact_id;
-                    bc->sal_score = 1e6;
-                    bc->match_kind = BROWSE_KIND_EXACT;
-                    lp_push(&lookup_ids, exact_id);
-                }
+                const lp_layout *flags = lp_pg_flags();
+                const lp_field *ws = flags ? lp_flags_field(flags, "White_Space") : NULL;
+                int32 yes = ws ? lp_flags_value(flags, ws, "Yes") : -1;
+                if (ws && yes < 0) yes = lp_flags_value(flags, ws, "Y");
+                if (yes < 0) ereport(ERROR, (errmsg("Missing Unicode White_Space property")));
+                BrowseSegments segments = {(const uint8_t *)prefix, flags, ws, (uint32_t)yes, cand_map};
+                lp_ref root = lp_text_segments(tx, segments.text, (size_t)prefix_len, browse_segment, &segments);
+                BrowseCand *exact = lp_idmap_get(cand_map, &root.id, NULL);
+                *exact = (BrowseCand){.id=root.id, .match_kind=BROWSE_KIND_EXACT};
 
                 /* Case variants (lowercase, Titlecase, UPPERCASE) preserving pure BLAKE3 identity. */
                 char *vbuf = palloc((Size)prefix_len + 1);
@@ -337,69 +390,19 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                     vbuf[prefix_len] = '\0';
                     lp_id vid;
                     if (lp_text_id(tx, vbuf, (size_t)prefix_len, &vid) &&
-                        (!has_exact || !lp_id_eq(&vid, &exact_id))) {
+                        !lp_id_eq(&vid, &root.id)) {
                         bool fresh = false;
                         BrowseCand *bc = lp_idmap_get(cand_map, &vid, &fresh);
-                        if (fresh) {
+                        if (fresh || bc->match_kind == BROWSE_KIND_CONSTITUENT) {
                             memset(bc, 0, sizeof(*bc));
                             bc->id = vid;
-                            bc->sal_score = 5e5;
                             bc->match_kind = BROWSE_KIND_CASE_VARIANT;
-                            lp_push(&lookup_ids, vid);
                         }
                     }
                 }
                 pfree(vbuf);
 
-                /* UAX #29 segments for multi-word queries. */
-                lp_ref seg_stack[64];
-                size_t nseg = 0;
-                (void)lp_text_parts(tx, (const uint8_t *)prefix, (size_t)prefix_len, seg_stack, 64, &nseg);
-                if (nseg > 1) {
-                    size_t take = Min(nseg, (size_t)64);
-                    for (size_t i = 0; i < take; i++) {
-                        if (lp_idmap_find(cand_map, &seg_stack[i].id) >= 0) continue;
-                        int32 cp = lp_tier0_codepoint(lp_pg_tier0(), &seg_stack[i].id);
-                        if (cp >= 0 && (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r')) continue;
-                        bool fresh = false;
-                        BrowseCand *bc = lp_idmap_get(cand_map, &seg_stack[i].id, &fresh);
-                        if (fresh) {
-                            memset(bc, 0, sizeof(*bc));
-                            bc->id = seg_stack[i].id;
-                            bc->match_kind = BROWSE_KIND_CONSTITUENT;
-                            lp_push(&lookup_ids, seg_stack[i].id);
-                        }
-                    }
-                }
-
-                /* Compute salience over lookup_ids and select salient members for GIN holder discovery. */
-                if (lookup_ids.n > 0) {
-                    size_t nl = lp_ids_unique(lookup_ids.v, lookup_ids.n);
-                    PgSalience *sal = palloc0(sizeof(PgSalience) * nl);
-                    lp_pg_salience(lookup_ids.v, (int)nl, NULL, 0, sal);
-                    double max_sal = 0.0;
-                    for (size_t i = 0; i < nl; i++) {
-                        if (sal[i].salience > max_sal) max_sal = sal[i].salience;
-                        BrowseCand *bc = lp_idmap_lookup(cand_map, &lookup_ids.v[i]);
-                        if (bc && bc->match_kind == BROWSE_KIND_CONSTITUENT)
-                            bc->sal_score = sal[i].salience;
-                    }
-                    lp_vec(lp_id) salient_ids = { 0 };
-                    for (size_t i = 0; i < nl; i++) {
-                        if (nl <= 1 || max_sal <= 0.0 || sal[i].salience >= 0.40 * max_sal)
-                            lp_push(&salient_ids, lookup_ids.v[i]);
-                    }
-                    pfree(sal);
-
-                    if (salient_ids.n > 0) {
-                        int64 holder_cap = Max((int64)256, (int64)need * 8);
-                        BrowseHolderCollect hc = { cand_map, max_sal, &filter };
-                        lp_pg_holders_direct(salient_ids.v, (int)salient_ids.n, NULL, 0,
-                                             true, -1, holder_cap, 3, 0, 0, browse_holder_hit, &hc);
-                    }
-                    lp_vec_free(&salient_ids);
-                }
-                lp_vec_free(&lookup_ids);
+                browse_discover_holders(cand_map, &filter);
             }
 
             /* Batch-verify entity existence, tier, mask, and consensus standing. */

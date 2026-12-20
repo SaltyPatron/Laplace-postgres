@@ -320,6 +320,14 @@ BEGIN
     RAISE EXCEPTION 'laplace_browse_entities prefix lookup failed (exact=%, var=%)', n_exact, n_var;
   END IF;
 
+  -- Repeated words must not crowd a later segment out of discovery.
+  IF NOT EXISTS (
+      SELECT FROM public.laplace_browse_entities(NULL, NULL,
+        repeat(tag || 'quasar ', 65) || tag || 'pancake', 25, 0, 160)
+      WHERE id=blake3_send(w_b) AND match_kind='constituent') THEN
+    RAISE EXCEPTION 'late query segment disappeared from browse';
+  END IF;
+
   SELECT count(*) INTO n_mask
     FROM public.laplace_browse_entities(NULL, ARRAY[laplace_bank_bit('kind', 'claim')::int4], NULL, 25, 0, 160)
    WHERE (mask & c_mask) <> 0;
