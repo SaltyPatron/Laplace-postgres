@@ -2,6 +2,7 @@
  * (lp_pg_lookup_containers, laplace_containers, laplace_holders,
  *  laplace_holder_counts, laplace_holders_with_standings). */
 #include "frontier_gin_internal.h"
+#include "portability/instr_time.h"
 
 /* GIN is the retained containment access contract, just as the primary index
  * is the retained identity access contract. Unknown SPI array sizes can
@@ -104,6 +105,20 @@ static bool container_endpoint_matches(TupleTableSlot *slot,AttrNumber path,lp_i
  * Endpoint seeks union existing first/last postings into one bounded bitmap;
  * they never acquire all the text parents of a common predicate or word.
  * Array windows are transport bounds; lossy rechecks use the complete set. */
+/* One overlap probe per bounded frontier, not one SQL executor per key or
+ * partition. Per-part mode preserves request occurrences. A cap classifies
+ * each key's claim and observation sets independently: a saturated set emits
+ * one hub marker and none of whichever rows the heap happened to return. */
+typedef struct {
+    PresenceOutput output;lp_idmap *wanted,*required,*seen;int *links;
+    AttrNumber id,path,tier,mask;int floor,ceil,kinds,endpoint;bool per_part,count_only;int64 cap;lp_mask bits;
+    uint64 epoch,required_epoch,saturated,retired;Tuplestorestate *pending;MemoryContext owner;
+    void (*emit_hit)(const PgHolderHit *hit,Datum mask,void *ctx);
+    void *emit_ctx;
+    int64 *claim_counts;
+    bool preview;
+} HolderRead;
+static bool holder_row(TupleTableSlot *slot,void *context);
 static bool key_active(lp_idmap *wanted,size_t at,uint64 h_kinds,uint64 nom_cap,int dir){
     if(h_kinds){const HolderKey *hk=lp_idmap_at(wanted,at);return ((h_kinds&1) && hk->held[1]<nom_cap) || ((h_kinds&2) && hk->held[0]<nom_cap);}
     return ((const ClaimKey *)lp_idmap_at(wanted,at))->nominated[dir]<nom_cap;
@@ -145,9 +160,19 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
     for(int bit=0;bit<64;bit++)if(bits&(UINT64_C(1)<<bit))mask_values[nbits++]=Int16GetDatum((int16)bit);
     ArrayType *mask_keys=nbits?construct_array(mask_values,nbits,INT2OID,2,true,TYPALIGN_SHORT):NULL;
     uint64 h_kinds=nom_cap>>60;nom_cap&=(UINT64_C(1)<<60)-1;
-    bool chunked_or=(!nom_cap && !indexed_opposite && !required_keys && (endpoint!=0 || strategy==3) && unique>64);
+    /* Fan governs qualification after the bitmap. It cannot determine how many
+     * posting lists GIN merges at once. A capped scan must keep the map order
+     * for key_active(), including independent first/last saturation. */
+    const size_t merge_width=64;
+    /* Intersect the required posting set once per tier. Giving GIN a
+     * large OR and a required key in one scan made it walk the full
+     * array for every match. Both bitmaps recheck against the full sets. */
+    bool intersect=required_keys && strategy==3 && !indexed_opposite && !nom_cap &&
+                   !endpoint && unique>merge_width && visit==holder_row;
+    bool chunked_or=(!indexed_opposite && (!required_keys || intersect) &&
+                     (endpoint!=0 || strategy==3) && unique>merge_width);
     lp_id *sorted_wanted=NULL;
-    if(chunked_or){
+    if(chunked_or && !nom_cap){
         sorted_wanted=palloc_extended(sizeof(lp_id)*unique,MCXT_ALLOC_HUGE);
         memcpy(sorted_wanted,lp_idmap_keys(wanted),sizeof(lp_id)*unique);
         lp_sort(sorted_wanted,unique,sizeof(lp_id),lp_id_cmp);
@@ -155,6 +180,7 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
     ArrayType *single_keys=(!chunked_or && unique<=budget && !indexed_opposite && !nom_cap)?id_array_of(element,lp_idmap_keys(wanted),(int)unique):NULL;
     lp_id *nom_buf=(nom_cap && (endpoint || h_kinds))?palloc(sizeof(lp_id)*(1+2*Min(budget,unique))):NULL;
     Size bm_mem=Min((Size)work_mem*1024,(Size)32*1024*1024);
+    if(intersect)bm_mem/=2;
     TIDBitmap *bitmap=tbm_create(bm_mem,NULL);
     AttrNumber parent_path=get_attnum(RelationGetRelid(parent),"path");
     List *parent_predicate=NIL;
@@ -189,14 +215,14 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
         if(chunked_or){
             /* PostgreSQL GIN keyGetItem() scans O(nentries) per TID; chunking sorted OR keys
              * to 64 keeps GIN work linear in hits while preserving a single heap bitmap scan. */
-            window=64;
+            window=Min(budget,merge_width);
             if(!endpoint && strategy==3){
                 nomination=LP_PG_GIN_EXACT_OVERLAPS;
                 /* Each bitmap rescan also searches the unsorted pending list.
                  * When those repeated visits alone cost at least one pass over
                  * the entry pages, use the existing exact membership range.
                  * Never turn endpoint keys into ordinary member keys. */
-                if(unique>=LP_PG_GIN_RANGE_IDS &&
+                if(!nom_cap && unique>=LP_PG_GIN_RANGE_IDS &&
                    unique<=(MaxAllocSize-ARR_OVERHEAD_NONULLS(1))/sizeof(lp_id)){
                     GinStatsData stats;ginGetStats(index,&stats);
                     BlockNumber entries=stats.nEntryPages>1?stats.nEntryPages:RelationGetNumberOfBlocks(index);
@@ -226,7 +252,7 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             ScanKeyEntryInitialize(key+1,0,index_column,selection,array_type,index->rd_indcollation[index_column-1],get_opcode(operation),PointerGetDatum(required_keys));
         }
         int opposite_key=indexed_opposite?nkeys++:-1;
-        bool skip_tuple_mask_key=(chunked_or && bits==(UINT64_C(1)<<LP_KIND_TUPLE));
+        bool skip_tuple_mask_key=(chunked_or && !nom_cap && bits==(UINT64_C(1)<<LP_KIND_TUPLE));
         if(mask_keys && !skip_tuple_mask_key){
             AttrNumber mask=get_attnum(relation_id,"mask");
             for(int i=0;i<index->rd_index->indnkeyatts;i++)if(index->rd_index->indkey.values[i]==mask){
@@ -234,76 +260,125 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
                 if(OidIsValid(op)){ScanKeyEntryInitialize(key+nkeys++,0,i+1,2,INT2ARRAYOID,index->rd_indcollation[i],get_opcode(op),PointerGetDatum(mask_keys));break;}
             }
         }
-        IndexScanDesc scan=index_beginscan_bitmap(index,snapshot,NULL,nkeys);
+        bool profiling=message_level_is_interesting(DEBUG1);
+        instr_time start,acquired,finished;
+        size_t bitmap_scans=0;
+        uint64 visited=0;
+        int scan_keys=intersect?1:nkeys;
+        IndexScanDesc scan=index_beginscan_bitmap(index,snapshot,NULL,scan_keys);
         StrategyNumber end_strat=endpoint==1?LP_PG_GIN_FIRST_ANY:endpoint==2?LP_PG_GIN_LAST_ANY:LP_PG_GIN_BOTH_ANY;
         StrategyNumber opp_strat=endpoint==1?LP_PG_GIN_LAST_ANY:endpoint==2?LP_PG_GIN_FIRST_ANY:LP_PG_GIN_BOTH_ANY;
-        const lp_id *scan_ids=sorted_wanted?sorted_wanted:lp_idmap_keys(wanted);
-        for(size_t begin=0;begin<unique;begin+=window){
-            CHECK_FOR_INTERRUPTS();
-            size_t amount=Min(window,unique-begin);
-            ArrayType *keys=NULL;
-            if(nom_buf){
-                const lp_id *all=lp_idmap_keys(wanted)+begin;
-                if(endpoint==3){
-                    uint32 nf=0,nl=0;
-                    for(size_t i=0;i<amount;i++)if(key_active(wanted,begin+i,h_kinds,nom_cap,0))nom_buf[1+nf++]=all[i];
-                    for(size_t i=0;i<amount;i++)if(key_active(wanted,begin+i,h_kinds,nom_cap,1))nom_buf[1+nf+nl++]=all[i];
-                    if(!(nf+nl))continue;
-                    memset(nom_buf[0].b,0xFF,8);memcpy(nom_buf[0].b+8,&nf,4);memcpy(nom_buf[0].b+12,&nl,4);
-                    keys=id_array_of(element,nom_buf,1+(int)(nf+nl));
-                }else{
-                    int dir=endpoint==2?1:0,nk=0;
-                    for(size_t i=0;i<amount;i++)if(key_active(wanted,begin+i,h_kinds,nom_cap,dir))nom_buf[nk++]=all[i];
-                    if(!nk)continue;
-                    keys=id_array_of(element,nom_buf,nk);
-                }
-            }else keys=(single_keys && begin==0 && amount==unique)?single_keys:id_array_of(element,scan_ids+begin,(int)amount);
-            size_t opposite_count=indexed_opposite?lp_idmap_count(opposite):1;
-            for(size_t other=0;other<opposite_count;other+=window){
-                ArrayType *other_keys=NULL;
-                if(indexed_opposite){
-                    other_keys=id_array_of(element,lp_idmap_keys(opposite)+other,(int)Min(window,opposite_count-other));
-                    ScanKeyEntryInitialize(key+opposite_key,0,index_column,opp_strat,array_type,
-                        index->rd_indcollation[index_column-1],operation,PointerGetDatum(other_keys));
-                }
-                ScanKeyEntryInitialize(key,0,index_column,endpoint?end_strat:nomination,endpoint?array_type:operand,
-                    index->rd_indcollation[index_column-1],operation,PointerGetDatum(keys));
-                index_rescan(scan,key,nkeys,NULL,0);index_getbitmap(scan,bitmap);
-                if(other_keys)pfree(other_keys);
+        const HolderRead *tracked=(visit==holder_row && h_kinds && nom_buf)?context:NULL;
+        uint64 next_check=0;
+        bool retry;
+        do{
+            retry=false;
+            uint64 prior=tracked?tracked->retired:0;
+            uint64 nominated=0;
+            visited=0;bitmap_scans=0;
+            if(profiling)INSTR_TIME_SET_CURRENT(start);
+            TIDBitmap *qualifier=NULL;
+            if(intersect){
+                qualifier=tbm_create(bm_mem,NULL);
+                IndexScanDesc gate=index_beginscan_bitmap(index,snapshot,NULL,nkeys-1);
+                index_rescan(gate,key+1,nkeys-1,NULL,0);
+                index_getbitmap(gate,qualifier);
+                index_endscan(gate);
+                bitmap_scans++;
             }
-            if(keys!=single_keys)pfree(keys);
-        }
-        if(!tbm_is_empty(bitmap)){
-            TupleConversionMap *conversion=lp_pg_tuple_conversion(RelationGetDescr(table),RelationGetDescr(parent));
-            TupleTableSlot *projected=conversion?MakeSingleTupleTableSlot(RelationGetDescr(parent),&TTSOpsVirtual):NULL;
-            TableScanDesc heap=table_beginscan_bm(table,snapshot,0,NULL);
-            heap->st.rs_tbmiterator=tbm_begin_iterate(bitmap,NULL,InvalidDsaPointer);
-            TupleTableSlot *slot=table_slot_create(table,NULL);
-            bool recheck;uint64 lossy=0,exact=0;
-            while(table_scan_bitmap_next_tuple(heap,slot,&recheck,&lossy,&exact)){
+            const lp_id *scan_ids=sorted_wanted?sorted_wanted:lp_idmap_keys(wanted);
+            size_t probe_count=qualifier && tbm_is_empty(qualifier)?0:unique;
+            for(size_t begin=0;begin<probe_count;begin+=window){
                 CHECK_FOR_INTERRUPTS();
-                MemoryContext previous=MemoryContextSwitchTo(scratch);
-                bool selected=true;
-                if(assertions && recheck){
-                    bool missing;Datum stored=slot_getattr(slot,path,&missing);
-                    if(missing)ereport(ERROR,(errmsg("Native assertion path is null")));
-                    selected=lp_pg_path_has_roles(stored,(1u<<LP_SAID_CLAIM)|(1u<<LP_SAID_RECORD));
+                size_t amount=Min(window,unique-begin);
+                ArrayType *keys=NULL;
+                if(nom_buf){
+                    const lp_id *all=lp_idmap_keys(wanted)+begin;
+                    if(endpoint==3){
+                        uint32 nf=0,nl=0;
+                        for(size_t i=0;i<amount;i++)if(key_active(wanted,begin+i,h_kinds,nom_cap,0))nom_buf[1+nf++]=all[i];
+                        for(size_t i=0;i<amount;i++)if(key_active(wanted,begin+i,h_kinds,nom_cap,1))nom_buf[1+nf+nl++]=all[i];
+                        if(!(nf+nl))continue;
+                        memset(nom_buf[0].b,0xFF,8);memcpy(nom_buf[0].b+8,&nf,4);memcpy(nom_buf[0].b+12,&nl,4);
+                        keys=id_array_of(element,nom_buf,1+(int)(nf+nl));
+                    }else{
+                        int dir=endpoint==2?1:0,nk=0;
+                        for(size_t i=0;i<amount;i++)if(key_active(wanted,begin+i,h_kinds,nom_cap,dir))nom_buf[nk++]=all[i];
+                        if(!nk)continue;
+                        keys=id_array_of(element,nom_buf,nk);
+                    }
+                }else keys=(single_keys && begin==0 && amount==unique)?single_keys:id_array_of(element,scan_ids+begin,(int)amount);
+                size_t opposite_count=indexed_opposite?lp_idmap_count(opposite):1;
+                for(size_t other=0;other<opposite_count;other+=window){
+                    ArrayType *other_keys=NULL;
+                    if(indexed_opposite){
+                        other_keys=id_array_of(element,lp_idmap_keys(opposite)+other,(int)Min(window,opposite_count-other));
+                        ScanKeyEntryInitialize(key+opposite_key,0,index_column,opp_strat,array_type,
+                            index->rd_indcollation[index_column-1],operation,PointerGetDatum(other_keys));
+                    }
+                    ScanKeyEntryInitialize(key,0,index_column,endpoint?end_strat:nomination,endpoint?array_type:operand,
+                        index->rd_indcollation[index_column-1],operation,PointerGetDatum(keys));
+                    index_rescan(scan,key,scan_keys,NULL,0);nominated+=index_getbitmap(scan,bitmap);bitmap_scans++;
+                    if(other_keys)pfree(other_keys);
                 }
-                if(selected && (endpoint?(!recheck || container_endpoint_matches(slot,path,wanted,endpoint)):
-                   ((!recheck && (strategy==3 || unique<=window)) || lp_pg_gin_container_matches(slot,path,wanted,strategy==7,&epoch)))){
-                    slot->tts_tableOid=relation_id;
-                    TupleTableSlot *row=conversion?execute_attr_map_slot(conversion->attrMap,slot,projected):slot;
-                    if(projected){row->tts_tableOid=relation_id;row->tts_tid=slot->tts_tid;}
-                    proceed=visit(row,context);if(projected)ExecClearTuple(projected);
-                }
-                MemoryContextSwitchTo(previous);MemoryContextReset(scratch);ExecClearTuple(slot);
-                if(!proceed)break;
+                if(keys!=single_keys)pfree(keys);
             }
-            ExecDropSingleTupleTableSlot(slot);
-            if(projected){ExecDropSingleTupleTableSlot(projected);free_conversion_map(conversion);}
-            tbm_end_iterate(&heap->st.rs_tbmiterator);table_endscan(heap);
-            tbm_free(bitmap);bitmap=tbm_create(bm_mem,NULL);
-        }
+            if(qualifier){
+                tbm_intersect(bitmap,qualifier);
+                tbm_free(qualifier);
+            }
+            if(profiling)INSTR_TIME_SET_CURRENT(acquired);
+            if(!tbm_is_empty(bitmap)){
+                TupleConversionMap *conversion=lp_pg_tuple_conversion(RelationGetDescr(table),RelationGetDescr(parent));
+                TupleTableSlot *projected=conversion?MakeSingleTupleTableSlot(RelationGetDescr(parent),&TTSOpsVirtual):NULL;
+                TableScanDesc heap=table_beginscan_bm(table,snapshot,0,NULL);
+                heap->st.rs_tbmiterator=tbm_begin_iterate(bitmap,NULL,InvalidDsaPointer);
+                TupleTableSlot *slot=table_slot_create(table,NULL);
+                bool recheck;uint64 lossy=0,exact=0;
+                while(table_scan_bitmap_next_tuple(heap,slot,&recheck,&lossy,&exact)){
+                    visited++;
+                    CHECK_FOR_INTERRUPTS();
+                    MemoryContext previous=MemoryContextSwitchTo(scratch);
+                    bool selected=true;
+                    if(assertions && recheck){
+                        bool missing;Datum stored=slot_getattr(slot,path,&missing);
+                        if(missing)ereport(ERROR,(errmsg("Native assertion path is null")));
+                        selected=lp_pg_path_has_roles(stored,(1u<<LP_SAID_CLAIM)|(1u<<LP_SAID_RECORD));
+                    }
+                    if(selected && (endpoint?(!recheck || container_endpoint_matches(slot,path,wanted,endpoint)):
+                       ((!recheck && (strategy==3 || unique<=window)) || lp_pg_gin_container_matches(slot,path,wanted,strategy==7,&epoch)))){
+                        slot->tts_tableOid=relation_id;
+                        TupleTableSlot *row=conversion?execute_attr_map_slot(conversion->attrMap,slot,projected):slot;
+                        if(projected){row->tts_tableOid=relation_id;row->tts_tid=slot->tts_tid;}
+                        proceed=visit(row,context);if(projected)ExecClearTuple(projected);
+                    }
+                    MemoryContextSwitchTo(previous);MemoryContextReset(scratch);ExecClearTuple(slot);
+                    if(!proceed)break;
+                    /* A completed key can dominate a tier. Rebuild only if a
+                     * fresh bitmap may save more visits than replaying its prefix.
+                     * Estimates affect the schedule only. holder_row's seen set
+                     * and the same snapshot preserve all other keys and ordinals. */
+                    if(tracked && tracked->retired!=prior && visited>=next_check &&
+                       visited<nominated/2){
+                        retry=true;
+                        next_check=visited*2;
+                        break;
+                    }
+                }
+                ExecDropSingleTupleTableSlot(slot);
+                if(projected){ExecDropSingleTupleTableSlot(projected);free_conversion_map(conversion);}
+                tbm_end_iterate(&heap->st.rs_tbmiterator);table_endscan(heap);
+                tbm_free(bitmap);bitmap=tbm_create(bm_mem,NULL);
+            }
+            if(profiling){
+                INSTR_TIME_SET_CURRENT(finished);
+                INSTR_TIME_SUBTRACT(finished,acquired);
+                INSTR_TIME_SUBTRACT(acquired,start);
+                elog(DEBUG1,"Laplace bitmap %s strategy=%u keys=%zu scans=%zu visited=" UINT64_FORMAT
+                     " gin_ms=%.3f heap_ms=%.3f",RelationGetRelationName(table),nomination,unique,bitmap_scans,visited,
+                     INSTR_TIME_GET_MILLISEC(acquired),INSTR_TIME_GET_MILLISEC(finished));
+            }
+        }while(retry);
         index_endscan(scan);index_close(index,NoLock);table_close(table,NoLock);
         if(predicate && predicate!=parent_predicate)list_free_deep(predicate);
         if(!proceed)break;
@@ -416,19 +491,6 @@ Datum laplace_containers(PG_FUNCTION_ARGS)
     MemoryContextDelete(out.tuple_context);table_close(parent,NoLock);pfree(ids);PG_RETURN_NULL();
 }
 
-/* One overlap probe per bounded frontier, not one SQL executor per key or
- * partition. Per-part mode preserves request occurrences. A cap classifies
- * each key's claim and observation sets independently: a saturated set emits
- * one hub marker and none of whichever rows the heap happened to return. */
-typedef struct {
-    PresenceOutput output;lp_idmap *wanted,*required,*seen;int *links;
-    AttrNumber id,path,tier,mask;int floor,ceil,kinds,endpoint;bool per_part,count_only;int64 cap;lp_mask bits;
-    uint64 epoch,required_epoch,saturated;Tuplestorestate *pending;MemoryContext owner;
-    void (*emit_hit)(const PgHolderHit *hit,Datum mask,void *ctx);
-    void *emit_ctx;
-    int64 *claim_counts;
-    bool preview;
-} HolderRead;
 static void holder_emit(HolderRead *read,size_t key,Datum *values,bool *nulls)
 {
     if(read->emit_hit){
@@ -498,7 +560,11 @@ static bool holder_row(TupleTableSlot *slot,void *context)
         if(read->cap<0){holder_emit(read,(size_t)at,values,nulls);continue;}
         if(key->held[kind]>(uint64)read->cap)continue;
         uint64 cur=++key->held[kind];
-        if(cur>(uint64)read->cap){read->saturated++;continue;}
+        if(cur>(uint64)read->cap){
+            read->saturated++;
+            if(!key_active(read->wanted,(size_t)at,read->kinds,(uint64)read->cap+1,0))read->retired++;
+            continue;
+        }
         /* The graph displays a partial neighborhood, including hubs. Keep the
          * ordinary all-or-hub semantics for every evidence/scoring caller. */
         if(read->preview){holder_emit(read,(size_t)at,values,nulls);continue;}
