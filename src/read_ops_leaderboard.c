@@ -75,61 +75,29 @@ static void lb_path_visit(const lp_id *id, Datum path, Datum mask, void *context
     }
 }
 
-static bool lb_path_middle_id(const LbPartsEntry *pe, lp_id *out_mid)
-{
-    if (!pe || pe->nparts == 0) return false;
-    uint64 arity = 0;
-    for (int i = 0; i < pe->nparts; i++) arity += pe->parts[i].run ? pe->parts[i].run : 1;
-    if (arity < 3) return false;
-    if (pe->parts[0].run >= 2) {
-        *out_mid = pe->parts[0].id;
-        return true;
-    }
-    if (pe->nparts >= 2) {
-        *out_mid = pe->parts[1].id;
-        return true;
-    }
-    return false;
-}
-
+/* One union across requested bands. Only the second logical position
+ * names a relation. Preserve runs and leave label resolution to the page. */
 typedef struct {
-    lp_idmap *pred_set;
-    int64 min_matches;
-    lp_idmap *seen_claims;
-    StandingRowVec *dst;
-    lp_idmap *paths_map;
-    MemoryContext ctx;
-} LbBandGinCollect;
+    lp_idmap *predicates, *claims;
+    int tier;
+    MemoryContext owner;
+} LbQualified;
 
-static void lb_band_gin_hit(const PgClaimHit *hit, void *context)
+static void lb_qualify(const PgHolderHit *hit, void *context)
 {
-    LbBandGinCollect *c = context;
-    if (hit->matches < c->min_matches || !hit->path) return;
+    LbQualified *q = context;
+    if (!hit->path || (q->tier >= 0 && hit->tier != q->tier)) return;
     Geo g = geo_of(hit->path);
-    if (g.p.n == 0) return;
     uint64 arity = 0;
-    for (size_t i = 0; i < g.p.n && arity < 3; i++) arity += lp_path_run(g.p, i);
+    for (size_t i = 0; i < g.p.n && arity < 3; i++)
+        arity += lp_path_run(g.p, i);
     if (arity < 3) return;
-    lp_id mid = (lp_path_run(g.p, 0) >= 2) ? lp_path_id(g.p, 0)
-              : (g.p.n >= 2 ? lp_path_id(g.p, 1) : lp_path_id(g.p, 0));
-    if (lp_idmap_find(c->pred_set, &mid) < 0) return;
-
-    bool fresh = false;
-    lp_idmap_put(c->seen_claims, &hit->entity, &fresh);
-    if (!fresh) return;
-
-    StandingRow sr = {
-        .claim = hit->entity,
-        .rating = hit->rating,
-        .deviation = hit->deviation,
-        .volatility = hit->volatility,
-        .confidence = lp_pg_ro_standing_confidence(hit->rating, hit->deviation),
-        .matches = hit->matches
-    };
-    lp_push(c->dst, sr);
-
-    LbPathCollect pc = { c->paths_map, c->ctx };
-    lb_path_visit(&hit->entity, hit->path, (Datum)0, &pc);
+    lp_id predicate = lp_path_id(g.p, lp_path_run(g.p, 0) >= 2 ? 0 : 1);
+    const uint32 *mask = lp_idmap_lookup(q->predicates, &predicate);
+    if (!mask) return;
+    MemoryContext previous = MemoryContextSwitchTo(q->owner);
+    *(uint32 *)lp_idmap_get(q->claims, &hit->entity, NULL) = *mask;
+    MemoryContextSwitchTo(previous);
 }
 
 typedef struct {
@@ -476,114 +444,58 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
         if (pref_lang_str)
             lp_pg_ro_pref_lang_init(&pref_lang, pref_lang_str, pref_lang_len, lbctx);
 
-        lp_pg_ro_standing_merge_open(&merge, min_matches);
         size_t need = (size_t)off + (size_t)lim;
-
-        if (!has_band_filter) {
-            if (!has_target_tier && !sort_by_matches) {
+        if (!has_band_filter || want_band0) {
+            lp_pg_ro_standing_merge_open(&merge, min_matches);
+            StandingRowVec ranked = {0};
+            /* Confidence is index ordered. Other orderings must see the
+             * entire eligible set before returning the requested page. */
+            size_t window = Min(frontier_window_ids(), Max(need, BLCKSZ / sizeof(StandingRow)));
+            while (sort_by_matches || ranked.n < need) {
+                size_t first = ranked.n;
                 StandingRow sr;
-                size_t skipped = 0;
-                while (final_rows.n < (size_t)lim && lp_pg_ro_standing_merge_next(&merge, &sr)) {
+                size_t take = !sort_by_matches && !has_target_tier ? Min(need-first, window) : window;
+                while (ranked.n-first < take && lp_pg_ro_standing_merge_next(&merge,&sr)) {
                     CHECK_FOR_INTERRUPTS();
-                    if (skipped < (size_t)off) { skipped++; continue; }
-                    LbFinalRow fr = { 0, "consensus", sr };
-                    lp_push(&final_rows, fr);
+                    lp_push(&ranked,sr);
                 }
-                lp_pg_ro_standing_merge_close(&merge);
-            } else {
-                size_t pool_cap = Max((size_t)1024, need * 16);
-                StandingRowVec pool = { 0 };
-                StandingRow sr;
-                while (pool.n < pool_cap && lp_pg_ro_standing_merge_next(&merge, &sr)) {
-                    CHECK_FOR_INTERRUPTS();
-                    lp_push(&pool, sr);
+                size_t count = ranked.n-first;
+                if (!count) break;
+                if (has_target_tier) {
+                    lp_id *ids = palloc(count*sizeof(*ids));
+                    int16 *tiers = palloc(count*sizeof(*tiers));
+                    for (size_t j=0; j<count; j++) ids[j]=ranked.v[first+j].claim;
+                    lp_pg_lookup_entity_tiers(ids,count,tiers);
+                    size_t w=first;
+                    for (size_t j=0; j<count; j++)
+                        if (Max(tiers[j],0)==target_tier) ranked.v[w++]=ranked.v[first+j];
+                    ranked.n=w;
+                    pfree(tiers);pfree(ids);
                 }
-                lp_pg_ro_standing_merge_close(&merge);
-                if (pool.n > 0) {
-                    if (has_target_tier) {
-                        lp_id *pids = palloc(sizeof(lp_id) * pool.n);
-                        for (size_t i = 0; i < pool.n; i++) pids[i] = pool.v[i].claim;
-                        lp_pg_lookup_entity_meta(pids, pool.n, meta_map);
-                        pfree(pids);
-                        size_t w = 0;
-                        for (size_t i = 0; i < pool.n; i++) {
-                            const PgEntityMeta *em = lp_idmap_lookup(meta_map, &pool.v[i].claim);
-                            int16 et = (em && em->present) ? em->tier : 0;
-                            if (et == target_tier) pool.v[w++] = pool.v[i];
-                        }
-                        pool.n = w;
-                    }
-                    if (sort_by_matches && pool.n > 1)
-                        lp_sort(pool.v, pool.n, sizeof(StandingRow), cmp_standing_row_matches_desc);
-                    for (size_t i = (size_t)off; i < pool.n && final_rows.n < (size_t)lim; i++) {
-                        LbFinalRow fr = { 0, "consensus", pool.v[i] };
-                        lp_push(&final_rows, fr);
-                    }
-                }
-                lp_vec_free(&pool);
+                if (sort_by_matches && ranked.n>1)
+                    lp_sort(ranked.v,ranked.n,sizeof(StandingRow),cmp_standing_row_matches_desc);
+                ranked.n=Min(need,ranked.n);
+                if (count<take) break;
+                window=Min(frontier_window_ids(),window*2);
             }
-        } else {
-            if (want_band0) {
-                if (!has_target_tier && !sort_by_matches) {
-                    StandingRow sr;
-                    size_t skipped = 0;
-                    while (final_rows.n < (size_t)lim && lp_pg_ro_standing_merge_next(&merge, &sr)) {
-                        CHECK_FOR_INTERRUPTS();
-                        if (skipped < (size_t)off) { skipped++; continue; }
-                        LbFinalRow fr = { 0, "consensus", sr };
-                        lp_push(&final_rows, fr);
-                    }
-                } else {
-                    size_t pool_cap = Max((size_t)1024, need * 16);
-                    StandingRowVec pool = { 0 };
-                    StandingRow sr;
-                    while (pool.n < pool_cap && lp_pg_ro_standing_merge_next(&merge, &sr)) {
-                        CHECK_FOR_INTERRUPTS();
-                        lp_push(&pool, sr);
-                    }
-                    if (pool.n > 0) {
-                        if (has_target_tier) {
-                            lp_id *pids = palloc(sizeof(lp_id) * pool.n);
-                            for (size_t i = 0; i < pool.n; i++) pids[i] = pool.v[i].claim;
-                            lp_pg_lookup_entity_meta(pids, pool.n, meta_map);
-                            pfree(pids);
-                            size_t w = 0;
-                            for (size_t i = 0; i < pool.n; i++) {
-                                const PgEntityMeta *em = lp_idmap_lookup(meta_map, &pool.v[i].claim);
-                                int16 et = (em && em->present) ? em->tier : 0;
-                                if (et == target_tier) pool.v[w++] = pool.v[i];
-                            }
-                            pool.n = w;
-                        }
-                        if (sort_by_matches && pool.n > 1)
-                            lp_sort(pool.v, pool.n, sizeof(StandingRow), cmp_standing_row_matches_desc);
-                        for (size_t i = (size_t)off; i < pool.n && final_rows.n < (size_t)lim; i++) {
-                            LbFinalRow fr = { 0, "consensus", pool.v[i] };
-                            lp_push(&final_rows, fr);
-                        }
-                    }
-                    lp_vec_free(&pool);
-                }
-                lp_pg_ro_standing_merge_close(&merge);
-                lp_pg_ro_standing_merge_open(&merge, min_matches);
+            lp_pg_ro_standing_merge_close(&merge);
+            for (size_t i=(size_t)off;i<ranked.n;i++) {
+                LbFinalRow fr = {0,"consensus",ranked.v[i]};
+                lp_push(&final_rows,fr);
             }
+            lp_vec_free(&ranked);
+        }
+        if (n_bands > 0) {
             /* Resolve governed predicate IDs for each requested band. */
             lp_text *tx = lp_pg_text_context();
             lp_idmap *pred_to_mask = lp_idmap_sized(sizeof(uint32));
-            lp_idmap *band_pred_sets[5] = { NULL };
-            lp_vec(lp_id) band_pred_ids[5] = { { 0 } };
             StandingRowVec band_rows[5] = { { 0 } };
-            lp_idmap *band_seen[5] = { NULL };
 
             for (int bi = 0; bi < n_bands; bi++) {
                 const GovernedBandDef *def = &governed_bands[want_bands[bi] - 1];
-                band_pred_sets[bi] = lp_idmap_new();
-                band_seen[bi] = lp_idmap_new();
                 for (int k = 0; k < def->npreds; k++) {
                     lp_id pid;
                     if (!lp_text_id(tx, def->preds[k], strlen(def->preds[k]), &pid)) continue;
-                    lp_idmap_put(band_pred_sets[bi], &pid, NULL);
-                    lp_push(&band_pred_ids[bi], pid);
                     bool fresh = false;
                     uint32 *bm = lp_idmap_get(pred_to_mask, &pid, &fresh);
                     if (fresh) *bm = 0;
@@ -591,81 +503,44 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
                 }
             }
 
-            /* Phase 1: stream consensus_standing in batches until every requested band is full
-             * or the bounded streaming scan budget is reached. */
-            size_t scan_budget = Max((size_t)32768, need * 128);
-            size_t scanned = 0;
-            const size_t BATCH = 256;
-            StandingRow *batch = palloc(sizeof(StandingRow) * BATCH);
-            lp_id *batch_ids = palloc(sizeof(lp_id) * BATCH);
-
-            while (scanned < scan_budget) {
-                CHECK_FOR_INTERRUPTS();
-                bool all_full = true;
+            /* Qualify tier and position before reading standings. Every
+             * qualified ID competes, even for sparse bands. Page size only
+             * bounds the retained sort prefix, never the GIN posting lists. */
+            LbQualified q = {pred_to_mask, lp_idmap_sized(sizeof(uint32)),
+                             has_target_tier ? target_tier : -1, lbctx};
+            lp_pg_holders_bounded_direct(lp_idmap_keys(pred_to_mask), (int)lp_idmap_count(pred_to_mask),
+                NULL, 0, false, has_target_tier ? (int16)(target_tier-1) : -1,
+                has_target_tier ? target_tier : -1, -1, 1, lp_pg_kind_mask(LP_KIND_CLAIM),
+                0, lb_qualify, &q);
+            size_t total = lp_idmap_count(q.claims), window = frontier_window_ids();
+            for (size_t begin = 0; begin < total; begin += window) {
+                size_t count = Min(total - begin, window);
+                const lp_id *ids = lp_idmap_keys(q.claims) + begin;
+                lp_idmap *ratings = lp_idmap_sized(sizeof(PgStandingEntry));
+                lp_pg_lookup_standings(ids, count, ratings);
+                for (size_t j = 0; j < count; j++) {
+                    const PgStandingEntry *entry = lp_idmap_lookup(ratings, ids + j);
+                    if (!entry || !entry->present || entry->matches < min_matches) continue;
+                    uint32 bands = *(const uint32 *)lp_idmap_at(q.claims, begin+j);
+                    StandingRow sr = {
+                        .claim=ids[j], .rating=entry->rating, .deviation=entry->deviation,
+                        .volatility=entry->volatility, .matches=entry->matches,
+                        .confidence=lp_pg_ro_standing_confidence(entry->rating,entry->deviation)
+                    };
+                    for (int bi = 0; bi < n_bands; bi++)
+                        if (bands & (1u << bi)) lp_push(&band_rows[bi], sr);
+                }
+                lp_idmap_free(ratings);
                 for (int bi = 0; bi < n_bands; bi++) {
-                    if (band_rows[bi].n < need) { all_full = false; break; }
-                }
-                if (all_full) break;
-
-                size_t nb = 0;
-                while (nb < BATCH && scanned < scan_budget && lp_pg_ro_standing_merge_next(&merge, &batch[nb])) {
-                    batch_ids[nb] = batch[nb].claim;
-                    nb++;
-                    scanned++;
-                }
-                if (nb == 0) break;
-
-                LbPathCollect pc = { paths_map, lbctx };
-                lp_pg_lookup_paths(batch_ids, nb, false, lb_path_visit, &pc);
-
-                for (size_t i = 0; i < nb; i++) {
-                    const LbPartsEntry *pe = lp_idmap_lookup(paths_map, &batch[i].claim);
-                    lp_id mid;
-                    if (!lb_path_middle_id(pe, &mid)) continue;
-                    const uint32 *bm = lp_idmap_lookup(pred_to_mask, &mid);
-                    if (!bm) continue;
-                    for (int bi = 0; bi < n_bands; bi++) {
-                        if (!((*bm) & (1u << bi))) continue;
-                        if (band_rows[bi].n >= need) continue;
-                        bool fresh = false;
-                        lp_idmap_put(band_seen[bi], &batch[i].claim, &fresh);
-                        if (fresh) lp_push(&band_rows[bi], batch[i]);
+                    if (band_rows[bi].n > need) {
+                        lp_sort(band_rows[bi].v, band_rows[bi].n, sizeof(StandingRow),
+                                sort_by_matches ? cmp_standing_row_matches_desc : lp_pg_ro_cmp_standing_row_desc);
+                        band_rows[bi].n = need;
                     }
                 }
             }
-            pfree(batch_ids);
-            pfree(batch);
-            lp_pg_ro_standing_merge_close(&merge);
-
-            /* Phase 2: targeted GIN fallback for any sparse band still short of off + lim. */
+            lp_idmap_free(q.claims);
             for (int bi = 0; bi < n_bands; bi++) {
-                if (band_rows[bi].n >= need || band_pred_ids[bi].n == 0) continue;
-                int64 gin_fan = Max((int64)need * 4, (int64)64);
-                LbBandGinCollect gc = {
-                    .pred_set = band_pred_sets[bi],
-                    .min_matches = min_matches,
-                    .seen_claims = band_seen[bi],
-                    .dst = &band_rows[bi],
-                    .paths_map = paths_map,
-                    .ctx = lbctx
-                };
-                lp_pg_claims_each_direct(band_pred_ids[bi].v, (int)band_pred_ids[bi].n,
-                                         gin_fan, UINT64_C(1),
-                                         NULL, 0, 0, NULL, 0, 0, NULL, 0,
-                                         lb_band_gin_hit, &gc);
-                if (has_target_tier && band_rows[bi].n > 0) {
-                    lp_id *pids = palloc(sizeof(lp_id) * band_rows[bi].n);
-                    for (size_t i = 0; i < band_rows[bi].n; i++) pids[i] = band_rows[bi].v[i].claim;
-                    lp_pg_lookup_entity_meta(pids, band_rows[bi].n, meta_map);
-                    pfree(pids);
-                    size_t w = 0;
-                    for (size_t i = 0; i < band_rows[bi].n; i++) {
-                        const PgEntityMeta *em = lp_idmap_lookup(meta_map, &band_rows[bi].v[i].claim);
-                        int16 et = (em && em->present) ? em->tier : 0;
-                        if (et == target_tier) band_rows[bi].v[w++] = band_rows[bi].v[i];
-                    }
-                    band_rows[bi].n = w;
-                }
                 if (band_rows[bi].n > 1)
                     lp_sort(band_rows[bi].v, band_rows[bi].n, sizeof(StandingRow),
                             sort_by_matches ? cmp_standing_row_matches_desc : lp_pg_ro_cmp_standing_row_desc);
@@ -679,9 +554,6 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
                     lp_push(&final_rows, fr);
                 }
                 lp_vec_free(&band_rows[bi]);
-                lp_vec_free(&band_pred_ids[bi]);
-                lp_idmap_free(band_pred_sets[bi]);
-                lp_idmap_free(band_seen[bi]);
             }
             lp_idmap_free(pred_to_mask);
         }
