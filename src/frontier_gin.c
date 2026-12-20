@@ -252,6 +252,10 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             StrategyNumber selection=required_any?3:7;
             Oid operation=get_opfamily_member(index->rd_opfamily[index_column-1],get_atttype(relation_id,path),array_type,selection);
             if(!OidIsValid(operation))ereport(ERROR,(errmsg("Native required membership needs its GIN operation")));
+            /* A dispersed predicate set can span the entire entry tree.
+             * Use the exact overlap strategy for the qualifier just as
+             * for the anchor. Keep every ID in the union. */
+            if(required_any)selection=LP_PG_GIN_EXACT_OVERLAPS;
             ScanKeyEntryInitialize(key+1,0,index_column,selection,array_type,index->rd_indcollation[index_column-1],get_opcode(operation),PointerGetDatum(required_keys));
         }
         int opposite_key=indexed_opposite?nkeys++:-1;
