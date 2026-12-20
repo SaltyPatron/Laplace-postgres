@@ -117,6 +117,7 @@ typedef struct {
     void *emit_ctx;
     int64 *claim_counts;
     bool preview;
+    int min_distinct;
 } HolderRead;
 static bool holder_row(TupleTableSlot *slot,void *context);
 static bool key_active(lp_idmap *wanted,size_t at,uint64 h_kinds,uint64 nom_cap,int dir){
@@ -569,8 +570,10 @@ static bool holder_row(TupleTableSlot *slot,void *context)
     if(missing)ereport(ERROR,(errmsg("Native holder path is null")));
     Datum values[]={Int64GetDatum(0),id,path,tier,lp_pg_entity_mask_sql(native_mask),Int16GetDatum((int16)kind),BoolGetDatum(false)};
     bool nulls[lengthof(values)]={false};
-    if(!read->per_part && !read->count_only){holder_emit(read,0,values,nulls);return true;}
+    if(!read->per_part && !read->count_only && read->min_distinct<=1){holder_emit(read,0,values,nulls);return true;}
     Geo geometry=geo_of(path);
+    if(read->min_distinct>1 && geometry.p.n<(size_t)read->min_distinct)return true;
+    int distinct=0;
     if(++read->epoch==0){
         for(size_t i=0;i<lp_idmap_count(read->wanted);i++)((HolderKey *)lp_idmap_at(read->wanted,i))->epoch=0;
         read->epoch=1;
@@ -584,6 +587,12 @@ static bool holder_row(TupleTableSlot *slot,void *context)
         int64 at=lp_idmap_find(read->wanted,&child);if(at<0)continue;
         HolderKey *key=lp_idmap_at(read->wanted,(size_t)at);
         if(key->epoch==read->epoch)continue;key->epoch=read->epoch;
+        /* Count different handles, never repeated vertices, runs, or input
+         * duplicates. Admit the path once before copying or solving standings. */
+        if(read->min_distinct>1){
+            if(++distinct==read->min_distinct){holder_emit(read,0,values,nulls);return true;}
+            continue;
+        }
         if(read->count_only){key->held[kind]++;continue;}
         if(read->cap<0){holder_emit(read,(size_t)at,values,nulls);continue;}
         if(key->held[kind]>(uint64)read->cap)continue;
@@ -842,6 +851,10 @@ Datum laplace_holders_with_standings(PG_FUNCTION_ARGS)
     if(read.kinds==1)read.bits.w[0]|=lp_pg_kind_mask(LP_KIND_CLAIM);
     if(read.cap<-1||(!read.per_part&&read.cap>=0)||read.kinds<1||read.kinds>3)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_holders_with_standings: invalid cap or kinds")));
+    if(PG_NARGS()>9){
+        if(PG_ARGISNULL(9) || (read.min_distinct=PG_GETARG_INT32(9))<1 || read.per_part || read.endpoint)
+            ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("minimum distinct parts requires a positive count and whole-path output")));
+    }
     int count,nrequired;lp_id *ids=ids_of(PG_GETARG_ARRAYTYPE_P(0),&count),*required=ids_of(PG_GETARG_ARRAYTYPE_P(1),&nrequired);
     if(count>0){
         run_holders_query(&read,ids,count,required,nrequired);

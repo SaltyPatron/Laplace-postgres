@@ -409,6 +409,18 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_holders_with_standings(parts @ext
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_holders_with_standings';
 
+-- Project each qualifying trajectory once, independent of duplicate
+-- requested parts, repeated vertices and the number of matching pairs.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_holders_with_standings(parts @extschema@.blake3[],
+    required @extschema@.blake3[], per_part boolean, floor smallint, cap bigint, kinds smallint,
+    bits smallint[], endpoint smallint, witnesses @extschema@.blake3[], min_distinct integer,
+    OUT ordinal bigint, OUT entity @extschema@.blake3, OUT path @extschema:postgis@.geometry,
+    OUT tier smallint, OUT mask bigint, OUT kind smallint, OUT hub boolean,
+    OUT rating double precision, OUT deviation double precision, OUT volatility double precision,
+    OUT matches bigint) RETURNS SETOF record
+    LANGUAGE c STABLE SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_holders_with_standings';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_couple(occ @extschema@.blake3[], fan bigint,
     refuse @extschema@.blake3[], shape smallint, shape_n double precision, keep integer,
     witnesses @extschema@.blake3[],
