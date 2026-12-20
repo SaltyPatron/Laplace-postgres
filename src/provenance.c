@@ -548,7 +548,20 @@ void lp_pg_read_claim_evidence(const lp_id *claims, int n, Oid idarr, int includ
     lp_idmap_free(asked); lp_idmap_free(stored);
     if (nrest) {
         PgAttrRows found = {0}; lp_idmap *witnesses = NULL;
-        lp_pg_compute_attested_registry(rest, nrest, idarr, 0, include_files, NULL, NULL, &found, registry ? &witnesses : NULL, NULL, NULL);
+        /* Scoped standings consume only registered containment witnesses.
+         * Resolve that set once, before walking the graph. The direct
+         * attestations above are independent of self-registration. Keep
+         * the unscoped provenance API's file and root semantics intact. */
+        if (scope && registry && !include_files) {
+            witnesses=lp_idmap_sized(sizeof(PgSeriesWitness));
+            if (lp_idmap_count(scope))
+                lp_pg_lookup_witnesses(lp_idmap_keys(scope),lp_idmap_count(scope),true,lp_pg_witness_metadata,witnesses);
+            if (lp_idmap_count(witnesses))
+                lp_pg_compute_attested_registry(rest,nrest,idarr,0,0,witnesses,witnesses,&found,NULL,NULL,NULL);
+        } else {
+            lp_pg_compute_attested_registry(rest,nrest,idarr,0,include_files,NULL,NULL,&found,
+                                             registry ? &witnesses : NULL,NULL,NULL);
+        }
         for (size_t i = 0; i < found.n; i++)
             if (!scope || lp_idmap_find(scope, &found.v[i].trunk) >= 0) lp_push(rows, found.v[i]);
         lp_vec_free(&found);

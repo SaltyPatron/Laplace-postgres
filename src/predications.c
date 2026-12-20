@@ -327,48 +327,85 @@ static lp_id identity(text *t){
         ereport(ERROR,(errmsg("Unable to decompose argument span")));
     return id;
 }
-typedef struct { Word *word; lp_id relation; bool ambiguous; } Lemma;
+typedef struct { lp_id form,claim; bool ambiguous; } Lemma;
+typedef struct { lp_idmap *forms; lp_id relation; } LemmaLookup;
 static void find_lemma(const PgClaimHit *hit,void *ctx){
-    Lemma *l=ctx;
-    if(hit->rating<=LP_GLICKO_RATING)return;
+    LemmaLookup *lookup=ctx;
+    if(hit->rating<=LP_GLICKO_RATING || !hit->path || hit->i<1 ||
+       (size_t)hit->i>lp_idmap_count(lookup->forms))return;
+    size_t at=(size_t)hit->i-1;
+    Lemma *l=lp_idmap_at(lookup->forms,at);
     int n;
     lp_id *ids=lp_pg_ordered_parts(hit->path,&n);
-    Word *w=l->word;
-    if(n==3 && lp_id_eq(ids,&w->form) && lp_id_eq(ids+1,&l->relation)){
-        if(!lp_id_eq(&w->form_claim,&(lp_id){{0}}) && !lp_id_eq(ids+2,&w->lemma))l->ambiguous=true;
-        w->lemma=ids[2];w->form_claim=hit->entity;
+    if(n==3 && lp_id_eq(ids,lp_idmap_key(lookup->forms,at)) && lp_id_eq(ids+1,&lookup->relation)){
+        if(!lp_id_eq(&l->claim,&(lp_id){{0}}) && !lp_id_eq(ids+2,&l->form))l->ambiguous=true;
+        l->form=ids[2];l->claim=hit->entity;
     }
     pfree(ids);
 }
 static void load_frames(Parse *p,lp_idmap *roots){
+    if(!lp_idmap_count(roots))return;
+    size_t records=lp_idmap_count(p->examples),forms=lp_idmap_count(p->forms);
     lp_pg_positive_contexts(lp_idmap_keys(roots),(int)lp_idmap_count(roots),p->scope,example_hit,p);
-    lp_pg_lookup_paths(lp_idmap_keys(p->examples),lp_idmap_count(p->examples),false,record_path,p);
-    lp_pg_lookup_paths(lp_idmap_keys(p->forms),lp_idmap_count(p->forms),false,form_path,p);
+    if(lp_idmap_count(p->examples)>records)
+        lp_pg_lookup_paths(lp_idmap_keys(p->examples)+records,lp_idmap_count(p->examples)-records,false,record_path,p);
+    if(lp_idmap_count(p->forms)>forms)
+        lp_pg_lookup_paths(lp_idmap_keys(p->forms)+forms,lp_idmap_count(p->forms)-forms,false,form_path,p);
 }
-static Frame frame_for(Parse *p,Word *w,Oid arr,Sentence *s){
-    Frame f=resolve_frame(p,w,s);
-    if(f.order || !lp_id_eq(&f.context,&(lp_id){{0}}))return f;
-    Lemma lookup={.word=w,.relation=named("lemma")};
-    const lp_id *source=lp_idmap_keys(p->scope);
-    lp_pg_claims_each_scoped_direct(&w->form,1,-1,0,NULL,0,1,&lookup.relation,1,3,
-        NULL,0,true,source,1,arr,find_lemma,&lookup);
-    if(lookup.ambiguous || lp_id_eq(&w->form_claim,&(lp_id){{0}}) || lp_id_eq(&w->lemma,&w->form))return f;
-    Word lemma={.form=w->lemma,.tag=pair(w->lemma,p->tags[VERB]),.root=pair(w->lemma,p->tags[ROOT_TAG])};
-    lp_id claims[]={lemma.tag,lemma.root};
-    lp_pg_solve_scoped_standings(claims,2,arr,source,1,p->roles);
-    if(!positive(p,lemma.tag) || !positive(p,lemma.root))return f;
-    if(lp_idmap_find(p->roots,&lemma.root)<0){
-        lp_idmap_put(p->roots,&lemma.root,NULL);
-        lp_idmap *extra=lp_idmap_new();
-        PG_TRY();{
-            lp_idmap_put(extra,&lemma.root,NULL);
-            load_frames(p,extra);
-        }PG_FINALLY();{lp_idmap_free(extra);}PG_END_TRY();
-    }
-    return resolve_frame(p,&lemma,s);
+
+/* Resolve the whole passage before emission. Each distinct unresolved
+ * predicate joins one lemma probe, one standing set and one set of new
+ * example roots. Retain the sentence-specific argument analysis. */
+static void resolve_passage(Parse *p,Sentence *s,size_t count,Oid arr,Frame *frames){
+    lp_idmap *forms=lp_idmap_sized(sizeof(Lemma)),*claims=lp_idmap_new(),*extra=lp_idmap_new();
+    PG_TRY();{
+        for(size_t i=0;i<count;i++)if(!s[i].reason){
+            Word *w=p->words+s[i].verb;
+            frames[i]=resolve_frame(p,w,s+i);
+            if(!frames[i].order && lp_id_eq(&frames[i].context,&(lp_id){{0}}))
+                lp_idmap_put(forms,&w->form,NULL);
+        }
+        const lp_id *source=lp_idmap_keys(p->scope);
+        if(lp_idmap_count(forms)){
+            LemmaLookup lookup={forms,named("lemma")};
+            lp_pg_claims_each_scoped_direct(lp_idmap_keys(forms),(int)lp_idmap_count(forms),-1,0,
+                NULL,0,1,&lookup.relation,1,3,NULL,0,true,source,1,arr,find_lemma,&lookup);
+        }
+        for(size_t k=0;k<lp_idmap_count(forms);k++){
+            const Lemma *l=lp_idmap_at(forms,k);
+            if(l->ambiguous || lp_id_eq(&l->claim,&(lp_id){{0}}) ||
+               lp_id_eq(lp_idmap_key(forms,k),&l->form))continue;
+            lp_id tag=pair(l->form,p->tags[VERB]),root=pair(l->form,p->tags[ROOT_TAG]);
+            lp_idmap_put(claims,&tag,NULL);
+            lp_idmap_put(claims,&root,NULL);
+        }
+        if(lp_idmap_count(claims))
+            lp_pg_solve_scoped_standings(lp_idmap_keys(claims),(int)lp_idmap_count(claims),arr,source,1,p->roles);
+        for(size_t i=0;i<count;i++)if(!s[i].reason && !frames[i].order &&
+                lp_id_eq(&frames[i].context,&(lp_id){{0}})){
+            Word *w=p->words+s[i].verb;
+            const Lemma *l=lp_idmap_lookup(forms,&w->form);
+            if(!l || l->ambiguous || lp_id_eq(&l->claim,&(lp_id){{0}}) || lp_id_eq(&l->form,&w->form))continue;
+            lp_id tag=pair(l->form,p->tags[VERB]),root=pair(l->form,p->tags[ROOT_TAG]);
+            if(!positive(p,tag) || !positive(p,root))continue;
+            w->form_claim=l->claim;w->lemma=l->form;
+            bool fresh;
+            lp_idmap_put(p->roots,&root,&fresh);
+            if(fresh)lp_idmap_put(extra,&root,NULL);
+        }
+        load_frames(p,extra);
+        for(size_t i=0;i<count;i++)if(!s[i].reason){
+            const Word *w=p->words+s[i].verb;
+            if(lp_id_eq(&w->form_claim,&(lp_id){{0}}))continue;
+            Word lemma={.form=w->lemma,.tag=pair(w->lemma,p->tags[VERB]),.root=pair(w->lemma,p->tags[ROOT_TAG])};
+            frames[i]=resolve_frame(p,&lemma,s+i);
+        }
+    }PG_FINALLY();{
+        lp_idmap_free(forms);lp_idmap_free(claims);lp_idmap_free(extra);
+    }PG_END_TRY();
 }
 static void emit_sentence(FunctionCallInfo fcinfo,Tuplestorestate *rows,TupleDesc td,
-                          Parse *p,Sentence *s,int number,Oid el){
+                          Parse *p,Sentence *s,int number,Oid el,Frame f){
     Datum values[10]={0};bool nulls[10]={false};
     Datum *names=palloc_array(Datum,s->limit-s->first+1);
     int named_count=0;
@@ -376,7 +413,6 @@ static void emit_sentence(FunctionCallInfo fcinfo,Tuplestorestate *rows,TupleDes
     values[1]=PointerGetDatum(cstring_to_text_with_len(p->text+s->start,s->end-s->start));
     if(!s->reason){
         Word *verb=p->words+s->verb;
-        Frame f=frame_for(p,verb,get_array_type(el),s);
         if(!f.order)s->reason="No unambiguous subject and object in one witnessed frame";
         else{
             text *left=span(p,s->first,s->verb),*right=span(p,s->verb+1,s->limit);
@@ -453,9 +489,11 @@ static Datum analyze_passage(FunctionCallInfo fcinfo,ArrayType *scope){
         modifiers(&p,s,count,get_array_type(el),source);
         for(size_t i=0;i<count;i++)nominate(&p,s+i);
         load_frames(&p,p.roots);
+        Frame *frames=palloc0_array(Frame,count);
+        resolve_passage(&p,s,count,get_array_type(el),frames);
         for(size_t i=0;i<count;i++){
             CHECK_FOR_INTERRUPTS();
-            emit_sentence(fcinfo,rows,td,&p,s+i,(int)i+1,el);
+            emit_sentence(fcinfo,rows,td,&p,s+i,(int)i+1,el,frames[i]);
         }
     }PG_FINALLY();{
         lp_idmap_free(p.scope);lp_idmap_free(p.roles);lp_idmap_free(p.examples);

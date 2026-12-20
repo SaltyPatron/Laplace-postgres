@@ -191,14 +191,31 @@ typedef struct {
 static void count_suffixes(SuffixScan *scan, Datum path, int16 tier){
     Geo g=geo_of(path);
     ++scan->epoch;
+    /* For a one-constituent suffix the membership walk already sees
+     * every immediate successor. Keep runs compressed for that count. */
+    int first=scan->start;
+    bool single=first==scan->n-1, can_follow=!single;
+    SuffixCounts *terminal=scan->suffix+first;
+    MemoryContext old=MemoryContextSwitchTo(scan->owner);
     for (size_t k=0;k<g.p.n;k++) {
         lp_id id=lp_path_id(g.p,k);
         uint64 *stamp=lp_idmap_lookup(scan->wanted,&id);
-        if (stamp) *stamp=scan->epoch;
+        if (!stamp) continue;
+        *stamp=scan->epoch;
+        if (single && lp_id_eq(&id,scan->ids+first)) {
+            size_t run=lp_path_run(g.p,k);
+            if (run==1 && k+1==g.p.n) continue;
+            if (!terminal->counts) terminal->counts=lp_idmap_sized(sizeof(int64));
+            if (run>1) *(int64 *)lp_idmap_get(terminal->counts,&id,NULL)+=(int64)(run-1);
+            if (k+1<g.p.n) {
+                lp_id after=lp_path_id(g.p,k+1);
+                (*(int64 *)lp_idmap_get(terminal->counts,&after,NULL))++;
+            }
+            can_follow=true;
+        }
     }
-    MemoryContext old=MemoryContextSwitchTo(scan->owner);
-    bool can_follow=true;
-    for (int i=scan->start;i>=0;i--) {
+    if (single) { terminal->paths++; terminal->runs+=can_follow; first--; }
+    for (int i=first;i>=0;i--) {
         if (tier<=scan->tiers[i] ||
             *(const uint64 *)lp_idmap_lookup(scan->wanted,scan->ids+i)!=scan->epoch) break;
         SuffixCounts *s=scan->suffix+i;
@@ -266,7 +283,7 @@ static void forward_suffixes(FunctionCallInfo fcinfo,Tuplestorestate *ts,TupleDe
     if (fan>0 && (uint64)fan<scan.window) scan.window=(size_t)fan;
     scan.batch=AllocSetContextCreate(scan.owner,"laplace suffix witnesses",ALLOCSET_DEFAULT_SIZES);
     for (int i=0;i<=start;i++) lp_idmap_put(scan.wanted,ids+i,NULL);
-    lp_pg_holders_direct(ids+start,1,ids+start,n-start,false,floor,-1,2,0,0,suffix_observation,&scan);
+    lp_pg_holders_direct(ids+start,1,ids+start+1,n-start-1,false,floor,-1,2,0,0,suffix_observation,&scan);
     flush_suffixes(&scan);
     MemoryContextDelete(scan.batch);
     lp_vec_free(&scan.pending);
