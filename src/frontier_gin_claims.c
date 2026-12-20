@@ -57,6 +57,18 @@ static bool claim_middle_allowed(const ClaimRead *read,lp_path path)
     return accepted;
 }
 
+/* Both nomination and output use packed vertex positions. An endpoint
+ * lookup has at most two positions even on a long carrier. A one-vertex
+ * run has a single position, including for a bidirectional request. */
+static inline size_t claim_first_position(int endpoint,size_t n)
+{
+    return endpoint==2 && n ? n-1 : 0;
+}
+static inline size_t claim_next_position(int endpoint,size_t i,size_t n)
+{
+    if(!endpoint)return i+1;
+    return endpoint==3 && !i && n>1 ? n-1 : n;
+}
 static bool claim_nominate(TupleTableSlot *slot,void *context)
 {
     ClaimRead *read=context;bool missing;Datum value=slot_getattr(slot,read->mask,&missing);
@@ -105,8 +117,8 @@ static bool claim_nominate(TupleTableSlot *slot,void *context)
     if(!claim_middle_allowed(read,path.p))return true;
     if(read->each){
         bool eligible=false;
-        for(size_t i=0;i<path.p.n;i++){
-            if(read->endpoint && !((i==0 && (read->endpoint&1)) || (i==path.p.n-1 && (read->endpoint&2))))continue;
+        for(size_t i=claim_first_position(read->endpoint,path.p.n);i<path.p.n;
+            i=claim_next_position(read->endpoint,i,path.p.n)){
             lp_id id=lp_path_id(path.p,i);
             const ClaimKey *part=lp_idmap_lookup(read->wanted,&id);
             if(part && tier>part->floor){eligible=true;break;}
@@ -161,8 +173,8 @@ static void claim_emit_cached(ClaimRead *read,const PresenceKey *key)
         Geo geometry=geo_of(path);
         size_t target_dirs=lp_idmap_count(read->wanted)*(read->endpoint==3 && !read->rank_edges?2:1);
         if(++read->epoch==0){for(size_t i=0;i<lp_idmap_count(read->wanted);i++){ClaimKey *k=lp_idmap_at(read->wanted,i);k->epoch[0]=k->epoch[1]=0;}read->epoch=1;}
-        for(size_t i=0;i<geometry.p.n;i++){
-            if(read->endpoint && !((i==0 && (read->endpoint&1)) || (i==geometry.p.n-1 && (read->endpoint&2))))continue;
+        for(size_t i=claim_first_position(read->endpoint,geometry.p.n);i<geometry.p.n;
+            i=claim_next_position(read->endpoint,i,geometry.p.n)){
             lp_id id=lp_path_id(geometry.p,i);int64 at=lp_idmap_find(read->wanted,&id);if(at<0)continue;
             if(read->exclude_target){
                 lp_id target=lp_path_id(geometry.p,i==0?geometry.p.n-1:0);
@@ -190,14 +202,12 @@ static void claim_emit_cached(ClaimRead *read,const PresenceKey *key)
 }
 typedef struct {
     PresenceKey key;
-    bool known;
     double conf;
 } RankedClaimKey;
 
 static int cmp_ranked_claim_key(const void *a, const void *b)
 {
     const RankedClaimKey *x = a, *y = b;
-    if (x->known != y->known) return x->known ? -1 : 1;
     if (x->conf != y->conf) return x->conf > y->conf ? -1 : 1;
     return memcmp(x->key.id.b, y->key.id.b, sizeof(lp_id));
 }
@@ -213,13 +223,11 @@ static void rank_claim_window(ClaimRead *read,bool selecting)
     if(!n)return;
     const char *column;
     Oid target;
-    PresenceKey *keys=palloc_extended((n?n:1)*sizeof(*keys),MCXT_ALLOC_HUGE);
     PresenceKey *unknown_keys=palloc_extended((n?n:1)*sizeof(*unknown_keys),MCXT_ALLOC_HUGE);
     size_t n_unknown=0;
     for(size_t i=0;i<n;i++){
-        keys[i]=(PresenceKey){.id=*lp_idmap_key(read->parents,i),.ordinal=(int64)i+1};
         const ClaimStanding *st=lp_idmap_at(read->parents,i);
-        if(!st->known)unknown_keys[n_unknown++]=keys[i];
+        if(!st->known)unknown_keys[n_unknown++]=(PresenceKey){.id=*lp_idmap_key(read->parents,i),.ordinal=(int64)i+1};
     }
     if(n_unknown>0){
         if(read->has_scope){
@@ -246,32 +254,29 @@ static void rank_claim_window(ClaimRead *read,bool selecting)
         }
     }
     pfree(unknown_keys);
-    /* Conflicts.md R2 / Web.md 15.5: emit bounded top-standing claims deterministically by (confidence DESC, claim_id ASC). */
-    if(n>1){
-        RankedClaimKey *ranked=palloc_extended(n*sizeof(*ranked),MCXT_ALLOC_HUGE);
-        for(size_t i=0;i<n;i++){
-            const ClaimStanding *st=lp_idmap_at(read->parents,(size_t)keys[i].ordinal-1);
+    /* The standing lookup may reorder its input. Rebuild directly from the
+     * parent map after releasing that scratch space. Only known standings
+     * can emit a row or consume a fan slot. Keep the same score/ID order. */
+    RankedClaimKey *ranked=palloc_extended(n*sizeof(*ranked),MCXT_ALLOC_HUGE);
+    size_t eligible=0;
+    for(size_t i=0;i<n;i++){
+        const ClaimStanding *st=lp_idmap_at(read->parents,i);
+        if(!st->known)continue;
+        double score=0;
+        if(n>1){
             lp_rating rt={st->rating,st->deviation,st->volatility};
             /* A deferred page must bound the actual crossing cost, even when
              * confidence rounds to 0 or 1 or k differs from the display k. */
-            double score=0;
-            if (st->known) {
-                score=read->rank_edges && !read->strand
-                    ? -lp_cost(&rt,read->k,read->per_hop)
-                    : lp_confidence(&rt,read->strand ? read->k : 2.0);
-                if (!isfinite(score)) ereport(ERROR,(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),errmsg("non-finite claim rank")));
-            }
-            ranked[i]=(RankedClaimKey){.key=keys[i],.known=st->known,.conf=score};
+            score=read->rank_edges && !read->strand
+                ? -lp_cost(&rt,read->k,read->per_hop)
+                : lp_confidence(&rt,read->strand ? read->k : 2.0);
+            if (!isfinite(score)) ereport(ERROR,(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),errmsg("non-finite claim rank")));
         }
-        lp_sort(ranked,n,sizeof(*ranked),cmp_ranked_claim_key);
-        for(size_t i=0;i<n;i++)keys[i]=ranked[i].key;
-        pfree(ranked);
+        ranked[eligible++]=(RankedClaimKey){.key={.id=*lp_idmap_key(read->parents,i),.ordinal=(int64)i+1},.conf=score};
     }
-    for(size_t i=0;i<n && !read->done;i++){
-        if(((ClaimStanding *)lp_idmap_at(read->parents,(size_t)keys[i].ordinal-1))->known)
-            claim_emit_cached(read,keys+i);
-    }
-    pfree(keys);
+    if(eligible>1)lp_sort(ranked,eligible,sizeof(*ranked),cmp_ranked_claim_key);
+    for(size_t i=0;i<eligible && !read->done;i++)claim_emit_cached(read,&ranked[i].key);
+    pfree(ranked);
     if(!selecting)return;
 
     MemoryContext previous=MemoryContextSwitchTo(read->tuple_context);
@@ -349,8 +354,17 @@ static void run_claims_query(ClaimRead *read,const lp_id *ids,int count,const lp
             read->defer_path=false;
             rank_claim_window(read,false);
         }else{
+            /* Endpoint keys already select first/last vertices. Combining each
+             * disjunction with the corpus-wide CLAIM posting walks that same
+             * posting on each rescan. Form the endpoint bitmap per partition.
+             * claim_nominate rechecks the entire mask on each visible row before
+             * detoasting or fetching standings. Keep other masks in GIN. */
+            lp_mask256 index_bits=read->bits;
+            const lp_mask256 claim=lp_pg_gin_low_mask(lp_pg_kind_mask(LP_KIND_CLAIM));
+            if(read->endpoint && !memcmp(&index_bits,&claim,sizeof claim))
+                index_bits=(lp_mask256){0};
             lp_pg_gin_scan_container_rows(paths,column,read->wanted,read->each?3:7,read->required,true,
-                read->endpoint,read->opposite,read->bits,false,0,gin_min_floor,-1,claim_nominate,read);
+                read->endpoint,read->opposite,index_bits,false,0,gin_min_floor,-1,claim_nominate,read);
             table_close(paths,NoLock);
             rank_claim_window(read,false);
         }
