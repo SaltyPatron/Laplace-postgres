@@ -170,8 +170,9 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
     /* Intersect the required posting set once per tier. Giving GIN a
      * large OR and a required key in one scan made it walk the full
      * array for every match. Both bitmaps recheck against the full sets. */
-    bool intersect=required_keys && strategy==3 && !indexed_opposite && !nom_cap &&
-                   unique>merge_width && (visit==holder_row || required_any);
+    bool anchors_first=required_any && strategy==3 && !indexed_opposite && !nom_cap && nrequired>unique;
+    bool intersect=anchors_first || (required_keys && strategy==3 && !indexed_opposite && !nom_cap &&
+                   unique>merge_width && (visit==holder_row || required_any));
     bool chunked_or=(!indexed_opposite && (!required_keys || intersect) &&
                      (endpoint!=0 || strategy==3) && unique>merge_width);
     lp_id *sorted_wanted=NULL;
@@ -271,7 +272,12 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
         instr_time start,acquired,finished;
         size_t bitmap_scans=0;
         uint64 visited=0;
-        int scan_keys=intersect?1:nkeys;
+        /* On a wider predicate set, obtain the masked anchors first. Keep
+         * the predicate scan key separate from the path and mask keys. */
+        if(anchors_first && nkeys>2){
+            ScanKeyData swap=key[1];key[1]=key[nkeys-1];key[nkeys-1]=swap;
+        }
+        int scan_keys=anchors_first?nkeys-1:intersect?1:nkeys;
         IndexScanDesc scan=index_beginscan_bitmap(index,snapshot,NULL,scan_keys);
         StrategyNumber end_strat=endpoint==1?LP_PG_GIN_FIRST_ANY:endpoint==2?LP_PG_GIN_LAST_ANY:LP_PG_GIN_BOTH_ANY;
         StrategyNumber opp_strat=endpoint==1?LP_PG_GIN_LAST_ANY:endpoint==2?LP_PG_GIN_FIRST_ANY:LP_PG_GIN_BOTH_ANY;
@@ -285,7 +291,7 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             visited=0;bitmap_scans=0;
             if(profiling)INSTR_TIME_SET_CURRENT(start);
             TIDBitmap *qualifier=NULL;
-            if(intersect){
+            if(intersect && !anchors_first){
                 qualifier=tbm_create(bm_mem,NULL);
                 IndexScanDesc gate=index_beginscan_bitmap(index,snapshot,NULL,nkeys-1);
                 index_rescan(gate,key+1,nkeys-1,NULL,0);
@@ -329,6 +335,18 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
                     if(other_keys)pfree(other_keys);
                 }
                 if(keys!=single_keys)pfree(keys);
+            }
+            /* Each predicate posting needs at least one tree lookup.
+             * When there are fewer anchor hits, test their packed middle
+             * directly against the full predicate set in claim_nominate.
+             * Empty partitions incur no predicate probes at all. */
+            if(anchors_first && nominated>nrequired && !tbm_is_empty(bitmap)){
+                qualifier=tbm_create(bm_mem,NULL);
+                IndexScanDesc gate=index_beginscan_bitmap(index,snapshot,NULL,1);
+                index_rescan(gate,key+scan_keys,1,NULL,0);
+                index_getbitmap(gate,qualifier);
+                index_endscan(gate);
+                bitmap_scans++;
             }
             if(qualifier){
                 tbm_intersect(bitmap,qualifier);

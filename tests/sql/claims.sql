@@ -89,6 +89,8 @@ BEGIN
  IF (SELECT count(*) FROM laplace_claims_each(keys,NULL,bits,'{}',3::smallint,ARRAY[c]))<>3
  OR (SELECT count(*) FROM laplace_claims_each(keys,NULL,bits,'{}',3::smallint,ARRAY[c,pg_temp.leaf(100)]))<>6
  OR (SELECT count(*) FROM laplace_claims_each(keys,NULL,bits,'{}',3::smallint,ARRAY[b]))<>3
+ OR (SELECT count(*) FROM laplace_claims_each(keys,NULL,bits,ARRAY[b,b],3::smallint,ARRAY[b,c,c]))<>3
+ OR (SELECT count(*) FROM laplace_claims_each(ARRAY[a],NULL,bits,ARRAY[c],3::smallint,ARRAY[b,c]))<>1
  OR EXISTS(SELECT FROM laplace_claims_each(keys,NULL,bits,'{}',3::smallint,ARRAY[a]))
  OR EXISTS(SELECT FROM laplace_claims_each(keys,NULL,bits,'{}',3::smallint,'{}'::blake3[]))
  OR (SELECT count(*) FROM laplace_claims_each(keys,NULL,bits,'{}',3::smallint,NULL::blake3[]))<>12

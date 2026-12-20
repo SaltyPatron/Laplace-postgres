@@ -10,7 +10,7 @@
  * independent of heap order; per-input duplicates retain their ordinals. */
 typedef struct {CarrierLocation carrier;Datum path;int16 tier;bool known,selected;double rating,deviation,volatility;int64 matches;} ClaimStanding;
 typedef struct {
-    PresenceOutput output;lp_idmap *wanted,*parents,*required,*opposite;lp_id *refuse,*include;int nrefuse,ninclude,*links;
+    PresenceOutput output;lp_idmap *wanted,*parents,*required,*opposite,*refused;lp_id *refuse,*include;int nrefuse,ninclude,*links;
     bool each,done,has_scope;const lp_id *witnesses;int nwitnesses;Oid idarr;
     uint64 limit,sent,saturated,epoch;
     size_t window,pending,bytes_pending;
@@ -35,6 +35,25 @@ static void claim_fill_path(const lp_id *id,Datum path,Datum mask,void *context)
     memcpy(copied,detoasted,sz);
     st->path=PointerGetDatum(copied);
     MemoryContextSwitchTo(prev);
+}
+
+/* Query membership is built once for the whole frontier. A run which
+ * touches either endpoint may also occupy a logical middle position. */
+static bool claim_middle_allowed(const ClaimRead *read,lp_path path)
+{
+    bool accepted=!read->include;
+    if(accepted && !read->refused)return true;
+    for(size_t i=0;i<path.n;i++){
+        unsigned endpoints=(i==0)+(i+1==path.n);
+        if(endpoints && lp_path_run(path,i)<=endpoints)continue;
+        lp_id id=lp_path_id(path,i);
+        if(read->refused && lp_idmap_find(read->refused,&id)>=0)return false;
+        if(!accepted && lp_idmap_find(read->required,&id)>=0){
+            if(!read->refused)return true;
+            accepted=true;
+        }
+    }
+    return accepted;
 }
 
 static bool claim_nominate(TupleTableSlot *slot,void *context)
@@ -75,8 +94,7 @@ static bool claim_nominate(TupleTableSlot *slot,void *context)
         if(!(((read->endpoint&1) && lp_idmap_find(read->wanted,&first)>=0 && lp_idmap_find(read->opposite,&last)>=0)
           || ((read->endpoint&2) && lp_idmap_find(read->wanted,&last)>=0 && lp_idmap_find(read->opposite,&first)>=0)))return true;
     }
-    if(lp_path_middle_any(path.p,read->refuse,(size_t)read->nrefuse))return true;
-    if(read->include && !lp_path_middle_any(path.p,read->include,(size_t)read->ninclude))return true;
+    if(!claim_middle_allowed(read,path.p))return true;
     if(read->each){
         bool eligible=false;
         for(size_t i=0;i<path.p.n;i++){
@@ -266,10 +284,12 @@ static void run_claims_query(ClaimRead *read,const lp_id *ids,int count,const lp
 {
     read->wanted=lp_idmap_sized(sizeof(ClaimKey));read->parents=lp_idmap_sized(sizeof(ClaimStanding));read->required=lp_idmap_new();
     read->opposite=nopposite>0?lp_idmap_new():NULL;
+    read->refused=read->nrefuse>0?lp_idmap_new():NULL;
     read->links=palloc_extended((Size)count*sizeof(int),MCXT_ALLOC_HUGE);
     PG_TRY();{
         for(int i=0;i<nopposite;i++)lp_idmap_put(read->opposite,opposite+i,NULL);
         for(int i=0;i<read->ninclude;i++)lp_idmap_put(read->required,read->include+i,NULL);
+        for(int i=0;i<read->nrefuse;i++)lp_idmap_put(read->refused,read->refuse+i,NULL);
         for(int i=count-1;i>=0;i--){bool fresh;size_t at=lp_idmap_put(read->wanted,ids+i,&fresh);ClaimKey *part=lp_idmap_at(read->wanted,at);
             if(fresh){memset(part,0,sizeof(*part));part->head=-1;}read->links[i]=part->head;part->head=i;}
         const char *column;Oid target;
@@ -321,7 +341,7 @@ static void run_claims_query(ClaimRead *read,const lp_id *ids,int count,const lp
             rank_claim_window(read,false);
         }
         MemoryContextDelete(read->tuple_context);read->tuple_context=NULL;
-    }PG_FINALLY();{if(read->tuple_context)MemoryContextDelete(read->tuple_context);lp_idmap_free(read->wanted);lp_idmap_free(read->parents);lp_idmap_free(read->required);lp_idmap_free(read->opposite);}PG_END_TRY();
+    }PG_FINALLY();{if(read->tuple_context)MemoryContextDelete(read->tuple_context);lp_idmap_free(read->wanted);lp_idmap_free(read->parents);lp_idmap_free(read->required);lp_idmap_free(read->opposite);lp_idmap_free(read->refused);}PG_END_TRY();
     pfree(read->links);
 }
 /* Both endpoints share one ordered edge stream for each origin. */
