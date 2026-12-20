@@ -1040,6 +1040,21 @@ BEGIN
       RAISE EXCEPTION 'laplace_search_code failed path filter or LCA unit realization: %', n_found;
     END IF;
 
+    -- The positional mask must include the sign bit, reject an unrepresentable
+    -- position and report deferred work when an explicit level is exhausted.
+    IF NOT EXISTS (SELECT FROM public.laplace_held_closure(array_fill(w_a,ARRAY[64]),0::smallint,-1,0,NULL)
+                   WHERE entity=w_a AND keys_mask=-1 AND cut AND NOT expanded) THEN
+      RAISE EXCEPTION 'closure lost an input bit or silently stopped at depth zero';
+    END IF;
+    BEGIN
+      PERFORM * FROM public.laplace_held_closure(array_fill(w_a,ARRAY[65]),0::smallint,-1,0,NULL);
+      RAISE EXCEPTION 'closure accepted an unrepresentable position';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+    BEGIN
+      PERFORM * FROM public.laplace_held_closure(ARRAY[w_a,w_b],0::smallint,-1,NULL,1);
+      RAISE EXCEPTION 'closure truncated an explicit seed set';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+
     -- Membership is checked before graph slots are spent. Only the final
     -- eligible claim has witnesses, despite a competing high-rated prefix.
     DECLARE

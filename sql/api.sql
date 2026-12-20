@@ -203,11 +203,13 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_holders_with_standings(parts @ext
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_holders_with_standings';
 
-CREATE OR REPLACE FUNCTION @extschema@.laplace_held_closure(ids @extschema@.blake3[], mode smallint DEFAULT 0, cap bigint DEFAULT -1, max_levels integer DEFAULT 32, max_nodes integer DEFAULT 400000,
+CREATE OR REPLACE FUNCTION @extschema@.laplace_held_closure(ids @extschema@.blake3[], mode smallint DEFAULT 0, cap bigint DEFAULT -1, max_levels integer DEFAULT NULL, max_nodes integer DEFAULT NULL,
     OUT node_idx integer, OUT entity @extschema@.blake3, OUT tier smallint, OUT keys_mask bigint, OUT is_file boolean, OUT is_metadata boolean, OUT is_hub boolean, OUT expanded boolean, OUT level integer,
     OUT child_idxs integer[], OUT child_saids smallint[], OUT child_runs integer[], OUT child_ordinals integer[], OUT cut boolean, OUT levels integer) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 256 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_held_closure';
+COMMENT ON FUNCTION @extschema@.laplace_held_closure(@extschema@.blake3[],smallint,bigint,integer,integer)
+    IS 'One keys_mask bit per input position. Batch more than 64 positions and combine by entity. By default traverse to exhaustion. A true cut means unexpanded levels, excluded nodes or holder overflow. A cut cannot establish absence.';
 
 CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_coords(ids @extschema@.blake3[],
     OUT ordinal bigint, OUT id @extschema@.blake3, OUT tier smallint, OUT x double precision, OUT y double precision, OUT z double precision, OUT m double precision, OUT hilbert bigint) RETURNS SETOF record

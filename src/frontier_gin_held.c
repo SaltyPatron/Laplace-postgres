@@ -224,7 +224,9 @@ void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk,
             const char *selected[]={"entity","path","tier","mask"},*column;Oid target=lp_pg_relation("physicality");
             Relation parent=lp_pg_read_parent(target,&column,selected,lengthof(selected));
             walk.id=get_attnum(target,"entity");walk.path=get_attnum(target,"path");walk.mask=get_attnum(target,"mask");
-            uint64 h_cap=cap>=0?((UINT64_C(3)<<60)|((uint64)cap+1)):0;
+            /* The top four bits carry GIN kind flags. A larger cap must take
+             * the exact scan, never wrap into a smaller posting count. */
+            uint64 h_cap=cap>=0 && (uint64)cap<((UINT64_C(1)<<60)-1)?((UINT64_C(3)<<60)|((uint64)cap+1)):0;
             lp_pg_gin_scan_container_rows(parent,column,walk.keys,3,NULL,false,0,NULL,(lp_mask256){0},false,h_cap,-1,-1,held_first,&walk);
             table_close(parent,NoLock);
             for(int i=0;i<count && i<64;i++){
@@ -344,7 +346,7 @@ Datum laplace_held_files(PG_FUNCTION_ARGS)
     if(PG_ARGISNULL(0))PG_RETURN_NULL();
     TupleDesc descriptor;Tuplestorestate *output=set_begin(fcinfo,"laplace_held_files",&descriptor);
     int count;lp_id *ids=ids_of(PG_GETARG_ARRAYTYPE_P(0),&count);
-    int64 cap=PG_ARGISNULL(2)?-1:PG_GETARG_INT64(2),most=PG_ARGISNULL(3)?400000:PG_GETARG_INT64(3);
+    int64 cap=PG_ARGISNULL(2)?-1:PG_GETARG_INT64(2),most=PG_ARGISNULL(3)?PG_INT64_MAX:PG_GETARG_INT64(3);
     if(cap<-1 || most<1)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_held_files: cap is -1 or more, max_nodes 1 or more")));
     if(count>64)
@@ -496,12 +498,17 @@ Datum laplace_held_closure(PG_FUNCTION_ARGS){
     lp_id *ids = ids_of(PG_GETARG_ARRAYTYPE_P(0), &count);
     int16 mode = (!PG_ARGISNULL(1)) ? PG_GETARG_INT16(1) : 0;
     int64 cap = (!PG_ARGISNULL(2)) ? PG_GETARG_INT64(2) : -1;
-    int32 max_levels = (!PG_ARGISNULL(3)) ? PG_GETARG_INT32(3) : 32;
-    int32 max_nodes = (!PG_ARGISNULL(4)) ? PG_GETARG_INT32(4) : 400000;
+    /* The wire type for level and node_idx is int4. Omitted bounds
+     * stop at the fixed point, subject only to representability. */
+    int32 max_levels = (!PG_ARGISNULL(3)) ? PG_GETARG_INT32(3) : PG_INT32_MAX;
+    int32 max_nodes = (!PG_ARGISNULL(4)) ? PG_GETARG_INT32(4) : PG_INT32_MAX;
     if (mode < 0 || mode > 2 || cap < -1 || max_levels < 0 || max_nodes < 1)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("laplace_held_closure: invalid parameters")));
     if (count <= 0) { pfree(ids); return (Datum)0; }
 
+    if ((size_t)count > sizeof(uint64)*CHAR_BIT)
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+            errmsg("laplace_held_closure: keys_mask needs one bigint bit per input position")));
     HeldClosureWalk w = {
         .mode = mode,
         .max_nodes = (size_t)max_nodes,
@@ -515,7 +522,10 @@ Datum laplace_held_closure(PG_FUNCTION_ARGS){
     PG_TRY(); {
         for (int i = 0; i < count; i++) {
             int32 idx = held_closure_ensure(&w, ids + i, 0, NULL);
-            if (i < 64) w.nodes.v[idx].keys_mask |= (UINT64_C(1) << i);
+            if (w.nodes.n > w.max_nodes)
+                ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                    errmsg("laplace_held_closure: max_nodes excludes a requested seed")));
+            w.nodes.v[idx].keys_mask |= (UINT64_C(1) << i);
             *(int32 *)lp_idmap_get(w.front_map, ids + i, NULL) = idx;
         }
         lp_pg_lookup_paths(lp_idmap_keys(w.front_map), lp_idmap_count(w.front_map), false, held_closure_seed_path, &w);
@@ -543,6 +553,10 @@ Datum laplace_held_closure(PG_FUNCTION_ARGS){
             }
         }
 
+        /* A nonempty frontier at the depth boundary has not been
+         * examined. A posting overflow likewise leaves work unproved. */
+        if (lp_idmap_count(w.front_map)) w.cut = true;
+        for (size_t i=0; i<w.nodes.n; i++) if (w.nodes.v[i].is_hub) w.cut=true;
         if (w.nodes.n > 0) {
             lp_id *all_ids = palloc(sizeof(lp_id) * w.nodes.n);
             int16 *tiers = palloc(sizeof(int16) * w.nodes.n);

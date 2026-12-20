@@ -64,7 +64,9 @@ static inline uint64 lp_pg_execute_stream_callbacks(SPIPlanPtr plan, ParamListIn
         .memory = AllocSetContextCreate(CurrentMemoryContext, "Native executor row", ALLOCSET_SMALL_SIZES)
     };
     SPIExecuteOptions options = {.params = parameters, .read_only = read_only,
-        .must_return_tuples = true, .dest = &receiver.receiver};
+        /* A zero SPI tcount streams every row. Only an explicit visit_until
+         * callback can stop delivery before the plan is exhausted. */
+        .tcount = 0, .must_return_tuples = true, .dest = &receiver.receiver};
     int result = SPI_execute_plan_extended(plan, &options);
     /* SPI labels SELECT with this non-SPI receiver as UTILITY. Verify the
      * executor command and independently count every delivered row. */
