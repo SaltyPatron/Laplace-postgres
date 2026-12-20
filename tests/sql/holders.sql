@@ -41,6 +41,11 @@ BEGIN
        3::smallint,NULL,0::smallint,'{}'::blake3[],2))
  OR (SELECT count(*) FROM laplace_holders_with_standings(ARRAY[a,b,c,a],'{}',false,-1::smallint,-1,
        1::smallint,NULL,0::smallint,NULL,2) WHERE rating=1550 AND matches=7)<>3
+ OR (SELECT array_agg(entity) FROM laplace_holders_with_standings(
+       ARRAY[a] || ARRAY(SELECT pg_temp.leaf(i) FROM generate_series(1000,2024) i) || ARRAY[b],
+       '{}',false,-1::smallint,-1,3::smallint,NULL,0::smallint,NULL,2)) IS DISTINCT FROM ARRAY[ab]
+ OR EXISTS (SELECT FROM laplace_holders_with_standings(ARRAY[a,b,c,a],'{}',false,-1::smallint,-1,
+       3::smallint,NULL,0::smallint,NULL,3))
  THEN RAISE EXCEPTION 'joint holder projection lost scope, multiplicity or standings'; END IF;
  -- The two keys share one claim and each has its own other claim.
  -- Both occurrences of a must survive the batched standing lookup.

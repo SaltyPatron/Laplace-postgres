@@ -187,7 +187,7 @@ Datum laplace_gin_extract_query(PG_FUNCTION_ARGS){
         *n = 1; PG_RETURN_POINTER(d);
     }
     bool endpoint_set=st==LP_PG_GIN_FIRST_ANY || st==LP_PG_GIN_LAST_ANY || st==LP_PG_GIN_BOTH_ANY;
-    if (st != LP_STRAT_CONTAINS && st != LP_STRAT_OVERLAPS && st != LP_PG_GIN_EXACT_OVERLAPS && !endpoint_set) ereport(ERROR, (errmsg("laplace: unknown path GIN strategy %u", st)));
+    if (st != LP_STRAT_CONTAINS && st != LP_STRAT_OVERLAPS && st != LP_PG_GIN_EXACT_OVERLAPS && st != LP_PG_GIN_JOINT && !endpoint_set) ereport(ERROR, (errmsg("laplace: unknown path GIN strategy %u", st)));
     ArrayType *array=PG_GETARG_ARRAYTYPE_P(0);
     /* A page of identity operands selects a streamed key range. This changes
      * access mechanics only; all input IDs and exact endpoint roles remain. */
@@ -200,6 +200,7 @@ Datum laplace_gin_extract_query(PG_FUNCTION_ARGS){
         PG_RETURN_POINTER(d);
     }
     int k;lp_id *ids=ids_of(array,&k);
+    if(st==LP_PG_GIN_JOINT) k=(int)lp_ids_unique(ids,(size_t)k);
     if(st==LP_PG_GIN_BOTH_ANY){
         uint32 nf=(uint32)k,nl=(uint32)k;const lp_id *first_ids=ids,*last_ids=ids;
         if(k>=1 && memcmp(ids[0].b,"\xff\xff\xff\xff\xff\xff\xff\xff",8)==0){
@@ -223,12 +224,25 @@ PG_FUNCTION_INFO_V1(laplace_gin_consistent);
 Datum laplace_gin_consistent(PG_FUNCTION_ARGS){
     bool *check = (bool *)PG_GETARG_POINTER(0); StrategyNumber st = PG_GETARG_UINT16(1); int32 n = PG_GETARG_INT32(3);
     *(bool *)PG_GETARG_POINTER(5) = false; /* Exact key postings; page-level bitmap candidates still require rechecks. */
+    if(st==LP_PG_GIN_JOINT){
+        int hits=0;
+        for(int i=0;i<n;i++)if(check[i] && ++hits==2)PG_RETURN_BOOL(true);
+        PG_RETURN_BOOL(false);
+    }
     PG_RETURN_BOOL(st == LP_STRAT_OVERLAPS || st >= LP_PG_GIN_EXACT_OVERLAPS ? bool_any(check, n) : bool_all(check, n));
 }
 
 PG_FUNCTION_INFO_V1(laplace_gin_triconsistent);
 Datum laplace_gin_triconsistent(PG_FUNCTION_ARGS){
     const GinTernaryValue *check = (const GinTernaryValue *)PG_GETARG_POINTER(0); StrategyNumber st = PG_GETARG_UINT16(1); int32 n = PG_GETARG_INT32(3);
+    if(st==LP_PG_GIN_JOINT){
+        int certain=0,possible=0;
+        for(int i=0;i<n;i++){
+            if(check[i]==GIN_TRUE && ++certain==2)PG_RETURN_GIN_TERNARY_VALUE(GIN_TRUE);
+            if(check[i]!=GIN_FALSE)possible++;
+        }
+        PG_RETURN_GIN_TERNARY_VALUE(possible<2?GIN_FALSE:GIN_MAYBE);
+    }
     PG_RETURN_GIN_TERNARY_VALUE(st == LP_STRAT_OVERLAPS || st >= LP_PG_GIN_EXACT_OVERLAPS ? tri_any(check, n) : tri_all(check, n));
 }
 

@@ -247,6 +247,12 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             else window=Max(window,unique);
             if(first_leaf)elog(DEBUG1,"Native containment index: entries " UINT64_FORMAT "; entry_pages %u; strategy %u; window %zu",stats.nEntries,entry_pages,nomination,window);
         }
+        /* Reject singleton hits in GIN when the whole operand set fits
+         * one scan. Across windows a pair may straddle a boundary, so
+         * retain the union and qualify against the complete packed path. */
+        if(visit==holder_row && ((HolderRead *)context)->min_distinct>=2 &&
+           unique<=window && strategy==3 && !endpoint)
+            nomination=LP_PG_GIN_JOINT;
         first_leaf=false;
         ScanKeyData key[4];int nkeys=required_keys?2:1;
         ScanKeyEntryInitialize(key,0,index_column,nomination,operand,index->rd_indcollation[index_column-1],operation,(Datum)0);
