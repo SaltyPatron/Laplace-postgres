@@ -263,6 +263,10 @@ BEGIN
   CREATE UNIQUE INDEX IF NOT EXISTS attestation_witness_reg
     ON @extschema@.attestation (claim) INCLUDE (lineage, trust)
     WHERE claim OPERATOR(@extschema@.=) witness;
+  -- Registration is one zero-game self row. This complementary projection
+  -- allows witness totals and filtered inventories to use index-only scans.
+  CREATE INDEX IF NOT EXISTS attestation_testimony_by_witness
+    ON @extschema@.attestation (witness) WHERE games > 0;
   CREATE INDEX IF NOT EXISTS consensus_standing ON @extschema@.consensus
     (@extschema@.laplace_confidence(rating, deviation, 2::double precision) DESC, matches DESC, claim)
     WHERE matches > 0;
