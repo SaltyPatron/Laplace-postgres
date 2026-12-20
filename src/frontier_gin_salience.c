@@ -541,7 +541,6 @@ void lp_pg_salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope, 
                         Buffer pbuf = ReadBuffer(index, pblk);
                         LockBuffer(pbuf, GIN_SHARE);
                         UnlockReleaseBuffer(mbuf);
-                        uint32 ppages = 0;
                         for (;;) {
                             CHECK_FOR_INTERRUPTS();
                             Page ppage = BufferGetPage(pbuf);
@@ -568,7 +567,7 @@ void lp_pg_salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope, 
                                 }
                             }
                             BlockNumber next_blk = GinPageGetOpaque(ppage)->rightlink;
-                            if (next_blk == InvalidBlockNumber || ++ppages >= 64) {
+                            if (next_blk == InvalidBlockNumber) {
                                 UnlockReleaseBuffer(pbuf);
                                 break;
                             }

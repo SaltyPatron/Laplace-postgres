@@ -167,5 +167,26 @@ DO $$ DECLARE ids blake3[]:=(SELECT w.ids FROM wide_container w); BEGIN
  OR EXISTS(SELECT FROM laplace_containers(ids||ARRAY[pg_temp.leaf(12000)],'{}'::smallint[])) THEN
   RAISE EXCEPTION 'windowed all-key containment lost a complete match or admitted a partial match';
  END IF;
+ IF (SELECT count(*) FROM laplace_entity_cooccurrence(decode(ids[1]::text,'hex'),cardinality(ids)))<>cardinality(ids)-1 THEN
+  RAISE EXCEPTION 'cooccurrence discarded the wide path or restricted the peer set before scoring';
+ END IF;
+END $$;
+
+-- The same two adjacent keys occur on every distinct path. The result
+-- requests one peer, but its evidence must include every holder.
+CREATE TEMP TABLE neighbors AS
+ SELECT ARRAY[pg_temp.leaf(21000),pg_temp.leaf(21001),pg_temp.leaf(i)] AS parts
+ FROM generate_series(30001,31025) i;
+INSERT INTO entity(id,coord,hilbert)
+ SELECT laplace_compose(parts),laplace_coord('abc'),laplace_hilbert('abc') FROM neighbors;
+INSERT INTO physicality(entity,tier,path)
+ SELECT laplace_compose(parts),1::smallint,laplace_path(parts) FROM neighbors;
+DO $$ DECLARE anchor bytea:=decode(pg_temp.leaf(21000)::text,'hex');
+              peer bytea:=decode(pg_temp.leaf(21001)::text,'hex');
+BEGIN
+ IF (SELECT paths FROM laplace_entity_adjacency(anchor,1) WHERE peer_id=peer) IS DISTINCT FROM 1025::bigint
+ OR (SELECT co_paths FROM laplace_entity_cooccurrence(anchor,1026) WHERE peer_id=peer) IS DISTINCT FROM 1025::bigint THEN
+  RAISE EXCEPTION 'limited output lost eligible path evidence';
+ END IF;
 END $$;
 ROLLBACK;

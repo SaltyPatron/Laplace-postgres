@@ -411,7 +411,7 @@ BEGIN
   b_mask := 1 << b_idx;
   PERFORM laplace_ensure_stage();
   CREATE TABLE stage.lp_pending_9999992 (
-    LIKE stage.attestation INCLUDING DEFAULTS,
+    LIKE stage.attestation INCLUDING DEFAULTS INCLUDING INDEXES,
     wins double precision NOT NULL,
     CHECK(games>0 AND games<=9007199254740992 AND wins>=0 AND wins<=games)
   ) PARTITION BY RANGE (claim);
@@ -453,30 +453,29 @@ BEGIN
     PERFORM * FROM laplace_stage_publish_attestations('stage.lp_pending_9999992','stage.lp_pending_9999992',ARRAY[w_part],b_mask,w_part,65536);
     RAISE EXCEPTION 'out-of-range sub_mask accepted';
   EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
-  -- Force the page boundary through a duplicate group. Compare the replay
-  -- with the original standing and verify progress within a single shard.
+  -- Publish disjoint ranges in reverse order. Duplicate observations for
+  -- the lower claim must stay together, with the original standing.
   leaf := ('stage.lp_pending_9999992_' || to_hex(b_idx))::regclass;
-  EXECUTE format('CREATE INDEX ON %s (claim)',leaf);
   BEGIN
-    PERFORM * FROM laplace_stage_publish_attestations(leaf,leaf,ARRAY[w_part],b_mask,w_part,NULL,0);
-    RAISE EXCEPTION 'nonpositive publication limit accepted';
+    PERFORM * FROM laplace_stage_publish_attestations(leaf,leaf,ARRAY[w_part],b_mask,w_part,c_hi,c_lo);
+    RAISE EXCEPTION 'inverted claim range accepted';
   EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
-  SELECT * INTO pub1 FROM laplace_stage_publish_attestations(leaf,leaf,ARRAY[w_part],b_mask,w_part,NULL,1);
-  IF (pub1.admitted,pub1.consensus_rows,pub1.staged_rows,pub1.resume_after)
-       IS DISTINCT FROM (1::bigint,1::bigint,2::bigint,c_lo) THEN
-    RAISE EXCEPTION 'page split a series or lost its cursor: %', pub1;
+  SELECT * INTO pub2 FROM laplace_stage_publish_attestations(leaf,leaf,ARRAY[w_part],b_mask,w_part,c_hi,NULL::blake3);
+  IF (pub2.admitted,pub2.consensus_rows,pub2.staged_rows)
+       IS DISTINCT FROM (1::bigint,1::bigint,1::bigint) THEN
+    RAISE EXCEPTION 'upper claim range repeated or skipped a claim: %', pub2;
   END IF;
-  SELECT * INTO pub2 FROM laplace_stage_publish_attestations(leaf,leaf,ARRAY[w_part],b_mask,w_part,pub1.resume_after,1);
-  IF (pub2.admitted,pub2.consensus_rows,pub2.staged_rows,pub2.resume_after)
-       IS DISTINCT FROM (1::bigint,1::bigint,1::bigint,NULL::blake3) THEN
-    RAISE EXCEPTION 'last page repeated or skipped a claim: %', pub2;
+  SELECT * INTO pub1 FROM laplace_stage_publish_attestations(leaf,leaf,ARRAY[w_part],b_mask,w_part,NULL,c_hi);
+  IF (pub1.admitted,pub1.consensus_rows,pub1.staged_rows)
+       IS DISTINCT FROM (1::bigint,1::bigint,2::bigint) THEN
+    RAISE EXCEPTION 'lower claim range split a series: %', pub1;
   END IF;
   IF NOT EXISTS (SELECT FROM attestation WHERE claim=c_lo AND witness=w_part AND games=5 AND tokens=5 AND score=0.4)
      OR NOT EXISTS (SELECT FROM attestation WHERE claim=c_hi AND witness=w_part AND games=4 AND tokens=4 AND score=0.5)
      OR NOT EXISTS (SELECT FROM consensus WHERE claim=c_lo AND
         (rating,deviation,volatility,matches) IS NOT DISTINCT FROM
         (expected.rating,expected.deviation,expected.volatility,expected.matches)) THEN
-    RAISE EXCEPTION 'paged replay changed testimony or standing';
+    RAISE EXCEPTION 'range replay changed testimony or standing';
   END IF;
 END $$;
 ROLLBACK TO direct_partitioned_pending;

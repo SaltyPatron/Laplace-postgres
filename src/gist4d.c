@@ -1185,7 +1185,9 @@ Datum laplace_hilbert_neighbors(PG_FUNCTION_ARGS)
     int32 k = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 16;
     int16 tier = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_INT16(3) : 0;
     if (k <= 0) return (Datum)0;
-    if (k > 65536) k = 65536;
+    if ((Size)k + 1 > MaxAllocSize / sizeof(HilbertNeighbor))
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                        errmsg("requested Hilbert neighborhood exceeds addressable memory")));
 
     Oid target = lp_pg_relation("entity");
     const char *cols[] = { "id", "hilbert" };

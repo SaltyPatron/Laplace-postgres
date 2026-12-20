@@ -286,8 +286,8 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_stage_publish_attestations(pendin
     LANGUAGE c VOLATILE
     AS 'MODULE_PATHNAME', 'laplace_stage_publish_attestations';
 
-CREATE OR REPLACE FUNCTION @extschema@.laplace_stage_publish_attestations(pending regclass, affected regclass, witness_ids @extschema@.blake3[], bucket_mask integer, witness_override @extschema@.blake3, after_claim @extschema@.blake3, row_limit integer,
-    OUT admitted bigint, OUT consensus_rows bigint, OUT resume_after @extschema@.blake3, OUT staged_rows bigint) RETURNS record
+CREATE OR REPLACE FUNCTION @extschema@.laplace_stage_publish_attestations(pending regclass, affected regclass, witness_ids @extschema@.blake3[], bucket_mask integer, witness_override @extschema@.blake3, claim_from @extschema@.blake3, claim_until @extschema@.blake3,
+    OUT admitted bigint, OUT consensus_rows bigint, OUT staged_rows bigint) RETURNS record
     LANGUAGE c VOLATILE
     AS 'MODULE_PATHNAME', 'laplace_stage_publish_attestations';
 

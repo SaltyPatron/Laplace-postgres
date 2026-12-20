@@ -102,8 +102,8 @@ Datum laplace_library_page(PG_FUNCTION_ARGS)
         after = *p;
     }
     int page_limit = PG_ARGISNULL(1) ? 64 : PG_GETARG_INT32(1);
-    if (page_limit < 1) page_limit = 1;
-    if (page_limit > 1000) page_limit = 1000;
+    if (page_limit < 1)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("library page size must be positive")));
 
     lp_mask file_mask = lp_pg_kind_mask(LP_KIND_FILE);
     Oid target = lp_pg_relation("physicality");

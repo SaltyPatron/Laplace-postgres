@@ -174,6 +174,7 @@ BEGIN
   IF pg_catalog.to_regclass('stage.entity') IS NOT NULL
      AND pg_catalog.to_regclass('stage.physicality') IS NOT NULL
      AND pg_catalog.to_regclass('stage.attestation') IS NOT NULL
+     AND pg_catalog.to_regclass('stage.attestation_claim_idx') IS NOT NULL
      AND EXISTS (SELECT FROM pg_catalog.pg_attribute WHERE attrelid = pg_catalog.to_regclass('stage.attestation') AND attname = 'tokens' AND NOT attisdropped)
      AND (SELECT atttypid FROM pg_catalog.pg_attribute WHERE attrelid = pg_catalog.to_regclass('stage.physicality') AND attname = 'mask' AND NOT attisdropped)
        = (SELECT atttypid FROM pg_catalog.pg_attribute WHERE attrelid = '@extschema@.physicality'::regclass AND attname = 'mask' AND NOT attisdropped) THEN RETURN; END IF;
@@ -194,6 +195,8 @@ BEGIN
     "position" integer,
     trust double precision NOT NULL CHECK (trust BETWEEN -1 AND 1)
   );
+  -- Only pending observation leaves inherit this non-unique range index.
+  CREATE INDEX IF NOT EXISTS attestation_claim_idx ON stage.attestation (claim);
 END $$;
 
 CREATE OR REPLACE FUNCTION @extschema@.laplace_stage_partitions(paths regclass) RETURNS oid[]

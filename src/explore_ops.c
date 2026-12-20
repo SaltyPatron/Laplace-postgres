@@ -1339,14 +1339,12 @@ typedef struct {
     lp_idmap *before_idx;
     lp_idmap *after_idx;
     AdjEntryVec *entries;
-    int inspected;
 } AdjCollect;
 
 static void adj_holder_hit(const PgHolderHit *hit, void *ctx)
 {
     AdjCollect *c = (AdjCollect *)ctx;
-    if (hit->hub || !hit->path || c->inspected >= 1024) return;
-    c->inspected++;
+    if (!hit->path) return;
     Geo g = geo_of(hit->path);
     if (g.p.n < 2) return;
 
@@ -1427,8 +1425,8 @@ Datum laplace_entity_adjacency(PG_FUNCTION_ARGS)
 
     PG_TRY();
     {
-        AdjCollect col = { target, lp_pg_tier0(), b_idx, a_idx, &entries, 0 };
-        lp_pg_holders_direct(&target, 1, NULL, 0, true, -1, 65536, 3, 0, 0, adj_holder_hit, &col);
+        AdjCollect col = { target, lp_pg_tier0(), b_idx, a_idx, &entries };
+        lp_pg_holders_direct(&target, 1, NULL, 0, false, -1, -1, 3, 0, 0, adj_holder_hit, &col);
         if (entries.n > 0) {
             if (entries.n > 1)
                 lp_sort(entries.v, entries.n, sizeof(AdjEntry), cmp_adj_entry);
@@ -1501,16 +1499,14 @@ typedef struct {
     lp_id target;
     const lp_tier0_record *t0;
     lp_idmap *counts;
-    int inspected;
 } CooccCollect;
 
 static void coocc_holder_hit(const PgHolderHit *hit, void *ctx)
 {
     CooccCollect *c = (CooccCollect *)ctx;
-    if (hit->hub || !hit->path || c->inspected >= 1024) return;
-    c->inspected++;
+    if (!hit->path) return;
     Geo g = geo_of(hit->path);
-    if (g.p.n < 2 || g.p.n > 256) return;
+    if (g.p.n < 2) return;
 
     lp_idmap *path_seen = lp_idmap_new();
     for (size_t i = 0; i < g.p.n; i++) {
@@ -1547,34 +1543,32 @@ Datum laplace_entity_cooccurrence(PG_FUNCTION_ARGS)
 
     PG_TRY();
     {
-        CooccCollect col = { target, lp_pg_tier0(), counts, 0 };
-        lp_pg_holders_direct(&target, 1, NULL, 0, true, -1, 65536, 3, 0, 0, coocc_holder_hit, &col);
+        CooccCollect col = { target, lp_pg_tier0(), counts };
+        lp_pg_holders_direct(&target, 1, NULL, 0, false, -1, -1, 3, 0, 0, coocc_holder_hit, &col);
         size_t nc = lp_idmap_count(counts);
         if (nc > 0) {
-            /* Pre-select top 512 by co_paths, then rank by pure information-weighted trajectory salience */
+            /* Frequency alone cannot bound the final information-weighted
+             * score. Send the complete peer set through one salience probe. */
+            if (nc > MaxAllocSize / sizeof(CooccEntry) || nc > MaxAllocSize / sizeof(PgSalience))
+                ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                                errmsg("cooccurrence peer set exceeds addressable memory")));
             CooccEntry *arr = (CooccEntry *)palloc0(sizeof(CooccEntry) * nc);
             for (size_t i = 0; i < nc; i++) {
                 arr[i].peer = *lp_idmap_key(counts, i);
                 arr[i].co_paths = *(const int64 *)lp_idmap_at(counts, i);
-                arr[i].score = (double)arr[i].co_paths;
             }
-            if (nc > 1) lp_sort(arr, nc, sizeof(CooccEntry), cmp_coocc_entry);
-            size_t nsal = nc < 512 ? nc : 512;
-            lp_id *sids = (lp_id *)palloc(sizeof(lp_id) * nsal);
-            for (size_t i = 0; i < nsal; i++) sids[i] = arr[i].peer;
-            PgSalience *sals = (PgSalience *)palloc0(sizeof(PgSalience) * nsal);
-            lp_pg_salience_df(sids, (int)nsal, sals);
-            pfree(sids);
+            PgSalience *sals = (PgSalience *)palloc(sizeof(PgSalience) * nc);
+            lp_pg_salience_df(lp_idmap_keys(counts), (int)nc, sals);
 
-            for (size_t i = 0; i < nsal; i++) {
+            for (size_t i = 0; i < nc; i++) {
                 arr[i].salience = sals[i].salience;
                 double ib = sals[i].info_bits > 0.0 ? sals[i].info_bits : 0.0;
                 arr[i].score = (double)arr[i].co_paths * sals[i].salience * ib;
             }
             pfree(sals);
-            if (nsal > 1) lp_sort(arr, nsal, sizeof(CooccEntry), cmp_coocc_entry);
+            if (nc > 1) lp_sort(arr, nc, sizeof(CooccEntry), cmp_coocc_entry);
 
-            size_t nout = nsal < (size_t)lim ? nsal : (size_t)lim;
+            size_t nout = nc < (size_t)lim ? nc : (size_t)lim;
             lp_id *oids = (lp_id *)palloc(sizeof(lp_id) * nout);
             for (size_t i = 0; i < nout; i++) oids[i] = arr[i].peer;
             lp_pg_realize_labels_map(oids, nout, max_text, false, cctx, lmap);
