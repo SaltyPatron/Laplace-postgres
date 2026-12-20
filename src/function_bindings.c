@@ -104,6 +104,10 @@ static void restore_declared_api(const char *module,Oid extension)
     ListCell *raw_cell;
     foreach(raw_cell,declarations){
         RawStmt *raw=lfirst_node(RawStmt,raw_cell);
+        /* Install and update already apply the API's function comments.
+         * They do not declare a binding. Never execute arbitrary statements
+         * while repairing a missing function. */
+        if(IsA(raw->stmt,CommentStmt) && ((CommentStmt *)raw->stmt)->objtype==OBJECT_FUNCTION)continue;
         if(!IsA(raw->stmt,CreateFunctionStmt))elog(ERROR,"Native API declaration is not a function");
         CreateFunctionStmt *function=(CreateFunctionStmt *)raw->stmt;
         if(list_length(function->funcname)!=2 ||
