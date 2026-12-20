@@ -474,7 +474,7 @@ static void fide_reverse_hit(const PgClaimHit *hit, void *ctx)
 {
     FideReverseCollect *c = (FideReverseCollect *)ctx;
     int src = (int)hit->i - 1;
-    if (src < 0 || src >= c->n_base || !hit->path || c->cand_fnodes->n >= 256) return;
+    if (src < 0 || src >= c->n_base || !hit->path) return;
     Geo g = geo_of(hit->path);
     lp_id ids[3]; uint32 saids[3];
     if (roster_expand_small(g.p, ids, saids, 3) != 3) return;
@@ -953,7 +953,7 @@ static void ensure_trunk_roster_cached(const RosterConsts *rc, const RosterIdVec
     if (tmp_roster.n > 0) {
         lp_id *nids = (lp_id *)palloc(sizeof(lp_id) * tmp_roster.n);
         for (size_t i = 0; i < tmp_roster.n; i++) nids[i] = tmp_roster.v[i].name;
-        lp_pg_realize_text_map(nids, tmp_roster.n, 256, work_ctx, lbls);
+        lp_pg_realize_text_map(nids, tmp_roster.n, PG_INT32_MAX, work_ctx, lbls);
         pfree(nids);
     }
 
@@ -993,9 +993,9 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
     }
     int32 lim = (PG_NARGS() > 1 && !PG_ARGISNULL(1)) ? PG_GETARG_INT32(1) : 25;
     int32 off = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 0;
-    if (lim < 1 || lim > 200)
+    if (lim < 1)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                        errmsg("laplace_chess_players: lim must be between 1 and 200 (got %d)", lim)));
+                        errmsg("laplace_chess_players: lim must be positive (got %d)", lim)));
     if (off < 0)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_chess_players: off must be >= 0 (got %d)", off)));
@@ -1031,31 +1031,33 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
                 sids[nsids++] = sid;
                 lp_idmap_put(val_once, &sid, NULL);
                 lp_push(&values, sid);
-                if (search_len <= 128) {
-                    char vbuf[129];
+                /* Original plus three distinct legacy spelling probes. */
+                {
+                    char *vbuf=palloc((Size)search_len+1);
                     lp_id vid;
                     if (roster_ascii_lower(search, (size_t)search_len, vbuf) &&
                         lp_text_id(lp_pg_text_context(), vbuf, (size_t)search_len, &vid)) {
                         bool fr = false;
                         lp_idmap_put(val_once, &vid, &fr);
-                        if (fr && nsids < 4) { sids[nsids++] = vid; lp_push(&values, vid); }
+                        if (fr) { sids[nsids++] = vid; lp_push(&values, vid); }
                     }
                     if (roster_ascii_title(search, (size_t)search_len, vbuf) &&
                         lp_text_id(lp_pg_text_context(), vbuf, (size_t)search_len, &vid)) {
                         bool fr = false;
                         lp_idmap_put(val_once, &vid, &fr);
-                        if (fr && nsids < 4) { sids[nsids++] = vid; lp_push(&values, vid); }
+                        if (fr) { sids[nsids++] = vid; lp_push(&values, vid); }
                     }
-                    if (search_len <= 16 && roster_ascii_upper(search, (size_t)search_len, vbuf) &&
+                    if (roster_ascii_upper(search, (size_t)search_len, vbuf) &&
                         lp_text_id(lp_pg_text_context(), vbuf, (size_t)search_len, &vid)) {
                         bool fr = false;
                         lp_idmap_put(val_once, &vid, &fr);
-                        if (fr && nsids < 4) { sids[nsids++] = vid; lp_push(&values, vid); }
+                        if (fr) { sids[nsids++] = vid; lp_push(&values, vid); }
                     }
+                    pfree(vbuf);
                 }
 
                 SuperstringCollect sc = { val_once, &values };
-                lp_pg_holders_direct(sids, nsids, NULL, 0, true, -1, 20000, 2, 0, 0, superstring_holder_hit, &sc);
+                lp_pg_holders_direct(sids, nsids, NULL, 0, true, -1, -1, 2, 0, 0, superstring_holder_hit, &sc);
 
                 RosterIdVec cand_fnodes = { 0 };
                 lp_idmap *cand_seen = lp_idmap_new();
@@ -1073,9 +1075,9 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
                 if (rc.has_fide_lex) {
                     const lp_id rels[3] = { rc.fide_name, rc.chesscom_user, rc.lichess_user };
                     int base_n = (int)values.n;
-                    for (int r = 0; r < 3 && cand_fnodes.n < 256; r++) {
+                    for (int r = 0; r < 3; r++) {
                         FideReverseCollect frc = { values.v, base_n, rels[r], cand_seen, &cand_fnodes };
-                        lp_pg_claims_each_direct(values.v, base_n, 32, claim_bits,
+                        lp_pg_claims_each_direct(values.v, base_n, -1, claim_bits,
                                                  NULL, 0, 2, &rels[r], 1, 3, NULL, 0,
                                                  fide_reverse_hit, &frc);
                     }
@@ -1095,7 +1097,7 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
                             if (fr) lp_push(&values, fn_keys[i]);
                         }
                         FnodeExpandCtx fec = { &rc, fn_keys, (int)n_valid, val_once, &values, by_name, &roster };
-                        lp_pg_claims_each_direct(fn_keys, (int)n_valid, 64, claim_bits,
+                        lp_pg_claims_each_direct(fn_keys, (int)n_valid, -1, claim_bits,
                                                  NULL, 0, 1, NULL, 0, 3, NULL, 0,
                                                  fnode_expand_hit, &fec);
                     }
@@ -1133,7 +1135,7 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
                     lp_idmap *seat_owners = lp_idmap_sized(sizeof(int));
                     if (values.n > 0) {
                         SearchSeatCtx ssc = { &rc, values.v, (int)values.n, valid_fn, by_name, &roster, seat_owners, &seat_ids, &seat_owner };
-                        lp_pg_holders_direct(values.v, (int)values.n, NULL, 0, true, -1, 50000, 2, tuple_bits, 0, search_seat_hit, &ssc);
+                        lp_pg_holders_direct(values.v, (int)values.n, NULL, 0, true, -1, -1, 2, tuple_bits, 0, search_seat_hit, &ssc);
                     }
                     lp_idmap_free(valid_fn);
                     lp_vec_free(&values);
@@ -1243,7 +1245,7 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
             /* Also include FIDE registered players when no played PGN trunks exist yet */
             if (roster.n == 0 && rc.has_fide_lex) {
                 UnfilteredFideCtx ufc = { &rc, by_name, &roster };
-                lp_pg_claims_each_direct(&rc.fide_name, 1, 50000, claim_bits,
+                lp_pg_claims_each_direct(&rc.fide_name, 1, -1, claim_bits,
                                          NULL, 0, 0, NULL, 0, 3, NULL, 0,
                                          unfiltered_fide_hit, &ufc);
             }
@@ -1262,7 +1264,7 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
 
             lp_idmap *name_labels = lp_idmap_sized(sizeof(PgLabelEntry));
             if (nshown > 0)
-                lp_pg_realize_text_map(shown.v, nshown, 512, work_ctx, name_labels);
+                lp_pg_realize_text_map(shown.v, nshown, PG_INT32_MAX, work_ctx, name_labels);
 
             PageFideLink *page_fide = (PageFideLink *)palloc0(sizeof(PageFideLink) * (nshown ? nshown : 1));
             if (nshown > 0 && rc.has_fide_lex) {
@@ -1275,8 +1277,8 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
                     lp_push(&online_names, shown.v[i]);
                     lp_push(&online_src, (int)i);
                     const PgLabelEntry *lbl = (const PgLabelEntry *)lp_idmap_lookup(name_labels, &shown.v[i]);
-                    if (lbl && lbl->text && lbl->len > 0 && lbl->len <= 128) {
-                        char low[129];
+                    if (lbl && lbl->text && lbl->len > 0) {
+                        char *low=palloc((Size)lbl->len+1);
                         lp_id low_id;
                         if (roster_ascii_lower(lbl->text, (size_t)lbl->len, low) &&
                             lp_text_id(lp_pg_text_context(), low, (size_t)lbl->len, &low_id) &&
@@ -1284,6 +1286,7 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
                             lp_push(&online_names, low_id);
                             lp_push(&online_src, (int)i);
                         }
+                        pfree(low);
                     }
                 }
                 for (int r = 0; r < 3; r++) {
@@ -1291,7 +1294,7 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
                     const int *qmap = (r == 0) ? NULL : online_src.v;
                     int qn = (r == 0) ? (int)nshown : (int)online_names.n;
                     PageFideCandCtx pfcc = { qnames, qmap, qn, rels[r], &cand_hits, cand_seen };
-                    lp_pg_claims_each_direct(qnames, qn, 64, claim_bits,
+                    lp_pg_claims_each_direct(qnames, qn, -1, claim_bits,
                                              NULL, 0, 2, &rels[r], 1, 3, NULL, 0,
                                              page_fide_cand_hit, &pfcc);
                 }
@@ -1307,7 +1310,7 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
                         for (size_t i = 0; i < lp_idmap_count(valid_fn); i++)
                             lp_idmap_put(digit_req, (const lp_id *)lp_idmap_at(valid_fn, i), NULL);
                         lp_idmap *digit_lbls = lp_idmap_sized(sizeof(PgLabelEntry));
-                        lp_pg_realize_text_map(lp_idmap_keys(digit_req), lp_idmap_count(digit_req), 32, work_ctx, digit_lbls);
+                        lp_pg_realize_text_map(lp_idmap_keys(digit_req), lp_idmap_count(digit_req), PG_INT32_MAX, work_ctx, digit_lbls);
                         lp_idmap_free(digit_req);
 
                         uint8_t *state = (uint8_t *)palloc0(nshown);
@@ -1349,7 +1352,7 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
                         if (u_fnodes.n > 0) {
                             BestTitleEntry *best = (BestTitleEntry *)palloc0(sizeof(BestTitleEntry) * u_fnodes.n);
                             PageTitleCtx ptc = { &rc, u_fnodes.v, (int)u_fnodes.n, best };
-                            lp_pg_claims_each_direct(u_fnodes.v, (int)u_fnodes.n, 64, claim_bits,
+                            lp_pg_claims_each_direct(u_fnodes.v, (int)u_fnodes.n, -1, claim_bits,
                                                      NULL, 0, 1, NULL, 0, 2, NULL, 0,
                                                      page_title_hit, &ptc);
                             for (size_t i = 0; i < nshown; i++) {
@@ -1408,71 +1411,64 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
     PG_RETURN_TEXT_P(result_text);
 }
 
-/* ---------------------------------------------------------------- laplace_chess_continuations
- * Unbiased game-altitude [P0..Pn] GIN trajectory continuation standings for legal moves
- * P_parent -> P_child[i] (tier 5..6, LP_KIND_CLAIM, GIN posting order — zero rating DESC bias). */
-
+/* One indexed parent AND (any requested child) probe. Posting order cannot
+ * select the evidence for an aggregate. A trajectory may revisit a position,
+ * but its standing contributes once per distinct adjacent child. */
 typedef struct {
-    lp_id game_id;
-    int child_idx;
-} ChessContSample;
-
+    lp_id game;
+    size_t child;
+} Continuation;
 typedef struct {
     lp_id parent;
-    lp_id child;
-    int child_idx;
-    int32 cap;
-    int32 collected;
+    lp_idmap *children;
     AttrNumber a_id, a_path, a_tier, a_mask;
     lp_mask claim_bits;
-    ChessContSample *samples;
-    size_t nsamples, cap_samples;
+    MemoryContext owner;
+    lp_vec(Continuation) hits;
 } ChessContScanCtx;
+
+static int continuation_order(const void *a,const void *b)
+{
+    const Continuation *x=a,*y=b;
+    int c=memcmp(x->game.b,y->game.b,sizeof(lp_id));
+    return c ? c : (x->child>y->child)-(x->child<y->child);
+}
 
 static bool chess_cont_gin_visit(TupleTableSlot *slot, void *ctx)
 {
-    ChessContScanCtx *c = (ChessContScanCtx *)ctx;
-    if (c->collected >= c->cap) return false;
-
-    bool missing = true;
-    Datum dm = slot_getattr(slot, c->a_mask, &missing);
-    if (missing || (lp_pg_phys_mask_w0(dm) & c->claim_bits) != c->claim_bits) return true;
-
-    Datum dt = slot_getattr(slot, c->a_tier, &missing);
+    ChessContScanCtx *c=ctx;
+    bool missing;
+    Datum dm=slot_getattr(slot,c->a_mask,&missing);
+    if (missing || !(lp_pg_phys_mask_w0(dm)&c->claim_bits)) return true;
+    Datum dt=slot_getattr(slot,c->a_tier,&missing);
+    if (missing || DatumGetInt16(dt)<5 || DatumGetInt16(dt)>6) return true;
+    Datum di=slot_getattr(slot,c->a_id,&missing);
     if (missing) return true;
-    int16 tier = DatumGetInt16(dt);
-    if (tier < 5 || tier > 6) return true;
-
-    Datum dp = slot_getattr(slot, c->a_path, &missing);
+    Datum dp=slot_getattr(slot,c->a_path,&missing);
     if (missing) return true;
-    bytea *det = (bytea *)PG_DETOAST_DATUM(dp);
-    Geo g = geo_of(PointerGetDatum(det));
-    bool adjacent = false;
-    if (g.p.n >= 2 || (g.p.n == 1 && lp_path_run(g.p, 0) >= 2)) {
-        lp_id pair[2] = { c->parent, c->child };
-        bool hit_end = false;
-        size_t nf = lp_path_follows_ex(g.p, pair, 2, NULL, NULL, NULL, 0, &hit_end);
-        adjacent = (nf > 0 || hit_end);
+    Geo g=geo_of(dp);
+    for (size_t k=0;k<g.p.n;k++) {
+        lp_id id=lp_path_id(g.p,k);
+        if (!lp_id_eq(&id,&c->parent)) continue;
+        /* The next logical position is the parent within a repeated run,
+         * then the first position in the next packed vertex. */
+        for (size_t j=k+(lp_path_run(g.p,k)==1);j<g.p.n && j<=k+1;j++) {
+            lp_id child=lp_path_id(g.p,j);
+            int64 idx=lp_idmap_find(c->children,&child);
+            if (idx<0) continue;
+            MemoryContext old=MemoryContextSwitchTo(c->owner);
+            Continuation *hit=lp_vec_add(&c->hits);
+            memcpy(hit->game.b,DatumGetPointer(di),sizeof(lp_id));
+            hit->child=(size_t)idx;
+            MemoryContextSwitchTo(old);
+        }
     }
     geo_free(&g);
-    if ((Pointer)det != DatumGetPointer(dp)) pfree(det);
-    if (!adjacent) return true;
-
-    Datum di = slot_getattr(slot, c->a_id, &missing);
-    if (missing) return true;
-    if (c->nsamples == c->cap_samples) {
-        c->cap_samples = c->cap_samples ? c->cap_samples * 2 : 256;
-        c->samples = (ChessContSample *)repalloc(c->samples, c->cap_samples * sizeof(ChessContSample));
-    }
-    ChessContSample *s = &c->samples[c->nsamples++];
-    memcpy(s->game_id.b, DatumGetPointer(di), sizeof(lp_id));
-    s->child_idx = c->child_idx;
-    c->collected++;
-    return c->collected < c->cap;
+    return true;
 }
 
 typedef struct {
-    int64 games;
+    int64 games, rated;
     double weighted_rating;
     double weighted_dev;
     double weight_sum;
@@ -1501,13 +1497,13 @@ Datum laplace_chess_continuations(PG_FUNCTION_ARGS)
         PG_RETURN_NULL();
     }
 
-    int32 cap = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 64;
-    if (cap < 1) {
+    bool limited=PG_NARGS()>2 && !PG_ARGISNULL(2);
+    int32 cap=limited ? PG_GETARG_INT32(2) : 0;
+    if (limited && cap<1) {
         pfree(children);
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_chess_continuations: cap must be >= 1")));
     }
-    if (cap > 512) cap = 512;
 
     const char *cols[4] = { "entity", "path", "tier", "mask" };
     const char *id_col = NULL;
@@ -1515,70 +1511,82 @@ Datum laplace_chess_continuations(PG_FUNCTION_ARGS)
     ChessContScanCtx sctx;
     memset(&sctx, 0, sizeof sctx);
     sctx.parent = parent;
-    sctx.cap = cap;
+    sctx.owner = CurrentMemoryContext;
+    sctx.children=lp_idmap_sized(sizeof(uint64));
+    for (int i=0;i<n;i++) *(uint64 *)lp_idmap_get(sctx.children,children+i,NULL)=0;
     sctx.a_id = get_attnum(RelationGetRelid(phys), "entity");
     sctx.a_path = get_attnum(RelationGetRelid(phys), "path");
     sctx.a_tier = get_attnum(RelationGetRelid(phys), "tier");
     sctx.a_mask = get_attnum(RelationGetRelid(phys), "mask");
-    sctx.claim_bits = UINT64_C(1) << LP_KIND_CLAIM;
-    sctx.cap_samples = (size_t)n * 32u;
-    if (sctx.cap_samples < 256u) sctx.cap_samples = 256u;
-    sctx.samples = (ChessContSample *)palloc(sctx.cap_samples * sizeof(ChessContSample));
-
+    sctx.claim_bits = lp_pg_kind_mask(LP_KIND_CLAIM);
     lp_idmap *req_map = lp_idmap_sized(sizeof(uint64));
     bool fresh = false;
     *(uint64 *)lp_idmap_at(req_map, lp_idmap_put(req_map, &parent, &fresh)) = 0;
 
     PG_TRY(); {
-        for (int i = 0; i < n; i++) {
-            lp_idmap *want_map = lp_idmap_sized(sizeof(uint64));
-            *(uint64 *)lp_idmap_at(want_map, lp_idmap_put(want_map, &children[i], &fresh)) = 0;
-            sctx.child = children[i];
-            sctx.child_idx = i;
-            sctx.collected = 0;
-            lp_pg_gin_scan_container_rows(phys, id_col, want_map, 3,
-                                          req_map, false, 0, NULL, lp_pg_gin_low_mask(sctx.claim_bits), false,
-                                          0, 4, 6, chess_cont_gin_visit, &sctx);
-            lp_idmap_free(want_map);
-        }
+        lp_pg_gin_scan_container_rows(phys,id_col,sctx.children,3,req_map,false,0,NULL,
+            lp_pg_gin_low_mask(sctx.claim_bits),false,0,4,6,chess_cont_gin_visit,&sctx);
     } PG_FINALLY(); {
         lp_idmap_free(req_map);
         table_close(phys, AccessShareLock);
     } PG_END_TRY();
 
-    ChessContAcc *acc = (ChessContAcc *)palloc0(sizeof(ChessContAcc) * (Size)n);
-    if (sctx.nsamples > 0) {
-        lp_idmap *uniq = lp_idmap_new();
-        for (size_t k = 0; k < sctx.nsamples; k++) lp_idmap_put(uniq, &sctx.samples[k].game_id, NULL);
-        size_t nu = lp_idmap_count(uniq);
-        lp_idmap *standings = lp_idmap_sized(sizeof(PgStandingEntry));
-        if (nu > 0) lp_pg_lookup_standings(lp_idmap_keys(uniq), nu, standings);
-        lp_idmap_free(uniq);
-
-        for (size_t k = 0; k < sctx.nsamples; k++) {
-            const PgStandingEntry *st = (const PgStandingEntry *)lp_idmap_lookup(standings, &sctx.samples[k].game_id);
-            if (!st || !st->present || st->matches <= 0) continue;
-            int idx = sctx.samples[k].child_idx;
-            double w = (double)st->matches;
-            acc[idx].games += st->matches;
-            acc[idx].weighted_rating += st->rating * w;
-            acc[idx].weighted_dev += st->deviation * w;
-            acc[idx].weight_sum += w;
+    /* Canonical order is independent of heap, partition, GIN and batch
+     * order. Count only rated trajectories. An explicit work ceiling fails
+     * the read rather than publishing a partial weighted standing. */
+    size_t unique=lp_idmap_count(sctx.children);
+    ChessContAcc *acc=palloc0_array(ChessContAcc,unique);
+    if (sctx.hits.n>1)
+        lp_sort(sctx.hits.v,sctx.hits.n,sizeof(Continuation),continuation_order);
+    size_t window=frontier_window_ids();
+    for (size_t start=0;start<sctx.hits.n;) {
+        CHECK_FOR_INTERRUPTS();
+        lp_idmap *ids=lp_idmap_new();
+        size_t end=start;
+        while (end<sctx.hits.n) {
+            Continuation *hit=&sctx.hits.v[end];
+            if (lp_idmap_count(ids)>=window && !lp_id_eq(&hit->game,&sctx.hits.v[end-1].game)) break;
+            lp_idmap_put(ids,&hit->game,NULL);
+            end++;
+        }
+        lp_idmap *standings=lp_idmap_sized(sizeof(PgStandingEntry));
+        lp_pg_lookup_standings(lp_idmap_keys(ids),lp_idmap_count(ids),standings);
+        for (size_t k=start;k<end;k++) {
+            const Continuation *hit=&sctx.hits.v[k];
+            if (k && !continuation_order(hit-1,hit)) continue;
+            const PgStandingEntry *st=lp_idmap_lookup(standings,&hit->game);
+            if (!st || !st->present || st->matches<=0) continue;
+            ChessContAcc *a=&acc[hit->child];
+            if (cap && ++a->rated>cap)
+                ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                    errmsg("laplace_chess_continuations: rated trajectories exceed requested cap")));
+            if (st->matches>PG_INT64_MAX-a->games)
+                ereport(ERROR,(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+                    errmsg("laplace_chess_continuations: match count exceeds bigint")));
+            double w=(double)st->matches;
+            a->games+=st->matches;
+            a->weighted_rating+=st->rating*w;
+            a->weighted_dev+=st->deviation*w;
+            a->weight_sum+=w;
         }
         lp_idmap_free(standings);
+        lp_idmap_free(ids);
+        start=end;
     }
+    lp_vec_free(&sctx.hits);
 
-    for (int i = 0; i < n; i++) {
-        if (acc[i].games <= 0 || acc[i].weight_sum <= 0.0) continue;
-        double rating = acc[i].weighted_rating / acc[i].weight_sum;
-        double dev = acc[i].weighted_dev / acc[i].weight_sum;
+    for (int i=0;i<n;i++) {
+        const ChessContAcc *a=&acc[lp_idmap_find(sctx.children,&children[i])];
+        if (a->games<=0 || a->weight_sum<=0.0) continue;
+        double rating=a->weighted_rating/a->weight_sum;
+        double dev=a->weighted_dev/a->weight_sum;
         lp_rating gr = { rating, dev, 0.06 };
         double conf = lp_confidence(&gr, 2.0);
         bytea *cid = bytes_datum(children[i].b, sizeof(lp_id));
         Datum v[6] = {
             Int32GetDatum(i + 1),
             PointerGetDatum(cid),
-            Int64GetDatum(acc[i].games),
+            Int64GetDatum(a->games),
             Float8GetDatum(rating),
             Float8GetDatum(dev),
             Float8GetDatum(conf)
@@ -1589,7 +1597,7 @@ Datum laplace_chess_continuations(PG_FUNCTION_ARGS)
     }
 
     pfree(acc);
-    pfree(sctx.samples);
+    lp_idmap_free(sctx.children);
     pfree(children);
     PG_RETURN_NULL();
 }

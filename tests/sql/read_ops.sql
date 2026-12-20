@@ -573,6 +573,10 @@ BEGIN
       ARRAY[blake3_send(w_alice), blake3_send(w_alice_alias)],
       blake3_send(w_fide_node), 25, 0, 25)::jsonb;
 
+    IF public.laplace_chess_player(ARRAY[blake3_send(w_alice),blake3_send(w_alice_alias)],
+          blake3_send(w_fide_node),601,0,601)::jsonb IS DISTINCT FROM res_j THEN
+      RAISE EXCEPTION 'a larger complete page changed player evidence';
+    END IF;
     IF (res_j->>'games_complete')::boolean IS NOT TRUE
        OR (res_j->'overall'->>'games')::int <> 2
        OR (res_j->'overall'->>'wins')::int <> 1
@@ -1039,6 +1043,35 @@ BEGIN
     IF n_found <> 1 THEN
       RAISE EXCEPTION 'laplace_search_code failed path filter or LCA unit realization: %', n_found;
     END IF;
+
+    -- Packed-path aggregation contract. These IDs are structural operands.
+    -- The repeated pair in the first path must count once, repeated input
+    -- ordinals twice. A gap, reverse direction and missing standing contribute
+    -- nothing. The weighted result is (1700 * 3 + 1300) / 4 = 1600.
+    DECLARE
+      a blake3 := pg_temp.put_node(ARRAY[w_a,w_b]);
+      b blake3 := w_r2_b;
+      x blake3;
+      y blake3;
+      z blake3;
+      matched integer;
+    BEGIN
+      a := pg_temp.put_node(ARRAY[a,w_r2_a]);
+      a := pg_temp.put_node(ARRAY[a,w_r2_a]);
+      x := pg_temp.put_node(ARRAY[a,b,a,b],c_mask);
+      y := pg_temp.put_node(ARRAY[w_mid,a,b],c_mask);
+      z := pg_temp.put_node(ARRAY[b,a,w_mid,b],c_mask);
+      PERFORM pg_temp.put_node(ARRAY[a,b,w_mid],c_mask);
+      INSERT INTO consensus VALUES (x,1700,40,0.06,3),(y,1300,80,0.06,1),(z,2100,40,0.06,10);
+      SELECT count(*) INTO matched FROM public.laplace_chess_continuations(
+          blake3_send(a),ARRAY[blake3_send(b),blake3_send(w_def),blake3_send(b)],NULL)
+      WHERE ordinal IN (1,3) AND games=4 AND rating=1600 AND deviation=50;
+      IF matched<>2 THEN RAISE EXCEPTION 'continuation pair aggregation mismatch, got %',matched; END IF;
+      BEGIN
+        PERFORM FROM public.laplace_chess_continuations(blake3_send(a),ARRAY[blake3_send(b)],1);
+        RAISE EXCEPTION 'continuation cap returned a partial standing';
+      EXCEPTION WHEN program_limit_exceeded THEN NULL; END;
+    END;
 
     -- The positional mask must include the sign bit, reject an unrepresentable
     -- position and report deferred work when an explicit level is exhausted.

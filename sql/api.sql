@@ -749,7 +749,7 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_chess_players(
 CREATE OR REPLACE FUNCTION @extschema@.laplace_chess_continuations(
     parent_pos bytea,
     child_positions bytea[],
-    cap integer DEFAULT 64,
+    cap integer DEFAULT NULL,
     OUT ordinal integer,
     OUT child_pos bytea,
     OUT games bigint,
@@ -758,6 +758,8 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_chess_continuations(
     OUT confidence double precision) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 32 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_chess_continuations';
+COMMENT ON FUNCTION @extschema@.laplace_chess_continuations(bytea,bytea[],integer)
+    IS 'Match-weighted standings over distinct rated game trajectories containing the adjacent position pair. Results retain input ordinals. NULL cap reads all contributions. A positive cap is a checked per-child bound on contributing trajectories. Overflow raises 54000 and never returns a sample.';
 
 CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_facets(
     ids bytea[],

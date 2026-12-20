@@ -524,20 +524,20 @@ Datum laplace_chess_player(PG_FUNCTION_ARGS)
     int32 off = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_INT32(3) : 0;
     int32 opp_lim = (PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? PG_GETARG_INT32(4) : 25;
 
-    if (lim < 1 || lim > 200) {
+    if (lim < 1) {
         pfree(name_ids);
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                        errmsg("laplace_chess_player: lim must be between 1 and 200 (got %d)", lim)));
+                        errmsg("laplace_chess_player: lim must be positive (got %d)", lim)));
     }
     if (off < 0) {
         pfree(name_ids);
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_chess_player: off must be >= 0 (got %d)", off)));
     }
-    if (opp_lim < 0 || opp_lim > 200) {
+    if (opp_lim < 0) {
         pfree(name_ids);
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                        errmsg("laplace_chess_player: opp_lim must be between 0 and 200 (got %d)", opp_lim)));
+                        errmsg("laplace_chess_player: opp_lim must be nonnegative (got %d)", opp_lim)));
     }
 
     ChessCodepoints cp;
