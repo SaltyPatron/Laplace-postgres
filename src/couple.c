@@ -1254,7 +1254,7 @@ static void collect_continuations_native(const lp_id *ids, int n, int64 fan, boo
                 lp_idmap *by_t = lp_idmap_sized(sizeof(uint64));
                 lp_idmap *sc_t = lp_idmap_sized(sizeof(double));
                 CompCoupleCtx cctx = { anchors, ntop, by_t, sc_t };
-                lp_pg_claims_each_direct(anchors, ntop, 512, lp_pg_kind_mask("claim"),
+                lp_pg_claims_each_direct(anchors, ntop, 512, lp_pg_kind_mask(LP_KIND_CLAIM),
                                          NULL, 0, 0, NULL, 0, 0, NULL, 0, comp_couple_hit, &cctx);
                 for (size_t x = 0; x < lp_idmap_count(by_t); x++) {
                     uint64 m = *(uint64 *)lp_idmap_at(by_t, x);
@@ -1547,7 +1547,7 @@ Datum laplace_spectral_anchors(PG_FUNCTION_ARGS){
 
         double *W = MemoryContextAllocZero(sctx, sizeof(double) * (size_t)n * (size_t)n);
         SpectralClaimCtx cctx = { idx_map, W, n };
-        lp_pg_claims_each_direct(raw, n, Max(fan, INT64_C(16)), lp_pg_kind_mask("claim"),
+        lp_pg_claims_each_direct(raw, n, Max(fan, INT64_C(16)), lp_pg_kind_mask(LP_KIND_CLAIM),
                                  NULL, 0, 0, NULL, 0, 0, NULL, 0, spectral_claim_hit, &cctx);
 
         /* Also add weak structural co-containment conductance when pairs share observed physicalities */

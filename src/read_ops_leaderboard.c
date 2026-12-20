@@ -161,7 +161,7 @@ static void lb_resolve_ili_labels(const lp_id *ili_ids, size_t n_ili,
     if (!ili_ids || n_ili == 0) return;
 
     lp_text *tx = lp_pg_text_context();
-    lp_mask claim_mask = lp_pg_kind_mask("claim");
+    lp_mask claim_mask = lp_pg_kind_mask(LP_KIND_CLAIM);
 
     RfPrefLang fallback_pl = { 0 };
     const RfPrefLang *pl = caller_pl;
@@ -194,7 +194,7 @@ static void lb_resolve_ili_labels(const lp_id *ili_ids, size_t n_ili,
     lp_pg_ro_build_lex_rels(lex_rels);
 
     if (n_ili_rels > 0) {
-        lp_mask tuple_mask = lp_pg_kind_mask("tuple");
+        lp_mask tuple_mask = lp_pg_kind_mask(LP_KIND_TUPLE);
         RfStrandCollect sc = { .anchors = ili_ids, .nanchors = (int)n_ili };
         lp_pg_claims_each_direct(ili_ids, (int)n_ili, 48, claim_mask,
                                  NULL, 0, 0, ili_rels, n_ili_rels, 3, NULL, 0,
@@ -687,8 +687,8 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
         }
 
         if (final_rows.n > 0) {
-            lp_mask claim_mask = lp_pg_kind_mask("claim");
-            lp_mask tuple_mask = lp_pg_kind_mask("tuple");
+            lp_mask claim_mask = lp_pg_kind_mask(LP_KIND_CLAIM);
+            lp_mask tuple_mask = lp_pg_kind_mask(LP_KIND_TUPLE);
             const lp_tier0_record *t0 = lp_pg_tier0();
 
             /* Batch-fetch entity(tier, mask), missing physicality paths, and distinct witness counts. */

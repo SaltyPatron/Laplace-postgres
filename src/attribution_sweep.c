@@ -757,7 +757,7 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
             lp_idmap_put(seen, &root_list.v[i], NULL);
             lp_idmap_put(frontier, &root_list.v[i], NULL);
         }
-        lp_mask claim_bit = lp_pg_kind_mask("claim");
+        lp_mask claim_bit = lp_pg_kind_mask(LP_KIND_CLAIM);
         while (lp_idmap_count(frontier) > 0) {
             CHECK_FOR_INTERRUPTS();
             lp_idmap *next = lp_idmap_new();

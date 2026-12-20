@@ -186,7 +186,7 @@ static void discover_sense_bridges(const lp_id *term, int64 sense_fan, bool incl
                                    lp_idmap *out_bridges)
 {
     lp_text *tx = lp_pg_text_context();
-    lp_mask claim_mask = lp_pg_kind_mask("claim");
+    lp_mask claim_mask = lp_pg_kind_mask(LP_KIND_CLAIM);
 
     lp_id sense_rels[3];
     int nsrels = 0;
@@ -385,7 +385,7 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
 
     PG_TRY();
     {
-        lp_mask claim_mask = lp_pg_kind_mask("claim");
+        lp_mask claim_mask = lp_pg_kind_mask(LP_KIND_CLAIM);
         int64 fan1 = Max((int64)lim * 4, (int64)64);
 
         /* Hop 1: direct [term, rel, obj] claims */
@@ -611,7 +611,7 @@ static void run_taxonomy_bfs(const lp_id *root, const lp_id *anchors, size_t nan
                              TaxEdgeVec *out_edges)
 {
     if (max_collect == 0 || (nfwd == 0 && ninv == 0) || nanchors == 0) return;
-    lp_mask claim_mask = lp_pg_kind_mask("claim");
+    lp_mask claim_mask = lp_pg_kind_mask(LP_KIND_CLAIM);
     lp_idmap *visited = lp_idmap_new();
     lp_idmap *level_map = lp_idmap_sized(sizeof(TaxEdge));
     lp_vec(lp_id) frontier = { 0 };
@@ -792,12 +792,12 @@ static void enrich_ili_labels(lp_idmap *label_map, int32 max_text, MemoryContext
             .members = members,
             .all_member_ids = all_mids
         };
-        lp_pg_claims_each_direct(ili_ids.v, (int)ili_ids.n, 12, lp_pg_kind_mask("claim"),
+        lp_pg_claims_each_direct(ili_ids.v, (int)ili_ids.n, 12, lp_pg_kind_mask(LP_KIND_CLAIM),
                                  NULL, 0, 1, NULL, 0, 2, NULL, 0,
                                  ili_member_hit, &mc);
         lp_id id_syn_lemma = { { 0 } };
         if (lp_text_id(lp_pg_text_context(), "synset containing lemma", 23, &id_syn_lemma)) {
-            lp_pg_claims_each_direct(ili_ids.v, (int)ili_ids.n, 8, lp_pg_kind_mask("claim"),
+            lp_pg_claims_each_direct(ili_ids.v, (int)ili_ids.n, 8, lp_pg_kind_mask(LP_KIND_CLAIM),
                                      NULL, 0, 2, &id_syn_lemma, 1, 3, NULL, 0,
                                      ili_synlemma_hit, &mc);
         }
@@ -1172,7 +1172,7 @@ Datum laplace_lexical_senses(PG_FUNCTION_ARGS)
 
     PG_TRY();
     {
-        lp_pg_claims_each_direct(&term, 1, 64, lp_pg_kind_mask("claim"),
+        lp_pg_claims_each_direct(&term, 1, 64, lp_pg_kind_mask(LP_KIND_CLAIM),
                                  NULL, 0, 1, &id_lex_sense, 1, 3, NULL, 0,
                                  raw_sense_claim_hit, &raw);
         if (raw.n > 0) {
@@ -1231,7 +1231,7 @@ Datum laplace_lexical_senses(PG_FUNCTION_ARGS)
                 int64 *bmat = MemoryContextAllocZero(sctx, sizeof(int64) * nili);
                 bool *hdef = MemoryContextAllocZero(sctx, sizeof(bool) * nili);
                 IliDefCollect dc = { ilis, (int)nili, bobj, bconf, bmat, hdef };
-                lp_pg_claims_each_direct(ilis, (int)nili, 16, lp_pg_kind_mask("claim"),
+                lp_pg_claims_each_direct(ilis, (int)nili, 16, lp_pg_kind_mask(LP_KIND_CLAIM),
                                          NULL, 0, 1, def_ids, ndef, 0, NULL, 0,
                                          ili_def_hit, &dc);
                 for (size_t k = 0; k < nili; k++) {
@@ -1514,7 +1514,7 @@ Datum laplace_lexical_translations(PG_FUNCTION_ARGS)
 
     PG_TRY();
     {
-        lp_pg_claims_each_direct(&tid, 1, 64, lp_pg_kind_mask("claim"),
+        lp_pg_claims_each_direct(&tid, 1, 64, lp_pg_kind_mask(LP_KIND_CLAIM),
                                  NULL, 0, 1, &id_lex_sense, 1, 3, NULL, 0,
                                  raw_sense_claim_hit, &raw);
         if (raw.n > 0) {
@@ -1574,7 +1574,7 @@ Datum laplace_lexical_translations(PG_FUNCTION_ARGS)
                 if (lp_text_id(tx, "Part2t", 6, &iso_rels[niso])) niso++;
                 if (niso > 0) {
                     IsoEquivCollect ic = { base_langs, (int)nsl, src_langs };
-                    lp_pg_claims_each_direct(base_langs, (int)nsl, 16, lp_pg_kind_mask("claim"),
+                    lp_pg_claims_each_direct(base_langs, (int)nsl, 16, lp_pg_kind_mask(LP_KIND_CLAIM),
                                              NULL, 0, 0, iso_rels, niso, 0, NULL, 0,
                                              iso_equiv_hit, &ic);
                 }
@@ -1608,7 +1608,7 @@ Datum laplace_lexical_translations(PG_FUNCTION_ARGS)
                     int64 *vmat = MemoryContextAllocZero(xctx, sizeof(int64) * nus);
                     bool *vok = MemoryContextAllocZero(xctx, sizeof(bool) * nus);
                     TgtSenseVerify tv = { us_ids, (int)nus, vconf, vmat, vok };
-                    lp_pg_claims_each_direct(us_ids, (int)nus, 8, lp_pg_kind_mask("claim"),
+                    lp_pg_claims_each_direct(us_ids, (int)nus, 8, lp_pg_kind_mask(LP_KIND_CLAIM),
                                              NULL, 0, 2, &id_lex_sense, 1, 3, NULL, 0,
                                              tgt_sense_verify_hit, &tv);
 

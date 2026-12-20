@@ -244,7 +244,7 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
             "identifies", "syntactic behaviour", "type", "identifier vocabulary", "CLDR short name of sequence"
         };
         int nrefuse = lp_pg_q_text_ids_from_names(ref_names, lengthof(ref_names), refuse_rels);
-        lp_pg_claims_each_direct(parts.v, (int)parts.n, Max(64, fanout), lp_pg_kind_mask("claim"),
+        lp_pg_claims_each_direct(parts.v, (int)parts.n, Max(64, fanout), lp_pg_kind_mask(LP_KIND_CLAIM),
                                  refuse_rels, nrefuse, 0, NULL, 0, 0, NULL, 0, lp_pg_q_claim_hit, &ccol);
 
         /* 2. Multi-hop route pull */

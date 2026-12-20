@@ -45,7 +45,7 @@ Datum laplace_replay_verify(PG_FUNCTION_ARGS)
     }
 
     Oid native_id = get_atttype(path_oid, get_attnum(path_oid, "entity"));
-    lp_mask claim_bit = lp_pg_kind_mask("claim");
+    lp_mask claim_bit = lp_pg_kind_mask(LP_KIND_CLAIM);
 
     lp_idmap *before = lp_idmap_sized(sizeof(ReplayBeforeEntry));
     const Oid *con_parts = NULL;
@@ -531,10 +531,39 @@ static void fold_publish_attest_items(MeasureAttestItemVec *items)
     items->n = keep;
 }
 
+/* The cursor belongs to one immutable staging leaf. A claim must never be
+ * split across commits: publishing a partial series would replace its tally. */
+typedef struct {
+    const lp_id *after;
+    int32 limit;
+    int64 rows;
+    bool more;
+    lp_id last;
+} PublishPage;
+
+static IndexScanDesc pending_page_scan(Relation rel, AttrNumber claim, Oid native_id,
+                                       Snapshot snap, PublishPage *page, Relation *index)
+{
+    Oid oid = lp_pg_attr_find_claim_btree_index(rel, claim);
+    if (!OidIsValid(oid))
+        ereport(ERROR, (errmsg("paged attestation publication requires a staging B-tree on claim")));
+    Relation idx = *index = index_open(oid, AccessShareLock);
+    int nkeys = page->after ? 1 : 0;
+    ScanKeyData key;
+    if (nkeys) {
+        Oid gt = get_opfamily_member(idx->rd_opfamily[0], native_id, native_id, BTGreaterStrategyNumber);
+        ScanKeyEntryInitialize(&key, 0, 1, BTGreaterStrategyNumber, native_id,
+                               idx->rd_indcollation[0], get_opcode(gt), PointerGetDatum(page->after));
+    }
+    IndexScanDesc scan = index_beginscan(rel, idx, snap, NULL, nkeys, 0);
+    index_rescan(scan, nkeys ? &key : NULL, nkeys, NULL, 0);
+    return scan;
+}
+
 static void scan_pending_leaf(Oid scan_oid, Oid native_id, Oid att_oid, PartitionKey att_pkey, PartitionDesc att_pdesc,
                               Snapshot snap, uint16_t bucket_mask, uint16_t sub_mask,
                               bool has_wit_override, const lp_id *wit_override,
-                              MeasureAttestItemVec *items, size_t *fold_threshold)
+                              MeasureAttestItemVec *items, size_t *fold_threshold, PublishPage *page)
 {
     Relation rel = table_open(scan_oid, AccessShareLock);
     if (rel->rd_rel->relkind != RELKIND_RELATION || rel->rd_rel->relpersistence != RELPERSISTENCE_UNLOGGED) {
@@ -557,9 +586,14 @@ static void scan_pending_leaf(Oid scan_oid, Oid native_id, Oid att_oid, Partitio
     Oid ttrust = get_atttype(scan_oid, ptrust);
     Oid twins = (pwins != InvalidAttrNumber) ? get_atttype(scan_oid, pwins) : InvalidOid;
 
-    TableScanDesc pscan = table_beginscan(rel, snap, 0, NULL);
+    Relation idx = NULL;
+    IndexScanDesc ordered = page ? pending_page_scan(rel, pc, native_id, snap, page, &idx) : NULL;
+    ScanDirection direction = idx && (idx->rd_indoption[0] & INDOPTION_DESC)
+        ? BackwardScanDirection : ForwardScanDirection;
+    TableScanDesc pscan = ordered ? NULL : table_beginscan(rel, snap, 0, NULL);
     TupleTableSlot *pslot = table_slot_create(rel, NULL);
-    while (table_scan_getnextslot(pscan, ForwardScanDirection, pslot)) {
+    while (ordered ? index_getnext_slot(ordered, direction, pslot)
+                   : table_scan_getnextslot(pscan, ForwardScanDirection, pslot)) {
         CHECK_FOR_INTERRUPTS();
         bool nc = false, nw = false, nl = false, ng = false, nt = false, ns = false, np = false, ntr = false;
         MeasureAttestItem m = {0};
@@ -568,6 +602,14 @@ static void scan_pending_leaf(Oid scan_oid, Oid native_id, Oid att_oid, Partitio
         memcpy(m.claim.b, DatumGetPointer(v), sizeof(lp_id));
         if (!((bucket_mask >> (m.claim.b[0] >> 4)) & 1u)) { ExecClearTuple(pslot); continue; }
         if (sub_mask != 0xFFFFu && !((sub_mask >> (m.claim.b[0] & 0x0Fu)) & 1u)) { ExecClearTuple(pslot); continue; }
+        if (page) {
+            if (page->rows >= page->limit && !lp_id_eq(&page->last, &m.claim)) {
+                page->more = true;
+                break;
+            }
+            page->last = m.claim;
+            page->rows++;
+        }
         if (has_wit_override) {
             m.witness = *wit_override;
         } else {
@@ -607,7 +649,10 @@ static void scan_pending_leaf(Oid scan_oid, Oid native_id, Oid att_oid, Partitio
         ExecClearTuple(pslot);
     }
     ExecDropSingleTupleTableSlot(pslot);
-    table_endscan(pscan);
+    if (ordered) {
+        index_endscan(ordered);
+        index_close(idx, NoLock);
+    } else table_endscan(pscan);
     table_close(rel, NoLock);
 }
 
@@ -653,7 +698,7 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
     }
 
     uint16_t sub_mask = 0xFFFFu;
-    if (PG_NARGS() > 5 && !PG_ARGISNULL(5)) {
+    if (PG_NARGS() == 6 && !PG_ARGISNULL(5)) {
         int32 raw_sub = PG_GETARG_INT32(5);
         if (raw_sub < 0 || raw_sub > 0xFFFF)
             ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -661,6 +706,18 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
         sub_mask = (uint16_t)raw_sub;
     }
 
+    PublishPage page = {0};
+    bool paged = PG_NARGS() == 7;
+    if (paged) {
+        if (pending_partitioned || (OidIsValid(affected_oid) && !derive_affected))
+            ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                            errmsg("paged publication requires a single pending leaf and derived or null affected claims")));
+        if (PG_ARGISNULL(6) || PG_GETARG_INT32(6) <= 0)
+            ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                            errmsg("paged publication requires a positive row_limit")));
+        page.limit = PG_GETARG_INT32(6);
+        if (!PG_ARGISNULL(5)) page.after = (const lp_id *)PG_GETARG_POINTER(5);
+    }
     MeasureAttestItemVec items = {0};
     size_t fold_threshold = 524288u;
     Snapshot snap = GetActiveSnapshot();
@@ -684,10 +741,10 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
             }
             for (int k = 0; k < nt; k++)
                 scan_pending_leaf(targets[k], native_id, att_oid, pkey, pdesc, snap,
-                                  bucket_mask, sub_mask, has_wit_override, &wit_override, &items, &fold_threshold);
+                                  bucket_mask, sub_mask, has_wit_override, &wit_override, &items, &fold_threshold, NULL);
         } else {
             scan_pending_leaf(pending_oid, native_id, att_oid, pkey, pdesc, snap,
-                              bucket_mask, sub_mask, has_wit_override, &wit_override, &items, &fold_threshold);
+                              bucket_mask, sub_mask, has_wit_override, &wit_override, &items, &fold_threshold, paged ? &page : NULL);
         }
     }
     table_close(pending_rel, NoLock);
@@ -914,7 +971,8 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
     TupleDesc desc;
     if (get_call_result_type(fcinfo, NULL, &desc) != TYPEFUNC_COMPOSITE)
         ereport(ERROR, (errmsg("laplace_stage_publish_attestations requires composite result")));
-    Datum vals[2] = { Int64GetDatum(admitted), Int64GetDatum(consensus_rows) };
-    bool nulls[2] = { false, false };
+    Datum vals[4] = { Int64GetDatum(admitted), Int64GetDatum(consensus_rows),
+                      PointerGetDatum(&page.last), Int64GetDatum(page.rows) };
+    bool nulls[4] = { false, false, !page.more, false };
     PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(BlessTupleDesc(desc), vals, nulls)));
 }

@@ -286,6 +286,11 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_stage_publish_attestations(pendin
     LANGUAGE c VOLATILE
     AS 'MODULE_PATHNAME', 'laplace_stage_publish_attestations';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_stage_publish_attestations(pending regclass, affected regclass, witness_ids @extschema@.blake3[], bucket_mask integer, witness_override @extschema@.blake3, after_claim @extschema@.blake3, row_limit integer,
+    OUT admitted bigint, OUT consensus_rows bigint, OUT resume_after @extschema@.blake3, OUT staged_rows bigint) RETURNS record
+    LANGUAGE c VOLATILE
+    AS 'MODULE_PATHNAME', 'laplace_stage_publish_attestations';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_present_ids_tier(ids @extschema@.blake3[], target_tier smallint,
     OUT id @extschema@.blake3, OUT ordinal bigint) RETURNS SETOF record
     LANGUAGE c STABLE STRICT SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
@@ -358,6 +363,10 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_label_array(ids bytea[], null_if_
 CREATE OR REPLACE FUNCTION @extschema@.laplace_preview_labels(ids bytea[], max_chars integer DEFAULT 128) RETURNS text[]
     LANGUAGE c STABLE PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_preview_labels';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_is_atom_id(id @extschema@.blake3) RETURNS boolean
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_is_atom_id';
 
 CREATE OR REPLACE FUNCTION @extschema@.laplace_hilbert_neighbors(anchor @extschema:postgis@.geometry,
     exclude_id @extschema@.blake3 DEFAULT NULL, k integer DEFAULT 16, target_tier smallint DEFAULT 0,

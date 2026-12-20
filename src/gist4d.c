@@ -1,11 +1,9 @@
 /* 4D GiST on PostGIS geometry POINT ZM: laplace_point4d_ops (ordered by <~>, Euclidean) and laplace_angular4d_ops
  * (ordered by <=>, the angle between directions on S^3; below).
  *
- * The keys are double-precision 4D boxes (laplace_box4d, 64 bytes) built from the geometry's own coordinates, not
- * PostGIS's float32 boxes rounded outward. The ordering operator <~> is the exact 4D Euclidean distance
- * (lp_distance4). A leaf key is its point (min == max), and its distance is computed exactly as lp_distance4 computes
- * it: the same differences, squared and summed in the same order, ((dx^2 + dy^2) + dz^2) + dm^2, then a correctly
- * rounded sqrt. Leaf recheck also applies the query operator to the heap value. An inner key's distance takes, on each axis,
+ * Keys are outward-rounded float32 boxes over all four ordinates. Even a leaf can have
+ * width. Its lower bound is rechecked with the exact ordering operator on the heap value.
+ * A box's Euclidean distance takes, on each axis,
  * the gap from the query to the box (0 inside it), which is no larger than the difference to any point in the box;
  * rounding is monotone, so the bound is never above the exact distance of anything under it.
  *
@@ -37,12 +35,14 @@
 #include "storage/bufmgr.h"
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_index.h"
+#include "catalog/partition.h"
 #include "catalog/pg_type.h"
 #include "geo.h"
 #include "laplace/laplace.h"
 #include <math.h>
 
 typedef struct { float lo[4], hi[4]; } Box4;
+StaticAssertDecl(sizeof(Box4) == 32, "laplace_box4d storage length");
 
 static inline float f32_lo(double v){
     if (isnan(v)) return NAN;
@@ -351,7 +351,7 @@ Datum laplace_point4d_gist_distance(PG_FUNCTION_ARGS){
 
 /* ---------------------------------------------------------------- laplace_path4d_ops: Fréchet KNN
  * Keys over LINESTRING ZM (a POINT ZM is a path of one vertex): the vertices' box, and at a leaf the first and last
- * vertex (inner keys mark them absent), 128 bytes. Ordered by <%>, laplace_frechet4d, the discrete Fréchet distance
+ * vertex (inner keys mark them absent), 64 bytes. Ordered by <%>, laplace_frechet4d, the discrete Fréchet distance
  * (lp_frechet4). Every coupling pairs the first vertices, pairs the last ones, and pairs each query vertex with some
  * vertex of the path, which lies in the box. So the Fréchet distance is at least the largest of: the query vertices'
  * distances to the box, and at a leaf the first-to-first and last-to-last distances. Each is summed in lp_frechet4's
@@ -360,6 +360,7 @@ Datum laplace_point4d_gist_distance(PG_FUNCTION_ARGS){
  * the discrete Hausdorff distance (lp_hausdorff4): it too pairs each query vertex with some vertex of the path, so the
  * box term bounds it (the ends do not pair up under it). */
 typedef struct { Box4 box; float first[4], last[4]; } PathKey;
+StaticAssertDecl(sizeof(PathKey) == 64, "laplace_path4d_key storage length");
 
 static inline double d2_of_f32(const double *q, const float *p){
     double g[4];
@@ -1057,6 +1058,7 @@ static Oid find_btree_on(Relation part, AttrNumber col0, int min_keys, AttrNumbe
         Relation idx = index_open(ioid, AccessShareLock);
         if (idx->rd_rel->relam == BTREE_AM_OID && idx->rd_index &&
             idx->rd_index->indisvalid && idx->rd_index->indisready && idx->rd_index->indislive &&
+            RelationGetIndexPredicate(idx) == NIL &&
             idx->rd_index->indnkeyatts >= min_keys &&
             idx->rd_index->indkey.values[0] == col0 &&
             (min_keys < 2 || idx->rd_index->indkey.values[1] == col1)) {
@@ -1104,7 +1106,53 @@ static void insert_hilb_topk(HilbertNeighbor *buf, int *cnt, int cap, const Hilb
     }
 }
 
-/* Direct-AM 2-sided B-tree seek on (tier, hilbert, id) matching geometry.prompt.hilbert tie semantics. */
+/* Index membership must cover the entire codespace even if the inserting
+ * backend has selected a subset of ROM shards. Keep only the missing IDs
+ * in that case. A reader still applies its own active profile below. */
+PG_FUNCTION_INFO_V1(laplace_is_atom_id);
+Datum laplace_is_atom_id(PG_FUNCTION_ARGS)
+{
+    static const lp_tier0_record *atoms;
+    static lp_idmap *unmapped;
+    if (!atoms) {
+        const lp_tier0_record *rom = lp_pg_tier0();
+        uint32 branches = lp_tier0_active_branches(rom);
+        if (branches != LP_TIER0_BRANCH_ALL) {
+            lp_idmap *other = lp_idmap_new();
+            PG_TRY(); {
+                for (uint32 cp = 0; cp < LP_TIER0_COUNT; cp++) {
+                    CHECK_FOR_INTERRUPTS();
+                    if (branches & (1u << lp_tier0_shard_of(cp))) continue;
+                    lp_id id;
+                    lp_id_codepoint(cp, &id);
+                    lp_idmap_put(other, &id, NULL);
+                }
+            } PG_CATCH(); {
+                lp_idmap_free(other);
+                PG_RE_THROW();
+            } PG_END_TRY();
+            unmapped = other;
+        }
+        atoms = rom;
+    }
+    const lp_id *id = (const lp_id *)PG_GETARG_POINTER(0);
+    PG_RETURN_BOOL(lp_tier0_contains(atoms, id) || (unmapped && lp_idmap_find(unmapped, id) >= 0));
+}
+
+static Relation hilbert_index(Relation part, Oid parent_index, AttrNumber key, AttrNumber id)
+{
+    Oid oid = index_get_partition(part, parent_index);
+    if (!OidIsValid(oid))
+        ereport(ERROR, (errmsg("laplace_hilbert_neighbors: missing partition index on %s", RelationGetRelationName(part))));
+    Relation idx = index_open(oid, AccessShareLock);
+    if (idx->rd_rel->relam != BTREE_AM_OID || !idx->rd_index->indisvalid ||
+        idx->rd_index->indnkeyatts != 2 || idx->rd_index->indkey.values[0] != key ||
+        idx->rd_index->indkey.values[1] != id)
+        ereport(ERROR, (errmsg("laplace_hilbert_neighbors: invalid Hilbert index on %s", RelationGetRelationName(part))));
+    return idx;
+}
+
+/* Both seeks and the boundary-tie pass use the same ordered candidate set. */
 PG_FUNCTION_INFO_V1(laplace_hilbert_neighbors);
 static bool hilb_cand_matches_tier(const lp_id *id, int16 target_tier,
                                    TierPartProbe *tprobes, int ntprobes, bool use_tprobes)
@@ -1143,6 +1191,11 @@ Datum laplace_hilbert_neighbors(PG_FUNCTION_ARGS)
     const char *cols[] = { "id", "hilbert" };
     const char *col = NULL;
     Relation parent = lp_pg_read_parent(target, &col, cols, 2);
+    if (tier < 0) ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                                  errmsg("laplace_hilbert_neighbors: target_tier must be nonnegative")));
+    Oid parent_index = get_relname_relid(tier ? "entity_hilbert" : "entity_atom_hilbert", RelationGetNamespace(parent));
+    if (!OidIsValid(parent_index))
+        ereport(ERROR, (errmsg("laplace_hilbert_neighbors: missing Hilbert index; reconcile the extension")));
     table_close(parent, NoLock);
 
     const Oid *parts = NULL;
@@ -1166,12 +1219,7 @@ Datum laplace_hilbert_neighbors(PG_FUNCTION_ARGS)
         Relation part = table_open(parts[p], AccessShareLock);
         AttrNumber a_id = get_attnum(parts[p], "id");
         AttrNumber a_hilb = get_attnum(parts[p], "hilbert");
-        Oid idx_oid = find_btree_on(part, a_hilb, 2, a_id);
-        if (!OidIsValid(idx_oid))
-            idx_oid = find_btree_on(part, a_hilb, 1, InvalidAttrNumber);
-        if (!OidIsValid(idx_oid))
-            ereport(ERROR, (errmsg("laplace_hilbert_neighbors: entity partition missing hilbert B-tree index")));
-        Relation idx = index_open(idx_oid, AccessShareLock);
+        Relation idx = hilbert_index(part, parent_index, a_hilb, a_id);
         bool index_only = (idx->rd_index && idx->rd_index->indnkeyatts >= 2 &&
                            idx->rd_index->indkey.values[0] == a_hilb &&
                            idx->rd_index->indkey.values[1] == a_id &&
@@ -1282,10 +1330,7 @@ Datum laplace_hilbert_neighbors(PG_FUNCTION_ARGS)
             Relation part = table_open(parts[p], AccessShareLock);
             AttrNumber a_id = get_attnum(parts[p], "id");
             AttrNumber a_hilb = get_attnum(parts[p], "hilbert");
-            Oid idx_oid = find_btree_on(part, a_hilb, 2, a_id);
-            if (!OidIsValid(idx_oid))
-                idx_oid = find_btree_on(part, a_hilb, 1, InvalidAttrNumber);
-            Relation idx = index_open(idx_oid, AccessShareLock);
+            Relation idx = hilbert_index(part, parent_index, a_hilb, a_id);
             bool index_only = (idx->rd_index && idx->rd_index->indnkeyatts >= 2 &&
                                idx->rd_index->indkey.values[0] == a_hilb &&
                                idx->rd_index->indkey.values[1] == a_id &&
@@ -1354,14 +1399,16 @@ Datum laplace_hilbert_neighbors(PG_FUNCTION_ARGS)
         pfree(DatumGetPointer(v[0]));
     }
     int lower_keep = Min(n_lower, k);
+    int lower_emitted = 0;
     for (int i = 0; i < lower_keep; i++) {
         if (has_tie && lower[i].hilbert == tie_key) continue;
+        lower_emitted++;
         Datum v[3] = { id_datum(&lower[i].id), Int64GetDatum(lower[i].hilbert), Int64GetDatum(anchor_key) };
         bool nl[3] = { false, false, false };
         set_put(fcinfo, ts, td, v, nl);
         pfree(DatumGetPointer(v[0]));
     }
-    for (int i = 0; i < n_tie; i++) {
+    for (int i = 0; i < Min(n_tie, lower_keep - lower_emitted); i++) {
         Datum v[3] = { id_datum(&tie_rows[i].id), Int64GetDatum(tie_rows[i].hilbert), Int64GetDatum(anchor_key) };
         bool nl[3] = { false, false, false };
         set_put(fcinfo, ts, td, v, nl);

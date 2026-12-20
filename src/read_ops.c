@@ -392,7 +392,7 @@ void lp_pg_ro_pref_lang_init(RfPrefLang *pl, const char *raw_tag, int raw_len, M
 
     pl->lang_set = lp_idmap_new();
     lp_text *tx = lp_pg_text_context();
-    lp_mask claim_mask = lp_pg_kind_mask("claim");
+    lp_mask claim_mask = lp_pg_kind_mask(LP_KIND_CLAIM);
 
     static const char *const hop1_rel_names[] = {
         "iso 639-1", "iso 639-2", "iso 639-2b", "iso 639-2t", "iso 639-3",
@@ -636,8 +636,8 @@ void lp_pg_ro_score_strand_langs(RfRawStrand *hits, size_t nhits,
     for (size_t i = 0; i < nhits; i++) hits[i].lang_tier = 1;
     if (!pl || !pl->active || nhits == 0) return;
 
-    lp_mask claim_mask = lp_pg_kind_mask("claim");
-    lp_mask tuple_mask = lp_pg_kind_mask("tuple");
+    lp_mask claim_mask = lp_pg_kind_mask(LP_KIND_CLAIM);
+    lp_mask tuple_mask = lp_pg_kind_mask(LP_KIND_TUPLE);
     const lp_tier0_record *t0 = lp_pg_tier0();
 
     /* Step A: Batch-lookup physicality(path, mask) for all candidate targets. */

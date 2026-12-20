@@ -138,7 +138,7 @@ void lp_pg_q_expand_lang_codes(const char *lang, int lang_len, lp_idmap *out_set
 
     QClaimCollect col = { { 0 }, { { 0 } } };
     lp_text_id(tx, "member", 6, &col.id_member);
-    lp_pg_claims_each_direct(&lid, 1, 16, lp_pg_kind_mask("claim"),
+    lp_pg_claims_each_direct(&lid, 1, 16, lp_pg_kind_mask(LP_KIND_CLAIM),
                              NULL, 0, 3, iso_rels, niso, 3, NULL, 0, lp_pg_q_claim_hit, &col);
     for (size_t i = 0; i < col.rows.n; i++) {
         lp_id other = lp_id_eq(&col.rows.v[i].subj, &lid) ? col.rows.v[i].obj : col.rows.v[i].subj;
@@ -158,7 +158,7 @@ void lp_pg_q_expand_lexical_seeds(const lp_id *topic, const lp_idmap *lang_set,
 
     QClaimCollect col = { { 0 }, { { 0 } } };
     lp_text_id(lp_pg_text_context(), "member", 6, &col.id_member);
-    lp_pg_claims_each_direct(topic, 1, 32, lp_pg_kind_mask("claim"),
+    lp_pg_claims_each_direct(topic, 1, 32, lp_pg_kind_mask(LP_KIND_CLAIM),
                              NULL, 0, 1, sense_rels, nsense, 3, NULL, 0, lp_pg_q_claim_hit, &col);
     if (col.rows.n == 0) return;
 
@@ -184,7 +184,7 @@ void lp_pg_q_expand_lexical_seeds(const lp_id *topic, const lp_idmap *lang_set,
         lp_id id_ref;
         if (lp_text_id(lp_pg_text_context(), "reference", 9, &id_ref)) {
             QClaimCollect rcol = { { 0 }, col.id_member };
-            lp_pg_claims_each_direct(kept_senses.v, (int)kept_senses.n, 4, lp_pg_kind_mask("claim"),
+            lp_pg_claims_each_direct(kept_senses.v, (int)kept_senses.n, 4, lp_pg_kind_mask(LP_KIND_CLAIM),
                                      NULL, 0, 1, &id_ref, 1, 3, NULL, 0, lp_pg_q_claim_hit, &rcol);
             for (size_t i = 0; i < rcol.rows.n && lp_idmap_count(out_seeds) < max_seeds; i++)
                 lp_idmap_put(out_seeds, &rcol.rows.v[i].obj, NULL);
@@ -204,7 +204,7 @@ void lp_pg_q_build_context_boost(const lp_id *ctx_ids, int n_ctx, lp_idmap *boos
     if (!ctx_ids || n_ctx <= 0) return;
     QClaimCollect col = { { 0 }, { { 0 } } };
     lp_text_id(lp_pg_text_context(), "member", 6, &col.id_member);
-    lp_pg_claims_each_direct(ctx_ids, n_ctx, 32, lp_pg_kind_mask("claim"),
+    lp_pg_claims_each_direct(ctx_ids, n_ctx, 32, lp_pg_kind_mask(LP_KIND_CLAIM),
                              NULL, 0, 0, NULL, 0, 0, NULL, 0, lp_pg_q_claim_hit, &col);
     for (int i = 0; i < n_ctx; i++)
         (*(double *)lp_idmap_get(boost_map, &ctx_ids[i], NULL)) += 1.0;
@@ -397,7 +397,7 @@ void lp_pg_q_run_frontier_pull(const lp_id *seeds, int nseeds, const lp_id *goal
     lp_idmap *meta = lp_idmap_sized(sizeof(QPullMeta));
     lp_id *closed = (lp_id *)palloc(sizeof(lp_id) * (Size)(max_nodes + 4));
     int64 nclosed = 0;
-    lp_mask claim_bits = lp_pg_kind_mask("claim");
+    lp_mask claim_bits = lp_pg_kind_mask(LP_KIND_CLAIM);
     lp_id id_member = { { 0 } };
     lp_text_id(lp_pg_text_context(), "member", 6, &id_member);
 
@@ -620,7 +620,7 @@ static void prompt_language_evidence(lp_idmap *words, lp_idmap *counts)
     PG_TRY();
     {
         lp_pg_claims_each_direct(lp_idmap_keys(words), (int)lp_idmap_count(words), -1,
-                                 lp_pg_kind_mask("claim"), NULL, 0, 1, relations, n, 3, NULL, 0,
+                                 lp_pg_kind_mask(LP_KIND_CLAIM), NULL, 0, 1, relations, n, 3, NULL, 0,
                                  lp_pg_q_claim_hit, &claims);
         for (size_t i = 0; i < claims.rows.n; i++) {
             const QClaimRow *row = &claims.rows.v[i];

@@ -107,7 +107,7 @@ Datum laplace_entity_mesh(PG_FUNCTION_ARGS)
     {
         lp_id id_member = { { 0 } };
         lp_text_id(lp_pg_text_context(), "member", 6, &id_member);
-        lp_mask claim_bits = lp_pg_kind_mask("claim");
+        lp_mask claim_bits = lp_pg_kind_mask(LP_KIND_CLAIM);
 
         MeshClaimCtx out_ctx = { "up", true, id_member, &links };
         lp_pg_claims_each_direct(&self_id, 1, (int64)out_lim, claim_bits,
@@ -782,7 +782,7 @@ Datum laplace_induced_edges(PG_FUNCTION_ARGS)
         lp_text_id(lp_pg_text_context(), "member", 6, &id_mem);
         InducedCtx ic = { nset, id_mem, seen, ts, td, fcinfo };
         lp_pg_claims_each_direct(lp_idmap_keys(nset), (int)lp_idmap_count(nset),
-                                 (int64)fan, lp_pg_kind_mask("claim"),
+                                 (int64)fan, lp_pg_kind_mask(LP_KIND_CLAIM),
                                  NULL, 0, 1, NULL, 0, 0,
                                  lp_idmap_keys(nset), (int)lp_idmap_count(nset),
                                  induced_claim_hit, &ic);
@@ -1164,7 +1164,7 @@ Datum laplace_matchup_contrast(PG_FUNCTION_ARGS)
         lp_id id_mem = { { 0 } };
         lp_text_id(lp_pg_text_context(), "member", 6, &id_mem);
         ContrastCollect col = { id_mem, by_key, &items };
-        lp_pg_claims_each_direct(pair, 2, (int64)lim * 2, lp_pg_kind_mask("claim"),
+        lp_pg_claims_each_direct(pair, 2, (int64)lim * 2, lp_pg_kind_mask(LP_KIND_CLAIM),
                                  NULL, 0, 1, NULL, 0, 0, NULL, 0,
                                  contrast_claim_hit, &col);
         if (items.n > 0) {
@@ -1269,7 +1269,7 @@ Datum laplace_relation_summary(PG_FUNCTION_ARGS)
         /* x -> y is ordered. The frontier qualifies both endpoints before
          * selecting the single best standing (confidence, then claim ID).
          * A reverse assertion must never be presented as x -> y. */
-        lp_pg_claims_each_direct(&pair[0], 1, 1, lp_pg_kind_mask("claim"),
+        lp_pg_claims_each_direct(&pair[0], 1, 1, lp_pg_kind_mask(LP_KIND_CLAIM),
                                  NULL, 0, 1, NULL, 0, 0, &pair[1], 1,
                                  rel_sum_hit, &best);
 

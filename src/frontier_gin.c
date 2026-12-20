@@ -439,7 +439,7 @@ static void holder_emit(HolderRead *read,size_t key,Datum *values,bool *nulls)
     }
 }
 
-static void estimate_holders_gin_df(Relation phys_parent,int16 floor,const lp_id *ids,int nu,int64 *est_df)
+static void estimate_holders_gin_df(Relation phys_parent,int16 floor,int16 ceil,const lp_id *ids,int nu,int64 *est_df)
 {
     if(nu<=0)return;
     memset(est_df,0,sizeof(int64)*(size_t)nu);
@@ -454,6 +454,7 @@ static void estimate_holders_gin_df(Relation phys_parent,int16 floor,const lp_id
         CHECK_FOR_INTERRUPTS();
         Oid part_oid=n_canon>0?canon_parts[p]:phys_oid;
         if(n_canon>0 && floor>=0 && max_t && max_t[p]<=floor)continue;
+        if(n_canon>0 && ceil>0 && min_t && min_t[p]>ceil)continue;
         Relation table=table_open(part_oid,AccessShareLock);
         if(table->rd_rel->relkind==RELKIND_PARTITIONED_TABLE || RelationGetNumberOfBlocks(table)==0){
             table_close(table,NoLock);continue;
@@ -595,7 +596,7 @@ static void run_holders_query(HolderRead *read,const lp_id *ids,int count,const 
         bool split_passes=!read->count_only && !read->preview && read->cap>=0 && read->per_part && !nrequired && read->endpoint==0 && (nu>1 || read->kinds==3);
         if(split_passes){
             int64 *est_df=palloc(sizeof(int64)*nu);
-            estimate_holders_gin_df(parent,(int16)read->floor,lp_idmap_keys(read->wanted),(int)nu,est_df);
+            estimate_holders_gin_df(parent,(int16)read->floor,(int16)read->ceil,lp_idmap_keys(read->wanted),(int)nu,est_df);
             int64 high_thresh=((int64)read->cap+1)*4;
             lp_idmap *sel_wanted=lp_idmap_sized(sizeof(HolderKey));
             for(size_t u=0;u<nu;u++){
@@ -743,7 +744,7 @@ Datum laplace_holders(PG_FUNCTION_ARGS)
 void lp_pg_claim_holder_counts(const lp_id *ids,int count,int64 *claims)
 {
     HolderRead read={.owner=CurrentMemoryContext,.per_part=true,.count_only=true,
-        .floor=-1,.cap=-1,.kinds=1,.bits=lp_pg_kind_mask("claim"),.claim_counts=claims};
+        .floor=-1,.cap=-1,.kinds=1,.bits=lp_pg_kind_mask(LP_KIND_CLAIM),.claim_counts=claims};
     run_holders_query(&read,ids,count,NULL,0);
 }
 

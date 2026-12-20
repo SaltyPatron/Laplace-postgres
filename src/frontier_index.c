@@ -277,6 +277,7 @@ void lp_pg_fi_indexed_keys_until(Relation parent, const char *column, PresenceKe
                 for (int oi = 0; oi < nparts; oi++) {
                     int p = order[oi];
                     Relation stbl = table_open(parts[p], AccessShareLock);
+                    if (RelationGetNumberOfBlocks(stbl) == 0) { table_close(stbl, NoLock); continue; }
                     Oid spk = pks[p];
                     if (!OidIsValid(spk)) spk = lp_pg_fi_find_unique_col_btree(stbl, get_attnum(parts[p], column));
                     if (!OidIsValid(spk)) spk = RelationGetPrimaryKeyIndex(stbl, false);
@@ -284,33 +285,18 @@ void lp_pg_fi_indexed_keys_until(Relation parent, const char *column, PresenceKe
                     if (OidIsValid(spk)) {
                         Relation sidx = index_open(spk, AccessShareLock);
                         Oid seq = get_opfamily_member(sidx->rd_opfamily[0], native_id, native_id, BTEqualStrategyNumber);
-                        bool sio = index_can_return(sidx, 1);
-                        TupleTableSlot *sslot = table_slot_create(stbl, NULL);
-                        Buffer svmbuf = InvalidBuffer;
                         ScanKeyData ssk;
                         ScanKeyEntryInitialize(&ssk, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
                             sidx->rd_indcollation[0], get_opcode(seq), PointerGetDatum(samp_arr));
                         IndexScanDesc sscan = index_beginscan(stbl, sidx, snap, NULL, 1, 0);
-                        if (sio) sscan->xs_want_itup = true;
                         index_rescan(sscan, &ssk, 1, NULL, 0);
-                        if (sio) {
-                            ItemPointer stid;
-                            while ((stid = index_getnext_tid(sscan, ForwardScanDirection)) != NULL) {
-                                if (!VM_ALL_VISIBLE(stbl, ItemPointerGetBlockNumber(stid), &svmbuf)) {
-                                    if (!index_fetch_heap(sscan, sslot)) continue;
-                                    ExecClearTuple(sslot);
-                                }
-                                hits++;
-                            }
-                        } else {
-                            while (index_getnext_slot(sscan, ForwardScanDirection, sslot)) {
-                                hits++;
-                                ExecClearTuple(sslot);
-                            }
+                        /* This sample changes probe order only. The real lookup
+                         * below checks MVCC visibility before reporting a hit. */
+                        while (index_getnext_tid(sscan, ForwardScanDirection) != NULL) {
+                            CHECK_FOR_INTERRUPTS();
+                            hits++;
                         }
                         index_endscan(sscan);
-                        if (svmbuf != InvalidBuffer) ReleaseBuffer(svmbuf);
-                        ExecDropSingleTupleTableSlot(sslot);
                         index_close(sidx, NoLock);
                     }
                     table_close(stbl, NoLock);
@@ -324,6 +310,7 @@ void lp_pg_fi_indexed_keys_until(Relation parent, const char *column, PresenceKe
                 CHECK_FOR_INTERRUPTS();
                 int p = order[oi];
                 Relation table = table_open(parts[p], AccessShareLock);
+                if (RelationGetNumberOfBlocks(table) == 0) { table_close(table, NoLock); continue; }
                 AttrNumber stored_attribute = get_attnum(parts[p], column);
                 TupleConversionMap *conversion = lp_pg_tuple_conversion(RelationGetDescr(table), RelationGetDescr(parent));
                 TupleTableSlot *projected = conversion ? MakeSingleTupleTableSlot(RelationGetDescr(parent), &TTSOpsVirtual) : NULL;
@@ -637,7 +624,6 @@ static Datum stored_rows(FunctionCallInfo fcinfo, int kind)
     int16 *synth_tiers = NULL;
     if (out.synthesize_tier) {
         synth_tiers = palloc_extended((Size)count * sizeof(int16), MCXT_ALLOC_HUGE);
-        lp_pg_lookup_entity_tiers(ids, (size_t)count, synth_tiers);
         out.synth_tiers = synth_tiers;
     }
     Relation parent = lp_pg_read_parent(target, &column, selected, out.columns);
@@ -646,7 +632,7 @@ static Datum stored_rows(FunctionCallInfo fcinfo, int kind)
         out.mask_is_256 = true;
     PresenceKey *keys = palloc_extended((Size)count * sizeof(*keys), MCXT_ALLOC_HUGE);
     for (int i = 0; i < count; i++) keys[i] = (PresenceKey){.id = ids[i], .ordinal = (int64)i + 1};
-    lp_pg_indexed_keys(parent, column, keys, (size_t)count, stored_row, &out);
+    lp_pg_fi_entity_rows(parent, column, keys, (size_t)count, synth_tiers, stored_row, &out);
     if (synth_tiers) pfree(synth_tiers);
     pfree(keys); pfree(ids); table_close(parent, NoLock); return (Datum)0;
 }

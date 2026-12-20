@@ -109,7 +109,7 @@ Datum laplace_file_metadata(PG_FUNCTION_ARGS)
         lp_text_id(tx, "filename", 8, &k_filename);
         lp_text_id(tx, "syntax", 6, &k_syntax);
         lp_text_id(tx, "packaging", 9, &k_packaging);
-        lp_mask file_mask = lp_pg_kind_mask("file");
+        lp_mask file_mask = lp_pg_kind_mask(LP_KIND_FILE);
 
         FileMetaState *st = (FileMetaState *)MemoryContextAllocZero(fctx, sizeof(FileMetaState) * (Size)n);
         HeaderCtx hctx = { headers, file_mask };

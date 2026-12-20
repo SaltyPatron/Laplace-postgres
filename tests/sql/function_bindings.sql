@@ -12,6 +12,13 @@ DO $$ DECLARE expected bigint := (SELECT count(*) FROM pg_inherits WHERE inhpare
      WHERE h.inhparent='public.physicality_assertions'::regclass AND i.indisvalid AND i.indisready) <> expected THEN
   RAISE EXCEPTION 'the deployed assertion index is not valid on every canonical partition';
  END IF;
+ IF ARRAY[laplace_bank_bit('kind','claim'),laplace_bank_bit('kind','record'),
+          laplace_bank_bit('kind','tuple'),laplace_bank_bit('kind','file')]
+       IS DISTINCT FROM ARRAY[0,1,2,3]::smallint[] OR
+    (SELECT count(*) FROM pg_index i JOIN pg_inherits h ON h.inhrelid=i.indexrelid
+     WHERE h.inhparent='public.physicality_files'::regclass AND i.indisvalid AND i.indisready) <> expected THEN
+  RAISE EXCEPTION 'Native role bits or file index partition coverage differ from the manifest';
+ END IF;
  PERFORM count(*) FROM public.laplace_testimony(ARRAY[public.laplace_id('index repair probe')]);
 END $$;
 -- Every declared C export is installed with its declared contract; repair

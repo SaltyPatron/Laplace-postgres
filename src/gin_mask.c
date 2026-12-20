@@ -31,12 +31,6 @@ static int64 mask_slot(const lp_bank *bank, text *value){
     return lp_highway_slot(lp_pg_highway(), bank->list, &ref.id);
 }
 
-lp_mask lp_pg_kind_mask(const char *role){
-    const lp_bank *kind=mask_bank(cstring_to_text("kind"));
-    int64 slot=mask_slot(kind,cstring_to_text(role));lp_mask mask=0;
-    if(slot>=0)lp_mask_put(&mask,kind,(uint32)slot);return mask;
-}
-
 /* Frozen names are execution bindings, not per-row text to decompose. Keep
  * one binding per expression and compare the actual arguments so prepared
  * executions and row-varying names cannot reuse another argument's slot. */

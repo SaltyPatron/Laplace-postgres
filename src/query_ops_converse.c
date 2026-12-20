@@ -234,7 +234,7 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
 
         lp_id id_member = { { 0 } };
         lp_text_id(lp_pg_text_context(), "member", 6, &id_member);
-        lp_mask claim_bits = lp_pg_kind_mask("claim");
+        lp_mask claim_bits = lp_pg_kind_mask(LP_KIND_CLAIM);
 
         if (is_session) {
             QClaimCollect col = { { 0 }, id_member };

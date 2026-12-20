@@ -104,6 +104,8 @@ static void scan_one_partition_sorted_keys(Relation parent, const char *column, 
                                            PresenceKey *keys, size_t count, bool need_slot, NativeKeyVisit visit, void *context)
 {
     if (!count) return;
+    Relation table = table_open(part_oid, AccessShareLock);
+    if (RelationGetNumberOfBlocks(table) == 0) { table_close(table, NoLock); return; }
     typedef struct { size_t begin, end; } UniqueSpan;
     UniqueSpan *spans = palloc_extended(count * sizeof(*spans), MCXT_ALLOC_HUGE);
     lp_id *unique_ids = palloc_extended(count * sizeof(lp_id), MCXT_ALLOC_HUGE);
@@ -117,7 +119,6 @@ static void scan_one_partition_sorted_keys(Relation parent, const char *column, 
         i = j;
     }
     size_t array_ids = Min((MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id), (size_t)65536u);
-    Relation table = table_open(part_oid, AccessShareLock);
     AttrNumber stored_attribute = get_attnum(part_oid, column);
     TupleConversionMap *conversion = lp_pg_tuple_conversion(RelationGetDescr(table), RelationGetDescr(parent));
     TupleTableSlot *projected = conversion ? MakeSingleTupleTableSlot(RelationGetDescr(parent), &TTSOpsVirtual) : NULL;
@@ -532,10 +533,8 @@ void lp_pg_lookup_entity_coords_ex(const lp_id *ids, size_t count, bool want_tie
         a_tier != InvalidAttrNumber ? selected_with_tier : selected_no_tier,
         a_tier != InvalidAttrNumber ? 4 : 3);
     int16 *synth_tiers = NULL;
-    if (want_tier && a_tier == InvalidAttrNumber) {
+    if (want_tier && a_tier == InvalidAttrNumber)
         synth_tiers = palloc_extended(count * sizeof(int16), MCXT_ALLOC_HUGE);
-        lp_pg_lookup_entity_tiers(ids, count, synth_tiers);
-    }
     PresenceKey *keys = palloc_extended(count * sizeof(*keys), MCXT_ALLOC_HUGE);
     for (size_t i = 0; i < count; i++) keys[i] = (PresenceKey){.id = ids[i], .ordinal = (int64)i + 1};
     EntityCoordRead read = {
@@ -544,7 +543,7 @@ void lp_pg_lookup_entity_coords_ex(const lp_id *ids, size_t count, bool want_tie
         .synth_tiers = synth_tiers,
         .tuple_context = AllocSetContextCreate(CurrentMemoryContext, "Native entity coord tuple", ALLOCSET_DEFAULT_SIZES)
     };
-    lp_pg_indexed_keys(parent, column, keys, count, entity_coord_visit, &read);
+    lp_pg_fi_entity_rows(parent, column, keys, count, synth_tiers, entity_coord_visit, &read);
     MemoryContextDelete(read.tuple_context); if (synth_tiers) pfree(synth_tiers); pfree(keys); table_close(parent, NoLock);
 }
 
@@ -553,9 +552,9 @@ void lp_pg_lookup_entity_coords(const lp_id *ids, size_t count, lp_pg_entity_coo
     lp_pg_lookup_entity_coords_ex(ids, count, true, visit, context);
 }
 
+typedef struct { AttrNumber a_tier; int16 *tiers; } TierOut;
 static void entity_tier_visit(TupleTableSlot *slot, const PresenceKey *key, void *context)
 {
-    typedef struct { AttrNumber a_tier; int16 *tiers; } TierOut;
     TierOut *out = context; bool nt = false;
     Datum dt = slot_getattr(slot, out->a_tier, &nt);
     if (!nt) {
@@ -563,6 +562,68 @@ static void entity_tier_visit(TupleTableSlot *slot, const PresenceKey *key, void
         if (out->tiers[key->ordinal - 1] < 0 || t < out->tiers[key->ordinal - 1])
             out->tiers[key->ordinal - 1] = t;
     }
+}
+
+/* Materialize only the matched entity rows in bounded groups. Their tier is
+ * zero when no path exists, without a second entity probe or ROM lookup. */
+typedef struct {
+    int16 *tiers;
+    PresenceKey *hits;
+    MinimalTuple *rows;
+    size_t count, capacity;
+    TupleTableSlot *slot;
+    NativeKeyVisit visit;
+    void *context;
+} EntityBatch;
+
+static void emit_entity_batch(EntityBatch *batch)
+{
+    if (!batch->count) return;
+    Oid target = lp_pg_relation("physicality");
+    const char *cols[] = {"entity", "tier"}, *col;
+    Relation paths = lp_pg_read_parent(target, &col, cols, 2);
+    PresenceKey *lookup = palloc(batch->count * sizeof(*lookup));
+    memcpy(lookup, batch->hits, batch->count * sizeof(*lookup));
+    TierOut out = {get_attnum(target, "tier"), batch->tiers};
+    lp_pg_indexed_keys(paths, col, lookup, batch->count, entity_tier_visit, &out);
+    table_close(paths, NoLock);
+    pfree(lookup);
+    for (size_t i = 0; i < batch->count; i++) {
+        PresenceKey *hit = batch->hits + i;
+        if (batch->tiers[hit->ordinal - 1] < 0) batch->tiers[hit->ordinal - 1] = 0;
+        ExecStoreMinimalTuple(batch->rows[i], batch->slot, true);
+        batch->visit(batch->slot, hit, batch->context);
+        ExecClearTuple(batch->slot);
+    }
+    batch->count = 0;
+}
+
+static void collect_entity_hit(TupleTableSlot *slot, const PresenceKey *key, void *context)
+{
+    EntityBatch *batch = context;
+    batch->hits[batch->count] = (PresenceKey){.id=key->id, .ordinal=key->ordinal};
+    batch->tiers[key->ordinal - 1] = -1;
+    batch->rows[batch->count++] = ExecCopySlotMinimalTuple(slot);
+    if (batch->count == batch->capacity) emit_entity_batch(batch);
+}
+
+void lp_pg_fi_entity_rows(Relation parent, const char *column, PresenceKey *keys, size_t count,
+                          int16 *tiers, NativeKeyVisit visit, void *context)
+{
+    if (!tiers || !count) {
+        lp_pg_indexed_keys(parent, column, keys, count, visit, context);
+        return;
+    }
+    EntityBatch batch = {.tiers=tiers, .capacity=Min(count, (size_t)65536),
+                         .visit=visit, .context=context};
+    batch.hits = palloc(batch.capacity * sizeof(*batch.hits));
+    batch.rows = palloc(batch.capacity * sizeof(*batch.rows));
+    batch.slot = MakeSingleTupleTableSlot(RelationGetDescr(parent), &TTSOpsMinimalTuple);
+    lp_pg_indexed_keys(parent, column, keys, count, collect_entity_hit, &batch);
+    emit_entity_batch(&batch);
+    ExecDropSingleTupleTableSlot(batch.slot);
+    pfree(batch.hits);
+    pfree(batch.rows);
 }
 
 static void entity_present_tier_visit(TupleTableSlot *slot, const PresenceKey *key, void *context)
@@ -586,7 +647,7 @@ void lp_pg_lookup_entity_tiers(const lp_id *ids, size_t count, int16 *tiers)
     Relation parent = lp_pg_read_parent(target, &column, has_ent_tier ? selected_e : selected_p, 2);
     PresenceKey *keys = palloc_extended(count * sizeof(*keys), MCXT_ALLOC_HUGE);
     for (size_t i = 0; i < count; i++) keys[i] = (PresenceKey){.id = ids[i], .ordinal = (int64)i + 1};
-    struct { AttrNumber a_tier; int16 *tiers; } out = {get_attnum(target, "tier"), tiers};
+    TierOut out = {get_attnum(target, "tier"), tiers};
     lp_pg_indexed_keys(parent, column, keys, count, entity_tier_visit, &out);
     pfree(keys); table_close(parent, NoLock);
     if (!has_ent_tier) {
@@ -604,18 +665,18 @@ void lp_pg_lookup_entity_tiers(const lp_id *ids, size_t count, int16 *tiers)
             size_t m = 0;
             for (size_t i = 0; i < count; i++)
                 if (tiers[i] < 0) ekeys[m++] = (PresenceKey){.id = ids[i], .ordinal = (int64)i + 1};
-            lp_pg_indexed_keys(ep, ecol, ekeys, m, entity_present_tier_visit, tiers);
+            lp_pg_fi_indexed_keys_until(ep, ecol, ekeys, m, entity_present_tier_visit, tiers, NULL, true);
             pfree(ekeys); table_close(ep, NoLock);
         }
     }
 }
 
-typedef struct { AttrNumber a_tier, a_mask; lp_idmap *out_map; } EntityMetaCtx;
+typedef struct { AttrNumber a_tier, a_mask; lp_idmap *out_map; int16 *tiers; } EntityMetaCtx;
 static void entity_meta_visit(TupleTableSlot *slot, const PresenceKey *key, void *context)
 {
     EntityMetaCtx *c = context;
     bool nt = true, nm = true;
-    int16 tier = 0;
+    int16 tier = c->tiers ? c->tiers[key->ordinal - 1] : 0;
     if (c->a_tier != InvalidAttrNumber) {
         Datum dt = slot_getattr(slot, c->a_tier, &nt);
         if (!nt) tier = DatumGetInt16(dt);
@@ -642,19 +703,12 @@ void lp_pg_lookup_entity_meta(const lp_id *ids, size_t count, lp_idmap *out_map)
         a_tier != InvalidAttrNumber ? 3 : 2);
     PresenceKey *keys = palloc_extended(count * sizeof(*keys), MCXT_ALLOC_HUGE);
     for (size_t i = 0; i < count; i++) keys[i] = (PresenceKey){ .id = ids[i], .ordinal = (int64)i + 1 };
-    EntityMetaCtx ctx = { a_tier, get_attnum(target, "mask"), out_map };
-    lp_pg_indexed_keys(parent, column, keys, count, entity_meta_visit, &ctx);
+    int16 *tiers = a_tier == InvalidAttrNumber ? palloc_extended(count * sizeof(int16), MCXT_ALLOC_HUGE) : NULL;
+    EntityMetaCtx ctx = { a_tier, get_attnum(target, "mask"), out_map, tiers };
+    lp_pg_fi_entity_rows(parent, column, keys, count, tiers, entity_meta_visit, &ctx);
+    if (tiers) pfree(tiers);
     pfree(keys);
     table_close(parent, NoLock);
-    if (a_tier == InvalidAttrNumber) {
-        int16 *tiers = palloc(sizeof(int16) * count);
-        lp_pg_lookup_entity_tiers(ids, count, tiers);
-        for (size_t i = 0; i < count; i++) {
-            PgEntityMeta *m = lp_idmap_lookup(out_map, &ids[i]);
-            if (m && m->present && tiers[i] >= 0) m->tier = tiers[i];
-        }
-        pfree(tiers);
-    }
 }
 
 typedef struct { AttrNumber a_rating, a_dev, a_vol, a_matches; lp_idmap *out_map; } StandingMapCtx;

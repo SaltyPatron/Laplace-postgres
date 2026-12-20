@@ -946,7 +946,7 @@ Datum laplace_graph_walk(PG_FUNCTION_ARGS)
     if(hops<0 || g.fan<0 || g.limit<0)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("negative graph bound")));
     if(!hops || !g.fan || g.limit<=1) PG_RETURN_NULL();
-    g.claim_bit=lp_pg_kind_mask("claim");
+    g.claim_bit=lp_pg_kind_mask(LP_KIND_CLAIM);
     g.nodes=lp_idmap_sized(sizeof(Step));
     g.projections=lp_idmap_sized(sizeof(RelationParts));
     g.standing=lp_idmap_sized(sizeof(PgStandingEntry));

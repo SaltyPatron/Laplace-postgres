@@ -1,6 +1,7 @@
 /* Trunk presence, keyset-paginated library trunks, boolean presence bitmaps,
  * known-file presence, and attestation/standing tally SQL operators. */
 #include "frontier_index_internal.h"
+#include "catalog/partition.h"
 
 typedef lp_vec(lp_id) FiIdVec;
 typedef struct { FiIdVec *ids; } WitnessListCtx;
@@ -76,7 +77,7 @@ static bool lib_page_next(LibPagePartScan *sc, lp_mask file_mask, MemoryContext 
             memcpy(sc->cur_id.b, DatumGetPointer(de), sizeof(lp_id));
             sc->cur_tier = dt;
             sc->cur_path = PointerGetDatum(PG_DETOAST_DATUM_COPY(dp));
-            sc->cur_mask = dm;
+            sc->cur_mask = lp_pg_entity_mask_sql(lp_pg_phys_mask_w0(dm));
             MemoryContextSwitchTo(old);
             ExecClearTuple(sc->slot);
             sc->active = true;
@@ -104,143 +105,85 @@ Datum laplace_library_page(PG_FUNCTION_ARGS)
     if (page_limit < 1) page_limit = 1;
     if (page_limit > 1000) page_limit = 1000;
 
-    lp_mask file_mask = lp_pg_kind_mask("file");
+    lp_mask file_mask = lp_pg_kind_mask(LP_KIND_FILE);
     Oid target = lp_pg_relation("physicality");
     const char *selected[] = {"entity", "tier", "path", "mask"};
     const char *column;
     Relation parent = lp_pg_read_parent(target, &column, selected, 4);
     AttrNumber a_ent = get_attnum(target, "entity");
     Oid native_id = get_atttype(target, a_ent);
-    PartitionKey pkey = RelationGetPartitionKey(parent);
-    bool by_id = (pkey && pkey->partnatts == 1 && pkey->partattrs[0] == a_ent);
+    Oid files = get_relname_relid("physicality_files", RelationGetNamespace(parent));
+    if (!OidIsValid(files))
+        ereport(ERROR, (errmsg("laplace_library_page: missing physicality_files index; reconcile the extension")));
     table_close(parent, NoLock);
 
-    const Oid *parts = NULL, *pks = NULL;
-    int nparts = lp_pg_canonical_partitions("physicality", &parts, &pks, NULL, NULL);
+    const Oid *parts = NULL;
+    int nparts = lp_pg_canonical_partitions("physicality", &parts, NULL, NULL, NULL);
     Snapshot snap = GetActiveSnapshot();
     MemoryContext caller = CurrentMemoryContext;
     MemoryContext row_ctx = AllocSetContextCreate(caller, "laplace_library_page row", ALLOCSET_DEFAULT_SIZES);
     int emitted = 0;
-
-    if (!by_id) {
-        LibPagePartScan *scans = palloc0((Size)Max(nparts, 1) * sizeof(*scans));
-        PG_TRY(); {
-            for (int p = 0; p < nparts; p++) {
-                LibPagePartScan *sc = &scans[p];
-                sc->part = table_open(parts[p], AccessShareLock);
-                sc->a_ent = get_attnum(parts[p], "entity");
-                sc->a_tier = get_attnum(parts[p], "tier");
-                sc->a_path = get_attnum(parts[p], "path");
-                sc->a_mask = get_attnum(parts[p], "mask");
-                Oid pk_oid = pks[p];
-                if (!OidIsValid(pk_oid)) pk_oid = lp_pg_fi_find_unique_col_btree(sc->part, sc->a_ent);
-                if (!OidIsValid(pk_oid)) ereport(ERROR, (errmsg("laplace_library_page: missing entity B-tree on partition %d", p)));
-                sc->idx = index_open(pk_oid, AccessShareLock);
-                sc->slot = table_slot_create(sc->part, NULL);
-                ScanKeyData sk;
-                int nkeys = 0;
-                if (has_after) {
-                    Oid gt_op = get_opfamily_member(sc->idx->rd_opfamily[0], native_id, native_id, BTGreaterStrategyNumber);
-                    ScanKeyEntryInitialize(&sk, 0, 1, BTGreaterStrategyNumber, native_id,
-                                           sc->idx->rd_indcollation[0], get_opcode(gt_op), PointerGetDatum(&after));
-                    nkeys = 1;
-                }
-                sc->scan = index_beginscan(sc->part, sc->idx, snap, NULL, nkeys, 0);
-                index_rescan(sc->scan, nkeys ? &sk : NULL, nkeys, NULL, 0);
-                (void)lib_page_next(sc, file_mask, row_ctx);
-            }
-            while (emitted < page_limit) {
-                CHECK_FOR_INTERRUPTS();
-                int best = -1;
-                for (int p = 0; p < nparts; p++) {
-                    if (!scans[p].active) continue;
-                    if (best < 0 || memcmp(scans[p].cur_id.b, scans[best].cur_id.b, sizeof(lp_id)) < 0)
-                        best = p;
-                }
-                if (best < 0) break;
-                LibPagePartScan *sc = &scans[best];
-                Datum d_ent = id_datum(&sc->cur_id);
-                Datum v[4] = { d_ent, sc->cur_tier, sc->cur_path, sc->cur_mask };
-                bool nl[4] = { false, false, false, false };
-                set_put(fcinfo, ts, td, v, nl);
-                pfree(DatumGetPointer(d_ent));
-                pfree(DatumGetPointer(sc->cur_path));
-                emitted++;
-                if (emitted < page_limit)
-                    (void)lib_page_next(sc, file_mask, row_ctx);
-            }
-        } PG_FINALLY(); {
-            for (int p = 0; p < nparts; p++) {
-                if (scans[p].scan) index_endscan(scans[p].scan);
-                if (scans[p].slot) ExecDropSingleTupleTableSlot(scans[p].slot);
-                if (scans[p].idx) index_close(scans[p].idx, NoLock);
-                if (scans[p].part) table_close(scans[p].part, NoLock);
-            }
-            pfree(scans);
-            MemoryContextSwitchTo(caller);
-            MemoryContextDelete(row_ctx);
-        } PG_END_TRY();
-        return (Datum)0;
-    }
-
-    int start_p = (has_after && nparts == 256) ? (int)after.b[0] : 0;
-
-    PG_TRY();
-    {
-        for (int p = start_p; p < nparts && emitted < page_limit; p++) {
-            CHECK_FOR_INTERRUPTS();
-            Relation part = table_open(parts[p], AccessShareLock);
-            Oid pk_oid = pks[p];
-            if (!OidIsValid(pk_oid)) pk_oid = RelationGetPrimaryKeyIndex(part, false);
-            if (!OidIsValid(pk_oid)) {
-                table_close(part, NoLock);
-                ereport(ERROR, (errmsg("laplace_library_page: missing primary key on physicality partition %d", p)));
-            }
-            Relation idx = index_open(pk_oid, AccessShareLock);
-            TupleTableSlot *slot = table_slot_create(part, NULL);
-
-            bool use_key = has_after && (nparts != 256 || p == start_p);
+    LibPagePartScan *scans = palloc0((Size)Max(nparts, 1) * sizeof(*scans));
+    PG_TRY(); {
+        for (int p = 0; p < nparts; p++) {
+            LibPagePartScan *sc = &scans[p];
+            sc->part = table_open(parts[p], AccessShareLock);
+            if (RelationGetNumberOfBlocks(sc->part) == 0) continue;
+            sc->a_ent = get_attnum(parts[p], "entity");
+            sc->a_tier = get_attnum(parts[p], "tier");
+            sc->a_path = get_attnum(parts[p], "path");
+            sc->a_mask = get_attnum(parts[p], "mask");
+            Oid index_oid = index_get_partition(sc->part, files);
+            if (!OidIsValid(index_oid))
+                ereport(ERROR, (errmsg("laplace_library_page: missing file index on partition %d", p)));
+            sc->idx = index_open(index_oid, AccessShareLock);
+            if (!sc->idx->rd_index->indisvalid || sc->idx->rd_rel->relam != BTREE_AM_OID ||
+                sc->idx->rd_index->indkey.values[0] != sc->a_ent)
+                ereport(ERROR, (errmsg("laplace_library_page: invalid file index on partition %d", p)));
+            sc->slot = table_slot_create(sc->part, NULL);
             ScanKeyData sk;
             int nkeys = 0;
-            if (use_key) {
-                Oid gt_op = get_opfamily_member(idx->rd_opfamily[0], native_id, native_id, BTGreaterStrategyNumber);
-                RegProcedure gt_proc = get_opcode(gt_op);
+            if (has_after) {
+                Oid gt_op = get_opfamily_member(sc->idx->rd_opfamily[0], native_id, native_id, BTGreaterStrategyNumber);
                 ScanKeyEntryInitialize(&sk, 0, 1, BTGreaterStrategyNumber, native_id,
-                                       idx->rd_indcollation[0], gt_proc, PointerGetDatum(&after));
+                                       sc->idx->rd_indcollation[0], get_opcode(gt_op), PointerGetDatum(&after));
                 nkeys = 1;
             }
-            IndexScanDesc scan = index_beginscan(part, idx, snap, NULL, nkeys, 0);
-            index_rescan(scan, nkeys ? &sk : NULL, nkeys, NULL, 0);
-            while (emitted < page_limit && index_getnext_slot(scan, ForwardScanDirection, slot)) {
-                CHECK_FOR_INTERRUPTS();
-                bool ne = true, nt = true, np = true, nm = true;
-                Datum de = slot_getattr(slot, a_ent, &ne);
-                Datum dt = slot_getattr(slot, get_attnum(parts[p], "tier"), &nt);
-                Datum dp = slot_getattr(slot, get_attnum(parts[p], "path"), &np);
-                Datum dm = slot_getattr(slot, get_attnum(parts[p], "mask"), &nm);
-                if (!ne && !nt && !np && !nm && (lp_pg_phys_mask_w0(dm) & file_mask) != 0) {
-                    MemoryContextSwitchTo(row_ctx);
-                    Datum v[4] = { de, dt, dp, dm };
-                    bool nl[4] = { false, false, false, false };
-                    set_put(fcinfo, ts, td, v, nl);
-                    MemoryContextSwitchTo(caller);
-                    MemoryContextReset(row_ctx);
-                    emitted++;
-                }
-                ExecClearTuple(slot);
-            }
-            index_endscan(scan);
-            ExecDropSingleTupleTableSlot(slot);
-            index_close(idx, NoLock);
-            table_close(part, NoLock);
+            sc->scan = index_beginscan(sc->part, sc->idx, snap, NULL, nkeys, 0);
+            index_rescan(sc->scan, nkeys ? &sk : NULL, nkeys, NULL, 0);
+            (void)lib_page_next(sc, file_mask, row_ctx);
         }
-    }
-    PG_FINALLY();
-    {
+        while (emitted < page_limit) {
+            CHECK_FOR_INTERRUPTS();
+            int best = -1;
+            for (int p = 0; p < nparts; p++) {
+                if (!scans[p].active) continue;
+                if (best < 0 || memcmp(scans[p].cur_id.b, scans[best].cur_id.b, sizeof(lp_id)) < 0)
+                    best = p;
+            }
+            if (best < 0) break;
+            LibPagePartScan *sc = &scans[best];
+            Datum d_ent = id_datum(&sc->cur_id);
+            Datum v[4] = { d_ent, sc->cur_tier, sc->cur_path, sc->cur_mask };
+            bool nl[4] = { false, false, false, false };
+            set_put(fcinfo, ts, td, v, nl);
+            pfree(DatumGetPointer(d_ent));
+            pfree(DatumGetPointer(sc->cur_path));
+            emitted++;
+            if (emitted < page_limit)
+                (void)lib_page_next(sc, file_mask, row_ctx);
+        }
+    } PG_FINALLY(); {
+        for (int p = 0; p < nparts; p++) {
+            if (scans[p].scan) index_endscan(scans[p].scan);
+            if (scans[p].slot) ExecDropSingleTupleTableSlot(scans[p].slot);
+            if (scans[p].idx) index_close(scans[p].idx, NoLock);
+            if (scans[p].part) table_close(scans[p].part, NoLock);
+        }
+        pfree(scans);
         MemoryContextSwitchTo(caller);
         MemoryContextDelete(row_ctx);
-    }
-    PG_END_TRY();
+    } PG_END_TRY();
     return (Datum)0;
 }
 
@@ -270,7 +213,7 @@ Datum laplace_present_mask(PG_FUNCTION_ARGS)
     for (int i = 0; i < count; i++) present[i] = BoolGetDatum(false);
     PresenceKey *keys = palloc_extended((Size)count * sizeof(*keys), MCXT_ALLOC_HUGE);
     for (int i = 0; i < count; i++) keys[i] = (PresenceKey){ .id = ids[i], .ordinal = (int64)i + 1 };
-    lp_pg_indexed_keys(parent, column, keys, (size_t)count, present_mask_row, present);
+    lp_pg_fi_indexed_keys_until(parent, column, keys, (size_t)count, present_mask_row, present, NULL, true);
     table_close(parent, NoLock);
     ArrayType *out = construct_array(present, count, BOOLOID, sizeof(bool), true, TYPALIGN_CHAR);
     pfree(keys);
@@ -321,7 +264,7 @@ Datum laplace_known_files(PG_FUNCTION_ARGS)
         for (size_t i = 0; i < nuniq; i++) keys[i] = (PresenceKey){ .id = uniq[i], .ordinal = (int64)i + 1 };
 
         struct { lp_idmap *state; const lp_id *uniq; uint8 bit; } mctx = { state, uniq, 1 };
-        lp_pg_indexed_keys(ent_parent, ent_col, keys, nuniq, known_files_mark_bit, &mctx);
+        lp_pg_fi_indexed_keys_until(ent_parent, ent_col, keys, nuniq, known_files_mark_bit, &mctx, NULL, true);
 
         size_t nphys = 0;
         for (size_t i = 0; i < nuniq; i++) {
@@ -330,7 +273,7 @@ Datum laplace_known_files(PG_FUNCTION_ARGS)
         }
         if (nphys > 0) {
             mctx.bit = 2;
-            lp_pg_indexed_keys(phys_parent, phys_col, keys, nphys, known_files_mark_bit, &mctx);
+            lp_pg_fi_indexed_keys_until(phys_parent, phys_col, keys, nphys, known_files_mark_bit, &mctx, NULL, true);
         }
         pfree(keys);
 
@@ -431,7 +374,7 @@ Datum laplace_standing_counts(PG_FUNCTION_ARGS)
         nuniq = (int64)u;
         PresenceKey *keys = palloc_extended(u * sizeof(*keys), MCXT_ALLOC_HUGE);
         for (size_t i = 0; i < u; i++) keys[i] = (PresenceKey){ .id = ids[i], .ordinal = (int64)i + 1 };
-        lp_pg_indexed_keys(parent, column, keys, u, standing_count_visit, &matched);
+        lp_pg_fi_indexed_keys_until(parent, column, keys, u, standing_count_visit, &matched, NULL, true);
         pfree(keys);
     }
     if (ids) pfree(ids);

@@ -77,13 +77,10 @@ static void text_frontier_row(const lp_id *id,Datum path,Datum mask,void *contex
 static void read_levels(lp_idmap *t, MemoryContext keep, bool labels,const lp_idmap *inspect){
     TextFrontier front={.nodes=t,.inspect=inspect,.keep=keep,.labels=labels};
     if(labels){
-        const char *roles[]={"tuple","file","record","claim"};
-        for(size_t i=0;i<lengthof(roles);i++){
-            lp_mask value=lp_pg_kind_mask(roles[i]);
-            if(i==0)front.tuple=value;else front.opaque|=value;
-            if(i==1)front.file=value;
-            if(i==3)front.claim=value;
-        }
+        front.tuple=lp_pg_kind_mask(LP_KIND_TUPLE);
+        front.file=lp_pg_kind_mask(LP_KIND_FILE);
+        front.claim=lp_pg_kind_mask(LP_KIND_CLAIM);
+        front.opaque=front.file | front.claim | lp_pg_kind_mask(LP_KIND_RECORD);
     }
     size_t begin=0,end=lp_idmap_count(t),window=frontier_window_ids();
     while(begin<end){
@@ -552,7 +549,7 @@ Datum laplace_paths(PG_FUNCTION_ARGS){
 typedef struct { PathOutput output; int32 depth; lp_idmap *expanded; lp_vec(lp_id) next; } BelowOutput;
 static void constituent_rows(PathOutput *output,const lp_id *id,Datum path,Datum mask,BelowOutput *below){
     Geo geometry=geo_of(path);lp_path p=geometry.p;
-    bool is_tuple=(lp_pg_phys_mask_w0(mask)&lp_pg_kind_mask("tuple"))!=0;
+    bool is_tuple=(lp_pg_phys_mask_w0(mask)&lp_pg_kind_mask(LP_KIND_TUPLE))!=0;
     if(p.n>PG_INT32_MAX)ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("too many packed constituents")));
     for(size_t i=0;i<p.n;i++){
         CHECK_FOR_INTERRUPTS();lp_id child=lp_path_id(p,i);double m;

@@ -40,7 +40,10 @@ static inline Datum lp_pg_phys_mask256_datum(const lp_mask256 *value){
     memcpy(m, value, sizeof(lp_mask256));
     return PointerGetDatum(m);
 }
-lp_mask lp_pg_kind_mask(const char *role);
+/* The four frozen Native row roles occupy the low bits of physicality.mask. */
+StaticAssertDecl(LP_KIND_CLAIM == 0 && LP_KIND_RECORD == 1 && LP_KIND_TUPLE == 2 && LP_KIND_FILE == 3,
+                 "reconcile the SQL role predicates when changing Native row roles");
+static inline lp_mask lp_pg_kind_mask(unsigned slot){ return UINT64_C(1) << slot; }
 bytea *lp_pg_path_export(Datum geometry);
 bytea *lp_pg_path_ewkb(Datum geometry);
 Datum lp_pg_geom_from_ewkb(const uint8 *ewkb, size_t len, int32 srid);

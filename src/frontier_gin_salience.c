@@ -16,31 +16,25 @@ static bool sal_is_glue(const lp_tier0_record *t0, const lp_layout *flags,
     return lp_is_separator_cp(flags, (uint32_t)cp);
 }
 
-static int64 sal_tbm_consume_count(TIDBitmap *tmp)
+/* Read once after the partition's last pending-list append. The two input
+ * bitmaps stay read-only through all intersections in this partition. */
+static int64 sal_tbm_count(TIDBitmap *bm, bool *lossy)
 {
-    if (!tmp || tbm_is_empty(tmp)) {
-        if (tmp) tbm_free(tmp);
-        return 0;
-    }
+    if (lossy) *lossy = false;
+    if (!bm || tbm_is_empty(bm)) return 0;
     OffsetNumber offsets[TBM_MAX_TUPLES_PER_PAGE];
-    TBMPrivateIterator *it = tbm_begin_private_iterate(tmp);
+    TBMPrivateIterator *it = tbm_begin_private_iterate(bm);
     TBMIterateResult res;
     int64 count = 0;
     while (tbm_private_iterate(it, &res)) {
-        if (res.lossy) count += 32;
+        if (res.lossy) {
+            if (lossy) *lossy = true;
+            count += 32;
+        }
         else count += tbm_extract_page_tuple(&res, offsets, TBM_MAX_TUPLES_PER_PAGE);
     }
     tbm_end_private_iterate(it);
-    tbm_free(tmp);
     return count;
-}
-
-static int64 sal_tbm_count_copy(const TIDBitmap *src, Size bm_mem)
-{
-    if (!src || tbm_is_empty(src)) return 0;
-    TIDBitmap *tmp = tbm_create(bm_mem, NULL);
-    tbm_union(tmp, src);
-    return sal_tbm_consume_count(tmp);
 }
 
 static int64 sal_tbm_intersect_count(const TIDBitmap *a, const TIDBitmap *b, Size bm_mem)
@@ -49,7 +43,9 @@ static int64 sal_tbm_intersect_count(const TIDBitmap *a, const TIDBitmap *b, Siz
     TIDBitmap *tmp = tbm_create(bm_mem, NULL);
     tbm_union(tmp, a);
     tbm_intersect(tmp, b);
-    return sal_tbm_consume_count(tmp);
+    int64 count = sal_tbm_count(tmp, NULL);
+    tbm_free(tmp);
+    return count;
 }
 
 typedef struct { int ua, ub; int64 co; bool stored; } SalPair;
@@ -132,12 +128,14 @@ static void sal_t1_path_visit(const lp_id *id, Datum path, Datum mask, void *con
     if (verts != stack_v) pfree(verts);
     if ((Pointer)det != DatumGetPointer(path)) pfree(det);
 }
+enum { SAL_LOSS_PER_KEY = 64 };
 typedef struct {
     lp_idmap *wanted;
     lp_idmap *holders;
     lp_mask bits;
     AttrNumber id_att, path_att, mask_att;
     MemoryContext hctx;
+    size_t saturated;
 } SalLossCollect;
 
 static bool sal_loss_visit(TupleTableSlot *slot, void *context)
@@ -161,11 +159,12 @@ static bool sal_loss_visit(TupleTableSlot *slot, void *context)
         int64 at = lp_idmap_find(lc->wanted, &cid);
         if (at >= 0) {
             HolderKey *hk = lp_idmap_at(lc->wanted, (size_t)at);
-            hk->held[0]++;
-            if (hk->held[0] <= 64) any_active = true;
+            if (hk->held[0] >= SAL_LOSS_PER_KEY) continue;
+            any_active = true;
+            if (++hk->held[0] == SAL_LOSS_PER_KEY) lc->saturated++;
         }
     }
-    if (!any_active) return true;
+    if (!any_active) return lc->saturated < lp_idmap_count(lc->wanted);
     bool fresh = false;
     size_t h_at = lp_idmap_put(lc->holders, eid, &fresh);
     if (fresh) {
@@ -176,7 +175,7 @@ static bool sal_loss_visit(TupleTableSlot *slot, void *context)
         sh->entity = *eid;
         sh->path = PointerGetDatum(copy);
     }
-    return true;
+    return lc->saturated < lp_idmap_count(lc->wanted);
 }
 
 void lp_pg_salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope, PgSalience *out)
@@ -322,6 +321,7 @@ void lp_pg_salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope, 
     Snapshot snap = GetActiveSnapshot();
     Size bm_mem = Min((Size)work_mem * 1024, (Size)4 * 1024 * 1024);
     TIDBitmap **part_bms = palloc0(sizeof(TIDBitmap *) * (size_t)nu);
+    bool *part_lossy = palloc(sizeof(bool) * (size_t)nu);
     bool *part_high_df = palloc0(sizeof(bool) * (size_t)nu);
     int64 *part_est_df = palloc0(sizeof(int64) * (size_t)nu);
 
@@ -585,15 +585,21 @@ void lp_pg_salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope, 
             table_close(table, NoLock);
 
             for (int u = 0; u < nu; u++) {
-                int64 u_p_df = part_est_df[u] + (part_bms[u] ? sal_tbm_count_copy(part_bms[u], bm_mem) : 0);
+                int64 u_p_df = part_est_df[u] + sal_tbm_count(part_bms[u], &part_lossy[u]);
                 part_est_df[u] = u_p_df;
                 df[u] += u_p_df;
             }
             for (int k = 0; k < npairs; k++) {
                 int pa = pairs[k].ua, pb = pairs[k].ub;
                 if (!part_high_df[pa] && !part_high_df[pb]) {
-                    if (part_bms[pa] && part_bms[pb])
+                    if (part_bms[pa] && part_bms[pb]) {
+                        /* A lossy intersection depends on which operand is
+                         * modified. Only reorder exact posting sets. */
+                        if (!part_lossy[pa] && !part_lossy[pb] && part_est_df[pa] > part_est_df[pb]) {
+                            int swap = pa; pa = pb; pb = swap;
+                        }
                         pairs[k].co += sal_tbm_intersect_count(part_bms[pa], part_bms[pb], bm_mem);
+                    }
                 } else if (part_est_df[pa] > 0 && part_est_df[pb] > 0 && p_rows > 0) {
                     int64 denom = Max(p_rows, Max(part_est_df[pa], part_est_df[pb]));
                     int64 exp_co = (int64)llround(((double)part_est_df[pa] * (double)part_est_df[pb]) / (double)denom);
@@ -610,6 +616,7 @@ void lp_pg_salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope, 
         }
     } PG_END_TRY();
     pfree(part_est_df);
+    pfree(part_lossy);
     pfree(part_high_df);
     pfree(part_bms);
 
@@ -652,11 +659,12 @@ void lp_pg_salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope, 
             if (scope_map) for (int s = 0; s < nscope; s++) lp_idmap_put(scope_map, &scope[s], NULL);
 
             if (lp_idmap_count(wanted_c) > 0) {
-                uint64 nom_cap = (UINT64_C(2) << 60) | 64;
-                SalLossCollect lc = { wanted_c, holders, UINT64_C(1), id_att, p_att, m_att, hctx };
-                lp_pg_gin_scan_container_rows(loss_parent, path_col, wanted_c, 3, NULL, false, 0, NULL, UINT64_C(1), false, nom_cap, min_active_tier, -1, sal_loss_visit, &lc);
+                uint64 nom_cap = (UINT64_C(2) << 60) | SAL_LOSS_PER_KEY;
+                SalLossCollect lc = { wanted_c, holders, lp_pg_kind_mask(LP_KIND_CLAIM), id_att, p_att, m_att, hctx, 0 };
+                lp_pg_gin_scan_container_rows(loss_parent, path_col, wanted_c, 3, NULL, false, 0, NULL, lc.bits, false, nom_cap, min_active_tier, -1, sal_loss_visit, &lc);
 
                 lc.wanted = wanted_a;
+                lc.saturated = 0;
                 lc.bits = 0;
                 lp_pg_gin_scan_container_rows(loss_parent, path_col, wanted_a, 3, NULL, false, 0, NULL, 0, true, nom_cap, min_active_tier, -1, sal_loss_visit, &lc);
             }

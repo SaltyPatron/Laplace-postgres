@@ -106,6 +106,7 @@ laplace_holders_with_standings	false
 laplace_id	false
 laplace_inside	false
 laplace_is	false
+laplace_is_atom_id	false
 laplace_isa	false
 laplace_known_files	false
 laplace_knn4d	false

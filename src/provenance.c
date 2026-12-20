@@ -158,7 +158,7 @@ void lp_pg_claim_bind(PgClaimBinding *binding)
 {
     binding->context=AllocSetContextCreate(CurrentMemoryContext,"Native claim binding",ALLOCSET_DEFAULT_SIZES);
     MemoryContext previous=MemoryContextSwitchTo(binding->context);
-    binding->claim=lp_pg_kind_mask("claim");
+    binding->claim=lp_pg_kind_mask(LP_KIND_CLAIM);
     MemoryContextSwitchTo(previous);
 }
 static bool pg_claim_carrier(PgClaimBinding *binding,Datum path,Datum mask,const Geo *decoded)
@@ -672,7 +672,7 @@ Datum laplace_replay_export(PG_FUNCTION_ARGS)
     Relation ap = lp_pg_read_parent(lp_pg_relation("attestation"), &col, acols, 2);
     table_close(ap, NoLock);
 
-    lp_mask claim_bit = lp_pg_kind_mask("claim");
+    lp_mask claim_bit = lp_pg_kind_mask(LP_KIND_CLAIM);
     Snapshot snap = GetActiveSnapshot();
     lp_idmap *claim_set = lp_idmap_new();
     lp_id *sorted_claims = NULL;

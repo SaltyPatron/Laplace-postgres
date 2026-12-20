@@ -7,6 +7,40 @@ SET client_min_messages=warning;
 -- The database is shared: leaves are IDs no other content holds, and every
 -- statement is rolled back.
 BEGIN;
+-- Admit real atoms only inside this transaction. Include candidates on both
+-- sides of the anchor and exclude the anchor's own stored row.
+INSERT INTO entity(id,coord,hilbert)
+SELECT laplace_cp_id(cp),point,laplace_hilbert4(point)
+FROM generate_series(97,122) cp
+CROSS JOIN LATERAL (SELECT ST_GeomFromEWKB(laplace_cp_coord_ewkb(cp)) AS point) p
+ON CONFLICT (id) DO NOTHING;
+DO $$ DECLARE
+ anchor geometry:=ST_GeomFromEWKB(laplace_cp_coord_ewkb(109));
+ h bigint:=laplace_hilbert4(anchor);
+ skipped blake3:=laplace_cp_id(109);
+BEGIN
+ IF NOT laplace_is_atom_id(skipped) OR laplace_is_atom_id(laplace_text_id('abb')) THEN
+  RAISE EXCEPTION 'atom predicate confused an atom and a composition';
+ END IF;
+ IF (WITH candidates AS MATERIALIZED (
+       SELECT id,hilbert FROM entity WHERE laplace_is_atom_id(id)
+         AND id<>skipped AND laplace_codepoint(id) IS NOT NULL
+     ), expected AS (
+       (SELECT * FROM candidates WHERE hilbert>=h ORDER BY hilbert,id LIMIT 3)
+       UNION ALL
+       (SELECT * FROM candidates WHERE hilbert<h ORDER BY hilbert DESC,id LIMIT 3)
+     ), actual AS (
+       SELECT id,hilbert FROM laplace_hilbert_neighbors(anchor,skipped,3,0::smallint)
+     )
+     SELECT (SELECT count(*) FROM actual)<3
+       OR EXISTS (TABLE expected EXCEPT ALL TABLE actual)
+       OR EXISTS (TABLE actual EXCEPT ALL TABLE expected)) THEN
+  RAISE EXCEPTION 'tier zero Hilbert neighbors differ from visible stored atoms';
+ END IF;
+END $$;
+ROLLBACK;
+
+BEGIN;
 CREATE FUNCTION pg_temp.leaf(n integer) RETURNS blake3 LANGUAGE sql IMMUTABLE
 RETURN md5('Laplace check regression stored_rows leaf '||n)::blake3;
 INSERT INTO entity(id,coord,hilbert)
@@ -21,6 +55,11 @@ DECLARE known blake3:=laplace_compose(ARRAY[pg_temp.leaf(97),pg_temp.leaf(98),pg
         requested blake3[];
 BEGIN
  requested:=ARRAY[known,missing,known];
+ IF laplace_present_mask(requested) IS DISTINCT FROM ARRAY[true,false,true]
+ OR (SELECT array_agg(ordinal ORDER BY ordinal) FROM laplace_known_files(requested))
+     IS DISTINCT FROM ARRAY[1,3]::bigint[] THEN
+   RAISE EXCEPTION 'index-only presence dropped duplicates or reported a missing row';
+ END IF;
  IF laplace_id('abb') IS DISTINCT FROM laplace_compose(ARRAY[laplace_cp_id(97),laplace_cp_id(98),laplace_cp_id(98)]) THEN
   RAISE EXCEPTION 'stored-row fixture is not canonical';
  END IF;
@@ -57,6 +96,17 @@ BEGIN
  IF (SELECT count(*) FROM laplace_containers(ARRAY[pg_temp.leaf(97)],ARRAY[laplace_bank_bit('kind','claim')]))<>1 THEN
   RAISE EXCEPTION 'Native container carrier mask was not applied';
  END IF;
+ UPDATE physicality SET mask=laplace_mask_slot('kind','file') WHERE entity=known;
+ IF NOT EXISTS (
+   SELECT FROM laplace_library_page(
+     (SELECT entity FROM physicality WHERE laplace_mask256_has(mask,3::smallint)
+       AND entity < known ORDER BY entity DESC LIMIT 1), 1) r
+   JOIN physicality p ON p.entity=r.entity AND p.tier=r.tier
+   WHERE r.entity=known AND r.mask=laplace_mask_slot('kind','file') AND ST_AsEWKB(r.path)=ST_AsEWKB(p.path))
+ OR EXISTS (SELECT FROM laplace_library_page(known,1) WHERE entity<=known) THEN
+   RAISE EXCEPTION 'library file mask, path, or exclusive page boundary changed';
+ END IF;
+ UPDATE physicality SET mask=laplace_mask_slot('kind','claim') WHERE entity=known;
 END $$;
 DO $$ DECLARE reader text:='laplace_check_stored_reader_'||pg_backend_pid(); denied boolean:=false;
   known blake3:=laplace_compose(ARRAY[pg_temp.leaf(97),pg_temp.leaf(98),pg_temp.leaf(98)]);

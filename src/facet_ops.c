@@ -346,8 +346,8 @@ Datum laplace_entity_facets(PG_FUNCTION_ARGS)
         lp_vec_free(&stood_ids);
 
         /* Realize labels for root IDs and claim/tuple parts */
-        lp_mask claim_mask = lp_pg_kind_mask("claim");
-        lp_mask tuple_mask = lp_pg_kind_mask("tuple");
+        lp_mask claim_mask = lp_pg_kind_mask(LP_KIND_CLAIM);
+        lp_mask tuple_mask = lp_pg_kind_mask(LP_KIND_TUPLE);
         lp_idmap *all_lbl_req = lp_idmap_new();
         lp_idmap *all_txt_req = lp_idmap_new();
         for (size_t i = 0; i < nu; i++) {
@@ -901,7 +901,7 @@ static void traj_vert_path_visit(const lp_id *id, Datum path, Datum mask, void *
     TrajVertCollect *c = (TrajVertCollect *)ctx;
     if (!path) return;
     Geo g = geo_of(path);
-    bool is_tuple = (lp_pg_phys_mask_w0(mask) & lp_pg_kind_mask("tuple")) != 0;
+    bool is_tuple = (lp_pg_phys_mask_w0(mask) & lp_pg_kind_mask(LP_KIND_TUPLE)) != 0;
     for (size_t i = 0; i < g.p.n; i++) {
         TrajVertRaw tv = { 0 };
         tv.child = lp_path_id(g.p, i);
@@ -1038,7 +1038,7 @@ Datum laplace_entity_record(PG_FUNCTION_ARGS)
                             errmsg("laplace_entity_record: id must be 16 bytes")));
         lp_id id;
         memcpy(id.b, VARDATA_ANY(ib), sizeof(lp_id));
-        lp_pg_claims_each_direct(&id, 1, 256, lp_pg_kind_mask("claim"),
+        lp_pg_claims_each_direct(&id, 1, 256, lp_pg_kind_mask(LP_KIND_CLAIM),
                                  NULL, 0, 0, NULL, 0, 0, NULL, 0,
                                  ent_rec_claim_hit, &acc);
     }
@@ -1150,7 +1150,7 @@ Datum laplace_entity_claims(PG_FUNCTION_ARGS)
     {
         int64 fan = unbounded ? (int64)-1 : (int64)lim * (filter_meta ? 3 : 2);
         if (!unbounded && fan < 16) fan = 16;
-        lp_pg_claims_each_direct(ids, n_ids, fan, lp_pg_kind_mask("claim"),
+        lp_pg_claims_each_direct(ids, n_ids, fan, lp_pg_kind_mask(LP_KIND_CLAIM),
                                  NULL, 0, direction, NULL, 0, 0, NULL, 0,
                                  parsed_claim_hit, &col);
         if (col.rows.n > 0) {
@@ -1384,7 +1384,7 @@ Datum laplace_claim_testimony_labeled(PG_FUNCTION_ARGS)
             lp_idmap_free(pmap);
         } else {
             int64 claim_fan = unbounded ? (int64)-1 : (int64)lim;
-            lp_pg_claims_each_direct(ids, n_ids, claim_fan, lp_pg_kind_mask("claim"),
+            lp_pg_claims_each_direct(ids, n_ids, claim_fan, lp_pg_kind_mask(LP_KIND_CLAIM),
                                      NULL, 0, direction, NULL, 0, 0, NULL, 0,
                                      parsed_claim_hit, &col);
             for (size_t i = 0; i < col.rows.n; i++) {

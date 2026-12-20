@@ -232,6 +232,8 @@ BEGIN
       OPERATOR 17 @extschema@.<=>(@extschema:postgis@.geometry, @extschema:postgis@.geometry) FOR ORDER BY pg_catalog.float_ops;
   END IF;
   CREATE INDEX IF NOT EXISTS entity_hilbert ON @extschema@.entity (hilbert, id);
+  CREATE INDEX IF NOT EXISTS entity_atom_hilbert ON @extschema@.entity (hilbert, id)
+    WHERE @extschema@.laplace_is_atom_id(id);
   CREATE INDEX IF NOT EXISTS entity_coord ON @extschema@.entity USING gist (coord @extschema@.laplace_point4d_ops);
   CREATE INDEX IF NOT EXISTS entity_mask ON @extschema@.entity USING gin (mask @extschema@.laplace_mask_ops) WITH (gin_pending_list_limit = 32768);
   IF EXISTS (
@@ -249,6 +251,10 @@ BEGIN
   CREATE INDEX IF NOT EXISTS physicality_paths ON @extschema@.physicality USING gin (path @extschema@.laplace_path_ops, mask @extschema@.laplace_mask256_ops) WITH (gin_pending_list_limit = 262144);
   CREATE INDEX IF NOT EXISTS physicality_assertions ON @extschema@.physicality USING gin (path @extschema@.laplace_path_ops)
     WITH (gin_pending_list_limit = 262144) WHERE @extschema@.laplace_path_has_roles(path,6::smallint);
+  -- kind.file is bit 3 in manifest/slots/kind.tsv. Page in ID order without
+  -- expanding every file posting or inspecting unrelated structure rows.
+  CREATE INDEX IF NOT EXISTS physicality_files ON @extschema@.physicality (entity, tier)
+    WHERE @extschema@.laplace_mask256_has(mask, 3::smallint);
   CREATE UNIQUE INDEX IF NOT EXISTS attestation_witness_reg
     ON @extschema@.attestation (claim) INCLUDE (lineage, trust)
     WHERE claim OPERATOR(@extschema@.=) witness;
