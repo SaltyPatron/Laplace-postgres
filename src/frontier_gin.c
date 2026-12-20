@@ -190,7 +190,25 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             /* PostgreSQL GIN keyGetItem() scans O(nentries) per TID; chunking sorted OR keys
              * to 64 keeps GIN work linear in hits while preserving a single heap bitmap scan. */
             window=64;
-            if(!endpoint && strategy==3)nomination=LP_PG_GIN_EXACT_OVERLAPS;
+            if(!endpoint && strategy==3){
+                nomination=LP_PG_GIN_EXACT_OVERLAPS;
+                /* Each bitmap rescan also searches the unsorted pending list.
+                 * When those repeated visits alone cost at least one pass over
+                 * the entry pages, use the existing exact membership range.
+                 * Never turn endpoint keys into ordinary member keys. */
+                if(unique>=LP_PG_GIN_RANGE_IDS &&
+                   unique<=(MaxAllocSize-ARR_OVERHEAD_NONULLS(1))/sizeof(lp_id)){
+                    GinStatsData stats;ginGetStats(index,&stats);
+                    BlockNumber entries=stats.nEntryPages>1?stats.nEntryPages:RelationGetNumberOfBlocks(index);
+                    uint64 repeats=(unique-1)/window;
+                    if(stats.nPendingPages && repeats*stats.nPendingPages>=entries){
+                        nomination=strategy;
+                        window=unique;
+                    }
+                    elog(DEBUG1,"Native GIN membership: %zu IDs; %u pending pages; %u entry pages; window %zu",
+                         unique,stats.nPendingPages,entries,window);
+                }
+            }
         }else if(!endpoint && strategy==3 && unique>=LP_PG_GIN_RANGE_IDS){
             GinStatsData stats;ginGetStats(index,&stats);
             BlockNumber entry_pages=stats.nEntryPages>1?stats.nEntryPages:RelationGetNumberOfBlocks(index);
