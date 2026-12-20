@@ -25,6 +25,17 @@ DECLARE a blake3:=pg_temp.leaf(97); b blake3:=pg_temp.leaf(98); c blake3:=pg_tem
         keys blake3[]; before_scans bigint; after_scans bigint;
 BEGIN
  keys:=ARRAY[a,b,a,'00000000000000000000000000000000'::blake3];
+ -- The two keys share one claim and each has its own other claim.
+ -- Both occurrences of a must survive the batched standing lookup.
+ IF EXISTS (
+   WITH expected(i,entity) AS (
+     SELECT k.i,f.id FROM unnest(keys) WITH ORDINALITY k(key,i)
+     CROSS JOIN holder_fixture f WHERE f.claim AND
+       ((k.key=a AND f.label IN ('ab','ac')) OR (k.key=b AND f.label IN ('ab','bc')))),
+   got AS (SELECT i,entity FROM laplace_claims_each(keys,2::bigint,'{}','{}',0::smallint))
+   (SELECT * FROM expected EXCEPT ALL SELECT * FROM got)
+   UNION ALL (SELECT * FROM got EXCEPT ALL SELECT * FROM expected)
+ ) THEN RAISE EXCEPTION 'batched claim frontier lost membership or duplicate ordinals'; END IF;
  SELECT coalesce(sum(seq_scan),0) INTO before_scans FROM pg_stat_xact_all_tables
  WHERE relid IN(SELECT inhrelid FROM pg_inherits WHERE inhparent='physicality'::regclass);
  IF (SELECT count(*) FROM laplace_holders(keys))<>5

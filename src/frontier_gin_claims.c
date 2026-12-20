@@ -65,9 +65,6 @@ static bool claim_nominate(TupleTableSlot *slot,void *context)
     if(!read->each && tier<=read->floor)return true;
     Datum path_datum=slot_getattr(slot,read->path,&missing);
     if(missing)ereport(ERROR,(errmsg("Native claim path is null")));
-    /* An externally TOASTed path is >= ~2 KB (> 60 ZM vertices), so it can
-     * never satisfy a small exact arity (<= 16). Skip before TOAST fetch. */
-    if(read->arity>0 && read->arity<=16 && VARATT_IS_EXTERNAL(DatumGetPointer(path_datum)))return true;
     bytea *detoasted=(bytea *)PG_DETOAST_DATUM(path_datum);
     Geo path=geo_of(PointerGetDatum(detoasted));
     if(read->arity && lp_path_len(path.p)!=(uint64)read->arity)return true;
@@ -294,47 +291,10 @@ static void run_claims_query(ClaimRead *read,const lp_id *ids,int count,const lp
             (size_t)work_mem*1024/(sizeof(ClaimStanding)+sizeof(RankedClaimKey)+sizeof(PresenceKey))));
         bool can_defer=(read->arity==0 && !read->opposite && read->nrefuse==0 &&
                         !read->include && read->endpoint==0 && read->limit<UINT64_MAX);
-        if(can_defer && read->each && lp_idmap_count(read->wanted)<=32){
-            /* Zero-detoast per-key top-fan path: GIN exact/recheck guarantees key membership
-             * without detoasting thousands of TOASTed paths; fetch paths ONLY for <= limit winners. */
-            lp_idmap *all_wanted=read->wanted;
-            size_t nwant=lp_idmap_count(all_wanted);
-            for(size_t u=0;u<nwant;u++){
-                CHECK_FOR_INTERRUPTS();
-                const lp_id *uk=lp_idmap_key(all_wanted,u);
-                const ClaimKey *up=(const ClaimKey *)lp_idmap_at(all_wanted,u);
-                lp_idmap *single=lp_idmap_sized(sizeof(ClaimKey));
-                bool fresh=false;
-                size_t sat=lp_idmap_put(single,uk,&fresh);
-                ClaimKey *sk=(ClaimKey *)lp_idmap_at(single,sat);
-                *sk=*up;
-                sk->sent[0]=sk->sent[1]=0;sk->epoch[0]=sk->epoch[1]=0;
-                read->wanted=single;
-                read->defer_path=true;
-                read->single_floor=up->floor;
-                read->sent=read->saturated=read->pending=read->bytes_pending=0;
-                read->done=false;
-                PG_TRY();{
-                    lp_pg_gin_scan_container_rows(paths,column,single,3,read->required,true,
-                        0,NULL,read->bits,false,0,(int16)up->floor,-1,claim_nominate,read);
-                    rank_claim_window(read,true);
-                    size_t nwin=lp_idmap_count(read->parents);
-                    if(nwin>0){
-                        lp_pg_lookup_paths(lp_idmap_keys(read->parents),nwin,false,claim_fill_path,read);
-                        read->defer_path=false;
-                        rank_claim_window(read,false);
-                    }
-                }PG_FINALLY();{
-                    read->wanted=all_wanted;
-                    read->defer_path=false;
-                    lp_idmap_free(single);
-                    lp_idmap_free(read->parents);
-                    read->parents=lp_idmap_sized(sizeof(ClaimStanding));
-                    MemoryContextReset(read->tuple_context);
-                }PG_END_TRY();
-            }
-            table_close(paths,NoLock);
-        }else if(can_defer && !read->each){
+        /* Only a single input or an all-key match has known membership
+         * before decoding. An any-key frontier shares one bitmap traversal
+         * and one standing lookup per distinct claim across its anchors. */
+        if(can_defer && (!read->each || n==1)){
             read->defer_path=true;
             read->single_floor=read->floor;
             lp_pg_gin_scan_container_rows(paths,column,read->wanted,7,read->required,true,
