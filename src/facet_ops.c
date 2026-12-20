@@ -1089,7 +1089,9 @@ static void parsed_claim_hit(const PgClaimHit *hit, void *ctx)
     if (!hit->path) return;
     Geo g = geo_of(hit->path);
     lp_claim_parts claim;
-    if (!lp_claim_decode(g.p, &claim)) return;
+    bool decoded=lp_claim_decode(g.p,&claim);
+    geo_free(&g);
+    if (!decoded) return;
     ParsedClaimRow r = { 0 };
     r.ord = hit->i;
     r.claim = hit->entity;
@@ -1292,7 +1294,7 @@ Datum laplace_entity_claims(PG_FUNCTION_ARGS)
 }
 
 typedef struct {
-    size_t idx;
+    size_t idx, origin;
     int64 ord;
     double confidence;
     int64 matches;
@@ -1337,35 +1339,39 @@ Datum laplace_claim_testimony_labeled(PG_FUNCTION_ARGS)
     MemoryContext tctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_claim_testimony_labeled", ALLOCSET_DEFAULT_SIZES);
     ParsedClaimCollect col = { { { 0 } }, { 0 } };
     lp_text_id(lp_pg_text_context(), "member", 6, &col.id_member);
-    lp_idmap *claim_meta = lp_idmap_sized(sizeof(ParsedClaimRow));
+    lp_idmap *claim_meta = lp_idmap_sized(sizeof(size_t));
+    lp_idmap *inputs=lp_idmap_new();
+    lp_vec(TestimonySortItem) ranked={0};
     lp_idmap *lmap = lp_idmap_sized(sizeof(PgLabelEntry));
     lp_idmap *wmap = lp_idmap_sized(sizeof(PgWitnessNameEntry));
     PgAttrRows att = { 0 };
 
     PG_TRY();
     {
-        lp_idmap *claim_set = lp_idmap_new();
+        size_t *slots=palloc_extended((Size)n_ids*sizeof *slots,MCXT_ALLOC_HUGE);
+        for (int i=0;i<n_ids;i++) slots[i]=lp_idmap_put(inputs,ids+i,NULL);
+        int ninputs=(int)lp_idmap_count(inputs);
+        const lp_id *distinct=lp_idmap_keys(inputs);
         if (by_claim) {
             lp_idmap *pmap = lp_idmap_sized(sizeof(FacetPathEntry));
             lp_idmap *smap = lp_idmap_sized(sizeof(PgStandingEntry));
             FacetPathCtx fpc = { pmap, NULL };
-            lp_pg_lookup_paths(ids, (size_t)n_ids, true, facet_path_visit, &fpc);
-            lp_pg_lookup_standings(ids, (size_t)n_ids, smap);
-            for (int i = 0; i < n_ids; i++) {
-                lp_idmap_put(claim_set, &ids[i], NULL);
+            lp_pg_lookup_paths(distinct, (size_t)ninputs, true, facet_path_visit, &fpc);
+            lp_pg_lookup_standings(distinct, (size_t)ninputs, smap);
+            for (int i = 0; i < ninputs; i++) {
                 ParsedClaimRow r = { 0 };
                 r.ord = i + 1;
-                r.claim = ids[i];
-                const FacetPathEntry *pe = (const FacetPathEntry *)lp_idmap_lookup(pmap, &ids[i]);
+                r.claim = distinct[i];
+                const FacetPathEntry *pe = (const FacetPathEntry *)lp_idmap_lookup(pmap, &distinct[i]);
                 if (pe && pe->has_claim) {
                     r.subj = pe->claim.subj;
                     r.rel = pe->claim.has_relation ? pe->claim.rel : col.id_member;
                     r.obj = pe->claim.obj;
                     r.nparts = pe->claim.arity;
                 } else {
-                    r.subj = ids[i]; r.rel = col.id_member; r.obj = ids[i]; r.nparts = 1;
+                    r.subj = distinct[i]; r.rel = col.id_member; r.obj = distinct[i]; r.nparts = 1;
                 }
-                const PgStandingEntry *se = (const PgStandingEntry *)lp_idmap_lookup(smap, &ids[i]);
+                const PgStandingEntry *se = (const PgStandingEntry *)lp_idmap_lookup(smap, &distinct[i]);
                 if (se && se->present) {
                     r.rating = se->rating; r.deviation = se->deviation;
                     lp_rating tr_tmp = { se->rating, se->deviation, se->volatility };
@@ -1374,66 +1380,63 @@ Datum laplace_claim_testimony_labeled(PG_FUNCTION_ARGS)
                 } else {
                     r.confidence = 0.5;
                 }
-                *(ParsedClaimRow *)lp_idmap_get(claim_meta, &ids[i], NULL) = r;
+                lp_push(&col.rows,r);
             }
             lp_idmap_free(smap);
             lp_idmap_free(pmap);
         } else {
             /* The caller limits testimony rows, not claims before the witness join. */
-            lp_pg_claims_each_direct(ids, n_ids, -1, lp_pg_kind_mask(LP_KIND_CLAIM),
+            lp_pg_claims_each_direct(distinct, ninputs, -1, lp_pg_kind_mask(LP_KIND_CLAIM),
                                      NULL, 0, direction, NULL, 0, 0, NULL, 0,
                                      parsed_claim_hit, &col);
-            for (size_t i = 0; i < col.rows.n; i++) {
-                lp_idmap_put(claim_set, &col.rows.v[i].claim, NULL);
-                bool fr = false;
-                ParsedClaimRow *dst = (ParsedClaimRow *)lp_idmap_get(claim_meta, &col.rows.v[i].claim, &fr);
-                if (fr) *dst = col.rows.v[i];
-            }
         }
 
-        if (lp_idmap_count(claim_set) > 0) {
+        /* Store one list of originating input slots per claim. Opposite
+         * endpoints can request the very same claim. Read its testimony
+         * once and join all qualifying origins before ranking. Links are
+         * one-based so the map's zero-initialized head is the empty list. */
+        size_t *links=palloc_extended(col.rows.n*sizeof *links,MCXT_ALLOC_HUGE);
+        for (size_t i=0;i<col.rows.n;i++) {
+            ParsedClaimRow *cr=col.rows.v+i;
+            if (cr->ord<1 || cr->ord>ninputs) elog(ERROR,"invalid testimony input ordinal");
+            size_t *head=lp_idmap_get(claim_meta,&cr->claim,NULL);
+            links[i]=*head;
+            *head=i+1;
+        }
+        if (lp_idmap_count(claim_meta)>0) {
+            if (lp_idmap_count(claim_meta)>INT_MAX) elog(ERROR,"testimony claim count exceeds native ordinal range");
             lp_pg_load_witness_names(tctx, wmap, NULL);
-            lp_pg_read_attestation_rows(lp_idmap_keys(claim_set), (int)lp_idmap_count(claim_set),
-                                        NULL, &att, NULL);
-
-            /* Order testimony rows by standing (confidence DESC, matches DESC, games DESC)
-             * rather than attestation PK (claim_id hex ASC) so bounded reads never silently
-             * drop high-standing claims behind lower-hex single-witness rows. */
-            TestimonySortItem *order = NULL;
-            size_t n_order = 0;
-            if (att.n > 0) {
-                order = (TestimonySortItem *)palloc(sizeof(TestimonySortItem) * att.n);
-                for (size_t i = 0; i < att.n; i++) {
-                    const PgAttrRow *ar = &att.v[i];
-                    const ParsedClaimRow *cr = (const ParsedClaimRow *)lp_idmap_lookup(claim_meta, &ar->claim);
-                    if (!cr) continue;
-                    order[n_order++] = (TestimonySortItem){
-                        .idx = i,
-                        .ord = cr->ord,
-                        .confidence = cr->confidence,
-                        .matches = cr->matches,
-                        .games = ar->games,
-                        .score = ar->score,
-                        .claim = ar->claim,
-                        .trunk = ar->trunk
-                    };
+            lp_pg_read_attestation_rows(lp_idmap_keys(claim_meta),(int)lp_idmap_count(claim_meta),
+                                        NULL,&att,NULL);
+            for (size_t i=0;i<att.n;i++) {
+                const PgAttrRow *ar=att.v+i;
+                const size_t *head=lp_idmap_lookup(claim_meta,&ar->claim);
+                for (size_t at=head ? *head : 0;at;at=links[at-1]) {
+                    const ParsedClaimRow *cr=col.rows.v+at-1;
+                    lp_push(&ranked,((TestimonySortItem){
+                        .idx=i,.origin=at-1,.ord=cr->ord,
+                        .confidence=cr->confidence,.matches=cr->matches,.games=ar->games,
+                        .score=ar->score,.claim=ar->claim,.trunk=ar->trunk
+                    }));
                 }
-                if (n_order > 1)
-                    lp_sort(order, n_order, sizeof(TestimonySortItem), cmp_testimony_sort_item);
             }
+            TestimonySortItem *order=ranked.v;
+            size_t n_order=ranked.n;
+            if (n_order>1) lp_sort(order,n_order,sizeof *order,cmp_testimony_sort_item);
 
-            /* The comparator groups input ordinals and ranks all joined
-             * witnesses first. Count the requested rows within each group. */
-            size_t emit_cap = 0, group_start = 0;
-            for (size_t i = 0; i < n_order; i++) {
-                if (!i || order[i].ord != order[i-1].ord) group_start = emit_cap;
-                if (unbounded || emit_cap - group_start < (size_t)lim) order[emit_cap++] = order[i];
-            }
+            /* 'lim' specifies returned witness rows per original input.
+             * Rank once per distinct key, then replay its complete selected
+             * interval for every occurrence, in the caller's input order. */
+            typedef struct { size_t start, count; } Interval;
+            Interval *groups=palloc_extended((Size)ninputs*sizeof *groups,MCXT_ALLOC_HUGE|MCXT_ALLOC_ZERO);
             lp_idmap *req = lp_idmap_new();
-            for (size_t i = 0; i < emit_cap; i++) {
-                const PgAttrRow *ar = &att.v[order[i].idx];
-                const ParsedClaimRow *cr = (const ParsedClaimRow *)lp_idmap_lookup(claim_meta, &ar->claim);
-                if (!cr) continue;
+            for (size_t i=0;i<n_order;i++){
+                Interval *g=groups+order[i].ord-1;
+                if (!g->count) g->start=i;
+                if (!unbounded && g->count>=(size_t)lim) continue;
+                g->count++;
+                const PgAttrRow *ar=att.v+order[i].idx;
+                const ParsedClaimRow *cr=col.rows.v+order[i].origin;
                 lp_idmap_put(req, &cr->subj, NULL);
                 lp_idmap_put(req, &cr->rel, NULL);
                 lp_idmap_put(req, &cr->obj, NULL);
@@ -1443,13 +1446,15 @@ Datum laplace_claim_testimony_labeled(PG_FUNCTION_ARGS)
                 lp_pg_realize_labels_map(lp_idmap_keys(req), lp_idmap_count(req), max_text, false, tctx, lmap);
             lp_idmap_free(req);
 
-            for (size_t i = 0; i < emit_cap; i++) {
-                const PgAttrRow *ar = &att.v[order[i].idx];
-                const ParsedClaimRow *cr = (const ParsedClaimRow *)lp_idmap_lookup(claim_meta, &ar->claim);
-                if (!cr) continue;
-
+            for (int input=0;input<n_ids;input++) {
+              const Interval *range=groups+slots[input];
+              for (size_t j=0;j<range->count;j++) {
+                CHECK_FOR_INTERRUPTS();
+                const TestimonySortItem *item=order+range->start+j;
+                const PgAttrRow *ar=att.v+item->idx;
+                const ParsedClaimRow *cr=col.rows.v+item->origin;
                 lp_id peer = (direction == 2) ? cr->subj : cr->obj;
-                if (direction == 0 && n_ids == 1 && lp_id_eq(&cr->obj, &ids[0]) && !lp_id_eq(&cr->subj, &ids[0]))
+                if (direction == 0 && lp_id_eq(&cr->obj, &ids[input]) && !lp_id_eq(&cr->subj, &ids[input]))
                     peer = cr->subj;
                 char rhx[33], phx[33], shx[33];
                 lp_id_hex(&cr->rel, rhx); lp_id_hex(&peer, phx); lp_id_hex(&ar->trunk, shx);
@@ -1478,7 +1483,7 @@ Datum laplace_claim_testimony_labeled(PG_FUNCTION_ARGS)
 
                 Datum v[16];
                 bool nl[16] = { false };
-                v[0]  = Int64GetDatum(cr->ord);
+                v[0]  = Int64GetDatum((int64)input+1);
                 v[1]  = PointerGetDatum(b_cl);
                 v[2]  = PointerGetDatum(b_rl);
                 v[3]  = PointerGetDatum(t_rl);
@@ -1499,10 +1504,12 @@ Datum laplace_claim_testimony_labeled(PG_FUNCTION_ARGS)
                 pfree(b_cl); pfree(b_rl); pfree(b_pr); pfree(b_sr);
                 if (b_dp) pfree(b_dp);
                 pfree(t_rl); pfree(t_pl); pfree(t_sl);
+              }
             }
-            if (order) pfree(order);
+            pfree(groups);
         }
-        lp_idmap_free(claim_set);
+        pfree(links);
+        pfree(slots);
     }
     PG_FINALLY();
     {
@@ -1510,6 +1517,8 @@ Datum laplace_claim_testimony_labeled(PG_FUNCTION_ARGS)
         lp_idmap_free(wmap);
         lp_idmap_free(lmap);
         lp_idmap_free(claim_meta);
+        lp_idmap_free(inputs);
+        lp_vec_free(&ranked);
         lp_vec_free(&col.rows);
         MemoryContextDelete(tctx);
         pfree(ids);
