@@ -421,7 +421,11 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_couple(occ @extschema@.blake3[], 
 -- directions after witness, refusal and target checks. The shorter SQL
 -- forms use the same k=2 as claims_each and exclude no prompt. Engine
 -- supplies its firmware k and the prompt it would otherwise discard.
--- Containment is exhaustive. Geometric nominations are a separate scope.
+-- Raw containment returns every scoped holder. In weighted shape queries
+-- with content, layout remains in the curve and is projected from each
+-- nominated observation. Layout alone does not nominate a content match.
+-- GiST fan bounds centroid nominations, keep selects by measured distance
+-- then ID over their union with GIN. Neither proves global curve optimality.
 CREATE OR REPLACE FUNCTION @extschema@.laplace_couple(occ @extschema@.blake3[], fan bigint,
     refuse @extschema@.blake3[], shape smallint, shape_n double precision, keep integer,
     witnesses @extschema@.blake3[], k double precision, exclude_target @extschema@.blake3,
@@ -462,6 +466,11 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_salience_df(occ @extschema@.blake
     OUT loss_contrast double precision, OUT salience double precision) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_salience_df';
+
+COMMENT ON FUNCTION @extschema@.laplace_salience(@extschema@.blake3[],@extschema@.blake3[])
+    IS 'Visible trajectory membership df and pair intersections across physicality partitions. Scope applies to outcome evidence. Total is a population estimate used for normalization and can change with planner statistics.';
+COMMENT ON FUNCTION @extschema@.laplace_salience_df(@extschema@.blake3[])
+    IS 'Visible trajectory membership df per input, including duplicate positions. Total is the same estimated population used by laplace_salience. No span or outcome calculation.';
 
 -- High-level zero-SPI Native read operators retiring C# inline SQL CTE pyramids.
 CREATE OR REPLACE FUNCTION @extschema@.laplace_response_field(

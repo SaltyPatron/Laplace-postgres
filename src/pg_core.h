@@ -324,6 +324,7 @@ typedef struct PgSalience {
     double span_lift;
     double loss_contrast;
     double salience;
+    bool layout;
 } PgSalience;
 
 void lp_pg_salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope, PgSalience *out);

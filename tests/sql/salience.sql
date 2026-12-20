@@ -251,27 +251,48 @@ BEGIN
     RAISE EXCEPTION 'deep witness provenance lost or leaked (%, %)', lc_bad, lc_iso;
   END IF;
 
-  -- Salience-weighted centroid in laplace_couple GiST k=1 (using target_t3 placed at salience centroid without changing df)
+  -- There are two distinct selections. The stored prompt is an exact
+  -- distance-zero GIN curve. GiST nominates one *centroid* neighbor, which
+  -- need not win the directed curve ranking. Wrap each target constituent
+  -- twice so it has the same centroid but no member shared with q_full.
+  -- Only the GiST can supply that target. Keep the overlapping distractor.
   t_b := pg_temp.make_word(repeat(chr(9889), 12) || 'asllight' || repeat(chr(9889), 12));
   t_a := pg_temp.put_node(
       array_fill(t_b, ARRAY[greatest(1, round(1000.0 * s_light)::int)]) ||
-      array_fill(w_work, ARRAY[greatest(1, round(1000.0 * s_work)::int)]) ||
-      array_fill(w_how, ARRAY[greatest(1, round(1000.0 * s_how)::int)]) ||
-      array_fill(w_does, ARRAY[greatest(1, round(1000.0 * s_does)::int)]));
+      array_fill(pg_temp.put_node(ARRAY[w_work,w_work]), ARRAY[greatest(1, round(1000.0 * s_work)::int)]) ||
+      array_fill(pg_temp.put_node(ARRAY[w_how,w_how]), ARRAY[greatest(1, round(1000.0 * s_how)::int)]) ||
+      array_fill(pg_temp.put_node(ARRAY[w_does,w_does]), ARRAY[greatest(1, round(1000.0 * s_does)::int)]));
   target_t3 := t_a;
   d_a := pg_temp.put_node(ARRAY[sp, sp, qm]);
   d_b := pg_temp.put_node(ARRAY[qm, sp, qm]);
   distract_t3 := pg_temp.put_node(ARRAY[d_a, w_how, d_b, w_does]);
 
-  SELECT c.entity, c.route INTO picked, picked_route
+  SELECT c.entity, c.route INTO STRICT picked, picked_route
     FROM laplace_couple(q_full, 1::bigint, '{}'::blake3[], 0::smallint, 0.0::double precision, 1) c
-   WHERE c.route = 2 LIMIT 1;
+   WHERE c.route = 2 AND c.distance=0;
+  IF picked IS DISTINCT FROM laplace_compose(q_full) THEN
+    RAISE EXCEPTION 'COUPLE lost the exact directed curve at fan=1';
+  END IF;
+
+  -- Enumerate the union to inspect the single GiST-only nomination.
+  -- Independent of the final keep, every layout occurrence in the stored
+  -- prompt must project back to its original ordinal, including repeats.
+  CREATE TEMP TABLE sal_field ON COMMIT DROP AS
+    SELECT * FROM laplace_couple(q_full,1,'{}',0::smallint,0,2147483647);
+  IF (SELECT array_agg(occ ORDER BY occ) FROM sal_field WHERE route=1 AND entity=laplace_compose(q_full))
+      IS DISTINCT FROM ARRAY[1,2,3,4,5,6,7,8]
+     OR NOT EXISTS(SELECT FROM sal_field WHERE route=2 AND entity=distract_t3)
+     OR EXISTS(SELECT FROM sal_field WHERE route=1 AND entity=target_t3) THEN
+    RAISE EXCEPTION 'COUPLE occurrence projection or nomination provenance is wrong';
+  END IF;
+  SELECT c.entity,c.route INTO STRICT picked,picked_route FROM sal_field c
+    WHERE c.route=2 AND NOT EXISTS(SELECT FROM sal_field h WHERE h.route=1 AND h.entity=c.entity);
   IF picked IS DISTINCT FROM target_t3 THEN
     RAISE EXCEPTION 'laplace_couple did not nominate salience-anchored curve (got % route %, expected % vs distractor %)',
       picked, picked_route, target_t3, distract_t3;
   END IF;
 
-  -- Ultra-high-df hub short-circuit (spaces, punctuation, and "the" on the populated corpus)
+  -- Large posting trees and separators on the populated corpus.
   DECLARE
     t0 timestamptz := clock_timestamp();
     elapsed double precision;
@@ -301,6 +322,7 @@ DECLARE
   bits bigint := laplace_mask_slot('kind','claim');
   initial_mem text := current_setting('work_mem');
   before_seq bigint;
+  measured bigint[];
   losses double precision[];
   resident double precision[];
 BEGIN
@@ -321,9 +343,18 @@ BEGIN
            CASE WHEN i=4097 THEN 0.0 ELSE 1.0 END,i,1.0 FROM sal_claims;
   SELECT coalesce(sum(seq_scan),0) INTO before_seq FROM pg_stat_xact_all_tables WHERE relname LIKE 'physicality%';
   PERFORM set_config('work_mem','64kB',true);
+  SELECT array_agg(df ORDER BY ord) INTO measured
+    FROM laplace_salience(ARRAY[common,rare,common],ARRAY[target]);
+  IF measured IS DISTINCT FROM ARRAY[4097,65,4097]::bigint[] THEN
+    RAISE EXCEPTION 'incorrect trajectory counts in a small workspace (%)', measured;
+  END IF;
   SELECT array_agg(loss_contrast ORDER BY id) INTO losses
     FROM laplace_salience(ARRAY[common,rare], ARRAY[target]);
   PERFORM set_config('work_mem','16MB',true);
+  IF (SELECT array_agg(df ORDER BY ord) FROM laplace_salience_df(ARRAY[common,rare,common]))
+      IS DISTINCT FROM measured THEN
+    RAISE EXCEPTION 'candidate and sequence readers disagree on visible posting counts';
+  END IF;
   SELECT array_agg(loss_contrast ORDER BY id) INTO resident
     FROM laplace_salience(ARRAY[common,rare], ARRAY[target]);
   PERFORM set_config('work_mem',initial_mem,true);
@@ -332,6 +363,11 @@ BEGIN
   END IF;
   IF (SELECT coalesce(sum(seq_scan),0) FROM pg_stat_xact_all_tables WHERE relname LIKE 'physicality%') <> before_seq THEN
     RAISE EXCEPTION 'wide loss probe used a sequential physicality scan';
+  END IF;
+  -- A pending GIN posting can outlive a deleted row until vacuum.
+  DELETE FROM physicality WHERE entity=(SELECT claim FROM sal_claims WHERE i=1);
+  IF (SELECT df FROM laplace_salience_df(ARRAY[common])) IS DISTINCT FROM 4096::bigint THEN
+    RAISE EXCEPTION 'deleted observation counted from stale index TID';
   END IF;
 END $$;
 

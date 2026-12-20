@@ -616,9 +616,8 @@ int64 lp_pg_gin_part_rows(Relation table, Oid relid, Oid pk_oid, int64 pending, 
     return Max(pending, (int64)nblocks * 32);
 }
 
-/* Fast GIN entry-tree DF/IDF salience for unordered candidate sets (hub suppression & seed ranking).
- * Reads only GIN entry-tree posting counts (plus tiny pending lists if present), with zero heap
- * tuple fetches, zero TIDBitmaps, and zero attestation lookups. */
+/* Unordered candidates share the sequence reader's exact posting
+ * counts. They need neither span pairs nor attestation lookups. */
 void lp_pg_salience_df(const lp_id *ids, int count, PgSalience *out)
 {
     if (count <= 0 || !out) return;
@@ -631,18 +630,15 @@ void lp_pg_salience_df(const lp_id *ids, int count, PgSalience *out)
     int *id_to_u = palloc(sizeof(int) * (size_t)count);
     lp_idmap *umap = lp_idmap_sized(sizeof(int));
     int nu = 0;
-    int16 min_tier = INT16_MAX;
     for (int i = 0; i < count; i++) {
         if (tiers[i] < 0 && lp_tier0_codepoint(t0, &ids[i]) >= 0) tiers[i] = 0;
         out[i].tier = tiers[i];
-        if (tiers[i] >= 0 && tiers[i] < min_tier) min_tier = tiers[i];
         bool fresh = false;
         size_t at = lp_idmap_put(umap, &ids[i], &fresh);
         int *slot = lp_idmap_at(umap, at);
         if (fresh) *slot = nu++;
         id_to_u[i] = *slot;
     }
-    if (min_tier == INT16_MAX) min_tier = -1;
 
     const lp_id *u_ids = lp_idmap_keys(umap);
     int16 *u_tiers = palloc(sizeof(int16) * (size_t)nu);
@@ -653,132 +649,7 @@ void lp_pg_salience_df(const lp_id *ids, int count, PgSalience *out)
 
     Oid phys_oid = lp_pg_relation("physicality");
     Relation phys_parent = table_open(phys_oid, AccessShareLock);
-    Oid element = get_atttype(phys_oid, get_attnum(phys_oid, "entity"));
-    Oid array_type = get_array_type(element);
-
-    const Oid *canon_parts = NULL, *canon_pks = NULL;
-    const int16 *min_t = NULL, *max_t = NULL;
-    int n_canon = lp_pg_canonical_partitions("physicality", &canon_parts, &canon_pks, NULL, NULL);
-    (void)lp_pg_canonical_tier_bounds("physicality", &min_t, &max_t);
-    int nparts = n_canon > 0 ? n_canon : 1;
-
-    Snapshot snap = GetActiveSnapshot();
-    for (int p = 0; p < nparts; p++) {
-        CHECK_FOR_INTERRUPTS();
-        Oid part_oid = n_canon > 0 ? canon_parts[p] : phys_oid;
-        Oid pk_oid = (n_canon > 0 && canon_pks) ? canon_pks[p] : InvalidOid;
-        if (n_canon > 0 && min_t && max_t && min_tier >= 0 && max_t[p] <= min_tier)
-            continue;
-
-        Relation table = table_open(part_oid, AccessShareLock);
-        if (table->rd_rel->relkind == RELKIND_PARTITIONED_TABLE || RelationGetNumberOfBlocks(table) == 0) {
-            table_close(table, NoLock);
-            continue;
-        }
-        AttrNumber path_att = get_attnum(part_oid, "path");
-        int index_col = 0;
-        Oid operation = InvalidOid;
-        Relation index = lp_pg_gin_part_index(phys_oid, table, path_att, array_type, 7, NIL, false, p, &index_col, &operation);
-
-        bool has_pending = false;
-        int64 pending_tups = 0;
-        if (RelationGetNumberOfBlocks(index) > GIN_METAPAGE_BLKNO) {
-            Buffer mbuf = ReadBuffer(index, GIN_METAPAGE_BLKNO);
-            LockBuffer(mbuf, GIN_SHARE);
-            GinMetaPageData *meta = GinPageGetMeta(BufferGetPage(mbuf));
-            has_pending = (meta->head != InvalidBlockNumber);
-            if (meta->nPendingHeapTuples > 0) pending_tups = meta->nPendingHeapTuples;
-            UnlockReleaseBuffer(mbuf);
-        }
-
-        total += lp_pg_gin_part_rows(table, part_oid, pk_oid, pending_tups, snap);
-
-        GinState ginstate;
-        initGinState(&ginstate, index);
-
-        for (int u = 0; u < nu; u++) {
-            if (n_canon > 0 && max_t && u_tiers[u] >= 0 && max_t[p] <= u_tiers[u]) continue;
-            Datum kdatum = lp_pg_gin_path_member_key(&u_ids[u]);
-            GinBtreeData btreeEntry;
-            ginPrepareEntryScan(&btreeEntry, (OffsetNumber)index_col, kdatum, GIN_CAT_NORM_KEY, &ginstate);
-            GinBtreeStack *stackEntry = ginFindLeafPage(&btreeEntry, true, false);
-            Page page = BufferGetPage(stackEntry->buffer);
-            bool needUnlock = true;
-            if (btreeEntry.findItem(&btreeEntry, stackEntry)) {
-                IndexTuple itup = (IndexTuple)PageGetItem(page, PageGetItemId(page, stackEntry->off));
-                if (GinIsPostingTree(itup)) {
-                    BlockNumber rootBlk = GinGetPostingTree(itup);
-                    LockBuffer(stackEntry->buffer, GIN_UNLOCK);
-                    needUnlock = false;
-                    GinBtreeData btreeData;
-                    GinBtreeStack *stack = ginScanBeginPostingTree(&btreeData, index, rootBlk);
-                    uint32 pred_pages = stack->predictNumber > 0 ? stack->predictNumber : 1;
-                    Page lpage = BufferGetPage(stack->buffer);
-                    ItemPointerData minItem;
-                    ItemPointerSetMin(&minItem);
-                    int nfirst = 0;
-                    ItemPointer firstItems = NULL;
-                    if (!GinPageIsDeleted(lpage))
-                        firstItems = GinDataLeafPageGetItems(lpage, &nfirst, minItem);
-                    df[u] += (int64)pred_pages * (int64)(nfirst > 0 ? nfirst : 512);
-                    if (firstItems) pfree(firstItems);
-                    LockBuffer(stack->buffer, GIN_UNLOCK);
-                    freeGinBtreeStack(stack);
-                } else if (GinGetNPosting(itup) > 0) {
-                    df[u] += GinGetNPosting(itup);
-                }
-            }
-            if (needUnlock) LockBuffer(stackEntry->buffer, GIN_UNLOCK);
-            freeGinBtreeStack(stackEntry);
-            pfree(DatumGetPointer(kdatum));
-        }
-
-        if (has_pending) {
-            Buffer mbuf = ReadBuffer(index, GIN_METAPAGE_BLKNO);
-            LockBuffer(mbuf, GIN_SHARE);
-            BlockNumber pblk = GinPageGetMeta(BufferGetPage(mbuf))->head;
-            if (pblk == InvalidBlockNumber) {
-                UnlockReleaseBuffer(mbuf);
-            } else {
-                Buffer pbuf = ReadBuffer(index, pblk);
-                LockBuffer(pbuf, GIN_SHARE);
-                UnlockReleaseBuffer(mbuf);
-                for (;;) {
-                    CHECK_FOR_INTERRUPTS();
-                    Page ppage = BufferGetPage(pbuf);
-                    if (!GinPageIsDeleted(ppage)) {
-                        OffsetNumber maxoff = PageGetMaxOffsetNumber(ppage);
-                        for (OffsetNumber off = FirstOffsetNumber; off <= maxoff; off++) {
-                            IndexTuple itup = (IndexTuple)PageGetItem(ppage, PageGetItemId(ppage, off));
-                            if (gintuple_get_attrnum(&ginstate, itup) != (OffsetNumber)index_col) continue;
-                            GinNullCategory cat = GIN_CAT_NORM_KEY;
-                            Datum kd = gintuple_get_key(&ginstate, itup, &cat);
-                            if (cat != GIN_CAT_NORM_KEY || VARSIZE_ANY_EXHDR(kd) != 17) continue;
-                            const uint8 *kb = (const uint8 *)VARDATA_ANY(kd);
-                            if (kb[0] != 0) continue;
-                            int64 u_at = lp_idmap_find(umap, (const lp_id *)(kb + 1));
-                            if (u_at < 0) continue;
-                            int u = *(int *)lp_idmap_at(umap, (size_t)u_at);
-                            if (n_canon > 0 && max_t && u_tiers[u] >= 0 && max_t[p] <= u_tiers[u]) continue;
-                            df[u]++;
-                        }
-                    }
-                    BlockNumber next_blk = GinPageGetOpaque(ppage)->rightlink;
-                    if (next_blk == InvalidBlockNumber) {
-                        UnlockReleaseBuffer(pbuf);
-                        break;
-                    }
-                    Buffer nbuf = ReadBuffer(index, next_blk);
-                    LockBuffer(nbuf, GIN_SHARE);
-                    UnlockReleaseBuffer(pbuf);
-                    pbuf = nbuf;
-                }
-            }
-        }
-
-        index_close(index, NoLock);
-        table_close(table, NoLock);
-    }
+    total=lp_pg_member_counts(phys_oid,u_ids,nu,df,NULL,0,NULL,NULL,0);
     table_close(phys_parent, NoLock);
 
     for (int u = 0; u < nu; u++) {

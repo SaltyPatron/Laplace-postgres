@@ -72,5 +72,9 @@ static inline bool lp_pg_gin_mask_matches(Datum datum, const lp_mask256 *require
         if((stored->w[w] & required->w[w])!=required->w[w])return false;
     return true;
 }
+typedef struct { int ua, ub; int64 co; bool stored; } SalPair;
+int64 lp_pg_member_counts(Oid phys_oid, const lp_id *ids,
+                          int nu, int64 *df, const lp_id *variants, int nv, int64 *variant_df,
+                          SalPair *pairs, int npairs);
 int64 lp_pg_gin_part_rows(Relation table, Oid relid, Oid pk_oid, int64 pending, Snapshot snap);
 void lp_pg_preview_fallback(const lp_id *ids,int count,int64 cap,lp_pg_holder_visit visit,void *context);

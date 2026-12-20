@@ -564,11 +564,26 @@ typedef struct {
     lp_vec(int) ord;
     MemoryContext owner, batch;
     size_t bytes;
+    const lp_id *occ;
+    int nocc;
+    const bool *layout;
+    lp_idmap *projected;
 } ContainCollect;
 
 static void admit_container(ContainCollect *c, const Held *h, int ord){
     emit(c->f,&h->entity,ord,ROUTE_CONTAIN,NULL,NULL,NULL,h->tier,0.0,NULL,0);
     if (c->selection) consider_shape(c->selection,&h->entity,h->path);
+    if (c->projected) {
+        bool first=false;
+        lp_idmap_put(c->projected,&h->entity,&first);
+        if (!first) return;
+        Geo g=geo_of(h->path);
+        for (int i=0;i<c->nocc;i++) {
+            if (c->layout[i] && lp_path_holds(g.p,c->occ+i,1,true))
+                emit(c->f,&h->entity,i+1,ROUTE_CONTAIN,NULL,NULL,NULL,h->tier,0.0,NULL,0);
+        }
+        geo_free(&g);
+    }
 }
 
 static void flush_containers(ContainCollect *c){
@@ -599,7 +614,7 @@ static void couple_contain_hit(const PgHolderHit *hit, void *context){
     else {
         /* The window bounds retained proof inputs only. Every batch and the
          * final partial batch pass through exactly the same scope check. */
-        if (c->selection) {
+        if (c->selection || c->projected) {
             MemoryContextSwitchTo(c->batch);
             struct varlena *copy=PG_DETOAST_DATUM_COPY(hit->path);
             h.path=PointerGetDatum(copy);
@@ -653,6 +668,7 @@ Datum laplace_couple(PG_FUNCTION_ARGS){
     /* containment: what holds each occurrence, the paths kept as the shape's GIN nominations */
     ShapeSelection selection={.shape=shape,.shape_n=shape_n,.keep=(size_t)keep,.owner=CurrentMemoryContext};
     double cen[4]={0};
+    bool *layout=NULL;
     if (shape >= 0 && keep > 0 && nocc > 0) {
         /* the observation's own curve, and its salience-weighted centroid for the GiST */
         PgSalience *sal = palloc(sizeof(PgSalience) * (size_t)nocc);
@@ -671,6 +687,17 @@ Datum laplace_couple(PG_FUNCTION_ARGS){
             }
         }
         lp_idmap_free(oc);
+        /* Pull 19.11: in a weighted query a separator has exactly zero
+         * topical weight. It remains in the curve and is projected at
+         * every matching ordinal of each nominated observation. A holder
+         * sharing only layout cannot ground a content match. An all-layout
+         * query or a raw containment read has no such restriction. */
+        if (wsum>0.0) {
+            for (int i=0;i<nocc;i++) if (sal[i].layout) {
+                if (!layout) layout=palloc0_array(bool,nocc);
+                layout[i]=true;
+            }
+        }
         pfree(sal);
         if (wsum > 0.0) {
             for (int k = 0; k < 4; k++) cen[k] /= wsum;
@@ -686,7 +713,9 @@ Datum laplace_couple(PG_FUNCTION_ARGS){
         int16 *occ_tier = palloc(sizeof(int16) * (size_t)nocc);
         lp_pg_lookup_entity_tiers(occ, (size_t)nocc, occ_tier);
         for (int i = 0; i < nocc; i++) if (occ_tier[i] > max_occ_tier) max_occ_tier = occ_tier[i];
+        lp_idmap *projected=layout?lp_idmap_new():NULL;
         bool *done = palloc0(sizeof(bool) * (size_t)nocc);
+        if (layout) memcpy(done,layout,(size_t)nocc*sizeof(bool));
         lp_id *g_ids = palloc(sizeof(lp_id) * (size_t)nocc);
         int *g_orig = palloc(sizeof(int) * (size_t)nocc);
         MemoryContext cctx = has_scope ? AllocSetContextCreate(CurrentMemoryContext, "couple contain scope", ALLOCSET_DEFAULT_SIZES) : NULL;
@@ -704,12 +733,14 @@ Datum laplace_couple(PG_FUNCTION_ARGS){
             }
             ContainCollect cc={.f=&f,.orig_idx=g_orig,.group_n=gn,.selection=selection.npa>=2?&selection:NULL,
                 .witnesses=witnesses,.nwitnesses=nwitnesses,.exclude=exclude,
-                .owner=CurrentMemoryContext,.batch=cctx};
+                .owner=CurrentMemoryContext,.batch=cctx,.occ=occ,.nocc=nocc,.layout=layout,.projected=projected};
             lp_pg_holders_direct(g_ids,gn,NULL,0,true,t,-1,2,0,0,couple_contain_hit,&cc);
             flush_containers(&cc);
             lp_vec_free(&cc.pending); lp_vec_free(&cc.ord);
         }
         if (cctx) MemoryContextDelete(cctx);
+        lp_idmap_free(projected);
+        if (layout) pfree(layout);
         pfree(g_orig); pfree(g_ids); pfree(done); pfree(occ_tier);
     }
     if (selection.npa>=2) {
