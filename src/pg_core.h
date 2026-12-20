@@ -270,6 +270,15 @@ typedef struct {
     double rating, deviation, volatility; int64 matches;
 } PgClaimHit;
 typedef void (*lp_pg_claim_visit)(const PgClaimHit *hit, void *context);
+typedef struct {
+    const lp_id *middle, *refuse, *witnesses;
+    int nmiddle, nrefuse, nwitnesses;
+    bool scoped, directed;
+    Oid idarr;
+    double k, per_hop;
+} PgEdgeQuery;
+void lp_pg_ranked_edges(const lp_id *ids, int count, int64 prefix, const PgEdgeQuery *q,
+                        lp_pg_claim_visit visit, void *ctx);
 void lp_pg_claims_each_direct(const lp_id *ids, int count, int64 fan, lp_mask bits,
                               const lp_id *refuse, int nrefuse, int16 endpoint,
                               const lp_id *include, int ninclude, int64 arity,

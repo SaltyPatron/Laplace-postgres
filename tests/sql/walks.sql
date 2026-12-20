@@ -94,7 +94,9 @@ BEGIN
  OR hit.cost<=(SELECT cost FROM laplace_pull(ARRAY[s],ARRAY[g]) WHERE id=x) THEN
   RAISE EXCEPTION 'Native pull did not take the cheapest chain to its goal';
  END IF;
- IF (SELECT array_agg(id ORDER BY ordinal) FROM laplace_pull(ARRAY[s],ARRAY[g]))<>ARRAY[s,x,y,g]
+  -- 2 * cost(sx) < cost(sy). Settling y before g would close a more expensive path first.
+ IF (SELECT array_agg(id ORDER BY ordinal) FROM laplace_pull(ARRAY[s],ARRAY[g])) IS DISTINCT FROM ARRAY[s,x,g]
+ OR (SELECT array_agg(id ORDER BY ordinal) FROM laplace_pull(ARRAY[s])) IS DISTINCT FROM ARRAY[s,x,g,y]
  OR (SELECT count(*) FROM laplace_pull(ARRAY[s],ARRAY[g]) WHERE ordinal=1 AND id=s AND hops=0 AND cost=0
        AND via IS NULL AND claim IS NULL AND relation IS NULL AND chain=ARRAY[s] AND claims='{}')<>1
  OR (SELECT cost FROM laplace_pull(ARRAY[s]) WHERE id=x)>=(SELECT cost FROM laplace_pull(ARRAY[s]) WHERE id=y) THEN
@@ -110,13 +112,16 @@ BEGIN
  OR EXISTS(SELECT FROM laplace_pull(NULL::blake3[])) THEN
   RAISE EXCEPTION 'Native pull lost a middle, hop, node, refusal or empty bound';
  END IF;
- -- fan 1: the seed crosses its lowest claim only; what it reaches holds two and is a hub.
- IF (SELECT count(*) FROM laplace_pull(ARRAY[s],fan=>1))<>2
- OR (SELECT claims[1] FROM laplace_pull(ARRAY[s],fan=>1) WHERE hops=1)<>LEAST(sx,sy)
- OR NOT (SELECT hub FROM laplace_pull(ARRAY[s],fan=>1) WHERE hops=1)
- OR (SELECT hub FROM laplace_pull(ARRAY[s],fan=>1) WHERE hops=0) THEN
-  RAISE EXCEPTION 'Native pull crossed a hub or did not cross a seed through its fan';
+ -- A one-edge page must not lose either branch, or the cheaper path to g.
+ IF (SELECT array_agg(id ORDER BY ordinal) FROM laplace_pull(ARRAY[s],fan=>1)) IS DISTINCT FROM ARRAY[s,x,g,y]
+ OR (SELECT claims FROM laplace_pull(ARRAY[s],ARRAY[g],fan=>1) WHERE goal) IS DISTINCT FROM ARRAY[sx,xg]
+ OR (SELECT hub FROM laplace_pull(ARRAY[s],fan=>1) WHERE id=s) IS DISTINCT FROM true THEN
+  RAISE EXCEPTION 'pull page boundary lost a rated edge or failed to report overflow';
  END IF;
+ BEGIN PERFORM laplace_pull(ARRAY[s],ARRAY[g],nodes=>2); RAISE EXCEPTION 'unresolved goal silently omitted';
+ EXCEPTION WHEN program_limit_exceeded THEN NULL; END;
+ BEGIN PERFORM laplace_pull(ARRAY[s],per_hop=>-1); RAISE EXCEPTION 'negative crossing tax accepted';
+ EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
  BEGIN PERFORM laplace_pull(ARRAY[s],hops=>-1); RAISE EXCEPTION 'negative hops accepted';
  EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
 
@@ -165,6 +170,59 @@ BEGIN
  OR EXISTS(SELECT FROM laplace_pull(ARRAY[s],ARRAY[g],4,64,256,NULL,'{}',400.0,0.25,ARRAY[w1]) WHERE id=y)
  OR EXISTS(SELECT FROM laplace_pull(ARRAY[s],ARRAY[g],4,64,256,NULL,'{}',400.0,0.25,'{}'::blake3[]) WHERE hops>0) THEN
   RAISE EXCEPTION 'Witness-scoped laplace_pull (w1/empty) failed isolation';
+ END IF;
+END $$;
+-- The oracle enumerates simple paths directly from the input triples. Each
+-- crossing has positive cost, so removing a cycle strictly improves a path.
+-- A->B->C beats A->C, but only A->C can still reach D in two hops.
+-- A->E is a lower-ranked first step and gives the cheapest route to F.
+CREATE TEMP TABLE pull_graph AS
+ SELECT a,b,mu::float8 AS mu,rd::float8 AS rd,
+        ARRAY[pg_temp.leaf(a),pg_temp.leaf(99),pg_temp.leaf(b)] AS parts
+ FROM (VALUES (71,72,2300,30),(72,73,2300,30),(71,73,1450,20),
+              (73,74,2100,20),(71,75,1800,30),(75,76,2250,30),
+              (72,76,1000,20),(72,75,1400,50),(71,77,2060,240),
+              (71,78,1800,30)) edges(a,b,mu,rd);
+DO $$
+DECLARE width integer; horizon integer; risk float8; s blake3 := pg_temp.leaf(71);
+BEGIN
+ PERFORM pg_temp.place(ARRAY(SELECT pg_temp.leaf(i) FROM generate_series(71,78) i) || ARRAY[pg_temp.leaf(99)],0::smallint);
+ PERFORM pg_temp.hold(laplace_compose(parts),parts,1::smallint,true) FROM pull_graph;
+ INSERT INTO consensus SELECT laplace_compose(parts),mu,rd,0.06,1000 FROM pull_graph;
+ FOREACH risk IN ARRAY ARRAY[0.0,2.0,4.0] LOOP
+  FOR horizon IN 1..5 LOOP
+   FOREACH width IN ARRAY ARRAY[1,2,3,64] LOOP
+    IF EXISTS (
+      WITH RECURSIVE edges AS (
+        SELECT a,b,mu,rd FROM pull_graph UNION ALL SELECT b,a,mu,rd FROM pull_graph
+      ), paths(v,seen,cost) AS (
+        SELECT 71,ARRAY[71],0::float8
+        UNION ALL
+        SELECT e.b,seen||e.b,p.cost-ln(laplace_confidence(e.mu,e.rd,risk))+0.05
+        FROM paths p JOIN edges e ON e.a=p.v
+        WHERE cardinality(seen)<=horizon AND NOT e.b=ANY(seen)
+      ), best AS (
+        SELECT pg_temp.leaf(v) AS id,min(cost) AS cost FROM paths GROUP BY v
+      ), actual AS (
+        SELECT * FROM laplace_pull(ARRAY[s],NULL,horizon,width,100,NULL,'{}',risk,0.05)
+      )
+      SELECT FROM best FULL JOIN actual USING(id)
+       WHERE best.cost IS NULL OR actual.cost IS NULL
+          OR abs(best.cost-actual.cost)>1e-12
+          OR cardinality(chain)<>hops+1 OR cardinality(claims)<>hops
+          OR chain[1]<>s OR chain[hops+1]<>actual.id
+    ) THEN
+     RAISE EXCEPTION 'pull disagrees with exhaustive paths at k %, depth %, page %',risk,horizon,width;
+    END IF;
+   END LOOP;
+  END LOOP;
+ END LOOP;
+ IF (SELECT chain FROM laplace_pull(ARRAY[s],ARRAY[pg_temp.leaf(74)],2,1) WHERE goal)
+     IS DISTINCT FROM ARRAY[s,pg_temp.leaf(73),pg_temp.leaf(74)]
+ OR (SELECT chain FROM laplace_pull(ARRAY[s],ARRAY[pg_temp.leaf(76)],2,1) WHERE goal)
+     IS DISTINCT FROM ARRAY[s,pg_temp.leaf(75),pg_temp.leaf(76)]
+ OR EXISTS(SELECT FROM laplace_pull(ARRAY[s],ARRAY[pg_temp.leaf(74)],1,1) WHERE goal) THEN
+    RAISE EXCEPTION 'lost a shorter arrival, a later winning edge or an explicit hop boundary';
  END IF;
 END $$;
 ROLLBACK;

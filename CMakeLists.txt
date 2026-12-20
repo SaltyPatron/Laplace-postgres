@@ -78,6 +78,7 @@ add_library(laplace_pg MODULE
   src/enrichment_merge.c
   src/enrichment_diag.c
   src/walk.c
+  src/rated_pull.c
   src/sequences.c
   src/read_ops.c
   src/read_ops_response.c

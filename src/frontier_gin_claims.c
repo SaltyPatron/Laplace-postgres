@@ -14,7 +14,8 @@ typedef struct {
     bool each,done,has_scope;const lp_id *witnesses;int nwitnesses;Oid idarr;
     uint64 limit,sent,saturated,epoch;
     size_t window,pending,bytes_pending;
-    bool selecting,defer_path;
+    bool selecting,defer_path,rank_edges;
+    double k, per_hop;
     int floor,single_floor,endpoint;int64 arity;lp_mask bits;
     AttrNumber id,path,tier,mask,standing[4];MemoryContext tuple_context;
     lp_pg_claim_visit visit;void *visit_context;
@@ -132,12 +133,12 @@ static void claim_emit_cached(ClaimRead *read,const PresenceKey *key)
         read->done=++read->sent>=read->limit;
     }else{
         Geo geometry=geo_of(path);
-        size_t target_dirs=lp_idmap_count(read->wanted)*(read->endpoint==3?2:1);
+        size_t target_dirs=lp_idmap_count(read->wanted)*(read->endpoint==3 && !read->rank_edges?2:1);
         if(++read->epoch==0){for(size_t i=0;i<lp_idmap_count(read->wanted);i++){ClaimKey *k=lp_idmap_at(read->wanted,i);k->epoch[0]=k->epoch[1]=0;}read->epoch=1;}
         for(size_t i=0;i<geometry.p.n;i++){
             if(read->endpoint && !((i==0 && (read->endpoint&1)) || (i==geometry.p.n-1 && (read->endpoint&2))))continue;
             lp_id id=lp_path_id(geometry.p,i);int64 at=lp_idmap_find(read->wanted,&id);if(at<0)continue;
-            ClaimKey *part=lp_idmap_at(read->wanted,(size_t)at);int dir=(read->endpoint==3 && i>0)?1:0;
+            ClaimKey *part=lp_idmap_at(read->wanted,(size_t)at);int dir=(read->endpoint==3 && !read->rank_edges && i>0)?1:0;
             if(part->epoch[dir]==read->epoch || part->sent[dir]>=read->limit || standing->tier<=part->floor)continue;
             part->epoch[dir]=read->epoch;
             if(read->selecting)standing->selected=true;
@@ -221,7 +222,14 @@ static void rank_claim_window(ClaimRead *read,bool selecting)
         for(size_t i=0;i<n;i++){
             const ClaimStanding *st=lp_idmap_at(read->parents,(size_t)keys[i].ordinal-1);
             lp_rating rt={st->rating,st->deviation,st->volatility};
-            ranked[i]=(RankedClaimKey){.key=keys[i],.known=st->known,.conf=st->known?lp_confidence(&rt,2.0):-1.0};
+            /* A deferred page must bound the actual crossing cost, even when
+             * confidence rounds to 0 or 1 or k differs from the display k. */
+            double score=0;
+            if (st->known) {
+                score=read->rank_edges ? -lp_cost(&rt,read->k,read->per_hop) : lp_confidence(&rt,2.0);
+                if (!isfinite(score)) ereport(ERROR,(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),errmsg("non-finite claim rank")));
+            }
+            ranked[i]=(RankedClaimKey){.key=keys[i],.known=st->known,.conf=score};
         }
         lp_sort(ranked,n,sizeof(*ranked),cmp_ranked_claim_key);
         for(size_t i=0;i<n;i++)keys[i]=ranked[i].key;
@@ -316,6 +324,21 @@ static void run_claims_query(ClaimRead *read,const lp_id *ids,int count,const lp
     }PG_FINALLY();{if(read->tuple_context)MemoryContextDelete(read->tuple_context);lp_idmap_free(read->wanted);lp_idmap_free(read->parents);lp_idmap_free(read->required);lp_idmap_free(read->opposite);}PG_END_TRY();
     pfree(read->links);
 }
+/* Both endpoints share one ordered edge stream for each origin. */
+void lp_pg_ranked_edges(const lp_id *ids, int count, int64 prefix, const PgEdgeQuery *q,
+                        lp_pg_claim_visit visit, void *ctx)
+{
+    if (!count || (q->scoped && !q->nwitnesses) || (q->middle && !q->nmiddle)) return;
+    ClaimRead read={
+        .each=true,.limit=(uint64)prefix,.endpoint=q->directed?1:3,.arity=3,
+        .bits=lp_pg_kind_mask(LP_KIND_CLAIM),.rank_edges=true,.k=q->k,.per_hop=q->per_hop,
+        .has_scope=q->scoped,.witnesses=q->witnesses,.nwitnesses=q->nwitnesses,.idarr=q->idarr,
+        .refuse=(lp_id *)q->refuse,.nrefuse=q->nrefuse,.include=(lp_id *)q->middle,.ninclude=q->nmiddle,
+        .visit=visit,.visit_context=ctx
+    };
+    run_claims_query(&read,ids,count,NULL,0);
+}
+
 void lp_pg_claims_each_scoped_direct(const lp_id *ids,int count,int64 fan,lp_mask bits,
                                      const lp_id *refuse,int nrefuse,int16 endpoint,
                                      const lp_id *include,int ninclude,int64 arity,
