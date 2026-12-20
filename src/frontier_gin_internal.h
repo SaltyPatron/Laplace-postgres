@@ -55,9 +55,22 @@ void lp_pg_gin_scan_container_rows(Relation parent, const char *column,
                                    lp_idmap *wanted, StrategyNumber strategy,
                                    lp_idmap *required, bool required_any,
                                    int endpoint, lp_idmap *opposite,
-                                   lp_mask bits, bool assertions, uint64 nom_cap,
+                                   lp_mask256 bits, bool assertions, uint64 nom_cap,
                                    int16 min_floor, int16 max_ceil,
                                    ContainerVisit visit, void *context);
-bool lp_pg_gin_read_mask_bits(ArrayType *array, lp_mask *mask);
+void lp_pg_gin_read_mask_bits(ArrayType *array, lp_mask256 *mask);
+static inline lp_mask256 lp_pg_gin_low_mask(lp_mask bits)
+{
+    return (lp_mask256){.w={bits}};
+}
+/* GIN can return lossy pages. Recheck the same physicality row, including
+ * every high word, before accepting a path or accounting for its ordinal. */
+static inline bool lp_pg_gin_mask_matches(Datum datum, const lp_mask256 *required)
+{
+    const lp_mask256 *stored=(const lp_mask256 *)DatumGetPointer(datum);
+    for(int w=0;w<LP_MASK256_WORDS;w++)
+        if((stored->w[w] & required->w[w])!=required->w[w])return false;
+    return true;
+}
 int64 lp_pg_gin_part_rows(Relation table, Oid relid, Oid pk_oid, int64 pending, Snapshot snap);
 void lp_pg_preview_fallback(const lp_id *ids,int count,int64 cap,lp_pg_holder_visit visit,void *context);

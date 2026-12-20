@@ -111,7 +111,7 @@ static bool container_endpoint_matches(TupleTableSlot *slot,AttrNumber path,lp_i
  * one hub marker and none of whichever rows the heap happened to return. */
 typedef struct {
     PresenceOutput output;lp_idmap *wanted,*required,*seen;int *links;
-    AttrNumber id,path,tier,mask;int floor,ceil,kinds,endpoint;bool per_part,count_only;int64 cap;lp_mask bits;
+    AttrNumber id,path,tier,mask;int floor,ceil,kinds,endpoint;bool per_part,count_only;int64 cap;lp_mask256 bits;
     uint64 epoch,required_epoch,saturated,retired;Tuplestorestate *pending;MemoryContext owner;
     void (*emit_hit)(const PgHolderHit *hit,Datum mask,void *ctx);
     void *emit_ctx;
@@ -124,7 +124,7 @@ static bool key_active(lp_idmap *wanted,size_t at,uint64 h_kinds,uint64 nom_cap,
     return ((const ClaimKey *)lp_idmap_at(wanted,at))->nominated[dir]<nom_cap;
 }
 void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *wanted,StrategyNumber strategy,
-                                   lp_idmap *required,bool required_any,int endpoint,lp_idmap *opposite,lp_mask bits,bool assertions,uint64 nom_cap,int16 min_floor,int16 max_ceil,ContainerVisit visit,void *context)
+                                   lp_idmap *required,bool required_any,int endpoint,lp_idmap *opposite,lp_mask256 bits,bool assertions,uint64 nom_cap,int16 min_floor,int16 max_ceil,ContainerVisit visit,void *context)
 {
     if(GinFuzzySearchLimit)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("Native containment requires exact GIN search (gin_fuzzy_search_limit=0)")));
@@ -155,9 +155,12 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
     bool first_leaf=true;
     elog(DEBUG1,"Native containment frontier: %zu IDs; strategy %u; endpoint %d",unique,strategy,endpoint);
     size_t nrequired=required?lp_idmap_count(required):0;
-    ArrayType *required_keys=(nrequired && !endpoint)?id_array_of(element,lp_idmap_keys(required),(int)(required_any?nrequired:Min(budget,nrequired))):NULL;
-    Datum mask_values[64];int nbits=0;
-    for(int bit=0;bit<64;bit++)if(bits&(UINT64_C(1)<<bit))mask_values[nbits++]=Int16GetDatum((int16)bit);
+    /* Endpoint and ordinary membership are independent keys of the same
+     * path. The posting intersection is necessary but not sufficient for a
+     * predicate in the middle. claim_nominate checks its packed position. */
+    ArrayType *required_keys=nrequired?id_array_of(element,lp_idmap_keys(required),(int)(required_any?nrequired:Min(budget,nrequired))):NULL;
+    Datum mask_values[LP_MASK256_BITS];
+    int nbits=lp_pg_mask256_keys(&bits,mask_values);
     ArrayType *mask_keys=nbits?construct_array(mask_values,nbits,INT2OID,2,true,TYPALIGN_SHORT):NULL;
     uint64 h_kinds=nom_cap>>60;nom_cap&=(UINT64_C(1)<<60)-1;
     /* Fan governs qualification after the bitmap. It cannot determine how many
@@ -168,7 +171,7 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
      * large OR and a required key in one scan made it walk the full
      * array for every match. Both bitmaps recheck against the full sets. */
     bool intersect=required_keys && strategy==3 && !indexed_opposite && !nom_cap &&
-                   !endpoint && unique>merge_width && visit==holder_row;
+                   unique>merge_width && (visit==holder_row || required_any);
     bool chunked_or=(!indexed_opposite && (!required_keys || intersect) &&
                      (endpoint!=0 || strategy==3) && unique>merge_width);
     lp_id *sorted_wanted=NULL;
@@ -252,7 +255,7 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             ScanKeyEntryInitialize(key+1,0,index_column,selection,array_type,index->rd_indcollation[index_column-1],get_opcode(operation),PointerGetDatum(required_keys));
         }
         int opposite_key=indexed_opposite?nkeys++:-1;
-        bool skip_tuple_mask_key=(chunked_or && !nom_cap && bits==(UINT64_C(1)<<LP_KIND_TUPLE));
+        bool skip_tuple_mask_key=(chunked_or && !nom_cap && nbits==1 && bits.w[0]==lp_pg_kind_mask(LP_KIND_TUPLE));
         if(mask_keys && !skip_tuple_mask_key){
             AttrNumber mask=get_attnum(relation_id,"mask");
             for(int i=0;i<index->rd_index->indnkeyatts;i++)if(index->rd_index->indkey.values[i]==mask){
@@ -393,7 +396,7 @@ static bool container_parent(TupleTableSlot *slot,void *context)
 {
     ContainerParents *out=context;container_remember(slot,out->id,out->parents);return true;
 }
-static void scan_containers(Relation parent,const char *column,lp_idmap *wanted,lp_idmap *parents,StrategyNumber strategy,lp_mask bits,bool assertions,int16 min_floor)
+static void scan_containers(Relation parent,const char *column,lp_idmap *wanted,lp_idmap *parents,StrategyNumber strategy,lp_mask256 bits,bool assertions,int16 min_floor)
 {
     ContainerParents out={get_attnum(RelationGetRelid(parent),"entity"),parents};
     lp_pg_gin_scan_container_rows(parent,column,wanted,strategy,NULL,false,0,NULL,bits,assertions,0,min_floor,-1,container_parent,&out);
@@ -423,7 +426,7 @@ void lp_pg_lookup_containers(const lp_id *ids,size_t count,bool masks,bool asser
             get_attnum(RelationGetRelid(parent),"path"),
             masks?get_attnum(RelationGetRelid(parent),"mask"):InvalidAttrNumber,
             parents,visit,context};
-        lp_pg_gin_scan_container_rows(parent,column,wanted,3,NULL,false,0,NULL,0,assertions,0,-1,-1,direct_container_visit,&out);
+        lp_pg_gin_scan_container_rows(parent,column,wanted,3,NULL,false,0,NULL,(lp_mask256){0},assertions,0,-1,-1,direct_container_visit,&out);
         table_close(parent,NoLock);
     }PG_FINALLY();{lp_idmap_free(wanted);lp_idmap_free(parents);}PG_END_TRY();
 }
@@ -437,17 +440,20 @@ static int frontier_tier(const lp_id *ids,int count)
     for(int i=0;i<count;i++)if(tiers[i]>maximum)maximum=tiers[i];
     pfree(tiers);return maximum;
 }
-typedef struct {PresenceOutput output;AttrNumber path,tier,mask;int floor;lp_mask bits;MemoryContext tuple_context;} ContainerOutput;
-bool lp_pg_gin_read_mask_bits(ArrayType *array,lp_mask *mask)
+typedef struct {PresenceOutput output;AttrNumber path,tier,mask;int floor;lp_mask256 bits;MemoryContext tuple_context;} ContainerOutput;
+void lp_pg_gin_read_mask_bits(ArrayType *array,lp_mask256 *mask)
 {
-    Datum *bits;bool *missing;int count;bool possible=true;*mask=0;
+    Datum *bits;bool *missing;int count;*mask=(lp_mask256){0};
     deconstruct_array(array,INT2OID,2,true,TYPALIGN_SHORT,&bits,&missing,&count);
     for(int i=0;i<count;i++){
         if(missing[i])ereport(ERROR,(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),errmsg("laplace: mask bit arrays cannot contain nulls")));
         int bit=DatumGetInt16(bits[i]);
-        if(bit<0 || bit>=64)possible=false;else *mask|=UINT64_C(1)<<bit;
+        if(bit<0 || bit>=LP_MASK256_BITS)
+            ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                errmsg("laplace: physicality mask bit %d out of range [0, %d]",bit,LP_MASK256_BITS-1)));
+        mask->w[bit/LP_MASK_BITS]|=UINT64_C(1)<<(bit%LP_MASK_BITS);
     }
-    if(bits)pfree(bits);if(missing)pfree(missing);return possible;
+    if(bits)pfree(bits);if(missing)pfree(missing);
 }
 static void container_row(TupleTableSlot *slot,const PresenceKey *key,void *context)
 {
@@ -458,7 +464,7 @@ static void container_row(TupleTableSlot *slot,const PresenceKey *key,void *cont
     Datum mask=slot_getattr(slot,out->mask,&missing);
     if(missing)ereport(ERROR,(errcode(ERRCODE_DATA_EXCEPTION),errmsg("Native physicality mask is null")));
     lp_mask mask_w0=lp_pg_phys_mask_w0(mask);
-    if(!out->bits || (mask_w0&out->bits)==out->bits){
+    if(lp_pg_gin_mask_matches(mask,&out->bits)){
         Datum path=slot_getattr(slot,out->path,&missing);
         if(missing)ereport(ERROR,(errcode(ERRCODE_DATA_EXCEPTION),errmsg("Native physicality path is null")));
         Datum values[]={id_datum(&key->id),path,tier,lp_pg_entity_mask_sql(mask_w0)};bool nulls[]={false,false,false,false};
@@ -473,7 +479,7 @@ Datum laplace_containers(PG_FUNCTION_ARGS)
     out.output.output=set_begin(fcinfo,"laplace_containers",&out.output.descriptor);
     int count;lp_id *ids=ids_of(PG_GETARG_ARRAYTYPE_P(0),&count);
     if(!count){pfree(ids);PG_RETURN_NULL();}
-    if(!lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(1),&out.bits)){pfree(ids);PG_RETURN_NULL();}
+    lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(1),&out.bits);
     out.floor=frontier_tier(ids,count);
     const char *selected[]={"entity","path","tier","mask"},*column;Oid target=lp_pg_relation("physicality");
     Relation parent=lp_pg_read_parent(target,&column,selected,lengthof(selected));
@@ -530,7 +536,7 @@ static bool holder_row(TupleTableSlot *slot,void *context)
     Datum mask=slot_getattr(slot,read->mask,&missing);
     if(missing)ereport(ERROR,(errmsg("Native holder mask is null")));
     lp_mask native_mask=lp_pg_phys_mask_w0(mask);
-    if((native_mask&read->bits)!=read->bits)return true;
+    if(!lp_pg_gin_mask_matches(mask,&read->bits))return true;
     int kind=(native_mask&UINT64_C(1))?1:0;
     if(!(read->kinds&(kind?1:2)))return true;
     Datum id=slot_getattr(slot,read->id,&missing);
@@ -612,8 +618,8 @@ static void run_holders_query(HolderRead *read,const lp_id *ids,int count,const 
          * the decoded path, retaining the caller's duplicate ordinals. */
         uint64 h_cap=(!read->count_only && read->cap>=0 && (uint64)read->cap<((UINT64_C(1)<<60)-1))
             ? (((uint64)read->kinds<<60)|((uint64)read->cap+1)) : 0;
-        lp_mask bits=read->bits;
-        if(read->kinds==1) bits|=lp_pg_kind_mask(LP_KIND_CLAIM);
+        lp_mask256 bits=read->bits;
+        if(read->kinds==1) bits.w[0]|=lp_pg_kind_mask(LP_KIND_CLAIM);
         lp_pg_gin_scan_container_rows(parent,column,read->wanted,3,read->required,false,
             read->endpoint,NULL,bits,false,h_cap,(int16)read->floor,(int16)read->ceil,holder_row,read);
         if(read->count_only && !read->emit_hit){
@@ -681,7 +687,7 @@ void lp_pg_holders_bounded_direct(const lp_id *ids,int count,const lp_id *requir
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("lp_pg_holders_direct: invalid cap or kinds")));
     struct { lp_pg_holder_visit visit; void *context; } cb={visit,context};
     HolderRead read={.owner=CurrentMemoryContext,.per_part=per_part,.floor=floor,.ceil=ceil,.cap=cap,
-        .kinds=kinds,.bits=bits,.endpoint=endpoint,.emit_hit=direct_holder_visit,.emit_ctx=&cb};
+        .kinds=kinds,.bits=lp_pg_gin_low_mask(bits),.endpoint=endpoint,.emit_hit=direct_holder_visit,.emit_ctx=&cb};
     run_holders_query(&read,ids,count,required,nrequired);
 }
 void lp_pg_holders_direct(const lp_id *ids,int count,const lp_id *required,int nrequired,
@@ -698,13 +704,13 @@ Datum laplace_holders(PG_FUNCTION_ARGS)
     HolderRead read={.output.fcinfo=fcinfo,.owner=CurrentMemoryContext,
         .per_part=PG_GETARG_BOOL(2),.floor=PG_GETARG_INT16(3),.cap=PG_GETARG_INT64(4),.kinds=PG_GETARG_INT16(5)};
     read.output.output=set_begin(fcinfo,"laplace_holders",&read.output.descriptor);
-    if(PG_NARGS()>6 && !PG_ARGISNULL(6) && !lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(6),&read.bits))PG_RETURN_NULL();
+    if(PG_NARGS()>6 && !PG_ARGISNULL(6))lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(6),&read.bits);
     if(PG_NARGS()>7 && !PG_ARGISNULL(7)){
         read.endpoint=PG_GETARG_INT16(7);
         if(read.endpoint<0 || read.endpoint>3)
             ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_holders: endpoint must be 0 (any), 1 (first), 2 (last), or 3 (either)")));
     }
-    if(read.kinds==1)read.bits|=UINT64_C(1);
+    if(read.kinds==1)read.bits.w[0]|=lp_pg_kind_mask(LP_KIND_CLAIM);
     if(read.cap < -1 || (!read.per_part && read.cap>=0) || read.kinds<1 || read.kinds>3)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_holders: cap requires per-part mode; kinds must select claims (1), observations (2), or both (3)")));
     int count,nrequired;lp_id *ids=ids_of(PG_GETARG_ARRAYTYPE_P(0),&count),*required=ids_of(PG_GETARG_ARRAYTYPE_P(1),&nrequired);
@@ -717,7 +723,7 @@ Datum laplace_holders(PG_FUNCTION_ARGS)
 void lp_pg_claim_holder_counts(const lp_id *ids,int count,int64 *claims)
 {
     HolderRead read={.owner=CurrentMemoryContext,.per_part=true,.count_only=true,
-        .floor=-1,.cap=-1,.kinds=1,.bits=lp_pg_kind_mask(LP_KIND_CLAIM),.claim_counts=claims};
+        .floor=-1,.cap=-1,.kinds=1,.bits=lp_pg_gin_low_mask(lp_pg_kind_mask(LP_KIND_CLAIM)),.claim_counts=claims};
     run_holders_query(&read,ids,count,NULL,0);
 }
 
@@ -730,13 +736,13 @@ Datum laplace_holder_counts(PG_FUNCTION_ARGS)
         .floor=PG_ARGISNULL(1)?-1:PG_GETARG_INT16(1),.cap=-1,.kinds=PG_ARGISNULL(2)?3:PG_GETARG_INT16(2)};
     if(read.kinds<1||read.kinds>3)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_holder_counts: kinds must select 1, 2, or 3")));
-    if(PG_NARGS()>3 && !PG_ARGISNULL(3) && !lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(3),&read.bits))return (Datum)0;
+    if(PG_NARGS()>3 && !PG_ARGISNULL(3))lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(3),&read.bits);
     if(PG_NARGS()>4 && !PG_ARGISNULL(4)){
         read.endpoint=PG_GETARG_INT16(4);
         if(read.endpoint<0||read.endpoint>3)
             ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_holder_counts: invalid endpoint")));
     }
-    if(read.kinds==1)read.bits|=UINT64_C(1);
+    if(read.kinds==1)read.bits.w[0]|=lp_pg_kind_mask(LP_KIND_CLAIM);
     int count;lp_id *ids=ids_of(PG_GETARG_ARRAYTYPE_P(0),&count);
     if(count>0)run_holders_query(&read,ids,count,NULL,0);
     pfree(ids);
@@ -805,15 +811,13 @@ Datum laplace_holders_with_standings(PG_FUNCTION_ARGS)
         .ctx=AllocSetContextCreate(CurrentMemoryContext,"HolderStandingCollect",ALLOCSET_DEFAULT_SIZES)};
     HolderRead read={.owner=CurrentMemoryContext,.per_part=PG_GETARG_BOOL(2),.floor=PG_GETARG_INT16(3),
         .cap=PG_GETARG_INT64(4),.kinds=PG_GETARG_INT16(5),.emit_hit=collect_holder_row,.emit_ctx=&col};
-    if(PG_NARGS()>6&&!PG_ARGISNULL(6)&&!lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(6),&read.bits)){
-        if(witnesses)pfree(witnesses);lp_idmap_free(col.by_entity);MemoryContextDelete(col.ctx);return (Datum)0;
-    }
+    if(PG_NARGS()>6 && !PG_ARGISNULL(6))lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(6),&read.bits);
     if(PG_NARGS()>7&&!PG_ARGISNULL(7)){
         read.endpoint=PG_GETARG_INT16(7);
         if(read.endpoint<0||read.endpoint>3)
             ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_holders_with_standings: invalid endpoint")));
     }
-    if(read.kinds==1)read.bits|=UINT64_C(1);
+    if(read.kinds==1)read.bits.w[0]|=lp_pg_kind_mask(LP_KIND_CLAIM);
     if(read.cap<-1||(!read.per_part&&read.cap>=0)||read.kinds<1||read.kinds>3)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_holders_with_standings: invalid cap or kinds")));
     int count,nrequired;lp_id *ids=ids_of(PG_GETARG_ARRAYTYPE_P(0),&count),*required=ids_of(PG_GETARG_ARRAYTYPE_P(1),&nrequired);

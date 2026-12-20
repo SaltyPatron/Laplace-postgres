@@ -93,6 +93,9 @@ BEGIN
  OR EXISTS(SELECT FROM laplace_claims_each(keys,NULL,bits,'{}',3::smallint,'{}'::blake3[]))
  OR (SELECT count(*) FROM laplace_claims_each(keys,NULL,bits,'{}',3::smallint,NULL::blake3[]))<>12
  OR (SELECT count(*) FROM laplace_claims_each(keys,1,bits,'{}',1::smallint,ARRAY[c]))<>2
+ OR (SELECT count(*) FROM laplace_claims_each(
+        ARRAY(SELECT pg_temp.leaf(i) FROM generate_series(1000,1600) i)||keys,
+        NULL,bits,'{}',3::smallint,ARRAY[b,c]))<>6
  OR (SELECT count(*) FROM laplace_claims_each(keys,NULL,bits,'{}',3::smallint,
         ARRAY(SELECT pg_temp.leaf(i) FROM generate_series(1000,1600) i)||ARRAY[c]))<>3 THEN
   RAISE EXCEPTION 'Native indexed middle selection lost union, endpoint/RLE qualification, complete operand windows or fan';

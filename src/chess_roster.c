@@ -1537,7 +1537,7 @@ Datum laplace_chess_continuations(PG_FUNCTION_ARGS)
             sctx.child_idx = i;
             sctx.collected = 0;
             lp_pg_gin_scan_container_rows(phys, id_col, want_map, 3,
-                                          req_map, false, 0, NULL, sctx.claim_bits, false,
+                                          req_map, false, 0, NULL, lp_pg_gin_low_mask(sctx.claim_bits), false,
                                           0, 4, 6, chess_cont_gin_visit, &sctx);
             lp_idmap_free(want_map);
         }

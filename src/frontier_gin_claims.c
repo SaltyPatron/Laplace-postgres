@@ -16,7 +16,7 @@ typedef struct {
     size_t window,pending,bytes_pending;
     bool selecting,defer_path,rank_edges;
     double k, per_hop;
-    int floor,single_floor,endpoint;int64 arity;lp_mask bits;
+    int floor,single_floor,endpoint;int64 arity;lp_mask256 bits;
     AttrNumber id,path,tier,mask,standing[4];MemoryContext tuple_context;
     lp_pg_claim_visit visit;void *visit_context;
 } ClaimRead;
@@ -41,7 +41,7 @@ static bool claim_nominate(TupleTableSlot *slot,void *context)
 {
     ClaimRead *read=context;bool missing;Datum value=slot_getattr(slot,read->mask,&missing);
     if(missing)ereport(ERROR,(errmsg("Native claim mask is null")));
-    if((lp_pg_phys_mask_w0(value)&read->bits)!=read->bits)return true;
+    if(!lp_pg_gin_mask_matches(value,&read->bits))return true;
     value=slot_getattr(slot,read->tier,&missing);
     if(missing)ereport(ERROR,(errmsg("Native claim tier is null")));
     int tier=DatumGetInt16(value);
@@ -331,7 +331,7 @@ void lp_pg_ranked_edges(const lp_id *ids, int count, int64 prefix, const PgEdgeQ
     if (!count || (q->scoped && !q->nwitnesses) || (q->middle && !q->nmiddle)) return;
     ClaimRead read={
         .each=true,.limit=(uint64)prefix,.endpoint=q->directed?1:3,.arity=3,
-        .bits=lp_pg_kind_mask(LP_KIND_CLAIM),.rank_edges=true,.k=q->k,.per_hop=q->per_hop,
+        .bits=lp_pg_gin_low_mask(lp_pg_kind_mask(LP_KIND_CLAIM)),.rank_edges=true,.k=q->k,.per_hop=q->per_hop,
         .has_scope=q->scoped,.witnesses=q->witnesses,.nwitnesses=q->nwitnesses,.idarr=q->idarr,
         .refuse=(lp_id *)q->refuse,.nrefuse=q->nrefuse,.include=(lp_id *)q->middle,.ninclude=q->nmiddle,
         .visit=visit,.visit_context=ctx
@@ -357,7 +357,7 @@ void lp_pg_claims_each_scoped_direct(const lp_id *ids,int count,int64 fan,lp_mas
     if(opposite && endpoint!=1 && endpoint!=2)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("Native opposite endpoint requires first or last endpoint selection")));
     ClaimRead read={
-        .each=true,.limit=fan<0?UINT64_MAX:(uint64)fan,.endpoint=endpoint,.arity=arity,.bits=bits,
+        .each=true,.limit=fan<0?UINT64_MAX:(uint64)fan,.endpoint=endpoint,.arity=arity,.bits=lp_pg_gin_low_mask(bits),
         .has_scope=has_scope,.witnesses=witnesses,.nwitnesses=nwitnesses,.idarr=idarr,
         .refuse=(lp_id *)refuse,.nrefuse=nrefuse,.include=(lp_id *)include,.ninclude=ninclude,
         .visit=visit,.visit_context=context
@@ -399,7 +399,7 @@ static Datum read_claims(FunctionCallInfo fcinfo,bool each)
         if(limit<0)ereport(ERROR,(errcode(ERRCODE_INVALID_ROW_COUNT_IN_LIMIT_CLAUSE),errmsg("Native claim fan must not be negative")));
         read.limit=(uint64)limit;if(!limit){if(scope_ids)pfree(scope_ids);return (Datum)0;}
     }
-    if(!lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(2),&read.bits)){if(scope_ids)pfree(scope_ids);return (Datum)0;}
+    lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(2),&read.bits);
     int count;lp_id *ids=ids_of(PG_GETARG_ARRAYTYPE_P(0),&count);
     read.refuse=ids_of(PG_GETARG_ARRAYTYPE_P(3),&read.nrefuse);
     if(!count){pfree(ids);pfree(read.refuse);if(scope_ids)pfree(scope_ids);return (Datum)0;}
@@ -429,11 +429,9 @@ void lp_pg_scan_claims_by_mask(lp_mask bits, lp_pg_path_visit visit, void *conte
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
             errmsg("Native containment requires exact GIN search (gin_fuzzy_search_limit=0)")));
 
-    Datum mask_values[64];
-    int nbits = 0;
-    for (int bit = 0; bit < 64; bit++) {
-        if (bits & (UINT64_C(1) << bit)) mask_values[nbits++] = Int16GetDatum((int16)bit);
-    }
+    lp_mask256 required = lp_pg_gin_low_mask(bits);
+    Datum mask_values[LP_MASK256_BITS];
+    int nbits = lp_pg_mask256_keys(&required, mask_values);
     ArrayType *mask_keys = construct_array(mask_values, nbits, INT2OID, 2, true, TYPALIGN_SHORT);
 
     const Oid *parts = NULL;

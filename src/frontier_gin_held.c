@@ -225,7 +225,7 @@ void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk,
             Relation parent=lp_pg_read_parent(target,&column,selected,lengthof(selected));
             walk.id=get_attnum(target,"entity");walk.path=get_attnum(target,"path");walk.mask=get_attnum(target,"mask");
             uint64 h_cap=cap>=0?((UINT64_C(3)<<60)|((uint64)cap+1)):0;
-            lp_pg_gin_scan_container_rows(parent,column,walk.keys,3,NULL,false,0,NULL,0,false,h_cap,-1,-1,held_first,&walk);
+            lp_pg_gin_scan_container_rows(parent,column,walk.keys,3,NULL,false,0,NULL,(lp_mask256){0},false,h_cap,-1,-1,held_first,&walk);
             table_close(parent,NoLock);
             for(int i=0;i<count && i<64;i++){
                 HeldKey *key=lp_idmap_lookup(walk.keys,ids+i);

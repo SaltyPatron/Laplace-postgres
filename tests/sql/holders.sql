@@ -16,13 +16,21 @@ SELECT id,laplace_coord(label),laplace_hilbert(label) FROM holder_fixture;
 INSERT INTO physicality(entity,tier,path,mask)
 SELECT f.id,laplace_tier(f.label),laplace_path(ARRAY[
  pg_temp.leaf(ascii(substr(f.label,1,1))),pg_temp.leaf(ascii(substr(f.label,2,1)))]),
- CASE WHEN f.claim THEN laplace_mask_slot('kind','claim') ELSE 0::bigint END
+ CASE WHEN f.label='ab' THEN
+      laplace_mask256_merge(laplace_mask256_slot('kind','claim'),
+      laplace_mask256_merge(laplace_mask256_slot('chess_phase','opening'),
+      laplace_mask256_merge(laplace_mask256_slot('chess_black','b_material_ahead'),
+      laplace_mask256_merge(laplace_mask256_slot('chess_variant','standard'),
+      laplace_mask256_merge(laplace_mask256_slot('math_form','linear'),
+                            laplace_mask256_slot('math_domain','computability'))))))
+      WHEN f.claim THEN laplace_mask256_slot('kind','claim') ELSE 0::bigint::mask256 END
 FROM holder_fixture f;
 INSERT INTO consensus SELECT id,1550,60,0.06,7 FROM holder_fixture WHERE claim;
 DO $$
 DECLARE a blake3:=pg_temp.leaf(97); b blake3:=pg_temp.leaf(98); c blake3:=pg_temp.leaf(99);
         ab blake3:=(SELECT id FROM holder_fixture WHERE label='ab');
         keys blake3[]; before_scans bigint; after_scans bigint;
+        required_bits smallint[]:=ARRAY[0,64,127,128,192,239,64]::smallint[];
 BEGIN
  keys:=ARRAY[a,b,a,'00000000000000000000000000000000'::blake3];
  -- The two keys share one claim and each has its own other claim.
@@ -38,6 +46,25 @@ BEGIN
  ) THEN RAISE EXCEPTION 'batched claim frontier lost membership or duplicate ordinals'; END IF;
  SELECT coalesce(sum(seq_scan),0) INTO before_scans FROM pg_stat_xact_all_tables
  WHERE relid IN(SELECT inhrelid FROM pg_inherits WHERE inhparent='physicality'::regclass);
+ -- Governed slots across all four words. Repeated bit
+ -- requirements are idempotent, repeated request positions are independent.
+ IF (SELECT array_agg(entity) FROM laplace_containers(ARRAY[a],required_bits)) IS DISTINCT FROM ARRAY[ab]
+ OR (SELECT array_agg(ordinal ORDER BY ordinal) FROM laplace_holders(keys,'{}',true,-1::smallint,-1,1::smallint,required_bits,3::smallint)
+     WHERE entity=ab AND NOT hub) IS DISTINCT FROM ARRAY[1,2,3]::bigint[]
+ OR (SELECT count(*) FROM laplace_holders_with_standings(keys,'{}',true,-1::smallint,-1,1::smallint,required_bits,3::smallint)
+     WHERE entity=ab AND rating=1550 AND matches=7)<>3
+ OR (SELECT sum(claims) FROM laplace_holder_counts(keys,-1::smallint,1::smallint,required_bits,3::smallint)) IS DISTINCT FROM 3::numeric
+ OR (SELECT array_agg(i ORDER BY i) FROM laplace_claims_each(keys,NULL,required_bits,'{}',3::smallint))
+    IS DISTINCT FROM ARRAY[1,2,3]::bigint[]
+ OR EXISTS(SELECT FROM laplace_claims_each(keys,NULL,array_append(required_bits,238::smallint),'{}',3::smallint))
+ OR EXISTS(SELECT FROM laplace_containers(ARRAY[a],ARRAY[255]::smallint[])) THEN
+  RAISE EXCEPTION 'physicality GIN lost a mask word, an ordinal, or a standing';
+ END IF;
+ BEGIN
+  PERFORM laplace_containers(ARRAY[a],ARRAY[256]::smallint[]);
+  RAISE EXCEPTION 'out-of-range physicality bit was treated as no results';
+ EXCEPTION WHEN invalid_parameter_value THEN NULL;
+ END;
  IF (SELECT count(*) FROM laplace_holders(keys))<>5
  OR EXISTS(SELECT FROM laplace_holders(keys) WHERE ordinal<>0 OR hub)
  OR (SELECT count(*) FROM laplace_holders(keys,ARRAY[c]))<>2

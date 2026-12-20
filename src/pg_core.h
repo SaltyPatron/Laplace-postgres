@@ -30,6 +30,19 @@ const lp_perfcache *lp_pg_chess(bool required);
  * physicality.mask is pass-by-reference mask256 (32-byte plain). */
 static inline lp_mask lp_pg_entity_mask(Datum mask){ return (lp_mask)DatumGetInt64(mask); }
 static inline Datum lp_pg_entity_mask_sql(lp_mask value){ return Int64GetDatum((int64)value); }
+/* One encoding for GIN index entries and frontier query keys. */
+static inline int lp_pg_mask256_keys(const lp_mask256 *mask, Datum *keys)
+{
+    int count=0;
+    for(int w=0;w<LP_MASK256_WORDS;w++){
+        uint64 bits=mask->w[w];
+        while(bits){
+            keys[count++]=Int16GetDatum((int16)(w*LP_MASK_BITS+__builtin_ctzll(bits)));
+            bits&=bits-1;
+        }
+    }
+    return count;
+}
 static inline lp_mask256 lp_pg_phys_mask256(Datum mask){ return *(const lp_mask256 *)DatumGetPointer(mask); }
 static inline lp_mask lp_pg_phys_mask_w0(Datum mask){
     const lp_mask256 *m = (const lp_mask256 *)DatumGetPointer(mask);

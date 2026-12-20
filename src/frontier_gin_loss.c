@@ -144,10 +144,10 @@ void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
         /* Posting predictions are ranking inputs. Neither they nor the
          * child's tier establish absence of an outcome on a parent. */
         lp_pg_gin_scan_container_rows(parent, column, s.wanted, 3, NULL, false, 0, NULL,
-                                      s.bits, false, 0, -1, -1, loss_project, &s);
+                                      lp_pg_gin_low_mask(s.bits), false, 0, -1, -1, loss_project, &s);
         s.bits = 0;
         lp_pg_gin_scan_container_rows(parent, column, s.wanted, 3, NULL, false, 0, NULL,
-                                      0, true, 0, -1, -1, loss_project, &s);
+                                      (lp_mask256){0}, true, 0, -1, -1, loss_project, &s);
         tuplesort_performsort(s.sort);
         MemoryContextSwitchTo(buf);
         lp_id last = {0};

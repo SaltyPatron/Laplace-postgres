@@ -1,5 +1,5 @@
-/* GIN over the 64-bit carrier mask (fixed 8-byte bigint) and highway bank bit/slot bindings.
- * Bit position i (0..63) corresponds directly to Native's uint64 bit i (1ULL << i). */
+/* GIN over entity bigint and physicality mask256. Both use absolute
+ * smallint posting keys. Compare whole fields for enumerated values. */
 #include "pg_core.h"
 #include "access/gin.h"
 #include "access/htup_details.h"
@@ -400,16 +400,7 @@ Datum laplace_mask256_extract_value(PG_FUNCTION_ARGS){
     int total = 0;
     for (int w = 0; w < LP_MASK256_WORDS; w++) total += __builtin_popcountll(m->w[w]);
     Datum *k = palloc(sizeof(Datum) * (total ? total : 1));
-    int c = 0;
-    for (int w = 0; w < LP_MASK256_WORDS; w++) {
-        uint64 v = m->w[w];
-        while (v) {
-            int bit = __builtin_ctzll(v);
-            k[c++] = Int16GetDatum((int16)(w * 64 + bit));
-            v &= v - 1u;
-        }
-    }
-    *n = c;
+    *n = lp_pg_mask256_keys(m, k);
     PG_RETURN_POINTER(k);
 }
 
