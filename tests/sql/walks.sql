@@ -112,11 +112,21 @@ BEGIN
  OR EXISTS(SELECT FROM laplace_pull(NULL::blake3[])) THEN
   RAISE EXCEPTION 'Native pull lost a middle, hop, node, refusal or empty bound';
  END IF;
- -- A one-edge page must not lose either branch, or the cheaper path to g.
- IF (SELECT array_agg(id ORDER BY ordinal) FROM laplace_pull(ARRAY[s],fan=>1)) IS DISTINCT FROM ARRAY[s,x,g,y]
- OR (SELECT claims FROM laplace_pull(ARRAY[s],ARRAY[g],fan=>1) WHERE goal) IS DISTINCT FROM ARRAY[sx,xg]
- OR (SELECT hub FROM laplace_pull(ARRAY[s],fan=>1) WHERE id=s) IS DISTINCT FROM true THEN
-  RAISE EXCEPTION 'pull page boundary lost a rated edge or failed to report overflow';
+ -- The requested strand count applies after filtering, across either direction.
+ -- At x, sx and xg have equal standings. Their IDs break the tie.
+ IF (SELECT array_agg(id ORDER BY ordinal) FROM laplace_pull(ARRAY[s],hops=>1,fan=>1))
+       IS DISTINCT FROM ARRAY[s,x]
+ OR (SELECT claim FROM laplace_pull(ARRAY[x],hops=>1,fan=>1) WHERE hops=1)
+       IS DISTINCT FROM LEAST(sx,xg)
+ OR (SELECT claim FROM laplace_pull(ARRAY[s],hops=>1,fan=>1,refuse=>ARRAY[r1]) WHERE hops=1)
+       IS DISTINCT FROM sy
+ OR (SELECT hub FROM laplace_pull(ARRAY[s],fan=>1) WHERE id=s) IS DISTINCT FROM true
+ OR (SELECT hub FROM laplace_pull(ARRAY[s],fan=>2) WHERE id=s) IS DISTINCT FROM false
+ OR (SELECT array_agg(id ORDER BY ordinal) FROM laplace_pull(ARRAY[s],fan=>NULL))
+       IS DISTINCT FROM ARRAY[s,x,g,y]
+ OR (SELECT claims FROM laplace_pull(ARRAY[s],ARRAY[g],fan=>NULL) WHERE goal)
+       IS DISTINCT FROM ARRAY[sx,xg] THEN
+  RAISE EXCEPTION 'pull lost a qualified strand, misordered a tie or misreported overflow';
  END IF;
  BEGIN PERFORM laplace_pull(ARRAY[s],ARRAY[g],nodes=>2); RAISE EXCEPTION 'unresolved goal silently omitted';
  EXCEPTION WHEN program_limit_exceeded THEN NULL; END;
@@ -191,10 +201,16 @@ BEGIN
  INSERT INTO consensus SELECT laplace_compose(parts),mu,rd,0.06,1000 FROM pull_graph;
  FOREACH risk IN ARRAY ARRAY[0.0,2.0,4.0] LOOP
   FOR horizon IN 1..5 LOOP
-   FOREACH width IN ARRAY ARRAY[1,2,3,64] LOOP
+   FOREACH width IN ARRAY ARRAY[0,1,2,3,64,NULL] LOOP
     IF EXISTS (
-      WITH RECURSIVE edges AS (
-        SELECT a,b,mu,rd FROM pull_graph UNION ALL SELECT b,a,mu,rd FROM pull_graph
+      WITH RECURSIVE strands AS (
+        SELECT a,b,mu,rd,laplace_compose(parts) AS claim FROM pull_graph
+        UNION ALL SELECT b,a,mu,rd,laplace_compose(parts) FROM pull_graph
+      ), ranked AS (
+        SELECT *,row_number() OVER (PARTITION BY a ORDER BY
+          laplace_confidence(mu,rd,risk) DESC,claim) AS pos FROM strands
+      ), edges AS (
+        SELECT * FROM ranked WHERE width IS NULL OR pos<=width
       ), paths(v,seen,cost) AS (
         SELECT 71,ARRAY[71],0::float8
         UNION ALL
@@ -212,16 +228,16 @@ BEGIN
           OR cardinality(chain)<>hops+1 OR cardinality(claims)<>hops
           OR chain[1]<>s OR chain[hops+1]<>actual.id
     ) THEN
-     RAISE EXCEPTION 'pull disagrees with exhaustive paths at k %, depth %, page %',risk,horizon,width;
+     RAISE EXCEPTION 'pull disagrees with exhaustive paths at k %, depth %, fan %',risk,horizon,width;
     END IF;
    END LOOP;
   END LOOP;
  END LOOP;
- IF (SELECT chain FROM laplace_pull(ARRAY[s],ARRAY[pg_temp.leaf(74)],2,1) WHERE goal)
+ IF (SELECT chain FROM laplace_pull(ARRAY[s],ARRAY[pg_temp.leaf(74)],2,NULL) WHERE goal)
      IS DISTINCT FROM ARRAY[s,pg_temp.leaf(73),pg_temp.leaf(74)]
- OR (SELECT chain FROM laplace_pull(ARRAY[s],ARRAY[pg_temp.leaf(76)],2,1) WHERE goal)
+ OR (SELECT chain FROM laplace_pull(ARRAY[s],ARRAY[pg_temp.leaf(76)],2,NULL) WHERE goal)
      IS DISTINCT FROM ARRAY[s,pg_temp.leaf(75),pg_temp.leaf(76)]
- OR EXISTS(SELECT FROM laplace_pull(ARRAY[s],ARRAY[pg_temp.leaf(74)],1,1) WHERE goal) THEN
+ OR EXISTS(SELECT FROM laplace_pull(ARRAY[s],ARRAY[pg_temp.leaf(74)],1,NULL) WHERE goal) THEN
     RAISE EXCEPTION 'lost a shorter arrival, a later winning edge or an explicit hop boundary';
  END IF;
 END $$;

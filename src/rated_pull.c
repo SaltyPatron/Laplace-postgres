@@ -28,6 +28,7 @@ typedef struct {
     pairingheap queue;
     lp_idmap *settled;
     PgEdgeQuery edges;
+    int64 fan; /* admitted strands per expanded ID, independent of fetch width */
     MemoryContext permanent;
 } Pull;
 
@@ -38,8 +39,8 @@ static int cheaper(const pairingheap_node *a, const pairingheap_node *b, void *u
     if (x->cost != y->cost) return x->cost < y->cost ? 1 : -1;
     if (x->hops != y->hops) return x->hops < y->hops ? 1 : -1;
     if (!!x->end != !!y->end) return x->end ? 1 : -1;
-    int cmp = memcmp(y->id.b, x->id.b, sizeof(lp_id));
-    if (!cmp) cmp = memcmp(y->claim.b, x->claim.b, sizeof(lp_id));
+    int cmp = memcmp(y->claim.b, x->claim.b, sizeof(lp_id));
+    if (!cmp) cmp = memcmp(y->id.b, x->id.b, sizeof(lp_id));
     return cmp;
 }
 
@@ -67,11 +68,13 @@ static void read_edge(const PgClaimHit *hit, void *ctx)
     if (!isfinite(cost) || cost < page->cost)
         ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE), errmsg("invalid ranked edge bound")));
     if (page->seen > page->end) {
+        /* R2: qualify before admission. Exactly one lookahead distinguishes
+         * a full fan from an omitted strand without admitting it. */
+        if (page->end == s->fan) { at->wide = true; return; }
         /* The extra row is a bound, never discarded evidence. Widening
          * geometrically avoids rescanning every previous prefix per edge. */
         int64 next = page->end > PG_INT64_MAX / 2 ? PG_INT64_MAX : page->end * 2;
-        defer_edges(s, at, page->end, next, cost);
-        at->wide = true;
+        defer_edges(s, at, page->end, Min(next,s->fan), cost);
         return;
     }
     Geo g = geo_of(hit->path);
@@ -98,23 +101,27 @@ static void read_edge(const PgClaimHit *hit, void *ctx)
  * leaves the remaining pages in the heap, ahead of equal-cost paths. */
 static void read_pages(Pull *s, PathStep *first, MemoryContext scratch)
 {
-    PathStep *pages[64] = {first};
-    lp_id ids[lengthof(pages)] = {first->id};
-    int n = 1;
-    while (n < (int)lengthof(pages) && !pairingheap_is_empty(&s->queue)) {
+    MemoryContext old = MemoryContextSwitchTo(scratch);
+    size_t window = frontier_window_ids();
+    lp_vec(PathStep *) pages = {0};
+    lp_vec(lp_id) ids = {0};
+    lp_push(&pages,first);
+    lp_push(&ids,first->id);
+    while (pages.n < window && !pairingheap_is_empty(&s->queue)) {
         PathStep *p = pairingheap_container(PathStep, link, pairingheap_first(&s->queue));
         if (p->cost != first->cost || p->end != first->end || p->hops != first->hops) break;
         pairingheap_remove_first(&s->queue);
-        pages[n] = p;
-        ids[n++] = p->id;
+        lp_push(&pages,p);
+        lp_push(&ids,p->id);
     }
-    PageRead read = {s, pages};
-    MemoryContext old = MemoryContextSwitchTo(scratch);
+    PageRead read = {s, pages.v};
     int64 prefix = first->end == PG_INT64_MAX ? first->end : first->end + 1;
-    lp_pg_ranked_edges(ids, n, prefix, &s->edges, read_edge, &read);
+    lp_pg_ranked_edges(ids.v, (int)ids.n, prefix, &s->edges, read_edge, &read);
+    for (size_t i = 0; i < pages.n; i++) pfree(pages.v[i]);
+    lp_vec_free(&ids);
+    lp_vec_free(&pages);
     MemoryContextSwitchTo(old);
     MemoryContextReset(scratch);
-    for (int i = 0; i < n; i++) pfree(pages[i]);
 }
 
 static void emit_path(FunctionCallInfo fcinfo, Tuplestorestate *ts, TupleDesc td, Oid el,
@@ -147,10 +154,16 @@ Datum laplace_pull(PG_FUNCTION_ARGS)
 {
     TupleDesc td;
     Tuplestorestate *ts = set_begin(fcinfo, "laplace_pull", &td);
-    if (PG_ARGISNULL(2) || PG_ARGISNULL(3) || PG_ARGISNULL(4) || PG_ARGISNULL(7) || PG_ARGISNULL(8))
+    if (PG_ARGISNULL(2) || PG_ARGISNULL(4) || PG_ARGISNULL(7) || PG_ARGISNULL(8))
         ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED), errmsg("pull controls cannot be null")));
     int32 hops = PG_GETARG_INT32(2);
-    int64 fan = PG_GETARG_INT64(3), nodes = PG_GETARG_INT64(4);
+    /* As in laplace_claims_each, explicit NULL admits all qualified edges.
+     * A positive fan asks about a smaller graph. Neither mode makes a
+     * broad vertex impassable. The first page can never need more than the
+     * requested output before duplicate paths and filters are considered.
+     * If it proves insufficient, read_edge queues the remaining prefix. */
+    int64 fan = PG_ARGISNULL(3) ? PG_INT64_MAX : PG_GETARG_INT64(3);
+    int64 nodes = PG_GETARG_INT64(4);
     double k = PG_GETARG_FLOAT8(7), tax = PG_GETARG_FLOAT8(8);
     if (hops < 0 || fan < 0 || nodes < 0 || !isfinite(k) || !isfinite(tax) || tax < 0)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("invalid pull controls")));
@@ -158,7 +171,8 @@ Datum laplace_pull(PG_FUNCTION_ARGS)
     int ns = 0, ng = 0;
     lp_id *seeds = ids_of(PG_GETARG_ARRAYTYPE_P(0), &ns);
     lp_id *goals = PG_ARGISNULL(1) ? NULL : ids_of(PG_GETARG_ARRAYTYPE_P(1), &ng);
-    Pull s = {.queue.ph_compare=cheaper, .permanent=CurrentMemoryContext};
+    int64 page = Min(fan, Min(nodes,(int64)frontier_window_ids()));
+    Pull s = {.fan=fan, .queue.ph_compare=cheaper, .permanent=CurrentMemoryContext};
     PgEdgeQuery *q = &s.edges;
     q->idarr = get_fn_expr_argtype(fcinfo->flinfo, 0);
     q->k = k;
@@ -201,7 +215,7 @@ Datum laplace_pull(PG_FUNCTION_ARGS)
                 }
             }
             if (fan && p->hops < hops)
-                defer_edges(&s, p, 0, fan, p->cost + tax);
+                defer_edges(&s, p, 0, page, p->cost + tax);
         }
         Oid el = get_element_type(q->idarr);
         for (size_t i = 0; i < result.n; i++) {

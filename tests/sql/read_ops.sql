@@ -1040,6 +1040,44 @@ BEGIN
       RAISE EXCEPTION 'laplace_search_code failed path filter or LCA unit realization: %', n_found;
     END IF;
 
+    -- Membership is checked before graph slots are spent. Only the final
+    -- eligible claim has witnesses, despite a competing high-rated prefix.
+    DECLARE
+      anchor blake3 := pg_temp.put_text(tag || 'graphsource');
+      terminal blake3 := pg_temp.put_text(tag || 'graphend');
+      eligible blake3 := pg_temp.put_node(ARRAY[anchor,w_hyp,terminal],c_mask);
+      composite blake3;
+      container blake3;
+      only_edge record;
+    BEGIN
+      FOR j IN 1..97 LOOP
+        cl := pg_temp.put_node(ARRAY[anchor,w_hyp,laplace_cp_id(5000+j)],c_mask);
+        INSERT INTO consensus VALUES (cl,2100+j,40,0.06,2);
+      END LOOP;
+      INSERT INTO consensus VALUES (eligible,1300,40,0.06,2);
+      INSERT INTO attestation(claim,witness,lineage,games,tokens,score,"position",trust)
+        VALUES (eligible,w_w1,NULL,1,1,1,1,NULL),(eligible,w_w2,NULL,1,1,1,1,NULL);
+      SELECT * INTO STRICT only_edge FROM public.laplace_graph_walk(
+          anchor,1,1,2,ARRAY['consensus'],NULL::smallint,NULL::smallint,2::bigint);
+      IF only_edge.claim_id IS DISTINCT FROM eligible OR only_edge.truncated THEN
+        RAISE EXCEPTION 'graph filtered out the only witnessed peer or reported false truncation';
+      END IF;
+
+      -- A run of scalar children cannot use a slot requested for a composition.
+      composite := pg_temp.put_node(ARRAY[terminal,w_w2]);
+      container := pg_temp.put_node(ARRAY(SELECT laplace_cp_id(6000+j) FROM generate_series(1,113) j)
+                                    || ARRAY[composite]);
+      SELECT * INTO STRICT only_edge FROM public.laplace_graph_walk(
+          container,1,1,2,ARRAY['path'],2::smallint,NULL::smallint,0::bigint);
+      IF only_edge.target_id IS DISTINCT FROM composite OR only_edge.ordinal<>114 OR only_edge.truncated THEN
+        RAISE EXCEPTION 'graph lost a late eligible child or its original placement';
+      END IF;
+      IF NOT EXISTS (SELECT FROM public.laplace_graph_walk(
+          container,1,1,2,ARRAY['path'],NULL::smallint,NULL::smallint,0::bigint) WHERE truncated) THEN
+        RAISE EXCEPTION 'graph failed to disclose an actual omitted child';
+      END IF;
+    END;
+
     -- Gauge-locked spectral anchors (lp_eigenmap -> lp_procrustes against S^3/B^4 entity.coord)
     SELECT count(*) INTO n_found FROM public.laplace_spectral_anchors(
       ARRAY[w_a, w_b, w_bridge, w_lex_word, w_fr_word, w_ili], 2, 128)

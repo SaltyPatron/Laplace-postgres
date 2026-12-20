@@ -13,7 +13,6 @@
 #define GF_PATH        4u
 #define GF_ALL         (GF_CONSENSUS | GF_ATTESTATION | GF_PATH)
 
-typedef lp_vec(lp_id) IdList;
 enum Lane { PEER, DOWN, TESTIMONY, UP, DETAIL, LANES };
 /* A property of this walk, never a tier on an entity. Entering an
  * unmarked constituent costs one descent. Coming back up from a glyph
@@ -23,7 +22,7 @@ typedef struct {
     bool collection;
 } Step;
 typedef struct {
-    IdList lane[LANES];
+    lp_idmap *lane[LANES];
     size_t cursor[LANES];
     int turn, used;
     Step step;
@@ -49,22 +48,15 @@ typedef struct {
     Tuplestorestate *rows;
 } Graph;
 
-static inline size_t lane_cap(const Graph *g)
-{
-    if (g->has_min_tier || g->has_max_tier) {
-        size_t expanded = (size_t)g->fan * 4u;
-        return expanded > 32u ? expanded : 32u;
-    }
-    return (size_t)g->fan;
-}
-
+/* Admission consumes fanout only after qualification and after checking the
+ * whole graph for duplicates. Any number of earlier proposals can fail either
+ * condition. An insertion-ordered set also preserves the first ranked offer. */
 static void offer(Graph *g, int i, enum Lane lane, lp_id id)
 {
     if (lp_idmap_find(g->nodes, &id) >= 0) return;
-    IdList *list = &g->next[i].lane[lane];
-    for (size_t k=0; k<list->n; k++) if (lp_id_eq(&list->v[k], &id)) return;
-    if (list->n >= lane_cap(g)) { g->partial = true; return; }
-    lp_push(list, id);
+    lp_idmap **list = &g->next[i].lane[lane];
+    if (!*list) *list = lp_idmap_new();
+    lp_idmap_put(*list, &id, NULL);
 }
 
 /* The input frontier is a slice of the admission order. */
@@ -111,30 +103,15 @@ static bool has_records(lp_path path)
     return false;
 }
 
-static bool has_semantic_records(lp_path path)
-{
-    size_t scan = path.n < 64 ? path.n : 64;
-    for (size_t k=0;k<scan;k++) if (semantic_role(lp_path_said(path,k))) return true;
-    return false;
-}
-
 static bool is_holds_vein(lp_path path)
 {
     bool has_holds = false, has_meta = false;
-    size_t scan = path.n < 64 ? path.n : 64;
-    for (size_t k=0;k<scan;k++) {
+    for (size_t k=0;k<path.n;k++) {
         uint32 r = lp_path_said(path,k);
         if (r == LP_SAID_HOLDS) has_holds = true;
         else if (r == LP_SAID_METADATA) has_meta = true;
     }
     return has_holds && !has_meta;
-}
-
-static bool has_metadata_role(lp_path path)
-{
-    size_t scan = path.n < 16 ? path.n : 16;
-    for (size_t k=0;k<scan;k++) if (lp_path_said(path,k)==LP_SAID_METADATA) return true;
-    return false;
 }
 
 static bool semantic_walk(const Graph *g)
@@ -148,36 +125,19 @@ static void branch_tuple(const lp_id *id,Datum path,Datum mask,void *ctx)
     if (lp_pg_phys_mask_w0(mask)&g->claim_bit) project_tuple(g,id,geo_of(path).p);
 }
 
-/* Nominate from both ends and across the interior. Sweep marked records
- * only when the path mixes them with literal vertices. No label reads.
- * The induced read retains actual placement order, including repetitions. */
+/* Rank the complete set of marked records. Unmarked details retain their
+ * stored order. The induced read emits every placement of an admitted ID. */
 static void branches(Graph *g,int i,lp_path path,bool collection)
 {
-    size_t fan=(size_t)g->fan;
     bool sem = semantic_walk(g);
     lp_idmap *candidate=lp_idmap_new();
-    for (size_t k=0;k<fan;k++) {
-        size_t at=(size_t)((uint64)k*path.n/fan);
-        size_t pos[]={at,k,path.n-1-k};
-        for (size_t j=0;j<lengthof(pos);j++) {
-            uint32 r = lp_path_said(path,pos[j]);
-            bool ok = sem ? semantic_role(r) : record_role(r);
-            if (!collection && !ok) continue;
-            lp_id child=lp_path_id(path,pos[j]);
+    for (size_t k=0;k<path.n;k++) {
+        uint32 role=lp_path_said(path,k);
+        lp_id child=lp_path_id(path,k);
+        if (collection || (sem ? semantic_role(role) : record_role(role)))
             lp_idmap_put(candidate,&child,NULL);
-        }
-    }
-    if (!collection) {
-        for (size_t k=0;k<path.n;k++) {
-            uint32 role=lp_path_said(path,k);
-            bool ok = sem ? semantic_role(role) : record_role(role);
-            if (ok && lp_idmap_count(candidate)<fan) {
-                lp_id child=lp_path_id(path,k);
-                lp_idmap_put(candidate,&child,NULL);
-            } else if (!ok && g->next[i].lane[DETAIL].n<fan)
-                offer(g,i,DETAIL,lp_path_id(path,k));
-            if (lp_idmap_count(candidate)>=fan && g->next[i].lane[DETAIL].n>=fan) break;
-        }
+        else
+            offer(g,i,DETAIL,child);
     }
     size_t n=lp_idmap_count(candidate);
     if (!n) {lp_idmap_free(candidate);return;}
@@ -189,7 +149,7 @@ static void branches(Graph *g,int i,lp_path path,bool collection)
     /* A long record can repeat one predicate thousands of times. Give
      * the other observed predicates a first turn, then fill by altitude.
      * No role is identified by spelling. Standing is checked in induced. */
-    if (!collection && n>fan) {
+    if (!collection && sem) {
         lp_idmap *predicates=lp_idmap_new();
         lp_pg_lookup_paths(lp_idmap_keys(candidate),n,true,branch_tuple,g);
         for (size_t k=0;k<n;k++) {
@@ -218,21 +178,13 @@ static void children(const lp_id *id, Datum path, Datum mask, void *ctx)
     if (claim) project_tuple(g,id,geo.p);
     size_t width=geo.p.n;
     bool sem = semantic_walk(g);
-    /* Anonymous LP_SAID_HOLDS storage-sharding buckets are internal storage veins,
-     * not semantic arteries. When consensus or attestation families are active,
-     * keep a small strided sample in DETAIL (capillary) so they never burn DOWN slots. */
+    /* Storage buckets retain detail priority, including the last member. */
     if (sem && is_holds_vein(geo.p)) {
-        size_t take = width < (size_t)g->fan ? width : (size_t)g->fan;
-        for (size_t k = 0; k < take; k++) {
-            size_t at = (width > take) ? (size_t)((uint64)k * width / take) : k;
-            offer(g, i, DETAIL, lp_path_id(geo.p, at));
-        }
-        if (width > take) g->partial = true;
+        for (size_t j=0; j<width; j++) offer(g,i,DETAIL,lp_path_id(geo.p,j));
         return;
     }
-    if (width>(size_t)g->fan && (n->step.collection || has_records(geo.p))) {
+    if (n->step.collection || has_records(geo.p)) {
         branches(g,i,geo.p,n->step.collection);
-        g->partial=true;
         return;
     }
     for (size_t j=0; j<width; j++) {
@@ -241,14 +193,6 @@ static void children(const lp_id *id, Datum path, Datum mask, void *ctx)
         bool structural = role_artery || n->step.collection ||
             (role==0 && n->witness) || (claim && (j==0 || j+1==geo.p.n));
         offer(g,i,structural ? DOWN : DETAIL,lp_path_id(geo.p,j));
-        /* A wide plain path has already been checked for marked roles.
-         * Do not probe every remaining literal against a full detail list. */
-        if (n->lane[DETAIL].n>=(size_t)g->fan &&
-            (n->lane[DOWN].n>=(size_t)g->fan ||
-             (width>(size_t)g->fan && !claim && !n->witness))) {
-            if (j+1<width) g->partial=true;
-            break;
-        }
     }
 }
 
@@ -266,7 +210,6 @@ static void parents(const PgHolderHit *hit,void *ctx)
     if (k<0 || k>=u->n || hit->hub) return;
     int i=u->map[k];
     if (i<0 || i>=g->n) return;
-    bool demote_detail = false;
     if (hit->path) {
         lp_path p=geo_of(hit->path).p;
         uint64 len=lp_path_len(p);
@@ -280,108 +223,43 @@ static void parents(const PgHolderHit *hit,void *ctx)
         if (semantic_walk(g)) {
             /* Skip anonymous LP_SAID_HOLDS storage-sharding veins when climbing UP. */
             if (is_holds_vein(p)) return;
-            /* Large flat plain-text documents (no metadata, no claim/record roles)
-             * belong at capillary priority so concise containers and trunks win UP. */
-            if (len > 256 && !has_metadata_role(p) && !has_semantic_records(p))
-                demote_detail = true;
         }
     }
-    if (g->family_mask & GF_PATH) offer(g,i,demote_detail ? DETAIL : UP,hit->entity);
+    if (g->family_mask & GF_PATH) offer(g,i,UP,hit->entity);
 }
 
-/* Seek candidate claim IDs below a registered source without materializing
- * the whole corpus. Follow the same stored role bits as the record reader:
- * LP_SAID_CLAIM and mask-flagged claim nodes fill s->claims; LP_SAID_RECORD
- * vertices descend into s->next AND are tracked separately in s->rec_claims
- * so wrapper AST records (Lean/TeX/Wikidata) never stop descent early while
- * directly-attested LP_SAID_RECORD corpora (e.g. ATOMIC10X) are also found.
- * Only a matching primary-index testimony row can admit a witness link. */
+/* Walk a source's stored record DAG once per distinct ID. A wrapper may be
+ * attested itself and contain other claims. Stop at claim leaves, then require
+ * the source's own testimony. Graph hops count edges, not storage wrappers. */
 typedef struct {
-    lp_idmap *next, *plain, *claims, *rec_claims;
+    lp_idmap *next, *visited, *claims;
     lp_mask claim_bit;
-    size_t fan, claim_cap, depth;
-    bool partial, collection;
+    const lp_id *root;
 } Seek;
+
 static void seek_path(const lp_id *id, Datum path, Datum mask, void *ctx)
 {
     Seek *s=ctx;
+    if (!lp_id_eq(id,s->root) && mask && (lp_pg_phys_mask_w0(mask) & s->claim_bit)) {
+        lp_idmap_put(s->claims,id,NULL);
+        return;
+    }
     Geo geo=geo_of(path);
-    /* If this descendant itself carries the claim kind bit, collect it directly
-     * and never descend into its surface text words or codepoints. */
-    if (s->depth > 0 && mask && (lp_pg_phys_mask_w0(mask) & s->claim_bit) != 0) {
-        if (lp_idmap_count(s->claims) < s->claim_cap)
-            lp_idmap_put(s->claims, id, NULL);
-        else
-            s->partial = true;
-        return;
-    }
     bool records=has_records(geo.p);
-    size_t width=geo.p.n;
-    if (s->collection && !records && width>s->fan) {
-        for (size_t j=0;j<s->fan;j++) {
-            if (lp_idmap_count(s->plain)>=s->fan) break;
-            lp_id child=lp_path_id(geo.p,(size_t)((uint64)j*width/s->fan));
-            lp_idmap_put(s->plain,&child,NULL);
-        }
-        s->partial=true;
-        return;
-    }
-    /* When marked record/claim/holds roles are present, collect only the marked
-     * vertex indices first so unmarked source-code lines (role == 0) never cause
-     * strided sampling to skip past actual LP_SAID_CLAIM vertices. */
-    if (records) {
-        size_t n_marked = 0;
-        for (size_t k = 0; k < width; k++) {
-            uint32 r = lp_path_said(geo.p, k);
-            if (record_role(r)) n_marked++;
-        }
-        if (n_marked > s->claim_cap) {
-            size_t *mpos = palloc_array(size_t, n_marked);
-            size_t m = 0;
-            for (size_t k = 0; k < width; k++) {
-                if (record_role(lp_path_said(geo.p, k))) mpos[m++] = k;
-            }
-            for (size_t j = 0; j < s->claim_cap; j++) {
-                size_t k = mpos[(size_t)((uint64)j * n_marked / s->claim_cap)];
-                uint32 role = lp_path_said(geo.p, k);
-                lp_id child = lp_path_id(geo.p, k);
-                if (role == LP_SAID_CLAIM) {
-                    if (lp_idmap_count(s->claims) < s->claim_cap) lp_idmap_put(s->claims, &child, NULL);
-                    else s->partial = true;
-                } else if (role == LP_SAID_RECORD) {
-                    if (lp_idmap_count(s->rec_claims) < s->claim_cap) lp_idmap_put(s->rec_claims, &child, NULL);
-                    if (lp_idmap_count(s->next) < s->fan) lp_idmap_put(s->next, &child, NULL);
-                    else s->partial = true;
-                } else {
-                    if (lp_idmap_count(s->next) < s->fan) lp_idmap_put(s->next, &child, NULL);
-                    else s->partial = true;
-                }
-            }
-            pfree(mpos);
-            s->partial = true;
-            return;
-        }
-    }
-    for (size_t k=0; k<width; k++) {
+    for (size_t k=0; k<geo.p.n; k++) {
         uint32 role=lp_path_said(geo.p,k);
         if (role==LP_SAID_METADATA || role==LP_SAID_VOICE || role==LP_SAID_TUPLE) continue;
         if (!role && records) continue;
         lp_id child=lp_path_id(geo.p,k);
-        if (role == LP_SAID_CLAIM) {
-            if (lp_idmap_count(s->claims) >= s->claim_cap) { s->partial = true; break; }
-            lp_idmap_put(s->claims, &child, NULL);
-        } else if (role == LP_SAID_RECORD) {
-            if (lp_idmap_count(s->rec_claims) < s->claim_cap) lp_idmap_put(s->rec_claims, &child, NULL);
-            if (lp_idmap_count(s->next) < s->fan) lp_idmap_put(s->next, &child, NULL);
-            else s->partial = true;
-        } else {
-            lp_idmap *dst = role ? s->next : s->plain;
-            if (lp_idmap_count(dst) >= s->fan) {
-                s->partial = true;
-                if (!records) break;
-            } else lp_idmap_put(dst, &child, NULL);
+        if (role==LP_SAID_CLAIM || role==LP_SAID_RECORD)
+            lp_idmap_put(s->claims,&child,NULL);
+        if (role!=LP_SAID_CLAIM) {
+            bool fresh;
+            lp_idmap_put(s->visited,&child,&fresh);
+            if (fresh) lp_idmap_put(s->next,&child,NULL);
         }
     }
+    geo_free(&geo);
 }
 
 static void seek_witness(const lp_id *id,const lp_id *lineage,double trust,void *ctx)
@@ -391,44 +269,45 @@ static void seek_witness(const lp_id *id,const lp_id *lineage,double trust,void 
     (void)lineage; (void)trust;
     if (i<0) return;
     g->next[i].witness=true;
-    size_t claim_cap = Max((size_t)g->fan * 4u, (size_t)48u);
-    Seek s={.claims=lp_idmap_new(),.rec_claims=lp_idmap_new(),.claim_bit=g->claim_bit,.fan=(size_t)g->fan,.claim_cap=claim_cap};
-    lp_idmap *level=lp_idmap_new(), *visited=lp_idmap_new();
+    Seek s={.claims=lp_idmap_new(),.visited=lp_idmap_new(),.root=id,.claim_bit=g->claim_bit};
+    lp_idmap *level=lp_idmap_new();
     lp_idmap_put(level,id,NULL);
-    for (size_t depth=0; depth<64 && lp_idmap_count(level) && lp_idmap_count(s.claims)<s.claim_cap; depth++) {
+    lp_idmap_put(s.visited,id,NULL);
+    while (lp_idmap_count(level)) {
         CHECK_FOR_INTERRUPTS();
-        s.depth=depth;
-        s.collection=depth==1;
         s.next=lp_idmap_new();
-        s.plain=lp_idmap_new();
         lp_pg_lookup_paths(lp_idmap_keys(level),lp_idmap_count(level),true,seek_path,&s);
-        for (size_t j=0;j<lp_idmap_count(s.plain);j++) {
-            if (lp_idmap_count(s.next)>=s.fan) {s.partial=true;break;}
-            lp_idmap_put(s.next,lp_idmap_key(s.plain,j),NULL);
-        }
-        lp_idmap_free(s.plain);
-        elog(DEBUG1,"Graph source: %zu candidates, %zu claims",lp_idmap_count(s.next),lp_idmap_count(s.claims));
         lp_idmap_free(level);
-        level=lp_idmap_new();
-        for (size_t j=0;j<lp_idmap_count(s.next);j++) {
-            const lp_id *child=lp_idmap_key(s.next,j);
-            bool fresh;
-            lp_idmap_put(visited,child,&fresh);
-            if (fresh) lp_idmap_put(level,child,NULL);
-        }
-        lp_idmap_free(s.next);
+        level=s.next;
     }
-    if (s.partial || lp_idmap_count(level)) g->partial=true;
-    for (size_t k = 0; k < lp_idmap_count(s.rec_claims); k++)
-        lp_idmap_put(s.claims, lp_idmap_key(s.rec_claims, k), NULL);
-    PgAttrRows a={0};
-    if (lp_idmap_count(s.claims) > 0)
-        lp_pg_read_attestation_pk(lp_idmap_keys(s.claims),(int)lp_idmap_count(s.claims),NULL,&a,NULL);
-    lp_idmap *verified = lp_idmap_new();
-    for (size_t k=0; k<a.n; k++) {
-        if (lp_id_eq(&a.v[k].trunk,id))
-            lp_idmap_put(verified, &a.v[k].claim, NULL);
+    lp_idmap_free(level);
+    lp_idmap_free(s.visited);
+
+    lp_idmap *verified=lp_idmap_new(), *roots=lp_idmap_new();
+    lp_idmap_put(roots,id,NULL);
+    /* work_mem sizes one PK lookup batch. Every claim enters exactly one
+     * batch and verified IDs share one set across all batches. */
+    size_t batch=frontier_window_ids();
+    for (size_t start=0; start<lp_idmap_count(s.claims); ) {
+        CHECK_FOR_INTERRUPTS();
+        size_t count=Min(batch,lp_idmap_count(s.claims)-start);
+        PgAttrRows a={0};
+        lp_pg_read_attestation_pk(lp_idmap_keys(s.claims)+start,(int)count,roots,&a,NULL);
+        for (size_t k=0;k<a.n;k++) lp_idmap_put(verified,&a.v[k].claim,NULL);
+        lp_vec_free(&a);
+        start+=count;
     }
+    lp_idmap_free(roots);
+    /* PK results arrive in partition order. Replay discovery order so
+     * work_mem cannot influence which qualifying claim gets a slot. */
+    lp_idmap *matches=verified;
+    verified=lp_idmap_new();
+    for (size_t k=0;k<lp_idmap_count(s.claims);k++) {
+        const lp_id *claim=lp_idmap_key(s.claims,k);
+        if (lp_idmap_find(matches,claim)>=0) lp_idmap_put(verified,claim,NULL);
+    }
+    lp_idmap_free(matches);
+    lp_idmap_free(s.claims);
     size_t nv = lp_idmap_count(verified);
     if (nv > 0) {
         /* Project verified claims and give each distinct predicate a first turn
@@ -450,8 +329,6 @@ static void seek_witness(const lp_id *id,const lp_id *lineage,double trust,void 
             offer(g, i, TESTIMONY, *lp_idmap_key(verified, k));
     }
     lp_idmap_free(verified);
-    lp_vec_free(&a);
-    lp_idmap_free(visited);lp_idmap_free(level);lp_idmap_free(s.rec_claims);lp_idmap_free(s.claims);
 }
 
 typedef struct {
@@ -539,18 +416,15 @@ static void discover(Graph *g)
     }
     if (n_up>0 && (g->family_mask & GF_PATH)) {
         UpCtx u={.g=g,.map=up_map,.n=n_up};
-        int64 holder_fan = (g->has_min_tier || g->has_max_tier)
-            ? Max((int64)g->fan * 4, (int64)32)
-            : (int64)g->fan + 1;
-        lp_pg_preview_holders(up_ids,n_up,holder_fan,parents,&u);
+        /* A preview can consist entirely of tuples or visited parents. */
+        lp_pg_holders_direct(up_ids,n_up,NULL,0,true,-1,-1,3,0,0,parents,&u);
     }
     if (n_up>0 && (g->family_mask & GF_CONSENSUS)) {
         PeerCtx pc={.g=g,.map=up_map,.n=n_up};
-        int64 claim_fan = (g->has_min_tier || g->has_max_tier || g->min_witnesses > 0)
-            ? Max((int64)g->fan * 6, (int64)64)
-            : Max((int64)g->fan * 2, (int64)24);
-        lp_pg_claims_each_direct(up_ids, n_up, claim_fan, g->claim_bit,
-                                 NULL, 0, 0, NULL, 0, 0, NULL, 0,
+        /* Only first/last endpoints can be peers. No raw claim prefix
+         * proves sufficiency under witness, tier and distinct-peer filters. */
+        lp_pg_claims_each_direct(up_ids, n_up, -1, g->claim_bit,
+                                 NULL, 0, 3, NULL, 0, 0, NULL, 0,
                                  claim_peer_hit, &pc);
         if (pc.hits.n > 1)
             lp_sort(pc.hits.v, pc.hits.n, sizeof(PeerHit), peer_hit_order);
@@ -648,9 +522,9 @@ static void filter_tiers(Graph *g)
     lp_idmap *cands = lp_idmap_new();
     for (int i = 0; i < g->n; i++) {
         for (int l = 0; l < LANES; l++) {
-            IdList *list = &g->next[i].lane[l];
-            for (size_t k = 0; k < list->n; k++)
-                lp_idmap_put(cands, &list->v[k], NULL);
+            lp_idmap *list = g->next[i].lane[l];
+            for (size_t k = 0; k < lp_idmap_count(list); k++)
+                lp_idmap_put(cands, lp_idmap_key(list,k), NULL);
         }
     }
     size_t nc = lp_idmap_count(cands);
@@ -665,18 +539,19 @@ static void filter_tiers(Graph *g)
     }
     for (int i = 0; i < g->n; i++) {
         for (int l = 0; l < LANES; l++) {
-            IdList *list = &g->next[i].lane[l];
-            size_t out = 0;
-            for (size_t k = 0; k < list->n; k++) {
-                int64 at = lp_idmap_find(cands, &list->v[k]);
+            lp_idmap *list = g->next[i].lane[l];
+            if (!list) continue;
+            lp_idmap *kept=lp_idmap_new();
+            for (size_t k = 0; k < lp_idmap_count(list); k++) {
+                int64 at = lp_idmap_find(cands, lp_idmap_key(list,k));
                 int16 t = (at >= 0) ? tiers[at] : -1;
                 if (t < 0) continue;
                 if (g->has_min_tier && t < g->min_tier) continue;
                 if (g->has_max_tier && t > g->max_tier) continue;
-                if (out >= (size_t)g->fan) { g->partial = true; break; }
-                list->v[out++] = list->v[k];
+                lp_idmap_put(kept,lp_idmap_key(list,k),NULL);
             }
-            list->n = out;
+            lp_idmap_free(list);
+            g->next[i].lane[l]=kept;
         }
     }
     pfree(tiers);
@@ -687,18 +562,17 @@ static const enum Lane artery_schedule[] = { PEER, PEER, TESTIMONY, DOWN, PEER, 
 
 static bool advance(Graph *g, Neighbors *n, int hop, int descents)
 {
-    (void)hop;
     if (descents == n->step.descents) {
         const int nsched = (int)lengthof(artery_schedule);
         for (int t = 0; t < nsched; t++) {
             int slot = n->turn % nsched;
             n->turn = (slot + 1) % nsched;
             enum Lane lane = artery_schedule[slot];
-            IdList *ids = &n->lane[lane];
-            while (n->cursor[lane] < ids->n) {
-                const lp_id *id = &ids->v[n->cursor[lane]++];
+            lp_idmap *ids = n->lane[lane];
+            while (n->cursor[lane] < lp_idmap_count(ids)) {
+                const lp_id *id = lp_idmap_key(ids,n->cursor[lane]++);
                 if (lp_idmap_find(g->nodes, id) >= 0) continue;
-                if (n->used >= g->fan) { g->partial = true; return false; }
+                if (n->used >= g->fan || lp_idmap_count(g->nodes) >= (size_t)g->limit) { g->partial = true; return false; }
                 *(Step *)lp_idmap_get(g->nodes, id, NULL) = (Step){
                     .hop = hop, .descents = descents, .collection = n->witness && lane == DOWN
                 };
@@ -709,11 +583,11 @@ static bool advance(Graph *g, Neighbors *n, int hop, int descents)
         return false;
     }
     if (descents == n->step.descents + 1) {
-        IdList *ids = &n->lane[DETAIL];
-        while (n->cursor[DETAIL] < ids->n) {
-            const lp_id *id = &ids->v[n->cursor[DETAIL]++];
+        lp_idmap *ids = n->lane[DETAIL];
+        while (n->cursor[DETAIL] < lp_idmap_count(ids)) {
+            const lp_id *id = lp_idmap_key(ids,n->cursor[DETAIL]++);
             if (lp_idmap_find(g->nodes, id) >= 0) continue;
-            if (n->used >= g->fan) { g->partial = true; return false; }
+            if (n->used >= g->fan || lp_idmap_count(g->nodes) >= (size_t)g->limit) { g->partial = true; return false; }
             *(Step *)lp_idmap_get(g->nodes, id, NULL) = (Step){
                 .hop = hop, .descents = descents, .collection = false
             };
@@ -727,11 +601,11 @@ static bool advance(Graph *g, Neighbors *n, int hop, int descents)
 static void walk(Graph *g,int hops)
 {
     int start=0;
-    for (int hop=1; hop<=hops; hop++) {
+    for (int64 layer=1; layer<=hops; layer++) {
+        int hop=(int)layer;
         CHECK_FOR_INTERRUPTS();
         int end=(int)lp_idmap_count(g->nodes);
         if (end==start) break;
-        if (end>=g->limit) {g->partial=true;break;}
         g->n=end-start;
         g->front=(lp_id *)lp_idmap_keys(g->nodes)+start;
         g->next=palloc0_array(Neighbors,g->n);
@@ -753,29 +627,21 @@ static void walk(Graph *g,int hops)
         pfree(tiers);
         discover(g);
         filter_tiers(g);
-        /* Round-robin by frontier node and direction. Leave space for the
-         * remaining requested layers when breadth exceeds the node budget. */
-        int room=g->limit-end;
-        int budget=hop==1 ? room : (int)(((int64)room+hops-hop)/(hops-hop+1));
-        for (int d=low;d<=high && budget>0;d++) {
-            int before=budget;
+        /* Breadth first. Reserving slots for hypothetical deeper layers
+         * loses siblings when those layers are empty. advance() checks a
+         * real unseen candidate before reporting an exhausted bound. */
+        for (int d=low;d<=high;d++) {
             bool more=true;
-            while (more && budget>0) {
+            while (more) {
                 more=false;
-                for (int i=0;i<g->n && budget>0;i++) {
-                    if (advance(g,&g->next[order[i].index],hop,d)) {budget--;more=true;}
-                }
+                for (int i=0;i<g->n;i++)
+                    if (advance(g,&g->next[order[i].index],hop,d)) more=true;
             }
-            if (!budget && more) g->partial=true;
-            /* At hop 1, arteries (d=0) fill first and DETAIL (d=1) only uses
-             * remaining unused fanout. At deeper hops, once arteries saturate
-             * or truncate, preserve budget for the next hop instead of expanding
-             * capillaries or storage-shard veins. */
-            if (hop > 1 && g->partial && budget < before && hop < hops) break;
         }
         for (int i=0; i<g->n; i++)
-            for (int j=0; j<LANES; j++) lp_vec_free(&g->next[i].lane[j]);
+            for (int j=0; j<LANES; j++) lp_idmap_free(g->next[i].lane[j]);
         pfree(order);pfree(g->next);
+        if (g->partial && lp_idmap_count(g->nodes)>=(size_t)g->limit) break;
         start=end;
     }
 }
