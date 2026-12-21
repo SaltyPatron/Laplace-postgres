@@ -38,6 +38,14 @@ typedef struct {
     uint32 *saids;
     int32 n;
 } InspPath;
+
+/* The unmarked file header can precede thousands of tagged annotation
+ * tuples. Those belong to individual records and cannot name the file. */
+static int32 file_fields(const InspPath *p)
+{
+    return p->n > 1 && !p->saids[0] && p->saids[1] == LP_SAID_TUPLE ? 1 : p->n;
+}
+
 typedef struct {
     lp_idmap *map;
     MemoryContext ctx;
@@ -111,8 +119,8 @@ void lp_pg_file_metadata(const lp_id *ids, int n, PgFileMetadata *out)
             lp_push(&level, header->record);
         }
 
-        /* A packaging layer is [record, [packaging, ...]]. Follow every layer.
-         * Acyclic chains cannot exceed the number of distinct records visited. */
+        /* The file record precedes packaging and per-record metadata.
+         * Content-defined blocks can nest it under several first children. */
         for (size_t depth = 0; level.n > 0; depth++) {
             CHECK_FOR_INTERRUPTS();
             if (depth > lp_idmap_count(pmap))
@@ -124,7 +132,8 @@ void lp_pg_file_metadata(const lp_id *ids, int n, PgFileMetadata *out)
             for (size_t i = 0; i < nl; i++) {
                 const InspPath *rp = (const InspPath *)lp_idmap_lookup(pmap, &level.v[i]);
                 if (!rp) continue;
-                for (int32 k = 0; k < rp->n; k++) {
+                int32 fields = file_fields(rp);
+                for (int32 k = 0; k < fields; k++) {
                     if (lp_idmap_find(pmap, &rp->parts[k]) < 0)
                         lp_push(&kv_nodes, rp->parts[k]);
                 }
@@ -143,7 +152,8 @@ void lp_pg_file_metadata(const lp_id *ids, int n, PgFileMetadata *out)
                 if (!rp || rp->n <= 0) continue;
                 bool wrapped = false;
                 /* A one-field record collapses to the pair itself. */
-                for (int32 k = -1; k < rp->n; k++) {
+                int32 fields = file_fields(rp);
+                for (int32 k = -1; k < fields; k++) {
                     const InspPath *kv = k < 0 ? rp : lp_idmap_lookup(pmap, &rp->parts[k]);
                     if (!kv || kv->n != 2) continue;
                     if (lp_id_eq(&kv->parts[0], &k_pathname) && !st[i].has_pathname) {
@@ -159,7 +169,8 @@ void lp_pg_file_metadata(const lp_id *ids, int n, PgFileMetadata *out)
                         wrapped = true;
                     }
                 }
-                if (wrapped && !st[i].has_pathname && !st[i].has_filename) {
+                if ((wrapped || !rp->saids[0]) &&
+                    !st[i].has_pathname && !st[i].has_filename && !st[i].has_syntax) {
                     st[i].record = rp->parts[0];
                     st[i].has_record = true;
                     lp_push(&level, st[i].record);
