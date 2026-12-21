@@ -34,6 +34,7 @@ typedef struct {
 } RelationParts;
 typedef struct {
     lp_idmap *nodes, *projections, *standing, *counts, *retired, *expanded;
+    lp_idmap *assignments;
     lp_id *front;
     int n, fan, limit;
     uint32 family_mask;
@@ -351,6 +352,7 @@ typedef struct {
     lp_id claim;
     lp_id peer;
     RelationParts parts;
+    bool assignment;
     double confidence;
     int64 matches;
     PgStandingEntry standing;
@@ -392,6 +394,8 @@ static void claim_peer_hit(const PgClaimHit *hit, void *context)
     ph->parts.subject = subject;
     ph->parts.object = object;
     ph->parts.binary = (len == 2);
+    ph->assignment = len == 2 && lp_id_eq(&subject,anchor) &&
+                     lp_pg_intrinsic_assignment(&object,hit->mask);
     if (len == 3) ph->parts.predicate = lp_path_id(p, lp_path_run(p, 0) > 1 ? 0 : 1);
     else memset(&ph->parts.predicate, 0, sizeof(lp_id));
     lp_rating r = { hit->rating, hit->deviation, hit->volatility };
@@ -503,6 +507,7 @@ static void discover(Graph *g)
             }
             *(RelationParts *)lp_idmap_get(g->projections, &ph->claim, NULL) = ph->parts;
             *(PgStandingEntry *)lp_idmap_get(g->standing, &ph->claim, NULL) = ph->standing;
+            if (ph->assignment) lp_idmap_put(g->assignments,&ph->peer,NULL);
             eligible[k] = true;
         }
         if (pc.hits.n > 0) {
@@ -512,6 +517,12 @@ static void discover(Graph *g)
                 for (size_t k = 0; k < pc.hits.n; k++) {
                     if (!eligible[k]) continue;
                     const PeerHit *ph = &pc.hits.v[k];
+                    /* Preserve a genuinely relational route to a value that
+                     * is also assigned as a property by a different claim. */
+                    if(!ph->assignment){
+                        bool *linked=lp_idmap_lookup(g->assignments,&ph->peer);
+                        if(linked)*linked=true;
+                    }
                     if (round < 3) {
                         if (!pred_seen[ph->front_idx])
                             pred_seen[ph->front_idx] = lp_idmap_sized(sizeof(int));
@@ -617,8 +628,11 @@ static bool advance(Graph *g, Neighbors *n, int hop, int descents)
                 const lp_id *id = lp_idmap_key(ids,n->cursor[lane]++);
                 if (lp_idmap_find(g->nodes, id) >= 0) continue;
                 if (n->used >= g->fan || lp_idmap_count(g->nodes) >= (size_t)g->limit) { g->partial = true; return false; }
+                /* Keep a mask-confirmed property and its edge. The reverse
+                 * set of all bearers does not follow from that assignment. */
+                const bool *linked=lane==PEER ? lp_idmap_lookup(g->assignments,id) : NULL;
                 *(Step *)lp_idmap_get(g->nodes, id, NULL) = (Step){
-                    .hop = hop, .descents = descents, .collection = n->witness && lane == DOWN
+                    .hop = hop, .descents = descents+(linked && !*linked), .collection = n->witness && lane == DOWN
                 };
                 n->used++;
                 return true;
@@ -669,6 +683,7 @@ static void walk(Graph *g,int hops)
         }
         lp_sort(order,g->n,sizeof(Branch),branch_order);
         pfree(tiers);
+        g->assignments=lp_idmap_sized(sizeof(bool));
         discover(g);
         filter_tiers(g);
         /* Breadth first. Reserving slots for hypothetical deeper layers
@@ -684,6 +699,7 @@ static void walk(Graph *g,int hops)
         }
         for (int i=0; i<g->n; i++)
             for (int j=0; j<LANES; j++) lp_idmap_free(g->next[i].lane[j]);
+        lp_idmap_free(g->assignments);
         pfree(order);pfree(g->next);
         if (g->partial && lp_idmap_count(g->nodes)>=(size_t)g->limit) break;
         start=end;

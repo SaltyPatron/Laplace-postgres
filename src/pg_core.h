@@ -24,6 +24,7 @@ const lp_tier0_record *lp_pg_tier0(void);
 lp_text *lp_pg_text_context(void);
 const lp_layout *lp_pg_flags(void);
 const lp_highway *lp_pg_highway(void);
+bool lp_pg_intrinsic_assignment(const lp_id *target,lp_mask mask);
 /* The chess perf-cache laplace.chess names; required: an error rather than NULL when none is configured or there. */
 const lp_perfcache *lp_pg_chess(bool required);
 /* Typed mask accessors: entity.mask is pass-by-value bigint (64-bit),

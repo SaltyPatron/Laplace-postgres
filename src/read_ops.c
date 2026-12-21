@@ -216,6 +216,14 @@ void lp_pg_ro_standing_merge_close(StandingMerge *m)
 
 /* ---------------------------------------------------------------- strand & witness helpers */
 
+bool lp_pg_intrinsic_assignment(const lp_id *target,lp_mask mask)
+{
+    int32_t slot;
+    const lp_bank *bank=lp_highway_bank_of(lp_pg_highway(),target,&slot);
+    return bank && slot>=0 && !strcmp(bank->carrier,"entity") &&
+           lp_mask_has(mask,bank,(uint32)slot);
+}
+
 void lp_pg_ro_strand_hit(const PgClaimHit *hit, void *context)
 {
     RfStrandCollect *c = context;
@@ -250,13 +258,7 @@ void lp_pg_ro_strand_hit(const PgClaimHit *hit, void *context)
     /* Only a directed binary assignment to an entity bank slot, confirmed
      * by the carrier's own mask, establishes an intrinsic property. The
      * same object in a predicate-bearing claim remains a participant. */
-    s->assignment=false;
-    if (s->outbound && claim.arity==2) {
-        int32_t slot;
-        const lp_bank *bank=lp_highway_bank_of(lp_pg_highway(),&s->target,&slot);
-        s->assignment=bank && slot>=0 && !strcmp(bank->carrier,"entity") &&
-                      lp_mask_has(hit->mask,bank,(uint32)slot);
-    }
+    s->assignment=s->outbound && claim.arity==2 && lp_pg_intrinsic_assignment(&s->target,hit->mask);
     s->lang_tier = 1;
 }
 
