@@ -29,6 +29,8 @@
 
 typedef struct { uint64 epoch, held[2]; int head; } HolderKey;
 typedef struct { uint64 epoch[2], sent[2], nom_epoch[2], nominated[2]; int head, floor; } ClaimKey;
+bool lp_pg_scope_candidates(Relation paths,const lp_id *operands,int count,
+                            const lp_id *scope,int nscope,PresenceKey **result,size_t *size);
 typedef bool (*ContainerVisit)(TupleTableSlot *slot, void *context);
 void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
                          const lp_id *scope, int nscope, double *contrast);

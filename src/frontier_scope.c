@@ -1,0 +1,169 @@
+/* Two equivalent access paths for scoped claims. For a common endpoint
+ * it can be cheaper to start at the authorized witnesses. The candidate
+ * superset must cover both sources used by lp_pg_read_claim_evidence:
+ * published testimony (even outside the witness graph), plus the asserted
+ * descendants of a registered witness. Only the normal claim reader can
+ * qualify an endpoint or solve its standing. */
+#include "frontier_gin_internal.h"
+#include "utils/fmgroids.h"
+
+typedef struct {
+    lp_idmap *nodes, *claims;
+    const lp_tier0_record *atoms;
+    size_t remaining;
+    bool abandon;
+} ScopeProbe;
+
+/* Accept a full leading witness index or the canonical games > 0
+ * partial index. attestation_row_shape requires positive games on every
+ * non-registration. A different predicate cannot certify coverage. */
+static bool covers_testimony(Relation idx,AttrNumber games){
+    List *pred=RelationGetIndexPredicate(idx);
+    if (!pred) return true;
+    if (list_length(pred)!=1 || !IsA(linitial(pred),OpExpr)) return false;
+    OpExpr *op=linitial_node(OpExpr,pred);
+    if (list_length(op->args)!=2 || !IsA(linitial(op->args),Var) || !IsA(lsecond(op->args),Const)) return false;
+    Var *v=linitial_node(Var,op->args);
+    Const *c=lsecond_node(Const,op->args);
+    if (v->varattno!=games || c->constisnull) return false;
+    Oid fn=get_opcode(op->opno);
+    return (fn==F_INT84GT && DatumGetInt32(c->constvalue)==0) ||
+           (fn==F_INT8GT && DatumGetInt64(c->constvalue)==0);
+}
+
+static Relation witness_index(Relation tab,AttrNumber witness,AttrNumber games){
+    List *list=RelationGetIndexList(tab);
+    ListCell *cell;
+    Relation found=NULL;
+    foreach(cell,list){
+        Relation idx=index_open(lfirst_oid(cell),AccessShareLock);
+        Form_pg_index i=idx->rd_index;
+        if (idx->rd_rel->relam==BTREE_AM_OID && i->indisvalid && i->indisready &&
+            i->indislive && i->indnkeyatts && i->indkey.values[0]==witness &&
+            covers_testimony(idx,games)){
+            found=idx;
+            break;
+        }
+        index_close(idx,AccessShareLock);
+    }
+    list_free(list);
+    return found;
+}
+
+static void remember(ScopeProbe *p,lp_idmap *out,const lp_id *id){
+    bool fresh;
+    lp_idmap_put(out,id,&fresh);
+    if (!fresh) return;
+    if (!p->remaining) p->abandon=true;
+    else p->remaining--;
+}
+
+static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
+    const Oid *parts=NULL;
+    int nparts=lp_pg_canonical_partitions("attestation",&parts,NULL,NULL,NULL);
+    if (!nparts || n<=0 || (size_t)n>MaxAllocSize/sizeof(Datum)) return false;
+    Oid target=lp_pg_relation("attestation");
+    const char *cols[]={"claim","witness","games"},*key;
+    Relation parent=lp_pg_read_parent(target,&key,cols,lengthof(cols));
+    Oid type=get_atttype(target,get_attnum(target,"witness"));
+    Datum *values=palloc(sizeof(Datum)*(size_t)n);
+    for (int i=0;i<n;i++) values[i]=PointerGetDatum(scope+i);
+    ArrayType *wanted=construct_array(values,n,type,sizeof(lp_id),false,TYPALIGN_CHAR);
+    pfree(values);
+    for (int i=0;i<nparts && !p->abandon;i++){
+        Oid part=parts[i];
+        Relation tab=table_open(part,AccessShareLock);
+        AttrNumber ac=get_attnum(part,"claim"),aw=get_attnum(part,"witness");
+        Relation idx=witness_index(tab,aw,get_attnum(part,"games"));
+        if (!idx){
+            table_close(tab,NoLock);
+            p->abandon=true;
+            break;
+        }
+        Oid eq=get_opfamily_member(idx->rd_opfamily[0],type,type,BTEqualStrategyNumber);
+        ScanKeyData sk;
+        ScanKeyEntryInitialize(&sk,SK_SEARCHARRAY,1,BTEqualStrategyNumber,type,
+                               idx->rd_indcollation[0],get_opcode(eq),PointerGetDatum(wanted));
+        IndexScanDesc scan=index_beginscan(tab,idx,GetActiveSnapshot(),NULL,1,0);
+        index_rescan(scan,&sk,1,NULL,0);
+        TupleTableSlot *slot=table_slot_create(tab,NULL);
+        while (!p->abandon && index_getnext_slot(scan,ForwardScanDirection,slot)){
+            CHECK_FOR_INTERRUPTS();
+            bool missing;
+            Datum id=slot_getattr(slot,ac,&missing);
+            if (missing) ereport(ERROR,(errmsg("null claim in witness index")));
+            remember(p,p->claims,(const lp_id *)DatumGetPointer(id));
+            ExecClearTuple(slot);
+        }
+        ExecDropSingleTupleTableSlot(slot);
+        index_endscan(scan);
+        index_close(idx,NoLock);
+        table_close(tab,NoLock);
+    }
+    pfree(wanted);
+    table_close(parent,NoLock);
+    return !p->abandon;
+}
+
+static void scope_path(const lp_id *parent,Datum path,Datum mask,void *context){
+    ScopeProbe *p=context;
+    (void)parent; (void)mask;
+    if (p->abandon || !path) return;
+    Geo g=geo_of(path);
+    for (size_t i=0;i<g.p.n && !p->abandon;i++){
+        int role=lp_path_said(g.p,i);
+        if (role==LP_SAID_METADATA || role==LP_SAID_DEPENDENCE) continue;
+        lp_id id=lp_path_id(g.p,i);
+        if (role==LP_SAID_CLAIM || role==LP_SAID_RECORD) remember(p,p->claims,&id);
+        if (!lp_tier0_contains(p->atoms,&id)) remember(p,p->nodes,&id);
+    }
+    geo_free(&g);
+}
+
+/* The posting estimate is an access-path comparison, never a result
+ * limit. If either the IDs or their sorted lookup workspace outgrow the
+ * cheaper plan, discard ALL tentative keys and execute the original GIN
+ * scan. No candidate reaches the caller before this decision. */
+bool lp_pg_scope_candidates(Relation paths,const lp_id *operands,int count,
+                            const lp_id *scope,int nscope,PresenceKey **result,size_t *size){
+    size_t capacity=Min((size_t)work_mem*1024/(sizeof(PresenceKey)+sizeof(lp_id)),
+                        MaxAllocSize/sizeof(PresenceKey));
+    if (!count || !nscope || (size_t)count>MaxAllocSize/sizeof(int64)) return false;
+    int64 *df=palloc0(sizeof(int64)*(size_t)count);
+    lp_pg_member_counts(RelationGetRelid(paths),operands,count,df,NULL,0,NULL,NULL,0);
+    size_t postings=0;
+    for (int i=0;i<count && postings<capacity;i++)
+        if (df[i]>0) postings+=Min(capacity-postings,(size_t)df[i]);
+    pfree(df);
+    if (postings<=(size_t)nscope) return false;
+    ScopeProbe p={.remaining=postings,.atoms=lp_pg_tier0(),
+                  .nodes=lp_idmap_new(),.claims=lp_idmap_new()};
+    bool ready=false;
+    PG_TRY(); {
+        for (int i=0;i<nscope;i++) remember(&p,p.nodes,scope+i);
+        if (direct_claims(&p,scope,nscope)){
+            /* Copy the current level because discovering a child can
+             * relocate the node map. Each identity is inspected once. */
+            for (size_t first=0;!p.abandon && first<lp_idmap_count(p.nodes);){
+                size_t end=lp_idmap_count(p.nodes);
+                lp_id *ids=palloc((end-first)*sizeof(lp_id));
+                memcpy(ids,lp_idmap_keys(p.nodes)+first,(end-first)*sizeof(lp_id));
+                lp_pg_lookup_paths(ids,end-first,false,scope_path,&p);
+                pfree(ids);
+                first=end;
+            }
+            if (!p.abandon){
+                *size=lp_idmap_count(p.claims);
+                *result=palloc(Max(*size,(size_t)1)*sizeof(PresenceKey));
+                for (size_t i=0;i<*size;i++)
+                    (*result)[i]=(PresenceKey){.id=*lp_idmap_key(p.claims,i),.ordinal=(int64)i+1};
+                ready=true;
+            }
+        }
+        elog(DEBUG1,"Scoped nomination: plan %s, posting estimate %zu, nodes %zu, claims %zu",
+             ready?"witness":"GIN",postings,lp_idmap_count(p.nodes),lp_idmap_count(p.claims));
+    } PG_FINALLY(); {
+        lp_idmap_free(p.nodes);lp_idmap_free(p.claims);
+    } PG_END_TRY();
+    return ready;
+}

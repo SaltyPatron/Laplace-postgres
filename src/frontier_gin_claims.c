@@ -143,6 +143,11 @@ static bool claim_nominate(TupleTableSlot *slot,void *context)
     }
     return true;
 }
+static void claim_from_scope(TupleTableSlot *slot,const PresenceKey *key,void *context){
+    (void)key;
+    claim_nominate(slot,context);
+}
+
 static void claim_standing(TupleTableSlot *slot,const PresenceKey *key,void *context)
 {
     ClaimRead *read=context;ClaimStanding *standing=lp_idmap_at(read->parents,(size_t)key->ordinal-1);
@@ -341,7 +346,19 @@ static void run_claims_query(ClaimRead *read,const lp_id *ids,int count,const lp
         /* Only a single input or an all-key match has known membership
          * before decoding. An any-key frontier shares one bitmap traversal
          * and one standing lookup per distinct claim across its anchors. */
-        if(can_defer && (!read->each || n==1)){
+        PresenceKey *authorized=NULL;
+        size_t nauthorized=0;
+        /* Endpoint scans with a known opposite or middle already have a
+         * second selective condition. Otherwise the scoped set may be the
+         * smaller side. The same visitor rechecks all packed predicates. */
+        if (read->has_scope && read->each && read->endpoint && !read->opposite && !read->include &&
+            lp_pg_scope_candidates(paths,lp_idmap_keys(read->wanted),(int)n,read->witnesses,
+                                   read->nwitnesses,&authorized,&nauthorized)) {
+            lp_pg_indexed_keys_tiers(paths,column,authorized,nauthorized,gin_min_floor,-1,claim_from_scope,read);
+            pfree(authorized);
+            table_close(paths,NoLock);
+            rank_claim_window(read,false);
+        }else if(can_defer && (!read->each || n==1)){
             read->defer_path=true;
             read->single_floor=read->floor;
             lp_pg_gin_scan_container_rows(paths,column,read->wanted,7,read->required,true,
