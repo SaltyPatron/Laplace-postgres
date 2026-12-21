@@ -24,7 +24,13 @@ const lp_tier0_record *lp_pg_tier0(void);
 lp_text *lp_pg_text_context(void);
 const lp_layout *lp_pg_flags(void);
 const lp_highway *lp_pg_highway(void);
-bool lp_pg_assignment_value(const lp_id *target,lp_mask mask,lp_path path);
+typedef struct PgRoutes PgRoutes;
+PgRoutes *lp_pg_routes(void);
+void lp_pg_routes_free(PgRoutes *routes);
+void lp_pg_routes_resolve(PgRoutes *routes);
+bool lp_pg_internal_head(const PgRoutes *routes,const lp_id *id);
+bool lp_pg_local_step(PgRoutes *routes, const lp_claim_parts *claim,
+                      lp_mask mask, lp_path path, bool outbound);
 /* The chess perf-cache laplace.chess names; required: an error rather than NULL when none is configured or there. */
 const lp_perfcache *lp_pg_chess(bool required);
 /* Typed mask accessors: entity.mask is pass-by-value bigint (64-bit),

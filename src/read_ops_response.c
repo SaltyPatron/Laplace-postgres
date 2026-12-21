@@ -217,6 +217,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
     RfCurves cv = { 0 };
     RfPrefLang pref_lang = { 0 };
     lp_idmap *desc_rels = lp_idmap_new();
+    PgRoutes *properties = lp_pg_routes();
     lp_idmap *lex_rels = lp_idmap_new();
     lp_idmap *seen_curves = lp_idmap_new();
     lp_idmap *seen_claims = lp_idmap_new();
@@ -243,11 +244,12 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
         /* ---- Round 1: strands (route 0) ---- */
         /* Language eligibility, opposite endpoint, ties and prior visits are
          * resolved after the index probe. No finite overfetch factor suffices. */
-        RfStrandCollect sc1 = { .anchors = seeds, .nanchors = nocc };
+        RfStrandCollect sc1 = { .anchors = seeds, .nanchors = nocc, .properties = properties };
         lp_pg_claims_each_direct(seeds, nocc, -1, UINT64_C(1),
                                  NULL, 0, 3, NULL, 0, 0, NULL, 0,
                                  lp_pg_ro_strand_hit, &sc1);
         if (sc1.hits.n > 0) {
+            lp_pg_routes_resolve(properties);
             if (pref_lang.active)
                 lp_pg_ro_score_strand_langs(sc1.hits.v, sc1.hits.n, &pref_lang, desc_rels, lex_rels,
                                             &id_language, has_id_language, rfctx);
@@ -291,7 +293,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                     r->tier = 0;
                     r->has_outbound = true;
                     r->outbound = s->outbound;
-                    r->assignment = s->assignment;
+                    r->assignment = s->assignment || lp_pg_internal_head(properties,&s->relation);
                     rf_origins_add(&r->origins, o + 1, rfctx);
                     r->bindings = MemoryContextAlloc(rfctx, sizeof(lp_id));
                     r->bindings[0] = s->claim;
@@ -467,12 +469,13 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
             lp_id *rseed_ids = palloc(sizeof(lp_id) * rseeds.n);
             for (size_t i = 0; i < rseeds.n; i++) rseed_ids[i] = rseeds.v[i].id;
 
-            RfStrandCollect scr = { .anchors = rseed_ids, .nanchors = (int)rseeds.n };
+            RfStrandCollect scr = { .anchors = rseed_ids, .nanchors = (int)rseeds.n, .properties = properties };
             lp_pg_claims_each_direct(rseed_ids, (int)rseeds.n, -1, UINT64_C(1),
                                      NULL, 0, 3, NULL, 0, 0, NULL, 0,
                                      lp_pg_ro_strand_hit, &scr);
 
             if (scr.hits.n > 0) {
+                lp_pg_routes_resolve(properties);
                 if (pref_lang.active)
                     lp_pg_ro_score_strand_langs(scr.hits.v, scr.hits.n, &pref_lang, desc_rels, lex_rels,
                                                 &id_language, has_id_language, rfctx);
@@ -531,7 +534,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                         r->tier = 0;
                         r->has_outbound = true;
                         r->outbound = s->outbound;
-                        r->assignment = s->assignment;
+                        r->assignment = s->assignment || lp_pg_internal_head(properties,&s->relation);
                         rf_origins_merge(&r->origins, &rs->origins, rfctx);
                         size_t nb = rs->bindings.n;
                         bool has_self = false;
@@ -713,6 +716,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
         lp_pg_ro_pref_lang_free(&pref_lang);
         lp_idmap_free(lex_rels);
         lp_idmap_free(desc_rels);
+        lp_pg_routes_free(properties);
         lp_idmap_free(label_map);
         lp_idmap_free(witness_counts);
         lp_idmap_free(entity_origins);

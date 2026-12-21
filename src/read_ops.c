@@ -216,17 +216,6 @@ void lp_pg_ro_standing_merge_close(StandingMerge *m)
 
 /* ---------------------------------------------------------------- strand & witness helpers */
 
-/* Call only on a binary assignment. A tuple role belongs to this
- * occurrence and need not be an entity-bank member in its own right. */
-bool lp_pg_assignment_value(const lp_id *target,lp_mask mask,lp_path path)
-{
-    if(path.n && lp_path_said(path,path.n-1)==LP_SAID_TUPLE)return true;
-    int32_t slot;
-    const lp_bank *bank=lp_highway_bank_of(lp_pg_highway(),target,&slot);
-    return bank && slot>=0 && !strcmp(bank->carrier,"entity") &&
-           lp_mask_has(mask,bank,(uint32)slot);
-}
-
 void lp_pg_ro_strand_hit(const PgClaimHit *hit, void *context)
 {
     RfStrandCollect *c = context;
@@ -235,7 +224,8 @@ void lp_pg_ro_strand_hit(const PgClaimHit *hit, void *context)
     Geo g = geo_of(hit->path);
     lp_claim_parts claim;
     if (!lp_claim_decode(g.p, &claim)) { geo_free(&g); return; }
-    bool assignment=claim.arity==2 && lp_pg_assignment_value(&claim.obj,hit->mask,g.p);
+    bool outbound = lp_id_eq(&claim.subj, &c->anchors[idx]);
+    bool assignment = c->properties && lp_pg_local_step(c->properties, &claim, hit->mask, g.p, outbound);
     geo_free(&g);
     lp_id ends[] = { claim.subj, claim.obj };
     int other = lp_tuple_other(ends, lengthof(ends), &c->anchors[idx]);
@@ -247,19 +237,20 @@ void lp_pg_ro_strand_hit(const PgClaimHit *hit, void *context)
     if (claim.has_relation) {
         s->relation = claim.rel;
     } else {
-        lp_id id_mem = { { 0 } };
-        if (lp_text_id(lp_pg_text_context(), "member", 6, &id_mem))
-            s->relation = id_mem;
-        else
-            s->relation = c->anchors[idx];
+        if (!c->has_membership) {
+            if (!lp_text_id(lp_pg_text_context(), "member", 6, &c->membership))
+                ereport(ERROR, (errmsg("Cannot resolve binary membership identity")));
+            c->has_membership = true;
+        }
+        s->relation = c->membership;
     }
     s->rating = hit->rating;
     s->deviation = hit->deviation;
     s->volatility = hit->volatility;
     s->confidence = lp_pg_ro_standing_confidence(hit->rating, hit->deviation);
     s->matches = hit->matches;
-    s->outbound = lp_id_eq(&claim.subj, &c->anchors[idx]);
-    s->assignment=s->outbound && assignment;
+    s->outbound = outbound;
+    s->assignment = assignment;
     s->lang_tier = 1;
 }
 

@@ -86,6 +86,9 @@ typedef struct {
 typedef struct {
     const lp_id *anchors;
     int nanchors;
+    PgRoutes *properties;
+    lp_id membership;
+    bool has_membership;
     lp_vec(RfRawStrand) hits;
 } RfStrandCollect;
 

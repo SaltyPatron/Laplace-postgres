@@ -19,7 +19,7 @@ enum Lane { PEER, DOWN, TESTIMONY, UP, DETAIL, LANES };
  * does not turn its incidental holders into peers of the seed. */
 typedef struct {
     int hop, descents;
-    bool collection;
+    bool collection, provenance;
 } Step;
 typedef struct {
     lp_idmap *lane[LANES];
@@ -35,6 +35,7 @@ typedef struct {
 typedef struct {
     lp_idmap *nodes, *projections, *standing, *counts, *retired, *expanded;
     lp_idmap *assignments;
+    PgRoutes *properties;
     lp_id *front;
     int n, fan, limit;
     uint32 family_mask;
@@ -172,7 +173,7 @@ static void children(const lp_id *id, Datum path, Datum mask, void *ctx)
 {
     Graph *g = ctx;
     int i = front_index(g,id);
-    if (i < 0) return;
+    if (i < 0 || g->next[i].step.provenance) return;
     Geo geo = geo_of(path);
     Neighbors *n=g->next+i;
     bool claim=(lp_pg_phys_mask_w0(mask) & g->claim_bit)!=0;
@@ -283,7 +284,7 @@ static void seek_witness(const lp_id *id,const lp_id *lineage,double trust,void 
     Graph *g=ctx;
     int i=front_index(g,id);
     (void)lineage; (void)trust;
-    if (i<0) return;
+    if (i<0 || g->next[i].step.provenance) return;
     g->next[i].witness=true;
     Seek s={.claims=lp_idmap_new(),.visited=lp_idmap_new(),.root=id,.claim_bit=g->claim_bit};
     lp_idmap *level=lp_idmap_new();
@@ -374,10 +375,9 @@ static void claim_peer_hit(const PgClaimHit *hit, void *context)
     int i = pc->map[k];
     if (i < 0 || i >= pc->g->n) return;
     lp_path p = geo_of(hit->path).p;
-    uint64 len = lp_path_len(p);
-    if (len != 2 && len != 3) return;
-    lp_id subject = lp_path_id(p, 0);
-    lp_id object = lp_path_id(p, p.n - 1);
+    lp_claim_parts claim;
+    if (!lp_claim_decode(p, &claim) || claim.arity > 3) return;
+    lp_id subject = claim.subj, object = claim.obj;
     const lp_id *anchor = &pc->g->front[i];
     lp_id peer;
     if (lp_id_eq(&subject, anchor) && !lp_id_eq(&object, anchor)) peer = object;
@@ -393,11 +393,9 @@ static void claim_peer_hit(const PgClaimHit *hit, void *context)
     ph->peer = peer;
     ph->parts.subject = subject;
     ph->parts.object = object;
-    ph->parts.binary = (len == 2);
-    ph->assignment = len == 2 && lp_id_eq(&subject,anchor) &&
-                     lp_pg_assignment_value(&object,hit->mask,p);
-    if (len == 3) ph->parts.predicate = lp_path_id(p, lp_path_run(p, 0) > 1 ? 0 : 1);
-    else memset(&ph->parts.predicate, 0, sizeof(lp_id));
+    ph->parts.binary = !claim.has_relation;
+    ph->assignment = lp_pg_local_step(pc->g->properties, &claim, hit->mask, p, lp_id_eq(&subject, anchor));
+    ph->parts.predicate = claim.rel;
     lp_rating r = { hit->rating, hit->deviation, hit->volatility };
     ph->confidence = lp_confidence(&r, 2.0);
     ph->matches = hit->matches;
@@ -463,7 +461,7 @@ static void discover(Graph *g)
     int n_up=0;
     for (int i=0; i<g->n; i++) {
         /* Never boomerang UP from a descended glyph/constituent into unrelated holders or claims. */
-        if (g->next[i].step.descents>0) continue;
+        if (g->next[i].step.descents>0 || g->next[i].step.provenance) continue;
         up_ids[n_up]=g->front[i];
         up_map[n_up++]=i;
     }
@@ -508,15 +506,18 @@ static void discover(Graph *g)
          * (round 1: top hit per predicate, round 2: 2nd hit, round 3: remaining) so a single
          * high-frequency predicate cannot starve semantic arteries. */
         bool *eligible = pc.hits.n > 0 ? palloc0_array(bool, pc.hits.n) : NULL;
+        lp_pg_routes_resolve(g->properties);
         for (size_t k = 0; k < pc.hits.n; k++) {
-            const PeerHit *ph = &pc.hits.v[k];
+            PeerHit *ph = &pc.hits.v[k];
+            if (!ph->parts.binary && lp_pg_internal_head(g->properties,&ph->parts.predicate))
+                ph->assignment=true;
             if (g->min_witnesses > 0) {
                 const int64 *wc = wit_counts ? lp_idmap_lookup(wit_counts, &ph->claim) : NULL;
                 if (!wc || *wc < g->min_witnesses) continue;
             }
             *(RelationParts *)lp_idmap_get(g->projections, &ph->claim, NULL) = ph->parts;
             *(PgStandingEntry *)lp_idmap_get(g->standing, &ph->claim, NULL) = ph->standing;
-            if (ph->assignment) lp_idmap_put(g->assignments,&ph->peer,NULL);
+            if (ph->assignment) *(bool *)lp_idmap_get(g->assignments,&ph->peer,NULL) = false;
             eligible[k] = true;
         }
         if (pc.hits.n > 0) {
@@ -640,8 +641,14 @@ static bool advance(Graph *g, Neighbors *n, int hop, int descents)
                 /* Keep a mask-confirmed property and its edge. The reverse
                  * set of all bearers does not follow from that assignment. */
                 const bool *linked=lane==PEER ? lp_idmap_lookup(g->assignments,id) : NULL;
+                /* An inverse testimony supplies provenance. Enumerating
+                 * the entire source would join unrelated claims through
+                 * a common witness. Explicit witness roots and dedicated
+                 * testimony walks still enumerate the verified record DAG. */
+                bool provenance=lane==TESTIMONY && !n->witness && (g->family_mask & GF_CONSENSUS);
                 *(Step *)lp_idmap_get(g->nodes, id, NULL) = (Step){
-                    .hop = hop, .descents = descents+(linked && !*linked), .collection = n->witness && lane == DOWN
+                    .hop = hop, .descents = descents+(linked && !*linked),
+                    .collection = n->witness && lane == DOWN, .provenance = provenance
                 };
                 n->used++;
                 return true;
@@ -902,6 +909,7 @@ Datum laplace_graph_walk(PG_FUNCTION_ARGS)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("negative graph bound")));
     if(!hops || !g.fan || g.limit<=1) PG_RETURN_NULL();
     g.claim_bit=lp_pg_kind_mask(LP_KIND_CLAIM);
+    if (g.family_mask & GF_CONSENSUS) g.properties=lp_pg_routes();
     g.nodes=lp_idmap_sized(sizeof(Step));
     g.retired=lp_idmap_new();
     g.expanded=lp_idmap_new();
@@ -911,6 +919,7 @@ Datum laplace_graph_walk(PG_FUNCTION_ARGS)
     *(Step *)lp_idmap_get(g.nodes,(const lp_id *)PG_GETARG_POINTER(0),NULL)=(Step){0};
     walk(&g,hops);
     induced(&g);
+    lp_pg_routes_free(g.properties);
     lp_idmap_free(g.retired);
     lp_idmap_free(g.expanded);
     lp_idmap_free(g.counts);lp_idmap_free(g.standing);

@@ -93,6 +93,7 @@ add_library(laplace_pg MODULE
   src/chess_roster.c
   src/facet_ops.c
   src/explore_ops.c
+  src/explore_roles.c
   src/explore_graph.c
   src/walk_overlap.c
   src/query_ops.c
