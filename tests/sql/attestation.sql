@@ -354,6 +354,7 @@ DECLARE c_part blake3 := pg_temp.series_node(ARRAY[laplace_id('lpcheckxdog'), la
         b_idx int := get_byte(decode(c_part::text, 'hex'), 0) >> 4;
         b_mask int := 1 << b_idx;
         i int; hx text; lo text; hi text;
+        old_att tid; old_standing tid;
         pub record; expected record; got record;
 BEGIN
   PERFORM laplace_ensure_stage();
@@ -386,6 +387,26 @@ BEGIN
   IF (got.rating, got.deviation, got.volatility, got.matches) IS DISTINCT FROM
      (expected.rating, expected.deviation, expected.volatility, expected.matches) THEN
     RAISE EXCEPTION 'partitioned direct pending consensus differs from Native standing';
+  END IF;
+  SELECT ctid INTO STRICT old_att FROM attestation WHERE claim=c_part AND witness=w_part;
+  SELECT ctid INTO STRICT old_standing FROM consensus WHERE claim=c_part;
+  SELECT * INTO pub FROM laplace_stage_publish_attestations('stage.lp_pending_9999991','stage.lp_pending_9999991',NULL,b_mask,w_part);
+  IF pub.admitted <> 0 OR pub.consensus_rows <> 1
+     OR NOT EXISTS (SELECT FROM attestation WHERE claim=c_part AND witness=w_part AND ctid=old_att)
+     OR NOT EXISTS (SELECT FROM consensus WHERE claim=c_part AND ctid=old_standing) THEN
+    RAISE EXCEPTION 'identical replay rewrote evidence or changed publication counts';
+  END IF;
+  UPDATE stage.lp_pending_9999991 SET tokens=tokens+1 WHERE games=3;
+  PERFORM laplace_stage_publish_attestations('stage.lp_pending_9999991','stage.lp_pending_9999991',NULL,b_mask,w_part);
+  IF NOT EXISTS (SELECT FROM attestation WHERE claim=c_part AND witness=w_part AND tokens=8)
+     OR NOT EXISTS (SELECT FROM consensus WHERE claim=c_part AND ctid=old_standing) THEN
+    RAISE EXCEPTION 'token correction must update the observation alone';
+  END IF;
+  UPDATE stage.lp_pending_9999991 SET wins=games, score=1;
+  PERFORM laplace_stage_publish_attestations('stage.lp_pending_9999991','stage.lp_pending_9999991',NULL,b_mask,w_part);
+  IF NOT EXISTS (SELECT FROM attestation WHERE claim=c_part AND witness=w_part AND score=1)
+     OR NOT EXISTS (SELECT FROM consensus WHERE claim=c_part AND rating>expected.rating) THEN
+    RAISE EXCEPTION 'score correction must change both evidence and standing';
   END IF;
 END $$;
 ROLLBACK TO direct_partitioned_pending;

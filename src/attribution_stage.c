@@ -905,6 +905,8 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
                             if (hit) {
                                 hit->tid = w.old_slot->tts_tid;
                                 hit->found = true;
+                                MeasureFillCtx proposed = {hit, ac, aw, al, ag, atok, ascore, apos, atrust, false};
+                                hit->unchanged = lp_pg_attr_row_matches(&w, lp_pg_attr_fill_attestation_slot, &proposed);
                             }
                         }
                         ExecClearTuple(w.old_slot);
@@ -921,7 +923,8 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
                 CHECK_FOR_INTERRUPTS();
                 fctx.item = &items.v[i];
                 if (items.v[i].found) {
-                    lp_pg_attr_writer_update_tid(&w, &items.v[i].tid, lp_pg_attr_fill_attestation_slot, &fctx, false);
+                    if (!items.v[i].unchanged)
+                        lp_pg_attr_writer_update_tid(&w, &items.v[i].tid, lp_pg_attr_fill_attestation_slot, &fctx, false);
                 } else {
                     TupleTableSlot *ins_slot = lp_pg_attr_writer_acquire_insert_slot(&w);
                     lp_pg_attr_fill_attestation_slot(NULL, ins_slot, &fctx);

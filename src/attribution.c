@@ -2,6 +2,7 @@
  * shared relation writer / stage validation primitives (laplace_attribution,
  * laplace_source_attribution, laplace_source_standings). */
 #include "attribution_internal.h"
+#include "utils/datum.h"
 
 typedef struct {lp_id claim;lp_standing standing;} PgSolvedStanding;
 typedef lp_vec(PgSolvedStanding) PgSolvedStandings;
@@ -530,6 +531,31 @@ void lp_pg_attr_writer_insert_new_slot(PgRelWriter *w)
         List *recheck = ExecInsertIndexTuples(w->rri, w->new_slot, w->estate, false, false, NULL, NIL, false);
         list_free(recheck);
     }
+}
+
+/* Compare the exact replacement while the index scan still holds the row.
+ * The regular writer defines every field, including nullability and the
+ * floating-point representation. This does not suppress consensus solving. */
+bool lp_pg_attr_row_matches(PgRelWriter *w,
+                            void (*fill)(TupleTableSlot *, TupleTableSlot *, void *), void *ctx)
+{
+    TupleTableSlot *before = w->old_slot, *after = w->new_slot;
+    TupleDesc desc = before->tts_tupleDescriptor;
+    slot_getallattrs(before);
+    fill(NULL, after, ctx);
+    bool same = true;
+    for (int i = 0; i < desc->natts; ++i) {
+        Form_pg_attribute a = TupleDescAttr(desc, i);
+        if (a->attisdropped) continue;
+        if (before->tts_isnull[i] != after->tts_isnull[i] ||
+            (!before->tts_isnull[i] &&
+             !datumIsEqual(before->tts_values[i], after->tts_values[i], a->attbyval, a->attlen))) {
+            same = false;
+            break;
+        }
+    }
+    ExecClearTuple(after);
+    return same;
 }
 
 bool lp_pg_attr_writer_update_tid(PgRelWriter *w, ItemPointer tid,

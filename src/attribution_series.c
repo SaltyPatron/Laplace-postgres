@@ -413,7 +413,8 @@ int64 lp_pg_attr_write_consensus_items(ConsensusWriteItem *items, size_t count, 
         index_rescan(scan, &sk, 1, NULL, 0);
 
         ItemPointerData *existing_tids = palloc0(sizeof(ItemPointerData) * len);
-        bool *matched = palloc0(sizeof(bool) * len);
+        enum Match { ABSENT, REPLACE, IDENTICAL };
+        enum Match *matched = palloc0(sizeof(*matched) * len);
         while (index_getnext_slot(scan, ForwardScanDirection, w.old_slot)) {
             CHECK_FOR_INTERRUPTS();
             bool missing = false;
@@ -424,7 +425,9 @@ int64 lp_pg_attr_write_consensus_items(ConsensusWriteItem *items, size_t count, 
                 if (hit) {
                     size_t idx_off = (size_t)(hit - (items + begin));
                     existing_tids[idx_off] = w.old_slot->tts_tid;
-                    matched[idx_off] = true;
+                    ConsensusFillCtx proposed = {hit, ac, ar, ad, av, am};
+                    matched[idx_off] = hit->present && lp_pg_attr_row_matches(&w, fill_consensus_slot, &proposed)
+                        ? IDENTICAL : REPLACE;
                 }
             }
             ExecClearTuple(w.old_slot);
@@ -435,7 +438,10 @@ int64 lp_pg_attr_write_consensus_items(ConsensusWriteItem *items, size_t count, 
 
         for (size_t k = 0; k < len; k++) {
             ConsensusFillCtx fctx = { &items[begin + k], ac, ar, ad, av, am };
-            if (matched[k]) {
+            if (matched[k] == IDENTICAL) {
+                /* Keep the published claim count independent of heap churn. */
+                affected++;
+            } else if (matched[k] == REPLACE) {
                 if (items[begin + k].present) {
                     if (lp_pg_attr_writer_update_tid(&w, &existing_tids[k], fill_consensus_slot, &fctx, false))
                         affected++;

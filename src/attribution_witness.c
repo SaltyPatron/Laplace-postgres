@@ -284,6 +284,12 @@ static int witness_reg_cmp(const void *a, const void *b)
     return c ? c : lp_id_cmp(&x->id, &y->id);
 }
 
+static MeasureAttestItem registration_item(const WitnessRegItem *reg)
+{
+    return (MeasureAttestItem){.claim=reg->id, .witness=reg->id, .lineage=reg->lineage,
+        .trust=reg->trust, .has_lin=reg->has_lin, .has_trust=true};
+}
+
 int64 lp_pg_attr_upsert_witness_registrations(WitnessRegItem *regs, size_t n, Oid native_id)
 {
     if (!n) return 0;
@@ -344,6 +350,9 @@ int64 lp_pg_attr_upsert_witness_registrations(WitnessRegItem *regs, size_t n, Oi
             if (index_getnext_slot(iscan, ForwardScanDirection, w.old_slot)) {
                 regs[i].tid = w.old_slot->tts_tid;
                 regs[i].found = true;
+                MeasureAttestItem item = registration_item(&regs[i]);
+                MeasureFillCtx proposed = {&item, ac, aw, al, ag, atok, ascore, apos, atrust, false};
+                regs[i].unchanged = lp_pg_attr_row_matches(&w, lp_pg_attr_fill_attestation_slot, &proposed);
                 ExecClearTuple(w.old_slot);
             }
         }
@@ -351,22 +360,11 @@ int64 lp_pg_attr_upsert_witness_registrations(WitnessRegItem *regs, size_t n, Oi
         index_close(idx, NoLock);
 
         for (size_t i = begin; i < end; i++) {
-            MeasureAttestItem item = {
-                .claim = regs[i].id,
-                .witness = regs[i].id,
-                .lineage = regs[i].lineage,
-                .games = 0,
-                .tokens = 0,
-                .score = 0.0,
-                .trust = regs[i].trust,
-                .pos = 0,
-                .has_lin = regs[i].has_lin,
-                .has_pos = false,
-                .has_trust = true
-            };
+            MeasureAttestItem item = registration_item(&regs[i]);
             MeasureFillCtx fctx = { &item, ac, aw, al, ag, atok, ascore, apos, atrust, false };
             if (regs[i].found) {
-                if (lp_pg_attr_writer_update_tid(&w, &regs[i].tid, lp_pg_attr_fill_attestation_slot, &fctx, false))
+                if (regs[i].unchanged ||
+                    lp_pg_attr_writer_update_tid(&w, &regs[i].tid, lp_pg_attr_fill_attestation_slot, &fctx, false))
                     written++;
             } else {
                 lp_pg_attr_fill_attestation_slot(NULL, w.new_slot, &fctx);
@@ -540,6 +538,8 @@ Datum laplace_measure_witness(PG_FUNCTION_ARGS)
             if (index_getnext_slot(iscan, ForwardScanDirection, w.old_slot)) {
                 m->tid = w.old_slot->tts_tid;
                 m->found = true;
+                MeasureFillCtx proposed = {m, ac, aw, al, ag, atok, ascore, apos, atrust, false};
+                m->unchanged = lp_pg_attr_row_matches(&w, lp_pg_attr_fill_attestation_slot, &proposed);
                 ExecClearTuple(w.old_slot);
             }
         }
@@ -551,7 +551,8 @@ Datum laplace_measure_witness(PG_FUNCTION_ARGS)
             CHECK_FOR_INTERRUPTS();
             fctx.item = &items.v[i];
             if (items.v[i].found) {
-                if (lp_pg_attr_writer_update_tid(&w, &items.v[i].tid, lp_pg_attr_fill_attestation_slot, &fctx, false))
+                if (items.v[i].unchanged ||
+                    lp_pg_attr_writer_update_tid(&w, &items.v[i].tid, lp_pg_attr_fill_attestation_slot, &fctx, false))
                     affected++;
             } else {
                 lp_pg_attr_fill_attestation_slot(NULL, w.new_slot, &fctx);

@@ -89,7 +89,7 @@ typedef struct {
     bool has_lin, has_pos, has_trust, has_wins;
     Oid partition;
     ItemPointerData tid;
-    bool found;
+    bool found, unchanged;
 } MeasureAttestItem;
 typedef lp_vec(MeasureAttestItem) MeasureAttestItemVec;
 
@@ -105,7 +105,7 @@ typedef struct {
     bool has_lin;
     Oid partition;
     ItemPointerData tid;
-    bool found;
+    bool found, unchanged;
 } WitnessRegItem;
 
 /* Shared helpers defined in attribution.c */
@@ -134,6 +134,8 @@ void lp_pg_attr_writer_close(PgRelWriter *w);
 void lp_pg_attr_writer_fill_unset_slot(PgRelWriter *w, TupleTableSlot *slot, const bool *assigned);
 void lp_pg_attr_writer_fill_unset(PgRelWriter *w, const bool *assigned);
 void lp_pg_attr_writer_insert_new_slot(PgRelWriter *w);
+bool lp_pg_attr_row_matches(PgRelWriter *w,
+                            void (*fill)(TupleTableSlot *, TupleTableSlot *, void *), void *ctx);
 bool lp_pg_attr_writer_update_tid(PgRelWriter *w, ItemPointer tid,
                                   void (*fill_from_old)(TupleTableSlot *old_s, TupleTableSlot *new_s, void *ctx),
                                   void *ctx, bool need_old_row);
