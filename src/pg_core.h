@@ -430,6 +430,13 @@ void lp_pg_collect_continuations(const lp_id *ids, int n, lp_idmap *acc);
 
 /* Shared extension helpers replacing per-file wheels (JSON escaper, bytea[] unpacker, distinct witness counts). */
 void lp_pg_append_json_escaped(StringInfo out, const char *s, int len);
+typedef struct {
+    text *pathname, *filename, *syntax;
+    bool is_file;
+} PgFileMetadata;
+/* Results are indexed by input occurrence, in the caller's memory context. */
+void lp_pg_file_metadata(const lp_id *ids, int n, PgFileMetadata *out);
+
 lp_id *lp_pg_parse_bytea_ids(ArrayType *arr, int *out_n, const char *fn_name, bool allow_empty, bool skip_nulls);
 void lp_pg_claim_witness_counts(const lp_id *claims, int nclaims, lp_idmap *out_counts);
 #endif

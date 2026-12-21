@@ -755,7 +755,7 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_walk_continuations(
 CREATE OR REPLACE FUNCTION @extschema@.laplace_search_code(
     terms bytea[],
     path_filter text DEFAULT NULL,
-    lim integer DEFAULT 20,
+    lim integer DEFAULT NULL,
     off integer DEFAULT 0,
     OUT file bytea,
     OUT file_path text,

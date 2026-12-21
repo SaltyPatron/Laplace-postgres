@@ -745,10 +745,8 @@ Datum laplace_code_symbols(PG_FUNCTION_ARGS){
     bool include_text = PG_NARGS() > 1 && !PG_ARGISNULL(1) ? PG_GETARG_BOOL(1) : true;
 
     lp_text *tx = lp_pg_text_context();
-    lp_id id_pathname = {0}, id_filename = {0}, id_declared = {0};
-    if (!lp_text_id(tx, "pathname", 8, &id_pathname) ||
-        !lp_text_id(tx, "filename", 8, &id_filename) ||
-        !lp_text_id(tx, "declared identifier", 19, &id_declared))
+    lp_id id_declared = {0};
+    if (!lp_text_id(tx, "declared identifier", 19, &id_declared))
         ereport(ERROR, (errmsg("laplace_code_symbols: tier0 lacks ASCII lookup atoms")));
 
     MemoryContext caller = CurrentMemoryContext;
@@ -758,11 +756,11 @@ Datum laplace_code_symbols(PG_FUNCTION_ARGS){
     lp_realizer *walk = lp_realizer_new();
 
     typedef struct { lp_id kind, name, source; } DeclIds;
-    typedef struct { lp_id file; lp_vec(lp_id) path_segs; lp_id filename; bool has_path, has_name, is_path_multi, present;
+    typedef struct { lp_id file; bool present;
                      lp_vec(lp_id) text_parts; lp_vec(uint32) text_runs; lp_vec(DeclIds) decls; } FileSym;
 
     PG_TRY(); {
-        RealizeIdVec ast_front = {0}, ast_next = {0}, meta_heads = {0}, meta_kids = {0}, path_nodes = {0};
+        RealizeIdVec ast_front = {0}, ast_next = {0};
         CodeAstCollect collect = { .nodes = nodes, .meta_next = &ast_next, .ctx = symctx, .record_roles = true };
 
         for (int i = 0; i < nf; i++) lp_push(&ast_front, files[i]);
@@ -774,32 +772,11 @@ Datum laplace_code_symbols(PG_FUNCTION_ARGS){
             for (size_t i = 0; i < ast_next.n; i++) lp_push(&ast_front, ast_next.v[i]);
         }
 
-        /* Bounded metadata walk (max depth 8, matching api_cw_file_name) without widening content search. */
+        /* File names are metadata. Use the same role-aware packaging
+         * traversal and run-aware rendering as laplace_file_metadata. */
         collect.record_roles = false; collect.meta_next = NULL;
-        for (int i = 0; i < nf; i++) lp_push(&meta_heads, files[i]);
-        for (int depth = 0; depth < 8 && meta_heads.n > 0; depth++) {
-            CHECK_FOR_INTERRUPTS();
-            code_fetch_missing(&collect, meta_heads.v, meta_heads.n);
-            meta_kids.n = 0;
-            lp_vec(lp_id) next_heads = {0};
-            for (size_t i = 0; i < meta_heads.n; i++) {
-                const CodeAstNode *n = lp_idmap_lookup(nodes, &meta_heads.v[i]);
-                if (!n || !n->n) continue;
-                for (size_t k = 0; k < n->n && k < 64; k++) lp_push(&meta_kids, n->v[k].id);
-                lp_push(&next_heads, n->v[0].id);
-            }
-            code_fetch_missing(&collect, meta_kids.v, meta_kids.n);
-            path_nodes.n = 0;
-            for (size_t i = 0; i < meta_kids.n; i++) {
-                const CodeAstNode *pair = lp_idmap_lookup(nodes, &meta_kids.v[i]);
-                if (pair && pair->n == 2 && lp_id_eq(&pair->v[0].id, &id_pathname))
-                    lp_push(&path_nodes, pair->v[1].id);
-            }
-            if (path_nodes.n > 0) code_fetch_missing(&collect, path_nodes.v, path_nodes.n);
-            meta_heads.n = 0;
-            for (size_t i = 0; i < next_heads.n; i++) lp_push(&meta_heads, next_heads.v[i]);
-            lp_vec_free(&next_heads);
-        }
+        PgFileMetadata *meta = palloc0_array(PgFileMetadata, nf);
+        lp_pg_file_metadata(files, nf, meta);
 
         FileSym *fsyms = MemoryContextAllocZero(symctx, sizeof(FileSym) * (size_t)nf);
         RealizeIdVec all_claims = {0}, all_subjects = {0};
@@ -814,39 +791,6 @@ Datum laplace_code_symbols(PG_FUNCTION_ARGS){
             if (!fn) continue;
             fs->present = true;
 
-            /* Resolve file_path leaves from metadata chain */
-            lp_id at = files[i];
-            for (int depth = 0; depth < 8; depth++) {
-                const CodeAstNode *kn = lp_idmap_lookup(nodes, &at);
-                if (!kn || !kn->n) break;
-                lp_id pname = {0}, fname = {0}; bool hp = false, hn = false;
-                for (size_t k = 0; k < kn->n && k < 64; k++) {
-                    const CodeAstNode *pair = lp_idmap_lookup(nodes, &kn->v[k].id);
-                    if (!pair || pair->n != 2) continue;
-                    if (!hp && lp_id_eq(&pair->v[0].id, &id_pathname)) { pname = pair->v[1].id; hp = true; }
-                    else if (!hn && lp_id_eq(&pair->v[0].id, &id_filename)) { fname = pair->v[1].id; hn = true; }
-                }
-                if (hp) {
-                    const CodeAstNode *pn = (hn && lp_id_eq(&pname, &fname)) ? NULL : lp_idmap_lookup(nodes, &pname);
-                    if (pn && pn->n > 0) {
-                        for (size_t z = 0; z < pn->n && z < 128; z++) {
-                            lp_push(&fs->path_segs, pn->v[z].id);
-                            tnode(text_tree, &pn->v[z].id);
-                        }
-                    } else {
-                        lp_push(&fs->path_segs, pname);
-                        tnode(text_tree, &pname);
-                    }
-                    fs->has_path = true;
-                    break;
-                }
-                if (hn) {
-                    fs->filename = fname; fs->has_name = true;
-                    tnode(text_tree, &fname);
-                    break;
-                }
-                at = kn->v[0].id;
-            }
 
             /* Collect claims in source order (matching fo_collect_claims) */
             pend.n = 0;
@@ -931,15 +875,8 @@ Datum laplace_code_symbols(PG_FUNCTION_ARGS){
         for (int i = 0; i < nf; i++) {
             FileSym *fs = &fsyms[i];
             if (!fs->present) continue;
-            StringInfoData fp; initStringInfo(&fp);
-            if (fs->has_path) {
-                for (size_t z = 0; z < fs->path_segs.n; z++) {
-                    appendStringInfoChar(&fp, '/');
-                    render_exact(walk, text_tree, &fs->path_segs.v[z], &fp);
-                }
-            } else if (fs->has_name) {
-                render_exact(walk, text_tree, &fs->filename, &fp);
-            }
+            text *fp_t = meta[i].pathname ? meta[i].pathname : meta[i].filename;
+            if (!fp_t) fp_t = cstring_to_text("");
             StringInfoData stxt; initStringInfo(&stxt);
             if (include_text) {
                 for (size_t v = 0; v < fs->text_parts.n; v++) {
@@ -950,7 +887,7 @@ Datum laplace_code_symbols(PG_FUNCTION_ARGS){
                     pfree(part.data);
                 }
             }
-            text *fp_t = cstring_to_text_with_len(fp.data, fp.len);
+
             text *st_t = include_text ? cstring_to_text_with_len(stxt.data, stxt.len) : NULL;
 
             if (fs->decls.n == 0) {
@@ -992,14 +929,13 @@ Datum laplace_code_symbols(PG_FUNCTION_ARGS){
                     pfree(dk.data); pfree(dn.data); pfree(ds.data);
                 }
             }
-            pfree(fp_t); if (st_t) pfree(st_t);
-            pfree(fp.data); pfree(stxt.data);
-            lp_vec_free(&fs->path_segs); lp_vec_free(&fs->text_parts);
+            if (st_t) pfree(st_t);
+            pfree(stxt.data);
+            lp_vec_free(&fs->text_parts);
             lp_vec_free(&fs->text_runs); lp_vec_free(&fs->decls);
         }
 
-        lp_vec_free(&ast_front); lp_vec_free(&ast_next); lp_vec_free(&meta_heads);
-        lp_vec_free(&meta_kids); lp_vec_free(&path_nodes);
+        lp_vec_free(&ast_front); lp_vec_free(&ast_next);
         lp_vec_free(&all_claims); lp_vec_free(&all_subjects);
         lp_vec_free(&raw_claims); lp_vec_free(&pend);
     } PG_FINALLY(); {
@@ -1117,40 +1053,32 @@ Datum laplace_search_code(PG_FUNCTION_ARGS){
         while (sl > 0 && (s[sl - 1] == ' ' || s[sl - 1] == '\t' || s[sl - 1] == '\r' || s[sl - 1] == '\n')) sl--;
         if (sl > 0) { filter_ptr = s; filter_len = sl; }
     }
-    int32 lim = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 20;
+    bool paged = PG_NARGS() > 2 && !PG_ARGISNULL(2);
+    int32 lim = paged ? PG_GETARG_INT32(2) : 0;
     int32 off = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_INT32(3) : 0;
     if (lim < 0 || off < 0)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_search_code: lim and off must be non-negative")));
-    if (lim == 0) { pfree(terms); PG_RETURN_NULL(); }
-
-    lp_text *tx = lp_pg_text_context();
-    lp_id id_pathname = {0}, id_filename = {0};
-    if (!lp_text_id(tx, "pathname", 8, &id_pathname) ||
-        !lp_text_id(tx, "filename", 8, &id_filename))
-        ereport(ERROR, (errmsg("laplace_search_code: tier0 lacks ASCII lookup atoms")));
+    if (paged && lim == 0) { pfree(terms); PG_RETURN_NULL(); }
 
     MemoryContext caller = CurrentMemoryContext;
     MemoryContext sctx = AllocSetContextCreate(caller, "laplace_search_code", ALLOCSET_DEFAULT_SIZES);
     CodeSearchVec cands = {0};
-    lp_idmap *nodes = lp_idmap_sized(sizeof(CodeAstNode));
-    lp_idmap *text_tree = lp_idmap_sized(sizeof(TNode));
     lp_idmap *unit_texts = lp_idmap_sized(sizeof(PgLabelEntry));
-    lp_realizer *walk = lp_realizer_new();
 
     PG_TRY(); {
         /* This SQL result has no partial-result flags. Unlike held_files it
          * must not skip common keys or silently return an incomplete page. */
         bool cut = false;
-        lp_pg_held_files_direct(terms, nt, NULL, -1, PG_INT32_MAX, NULL, NULL, &cut, code_search_hit, &cands);
+        lp_pg_held_files_direct(terms, nt, NULL, -1, PG_INT64_MAX, NULL, NULL, &cut, code_search_hit, &cands);
         if (cut) ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
                                 errmsg("laplace_search_code: containment walk exceeded index capacity")));
         if (cands.n > 0) {
             /* When no path filter is active, primary ordering is strictly
              * (matched_key_count DESC, total_hits DESC) with file_path only
              * breaking ties. Trim below the tie group straddling (off + lim)
-             * before running the 8-depth AST path walk and text realization. */
-            if (!filter_ptr) {
+             * before path resolution. With a filter every path is required. */
+            if (paged && !filter_ptr) {
                 size_t need = (size_t)off + (size_t)lim;
                 if (cands.n > need) {
                     lp_sort(cands.v, cands.n, sizeof(CodeSearchCand), cmp_code_cand_score);
@@ -1165,125 +1093,36 @@ Datum laplace_search_code(PG_FUNCTION_ARGS){
                 }
             }
 
-            /* Bounded metadata walk (depth <= 8) to resolve pathname/filename for each candidate file */
-            RealizeIdVec meta_heads = {0}, meta_kids = {0}, path_nodes = {0};
-            CodeAstCollect collect = { .nodes = nodes, .meta_next = NULL, .ctx = sctx, .record_roles = false };
-            for (size_t i = 0; i < cands.n; i++) lp_push(&meta_heads, cands.v[i].file);
-            for (int depth = 0; depth < 8 && meta_heads.n > 0; depth++) {
-                CHECK_FOR_INTERRUPTS();
-                code_fetch_missing(&collect, meta_heads.v, meta_heads.n);
-                meta_kids.n = 0;
-                RealizeIdVec next_heads = {0};
-                for (size_t i = 0; i < meta_heads.n; i++) {
-                    const CodeAstNode *n = lp_idmap_lookup(nodes, &meta_heads.v[i]);
-                    if (!n || !n->n) continue;
-                    for (size_t k = 0; k < n->n && k < 64; k++) lp_push(&meta_kids, n->v[k].id);
-                    lp_push(&next_heads, n->v[0].id);
-                }
-                code_fetch_missing(&collect, meta_kids.v, meta_kids.n);
-                path_nodes.n = 0;
-                for (size_t i = 0; i < meta_kids.n; i++) {
-                    const CodeAstNode *pair = lp_idmap_lookup(nodes, &meta_kids.v[i]);
-                    if (pair && pair->n == 2 && lp_id_eq(&pair->v[0].id, &id_pathname))
-                        lp_push(&path_nodes, pair->v[1].id);
-                }
-                if (path_nodes.n > 0) code_fetch_missing(&collect, path_nodes.v, path_nodes.n);
-                meta_heads.n = 0;
-                for (size_t i = 0; i < next_heads.n; i++) lp_push(&meta_heads, next_heads.v[i]);
-                lp_vec_free(&next_heads);
-            }
-            lp_vec_free(&meta_heads); lp_vec_free(&meta_kids); lp_vec_free(&path_nodes);
-
-            typedef struct { RealizeIdVec segs; lp_id fname; bool has_p, has_n; } PathSpec;
-            PathSpec *pspecs = MemoryContextAllocZero(sctx, sizeof(PathSpec) * cands.n);
-            for (size_t i = 0; i < cands.n; i++) {
-                lp_id at = cands.v[i].file;
-                for (int depth = 0; depth < 8; depth++) {
-                    const CodeAstNode *kn = lp_idmap_lookup(nodes, &at);
-                    if (!kn || !kn->n) break;
-                    lp_id pname = {0}, fname = {0}; bool hp = false, hn = false;
-                    for (size_t k = 0; k < kn->n && k < 64; k++) {
-                        const CodeAstNode *pair = lp_idmap_lookup(nodes, &kn->v[k].id);
-                        if (!pair || pair->n != 2) continue;
-                        if (!hp && lp_id_eq(&pair->v[0].id, &id_pathname)) { pname = pair->v[1].id; hp = true; }
-                        else if (!hn && lp_id_eq(&pair->v[0].id, &id_filename)) { fname = pair->v[1].id; hn = true; }
-                    }
-                    if (hp) {
-                        const lp_tier0_record *t0_seg = lp_pg_tier0();
-                        const CodeAstNode *pn = (hn && lp_id_eq(&pname, &fname)) ? NULL : lp_idmap_lookup(nodes, &pname);
-                        bool seg_is_cp = (pn && pn->n > 0 && t0_seg && lp_tier0_codepoint(t0_seg, &pn->v[0].id) >= 0);
-                        if (pn && pn->n > 0 && !seg_is_cp) {
-                            for (size_t z = 0; z < pn->n && z < 128; z++) {
-                                lp_push(&pspecs[i].segs, pn->v[z].id);
-                                tnode(text_tree, &pn->v[z].id);
-                            }
-                        } else {
-                            lp_push(&pspecs[i].segs, pname);
-                            tnode(text_tree, &pname);
-                        }
-                        pspecs[i].has_p = true;
-                        break;
-                    }
-                    if (hn) {
-                        pspecs[i].fname = fname; pspecs[i].has_n = true;
-                        tnode(text_tree, &fname);
-                        break;
-                    }
-                    at = kn->v[0].id;
-                }
-            }
-            read_levels(text_tree, sctx, false, NULL);
-
-            /* Fallback label map for any file without pathname/filename metadata */
-            lp_idmap *fallback_ids = lp_idmap_new();
-            for (size_t i = 0; i < cands.n; i++) {
-                if (!pspecs[i].has_p && !pspecs[i].has_n)
-                    lp_idmap_put(fallback_ids, &cands.v[i].file, NULL);
-            }
-            lp_idmap *fallback_labels = lp_idmap_sized(sizeof(PgLabelEntry));
-            if (lp_idmap_count(fallback_ids) > 0)
-                lp_pg_realize_labels_map(lp_idmap_keys(fallback_ids), lp_idmap_count(fallback_ids), 256, false, sctx, fallback_labels);
-            lp_idmap_free(fallback_ids);
-
+            /* A path must come from the file's metadata. Falling back to
+             * the source body can make a path filter match ordinary text. */
+            if (cands.n > PG_INT32_MAX)
+                ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                                errmsg("file count exceeds metadata reader range")));
+            lp_id *file_ids = palloc_array(lp_id, cands.n);
+            for (size_t i = 0; i < cands.n; i++) file_ids[i] = cands.v[i].file;
+            PgFileMetadata *meta = palloc0_array(PgFileMetadata, cands.n);
+            lp_pg_file_metadata(file_ids, (int)cands.n, meta);
+            pfree(file_ids);
             size_t kept = 0;
             for (size_t i = 0; i < cands.n; i++) {
-                StringInfoData fp; initStringInfo(&fp);
-                if (pspecs[i].has_p) {
-                    for (size_t z = 0; z < pspecs[i].segs.n; z++) {
-                        if (z > 0) appendStringInfoChar(&fp, '/');
-                        render_exact(walk, text_tree, &pspecs[i].segs.v[z], &fp);
-                    }
-                } else if (pspecs[i].has_n) {
-                    render_exact(walk, text_tree, &pspecs[i].fname, &fp);
-                } else {
-                    const PgLabelEntry *fl = lp_idmap_lookup(fallback_labels, &cands.v[i].file);
-                    if (fl && fl->len > 0) appendBinaryStringInfo(&fp, fl->text, fl->len);
-                    else { char hex[33]; lp_id_hex(&cands.v[i].file, hex); appendStringInfoString(&fp, hex); }
-                }
-                lp_vec_free(&pspecs[i].segs);
-                if (filter_ptr && !ascii_icontains(fp.data, fp.len, filter_ptr, filter_len)) {
-                    pfree(fp.data);
-                    continue;
-                }
-                char *saved = MemoryContextAlloc(sctx, (Size)fp.len + 1);
-                if (fp.len > 0) memcpy(saved, fp.data, (size_t)fp.len);
-                saved[fp.len] = '\0';
-                pfree(fp.data);
+                text *label = meta[i].pathname ? meta[i].pathname : meta[i].filename;
+                char *path = label ? VARDATA_ANY(label) : "";
+                int length = label ? VARSIZE_ANY_EXHDR(label) : 0;
+                if (filter_ptr && !ascii_icontains(path, length, filter_ptr, filter_len)) continue;
                 cands.v[kept] = cands.v[i];
-                cands.v[kept].file_path = saved;
-                cands.v[kept].file_path_len = fp.len;
+                cands.v[kept].file_path = path;
+                cands.v[kept].file_path_len = length;
                 kept++;
             }
-            lp_idmap_free(fallback_labels);
             cands.n = kept;
 
             if (cands.n > (size_t)off) {
                 lp_sort(cands.v, cands.n, sizeof(CodeSearchCand), cmp_code_cand_final);
-                size_t end = Min(cands.n, (size_t)off + (size_t)lim);
+                size_t end = paged ? Min(cands.n, (size_t)off + (size_t)lim) : cands.n;
                 lp_idmap *uids = lp_idmap_new();
                 for (size_t i = (size_t)off; i < end; i++)
                     lp_idmap_put(uids, &cands.v[i].excerpt, NULL);
-                for (int k = 0; k < nt; k++) lp_idmap_put(uids, &terms[k], NULL);
+
                 lp_pg_realize_text_map(lp_idmap_keys(uids), lp_idmap_count(uids), 0, sctx, unit_texts);
                 lp_idmap_free(uids);
 
@@ -1293,26 +1132,8 @@ Datum laplace_search_code(PG_FUNCTION_ARGS){
                     const PgLabelEntry *snip = lp_idmap_lookup(unit_texts, &cs->excerpt);
                     const char *s_txt = (snip && !snip->is_hex && snip->len > 0) ? snip->text : cs->file_path;
                     int s_len = (snip && !snip->is_hex && snip->len > 0) ? snip->len : cs->file_path_len;
-                    /* A flat source path may have a very long prefix before
-                     * the matching token. Select a UTF-8-safe preview around
-                     * the earliest realized hit. Match evidence and ordering
-                     * come exclusively from the held keys above. */
-                    const int preview = 2048;
-                    if (snip && !snip->is_hex && s_len > preview) {
-                        const char *first = NULL;
-                        int width = 0;
-                        for (int k = 0; k < nt; k++) {
-                            if (!(cs->keys & (UINT64_C(1) << k))) continue;
-                            const PgLabelEntry *key = lp_idmap_lookup(unit_texts, terms + k);
-                            if (!key || key->is_hex || key->len <= 0) continue;
-                            const char *hit = strstr(s_txt, key->text);
-                            if (hit && (!first || hit < first)) { first = hit; width = key->len; }
-                        }
-                        int start = first ? Max(0, (int)(first - s_txt) - Max(0, preview - width) / 2) : 0;
-                        while (start < s_len && ((unsigned char)s_txt[start] & 0xc0) == 0x80) start++;
-                        s_txt += start;
-                        s_len = utf8_truncate_bytes(s_txt, s_len - start, preview);
-                    }
+                    /* The held operator already selected the matching structural unit.
+                     * Preserve all its bytes, including repeated and trailing terms. */
                     text *t_fp = cstring_to_text_with_len(cs->file_path, cs->file_path_len);
                     text *t_sn = cstring_to_text_with_len(s_txt, s_len);
                     Datum v[6] = {
@@ -1333,10 +1154,7 @@ Datum laplace_search_code(PG_FUNCTION_ARGS){
             }
         }
     } PG_FINALLY(); {
-        lp_realizer_free(walk);
         lp_idmap_free(unit_texts);
-        lp_idmap_free(text_tree);
-        lp_idmap_free(nodes);
         lp_vec_free(&cands);
         MemoryContextDelete(sctx);
         pfree(terms);

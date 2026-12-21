@@ -1024,7 +1024,7 @@ BEGIN
       direct blake3;
       long_name text := repeat('proof/',200) || tag || '.lean';
     BEGIN
-      FOR depth IN 1..7 LOOP
+      FOR depth IN 1..12 LOOP
         info := pg_temp.put_node(ARRAY[info,pkg]);
       END LOOP;
       packaged := pg_temp.put_node(ARRAY[info,w_fn_unit],laplace_mask_slot('kind','file'));
@@ -1035,6 +1035,12 @@ BEGIN
                        AND pathname=repeat('proof/',260) || tag || '.lean') OR
          (SELECT pathname FROM laplace_file_metadata(ARRAY[direct])) IS DISTINCT FROM long_name THEN
         RAISE EXCEPTION 'metadata lost a packaging layer, pathname bytes or repeated path segments';
+      END IF;
+      IF (SELECT file_path FROM laplace_code_symbols(ARRAY[packaged],false) GROUP BY file_path)
+         IS DISTINCT FROM (SELECT pathname FROM laplace_file_metadata(ARRAY[packaged])) OR
+         (SELECT file_path FROM laplace_code_symbols(ARRAY[direct],false) GROUP BY file_path)
+         IS DISTINCT FROM long_name THEN
+        RAISE EXCEPTION 'code symbol paths differ from the complete file metadata';
       END IF;
     END;
     SELECT count(*) INTO n_found FROM public.laplace_search_code(

@@ -78,24 +78,8 @@ typedef struct {
     bool is_file;
 } FileMetaState;
 
-PG_FUNCTION_INFO_V1(laplace_file_metadata);
-Datum laplace_file_metadata(PG_FUNCTION_ARGS)
+void lp_pg_file_metadata(const lp_id *ids, int n, PgFileMetadata *out)
 {
-    TupleDesc td;
-    Tuplestorestate *ts = set_begin(fcinfo, "laplace_file_metadata", &td);
-    if (PG_ARGISNULL(0)) PG_RETURN_NULL();
-
-    ArrayType *arr = PG_GETARG_ARRAYTYPE_P(0);
-    if (ARR_NDIM(arr) > 1)
-        ereport(ERROR, (errcode(ERRCODE_ARRAY_SUBSCRIPT_ERROR),
-                        errmsg("laplace_file_metadata: ids must be a 1-D array")));
-    int n = 0;
-    lp_id *ids = ids_of(arr, &n);
-    if (n <= 0) {
-        pfree(ids);
-        PG_RETURN_NULL();
-    }
-
     MemoryContext fctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_file_metadata", ALLOCSET_DEFAULT_SIZES);
     lp_idmap *headers = lp_idmap_sized(sizeof(FileHeader));
     lp_idmap *pmap = lp_idmap_sized(sizeof(InspPath));
@@ -236,9 +220,7 @@ Datum laplace_file_metadata(PG_FUNCTION_ARGS)
         lp_vec_free(&val_ids);
 
         for (int i = 0; i < n; i++) {
-            Datum v[5] = { 0 };
-            bool nl[5] = { false, true, true, true, false };
-            v[0] = id_datum(&st[i].entity);
+            PgFileMetadata *m = out + i;
             if (st[i].has_pathname) {
                 if (seg_flags[i]) {
                     const InspPath *pp = (const InspPath *)lp_idmap_lookup(pmap, &st[i].pathname_id);
@@ -254,31 +236,25 @@ Datum laplace_file_metadata(PG_FUNCTION_ARGS)
                         appendBinaryStringInfo(&sb, se->text, se->len);
                     }
                     if (complete) {
-                        v[1] = PointerGetDatum(cstring_to_text_with_len(sb.data, sb.len));
-                        nl[1] = false;
+                        m->pathname = cstring_to_text_with_len(sb.data, sb.len);
                     }
                     pfree(sb.data);
                 } else {
                     const PgLabelEntry *e = (const PgLabelEntry *)lp_idmap_lookup(tmap, &st[i].pathname_id);
-                    if (e && e->text) { v[1] = PointerGetDatum(cstring_to_text_with_len(e->text, e->len)); nl[1] = false; }
+                    if (e && e->text) { m->pathname = cstring_to_text_with_len(e->text, e->len); }
                 }
             }
             if (st[i].has_filename) {
                 const PgLabelEntry *e = (const PgLabelEntry *)lp_idmap_lookup(tmap, &st[i].filename_id);
-                if (e && e->text) { v[2] = PointerGetDatum(cstring_to_text_with_len(e->text, e->len)); nl[2] = false; }
+                if (e && e->text) { m->filename = cstring_to_text_with_len(e->text, e->len); }
             }
             if (st[i].has_syntax) {
                 const PgLabelEntry *e = (const PgLabelEntry *)lp_idmap_lookup(tmap, &st[i].syntax_id);
-                if (e && e->text) { v[3] = PointerGetDatum(cstring_to_text_with_len(e->text, e->len)); nl[3] = false; }
+                if (e && e->text) { m->syntax = cstring_to_text_with_len(e->text, e->len); }
             }
             /* Witness trunks also carry metadata. A label on its own is
              * insufficient evidence that a trunk represents a file. */
-            v[4] = BoolGetDatum(st[i].is_file || st[i].has_pathname || st[i].has_filename);
-            set_put(fcinfo, ts, td, v, nl);
-            pfree(DatumGetPointer(v[0]));
-            if (!nl[1]) pfree(DatumGetPointer(v[1]));
-            if (!nl[2]) pfree(DatumGetPointer(v[2]));
-            if (!nl[3]) pfree(DatumGetPointer(v[3]));
+            m->is_file = st[i].is_file || st[i].has_pathname || st[i].has_filename;
         }
     }
     PG_FINALLY();
@@ -287,9 +263,39 @@ Datum laplace_file_metadata(PG_FUNCTION_ARGS)
         lp_idmap_free(pmap);
         lp_idmap_free(headers);
         MemoryContextDelete(fctx);
-        pfree(ids);
     }
     PG_END_TRY();
+}
+
+PG_FUNCTION_INFO_V1(laplace_file_metadata);
+Datum laplace_file_metadata(PG_FUNCTION_ARGS)
+{
+    TupleDesc td;
+    Tuplestorestate *ts = set_begin(fcinfo, "laplace_file_metadata", &td);
+    if (PG_ARGISNULL(0)) PG_RETURN_NULL();
+
+    ArrayType *arr = PG_GETARG_ARRAYTYPE_P(0);
+    if (ARR_NDIM(arr) > 1)
+        ereport(ERROR, (errcode(ERRCODE_ARRAY_SUBSCRIPT_ERROR),
+                        errmsg("laplace_file_metadata: ids must be a 1-D array")));
+    int n = 0;
+    lp_id *ids = ids_of(arr, &n);
+    if (n <= 0) {
+        pfree(ids);
+        PG_RETURN_NULL();
+    }
+    PgFileMetadata *metadata = palloc0_array(PgFileMetadata, n);
+    lp_pg_file_metadata(ids, n, metadata);
+    for (int i = 0; i < n; i++) {
+        PgFileMetadata *m = metadata + i;
+        Datum v[] = {id_datum(ids + i), PointerGetDatum(m->pathname), PointerGetDatum(m->filename),
+                     PointerGetDatum(m->syntax), BoolGetDatum(m->is_file)};
+        bool nl[] = {false, !m->pathname, !m->filename, !m->syntax, false};
+        set_put(fcinfo, ts, td, v, nl);
+        for (int j = 0; j < 4; j++) if (!nl[j]) pfree(DatumGetPointer(v[j]));
+    }
+    pfree(metadata);
+    pfree(ids);
     PG_RETURN_NULL();
 }
 
