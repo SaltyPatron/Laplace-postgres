@@ -1,6 +1,7 @@
 /* Zero-SPI consensus_standing and governed relation-band leaderboard operator
  * plus CILI ILI label resolution (laplace_leaderboard). */
 #include "read_ops_internal.h"
+#include "frontier_gin_internal.h"
 
 typedef struct {
     int32 band;
@@ -82,24 +83,58 @@ typedef struct {
     int tier;
     MemoryContext owner;
     uint32 populated;
+    AttrNumber entity_col, tier_col, path_col, mask_col;
+    lp_mask256 bits;
 } LbQualified;
 
-static void lb_qualify(const PgHolderHit *hit, void *context)
+/* Project directly from the shared GIN bitmap. No per-input ordinals
+ * are emitted here. Deduplicate only the qualified claim set, once. */
+static bool lb_qualify(TupleTableSlot *slot, void *context)
 {
     LbQualified *q = context;
-    if (!hit->path || (q->tier >= 0 && hit->tier != q->tier)) return;
-    Geo g = geo_of(hit->path);
+    bool missing;
+    if (q->tier>=0) {
+        Datum tier=slot_getattr(slot,q->tier_col,&missing);
+        if (missing || DatumGetInt16(tier)!=q->tier) return true;
+    }
+    Datum flags=slot_getattr(slot,q->mask_col,&missing);
+    if (missing || !lp_pg_gin_mask_matches(flags,&q->bits)) return true;
+    Datum path=slot_getattr(slot,q->path_col,&missing);
+    if (missing) ereport(ERROR,(errmsg("null leaderboard claim path")));
+    Geo g = geo_of(path);
     uint64 arity = 0;
     for (size_t i = 0; i < g.p.n && arity < 3; i++)
         arity += lp_path_run(g.p, i);
-    if (arity < 3) return;
+    if (arity < 3) return true;
     lp_id predicate = lp_path_id(g.p, lp_path_run(g.p, 0) >= 2 ? 0 : 1);
     const uint32 *mask = lp_idmap_lookup(q->predicates, &predicate);
-    if (!mask) return;
+    if (!mask) return true;
+    Datum entity=slot_getattr(slot,q->entity_col,&missing);
+    if (missing) ereport(ERROR,(errmsg("null leaderboard claim ID")));
     q->populated|=*mask;
     MemoryContext previous = MemoryContextSwitchTo(q->owner);
-    *(uint32 *)lp_idmap_get(q->claims, &hit->entity, NULL) = *mask;
+    *(uint32 *)lp_idmap_get(q->claims, (const lp_id *)DatumGetPointer(entity), NULL) = *mask;
     MemoryContextSwitchTo(previous);
+    return true;
+}
+
+static void lb_collect_bands(LbQualified *q,PgBandFrontier *frontier)
+{
+    const char *columns[]={"entity","path","tier","mask"}, *key;
+    Oid rel=lp_pg_relation("physicality");
+    Relation paths=lp_pg_read_parent(rel,&key,columns,lengthof(columns));
+    if (lp_pg_band_restore(frontier,q->claims)) {
+        table_close(paths,NoLock);
+        return;
+    }
+    q->entity_col=get_attnum(rel,"entity");
+    q->tier_col=get_attnum(rel,"tier");
+    q->path_col=get_attnum(rel,"path");
+    q->mask_col=get_attnum(rel,"mask");
+    q->bits=lp_pg_gin_low_mask(lp_pg_kind_mask(LP_KIND_CLAIM));
+    lp_pg_gin_scan_container_rows(paths,key,q->predicates,3,NULL,false,0,NULL,q->bits,
+        false,0,q->tier>=0?(int16)(q->tier-1):-1,(int16)q->tier,lb_qualify,q);
+    table_close(paths,NoLock);
 }
 
 typedef struct {
@@ -508,17 +543,16 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
             /* Qualify tier and position before reading standings. Every
              * qualified ID competes, even for sparse bands. Page size only
              * bounds the retained sort prefix, never the GIN posting lists. */
-            LbQualified q = {pred_to_mask, lp_idmap_sized(sizeof(uint32)),
-                             has_target_tier ? target_tier : -1, lbctx, 0};
-            lp_pg_holders_bounded_direct(lp_idmap_keys(pred_to_mask), (int)lp_idmap_count(pred_to_mask),
-                NULL, 0, false, has_target_tier ? (int16)(target_tier-1) : -1,
-                has_target_tier ? target_tier : -1, -1, 1, lp_pg_kind_mask(LP_KIND_CLAIM),
-                0, lb_qualify, &q);
+            LbQualified q = {.predicates=pred_to_mask,.claims=lp_idmap_sized(sizeof(uint32)),
+                             .tier=has_target_tier ? target_tier : -1,.owner=lbctx};
+            PgBandFrontier *frontier=lp_pg_band_frontier(fcinfo->flinfo->fn_oid,want_bands,
+                n_bands,pred_to_mask,q.tier,min_matches,sort_by_matches,need);
+            lb_collect_bands(&q,frontier);
             size_t total = lp_idmap_count(q.claims), window = frontier_window_ids();
             /* Within a standing-ordered scan the first complete page for
              * each band is final. A small set, a different sort order or
              * nonpositive matches still uses the complete PK intersection. */
-            if (!sort_by_matches && min_matches>=1 && total>window && need<total) {
+            if (q.populated && !sort_by_matches && min_matches>=1 && total>window && need<total) {
                 uint32 remaining=q.populated;
                 lp_pg_ro_band_merge_open(&merge,min_matches,q.claims,&remaining);
                 StandingRow sr;
@@ -568,6 +602,7 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
             }
 
             /* Collect [off, off + lim) per requested band. */
+            lp_pg_band_publish(frontier,band_rows,n_bands);
             for (int bi = 0; bi < n_bands; bi++) {
                 const GovernedBandDef *def = &governed_bands[want_bands[bi] - 1];
                 for (size_t i = (size_t)off; i < band_rows[bi].n && i < need; i++) {

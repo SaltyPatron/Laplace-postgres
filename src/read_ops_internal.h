@@ -130,6 +130,12 @@ void lp_pg_ro_band_merge_open(StandingMerge *m,int64 min_matches,lp_idmap *bands
 bool lp_pg_ro_standing_merge_next(StandingMerge *m, StandingRow *out);
 void lp_pg_ro_standing_merge_close(StandingMerge *m);
 
+typedef struct PgBandFrontier PgBandFrontier;
+PgBandFrontier *lp_pg_band_frontier(Oid fn, const int *bands, int n, lp_idmap *predicates,
+                                     int tier, int64 minimum, bool by_matches, size_t need);
+bool lp_pg_band_restore(PgBandFrontier *frontier, lp_idmap *claims);
+void lp_pg_band_publish(PgBandFrontier *frontier, const StandingRowVec *rows, int n);
+
 void lp_pg_ro_strand_hit(const PgClaimHit *hit, void *context);
 int lp_pg_ro_cmp_raw_strand(const void *a, const void *b);
 int lp_pg_ro_cmp_att_pair(const void *a, const void *b);

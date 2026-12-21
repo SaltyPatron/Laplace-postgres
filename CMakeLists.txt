@@ -86,6 +86,7 @@ add_library(laplace_pg MODULE
   src/read_ops_response.c
   src/read_ops_browse.c
   src/read_ops_leaderboard.c
+  src/read_ops_band_frontier.c
   src/lexical_ops.c
   src/predications.c
   src/aligned_readings.c
