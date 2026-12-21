@@ -325,6 +325,33 @@ static int cmp_lex_att_pair(const void *a, const void *b)
     return c ? c : memcmp(x->trunk.b, y->trunk.b, sizeof(lp_id));
 }
 
+/* Only the qualified reading subjects supply POS. A spelling's union of
+ * possible roles must not be copied onto each of its senses. */
+static void lex_reading_roles(lp_idmap *subjects,lp_idmap *masks)
+{
+    const lp_highway *hw=lp_pg_highway();
+    const lp_bank *upos=lp_highway_bank(hw,"upos");
+    if (!upos || !upos->flags || !upos->list)
+        ereport(ERROR,(errmsg("the active highway lacks the UPOS flag bank")));
+    lp_pg_lookup_entity_masks(lp_idmap_keys(subjects),lp_idmap_count(subjects),masks);
+    uint32 limit=Min(upos->width,upos->list->count);
+    Datum *names=palloc_array(Datum,limit);
+    for (size_t i=0;i<lp_idmap_count(subjects);i++) {
+        const PgEntityMeta *m=lp_idmap_lookup(masks,lp_idmap_key(subjects,i));
+        int n=0;
+        for (uint32 slot=0;m && m->present && slot<limit;slot++) {
+            if (!lp_mask_has((lp_mask)m->mask,upos,slot)) continue;
+            const char *name=lp_highway_identifier(hw,upos->list,slot);
+            if (!name || !*name) ereport(ERROR,(errmsg("unnamed UPOS slot %u",slot)));
+            names[n++]=CStringGetTextDatum(name);
+        }
+        *(ArrayType **)lp_idmap_at(subjects,i)=n ?
+            construct_array(names,n,TEXTOID,-1,false,TYPALIGN_INT) : construct_empty_array(TEXTOID);
+        for (int j=0;j<n;j++) pfree(DatumGetPointer(names[j]));
+    }
+    pfree(names);
+}
+
 PG_FUNCTION_INFO_V1(laplace_lexical_resolve);
 Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
 {
@@ -333,7 +360,8 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
 
     if (PG_ARGISNULL(0)) PG_RETURN_NULL();
     bool many = get_fn_expr_argtype(fcinfo->flinfo, 0) == BYTEAARRAYOID;
-    if (td->natts != (many ? 15 : 14))
+    bool reading_roles=many && td->natts==16;
+    if (!reading_roles && td->natts != (many ? 15 : 14))
         ereport(ERROR, (errmsg("lexical resolver result does not match its input signature")));
     lp_id scalar, *input = &scalar;
     int nin = 1;
@@ -364,6 +392,8 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
 
     MemoryContext lctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_lexical_resolve", ALLOCSET_DEFAULT_SIZES);
     lp_idmap *witness_counts = lp_idmap_sized(sizeof(int64));
+    lp_idmap *subjects=reading_roles ? lp_idmap_sized(sizeof(ArrayType *)) : NULL;
+    lp_idmap *masks=reading_roles ? lp_idmap_sized(sizeof(PgEntityMeta)) : NULL;
     lp_idmap *label_map = lp_idmap_sized(sizeof(PgLabelEntry));
     lp_idmap *distinct = lp_idmap_new(), *claims = lp_idmap_new(), *lbl_ids = lp_idmap_new();
     int *ordinal = palloc_array(int, nin);
@@ -454,6 +484,7 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
                 const LexRow *r = ranked->v + j;
                 lp_idmap_put(claims, &r->claim, NULL);
                 lp_idmap_put(lbl_ids, &r->subject, NULL);
+                if (subjects) lp_idmap_put(subjects,&r->subject,NULL);
                 lp_idmap_put(lbl_ids, &r->relation, NULL);
                 lp_idmap_put(lbl_ids, &r->target, NULL);
             }
@@ -463,6 +494,7 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
         if (nclaims > PG_INT32_MAX)
             ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("lexical claim count exceeds index reader range")));
         if (nclaims) {
+            if (subjects) lex_reading_roles(subjects,masks);
             PgAttrRows att = {0};
             lp_pg_read_attestation_pk(lp_idmap_keys(claims), (int)nclaims, NULL, &att, NULL);
             if (att.n > 0) {
@@ -500,7 +532,7 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
                 text *t_rel  = label_text_or_hex(label_map, &r->relation);
                 text *t_tgt  = label_text_or_hex(label_map, &r->target);
 
-                Datum v[15] = {
+                Datum v[16] = {
                     Int32GetDatum(r->hop),
                     lex_id_bytea(&r->subject),
                     PointerGetDatum(t_subj),
@@ -515,9 +547,10 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
                     Float8GetDatum(r->confidence),
                     Int64GetDatum(r->matches),
                     Int64GetDatum(wits),
-                    Int32GetDatum(k + 1)
+                    Int32GetDatum(k + 1),
+                    subjects ? PointerGetDatum(*(ArrayType **)lp_idmap_lookup(subjects,&r->subject)) : (Datum)0
                 };
-                bool nl[15] = {
+                bool nl[16] = {
                     false, false, false, false, false, false, false, false,
                     !r->has_via, false, false, false, false, false
                 };
@@ -550,6 +583,8 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
         lp_idmap_free(lbl_ids);
         lp_idmap_free(label_map);
         lp_idmap_free(witness_counts);
+        if (subjects) lp_idmap_free(subjects);
+        if (masks) lp_idmap_free(masks);
         MemoryContextDelete(lctx);
         if (rel_ids) pfree(rel_ids);
     }

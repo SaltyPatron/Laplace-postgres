@@ -26,6 +26,31 @@ CREATE OR REPLACE FUNCTION pg_temp.laplace_lexical_resolve_many(
     OUT ordinal integer) RETURNS SETOF record
     LANGUAGE c STABLE SUPPORT public.laplace_srf_support PARALLEL SAFE
     AS :'candidate', 'laplace_lexical_resolve';
+CREATE OR REPLACE FUNCTION pg_temp.laplace_lexical_readings(
+    terms bytea[],
+    relation_names text[],
+    lim integer,
+    max_text integer,
+    preferred_lang text,
+    OUT hop integer,
+    OUT subject bytea,
+    OUT subject_label text,
+    OUT relation bytea,
+    OUT relation_label text,
+    OUT target bytea,
+    OUT target_label text,
+    OUT claim bytea,
+    OUT via_claim bytea,
+    OUT rating double precision,
+    OUT deviation double precision,
+    OUT confidence double precision,
+    OUT matches bigint,
+    OUT witnesses bigint,
+    OUT ordinal integer,
+    OUT subject_upos text[]) RETURNS SETOF record
+    LANGUAGE c STABLE SUPPORT public.laplace_srf_support PARALLEL SAFE
+    AS :'candidate', 'laplace_lexical_resolve';
+
 CREATE OR REPLACE FUNCTION pg_temp.laplace_compare_curves4d(
     x_id bytea, y_id bytea, max_text integer,
     OUT side integer, OUT ordinal integer,
@@ -75,9 +100,9 @@ JOIN physicality ON entity=id
 WHERE (laplace_parts(path))[1]=laplace_text_id(w)
   AND (laplace_parts(path))[2]=laplace_text_id('.');
 CREATE TEMP TABLE role_hits AS
-SELECT lang,ordinal,blake3_from_bytea(subject) subject,via_claim
+SELECT lang,ordinal,blake3_from_bytea(subject) subject,via_claim,subject_upos
 FROM (VALUES (NULL::text),('en')) scope(lang)
-CROSS JOIN LATERAL pg_temp.laplace_lexical_resolve_many(
+CROSS JOIN LATERAL pg_temp.laplace_lexical_readings(
     ARRAY(SELECT blake3_send(root) FROM roles ORDER BY ord),NULL,NULL,0,lang);
 DO $$
 BEGIN
@@ -87,6 +112,9 @@ BEGIN
  THEN RAISE EXCEPTION 'lost a witnessed roleset endpoint'; END IF;
  IF EXISTS (SELECT FROM role_hits JOIN roles ON ordinal=ord AND subject=suffix)
  THEN RAISE EXCEPTION 'followed a roleset suffix as a concept'; END IF;
+ IF EXISTS (SELECT FROM role_hits JOIN roles ON ordinal=ord AND subject=id
+    WHERE root=laplace_text_id('whiff') AND subject_upos IS DISTINCT FROM ARRAY['VERB'])
+ THEN RAISE EXCEPTION 'roleset inherited the ambiguous spelling mask'; END IF;
 END $$;
 
 CREATE TEMP TABLE curves AS

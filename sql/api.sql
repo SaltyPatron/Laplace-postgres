@@ -692,6 +692,31 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_lexical_resolve_many(
     LANGUAGE c STABLE SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_lexical_resolve';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_lexical_readings(
+    terms bytea[],
+    relation_names text[],
+    lim integer,
+    max_text integer,
+    preferred_lang text,
+    OUT hop integer,
+    OUT subject bytea,
+    OUT subject_label text,
+    OUT relation bytea,
+    OUT relation_label text,
+    OUT target bytea,
+    OUT target_label text,
+    OUT claim bytea,
+    OUT via_claim bytea,
+    OUT rating double precision,
+    OUT deviation double precision,
+    OUT confidence double precision,
+    OUT matches bigint,
+    OUT witnesses bigint,
+    OUT ordinal integer,
+    OUT subject_upos text[]) RETURNS SETOF record
+    LANGUAGE c STABLE SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_lexical_resolve';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_taxonomy_tree(
     root bytea,
     up_relations text[],
