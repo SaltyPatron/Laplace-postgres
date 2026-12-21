@@ -29,6 +29,8 @@ PgRoutes *lp_pg_routes(void);
 void lp_pg_routes_free(PgRoutes *routes);
 void lp_pg_routes_resolve(PgRoutes *routes);
 int lp_pg_route_refusals(const PgRoutes *routes,lp_id **ids);
+bool lp_pg_route_lateral(const PgRoutes *routes,const lp_id *id);
+bool lp_pg_layout_id(const lp_tier0_record *t0,const lp_layout *flags,const lp_id *id);
 bool lp_pg_internal_head(const PgRoutes *routes,const lp_id *id);
 bool lp_pg_local_step(PgRoutes *routes, const lp_claim_parts *claim,
                       lp_mask mask, lp_path path, bool outbound);
@@ -308,6 +310,7 @@ typedef struct {
     bool scoped, directed;
     /* COUPLE accepts any tuple with two distinct ends. PULL uses triples. */
     bool strand;
+    PgRoutes *emit_routes;
     const lp_id *exclude_target;
     Oid idarr;
     double k, per_hop;

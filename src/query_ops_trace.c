@@ -149,7 +149,7 @@ typedef struct {
     int rel_families;
     int opposed_cnt;
     double best_conf;
-    lp_id top_via;
+    lp_id top_via,anchor;
     lp_id top_rel;
     bool has_via;
     bool has_rel;
@@ -219,8 +219,12 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
         const lp_tier0_record *t0 = lp_pg_tier0();
         const lp_layout *fl = lp_pg_flags();
         const lp_field *ws_f = fl ? lp_flags_field(fl, "White_Space") : NULL;
+        bool has_content=false;
+        for (size_t i=0;i<ordered.n && !has_content;i++)
+            has_content=!lp_pg_layout_id(t0,fl,ordered.v+i);
         for (size_t i=0; i<ordered.n; i++) {
             const lp_id *key=ordered.v+i;
+            if (has_content && lp_pg_layout_id(t0,fl,key)) continue;
             int64_t cp=t0 ? lp_tier0_codepoint(t0,key) : -1;
             if (cp>=0 && ws_f && lp_flags_get(fl,(uint32_t)cp,ws_f)) continue;
             const PgEntityMeta *em=lp_idmap_lookup(meta_map,key);
@@ -234,12 +238,13 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
         /* 1. Coupled direct claims */
         lp_id id_member = { { 0 } };
         lp_text_id(lp_pg_text_context(), "member", 6, &id_member);
-        QClaimCollect ccol = { .id_member=id_member };
         PgRoutes *routes=lp_pg_routes();
+        QClaimCollect ccol = { .id_member=id_member };
         lp_id *refuse_rels;
         int nrefuse=lp_pg_route_refusals(routes,&refuse_rels);
-        lp_pg_claims_each_direct(parts.v, (int)parts.n, fanout, lp_pg_kind_mask(LP_KIND_CLAIM),
-                                 refuse_rels, nrefuse, 3, NULL, 0, 0, NULL, 0, lp_pg_q_claim_hit, &ccol);
+        PgEdgeQuery direct={.strand=true,.k=LP_QUERY_CONFIDENCE_K,.emit_routes=routes,
+                            .refuse=refuse_rels,.nrefuse=nrefuse};
+        lp_pg_ranked_edges(parts.v,(int)parts.n,fanout,&direct,lp_pg_q_claim_hit,&ccol);
         if (refuse_rels) pfree(refuse_rels);
         lp_pg_routes_free(routes);
 
@@ -265,18 +270,16 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
         }
 
         /* Build emit pool combining coupled claims + suffix continuations */
-        lp_idmap *part_set = lp_idmap_new();
-        for (size_t i = 0; i < parts.n; i++) lp_idmap_put(part_set, &parts.v[i], NULL);
-
         lp_idmap *pool_map = lp_idmap_sized(sizeof(QEmitPool));
         lp_idmap *all_claims = lp_idmap_new();
         lp_idmap *req_labels = lp_idmap_new();
 
         for (size_t i = 0; i < ccol.rows.n; i++) {
             const QClaimRow *cr = &ccol.rows.v[i];
-            bool outb = (lp_idmap_find(part_set, &cr->subj) >= 0);
+            const lp_id *anchor=parts.v+cr->src_idx;
+            bool outb = lp_id_eq(anchor,&cr->subj);
             lp_id ent = outb ? cr->obj : cr->subj;
-            if (lp_idmap_find(part_set, &ent) >= 0 && lp_id_eq(&cr->subj, &cr->obj)) continue;
+            if (lp_id_eq(anchor,&ent)) continue;
 
             bool fr = false;
             QEmitPool *ep = (QEmitPool *)lp_idmap_get(pool_map, &ent, &fr);
@@ -292,6 +295,7 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
             if (!ep->has_via || cr->conf > ep->best_conf) {
                 ep->best_conf = cr->conf;
                 ep->top_via = cr->claim;
+                ep->anchor = *anchor;
                 ep->top_rel = cr->rel;
                 ep->has_via = true;
                 ep->has_rel = true;
@@ -351,7 +355,10 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
             if (clamped_sp>0.0 && top_conf>0.0 && earr[i].best_conf<top_conf*(1.0-clamped_sp)) continue;
             const QEmitPool *ep=&earr[i];
             lp_idmap_put(req_labels,&ep->entity,NULL);
-            if (ep->has_via) lp_idmap_put(all_claims,&ep->top_via,NULL);
+            if (ep->has_via) {
+                lp_idmap_put(all_claims,&ep->top_via,NULL);
+                lp_idmap_put(req_labels,&ep->anchor,NULL);
+            }
             if (ep->has_rel) lp_idmap_put(req_labels,&ep->top_rel,NULL);
             earr[emitted++]=*ep;
         }
@@ -450,8 +457,16 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
                 v[10] = Int32GetDatum(ep->cov_occ);
                 v[11] = Int32GetDatum(ep->rel_families);
                 v[12] = Int32GetDatum(ep->opposed_cnt);
-                v[13] = PointerGetDatum(cstring_to_text_with_len(ehx, 32));
-                v[14] = PointerGetDatum(cstring_to_text_with_len(elbl, elen));
+                if (ep->has_via) {
+                    char ahx[33]; int alen=0;
+                    lp_id_hex(&ep->anchor,ahx);
+                    const char *albl=lp_pg_q_best_label(&ep->anchor,lmap,NULL,ahx,&alen);
+                    v[13]=PointerGetDatum(cstring_to_text_with_len(ahx,32));
+                    v[14]=PointerGetDatum(cstring_to_text_with_len(albl,alen));
+                } else {
+                    v[13]=PointerGetDatum(cstring_to_text_with_len(root_hex,32));
+                    v[14]=PointerGetDatum(cstring_to_text_with_len(VARDATA_ANY(t_prompt),plen));
+                }
                 if (ep->has_rel && rlbl) {
                     v[15] = PointerGetDatum(cstring_to_text_with_len(rhx, 32));
                     v[16] = PointerGetDatum(cstring_to_text_with_len(rlbl, rlen));
@@ -484,7 +499,6 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
         lp_idmap_free(req_labels);
         lp_idmap_free(all_claims);
         lp_idmap_free(pool_map);
-        lp_idmap_free(part_set);
         lp_idmap_free(acc);
         lp_vec_free(&ccol.rows);
         lp_vec_free(&parts);

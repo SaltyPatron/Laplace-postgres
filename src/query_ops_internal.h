@@ -12,10 +12,11 @@
 #include <math.h>
 #include <string.h>
 
+#define LP_QUERY_CONFIDENCE_K 2.0
 static inline double lp_pg_q_conf(double rating, double deviation)
 {
     lp_rating r = { rating, deviation, LP_GLICKO_VOLATILITY };
-    return lp_confidence(&r, 2.0);
+    return lp_confidence(&r, LP_QUERY_CONFIDENCE_K);
 }
 
 typedef struct {

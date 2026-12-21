@@ -4,15 +4,21 @@
 
 /* Form and posting statistics feed salience. Outcome evidence uses
  * the same snapshot as the GIN membership counts. */
-static bool sal_is_glue(const lp_tier0_record *t0, const lp_layout *flags,
-                        const lp_field *gc, const lp_field *ws, int32 ws_yes,
-                        bool has_crlf, const lp_id *crlf, const lp_id *id)
+bool lp_pg_layout_id(const lp_tier0_record *t0,const lp_layout *flags,const lp_id *id)
 {
-    (void)gc; (void)ws; (void)ws_yes;
-    if (has_crlf && lp_id_eq(id, crlf)) return true;
     int64_t cp = lp_tier0_codepoint(t0, id);
-    if (cp < 0) return false;
-    return lp_is_separator_cp(flags, (uint32_t)cp);
+    if (cp >= 0) return lp_is_separator_cp(flags, (uint32_t)cp);
+    /* CRLF is one composite UAX segment. */
+    static lp_id crlf;
+    static bool ready;
+    if (!ready) {
+        lp_id pair[2];
+        lp_id_codepoint('\r',pair);
+        lp_id_codepoint('\n',pair+1);
+        lp_id_compose(pair,2,&crlf);
+        ready=true;
+    }
+    return lp_id_eq(id,&crlf);
 }
 
 static uint32 sal_simple_lower(uint32 cp)
@@ -103,19 +109,6 @@ void lp_pg_salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope, 
 
     const lp_tier0_record *t0 = lp_pg_tier0();
     const lp_layout *flags = lp_pg_flags();
-    const lp_field *gc = flags ? lp_flags_field(flags, "gc") : NULL;
-    const lp_field *ws = flags ? lp_flags_field(flags, "White_Space") : NULL;
-    int32 ws_yes = (flags && ws) ? lp_flags_value(flags, ws, "Yes") : -1;
-    if (flags && ws && ws_yes < 0) ws_yes = lp_flags_value(flags, ws, "Y");
-    lp_id crlf = { { 0 } };
-    bool has_crlf = false;
-    const lp_tier0_record *cr_rec = lp_tier0_at(t0, 13);
-    const lp_tier0_record *lf_rec = lp_tier0_at(t0, 10);
-    if (cr_rec && lf_rec) {
-        lp_id cr_lf[2] = { cr_rec->id, lf_rec->id };
-        lp_id_compose(cr_lf, 2, &crlf);
-        has_crlf = true;
-    }
 
     int16 *occ_tiers = palloc(sizeof(int16) * (size_t)nocc);
     lp_pg_lookup_entity_tiers(occ, (size_t)nocc, occ_tiers);
@@ -127,7 +120,7 @@ void lp_pg_salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope, 
     for (int i = 0; i < nocc; i++) {
         if (occ_tiers[i] < 0 && lp_tier0_codepoint(t0, &occ[i]) >= 0) occ_tiers[i] = 0;
         out[i].tier = occ_tiers[i];
-        out[i].layout = is_glue[i] = sal_is_glue(t0, flags, gc, ws, ws_yes, has_crlf, &crlf, &occ[i]);
+        out[i].layout = is_glue[i] = lp_pg_layout_id(t0,flags,&occ[i]);
         if (!is_glue[i]) ng++;
         bool fresh = false;
         size_t at = lp_idmap_put(umap, &occ[i], &fresh);

@@ -186,7 +186,7 @@ typedef struct {
     Helds pending;
     size_t window,bytes;
     LexicalSkip *skip;
-    lp_idmap *observed,*ascend;
+    lp_idmap *observed,*ascend,*direct;
 } SuffixScan;
 
 /* Each adjacent occurrence contributes once. Longer matching suffixes
@@ -248,6 +248,7 @@ static void count_suffixes(SuffixScan *scan, const lp_id *entity, Datum path, in
              * suffixes ending exactly at the container boundary. */
             if (!found && !end) break;
             int32 span=scan->n-i;
+            if (found && i==scan->start) lp_idmap_put(scan->direct,entity,NULL);
             if (end) {
                 bool fresh;
                 int32 *best=lp_idmap_get(scan->ascend,entity,&fresh);
@@ -1267,6 +1268,17 @@ static void parent_successors(const PgHolderHit *hit,void *ctx){
     bool have=false;
     MemoryContext old=MemoryContextSwitchTo(scan->owner);
     ++scan->epoch;
+    /* A parent can also contain the suffix directly. Both placements
+     * contribute occurrences, but a given successor gets one vote from
+     * this path. Reuse the packed parent already in hand for the overlap. */
+    if (lp_idmap_find(scan->direct,&hit->entity)>=0) {
+        size_t n=path_successors(g.p,scan->ids+scan->start,(size_t)(scan->n-scan->start),
+                                 scan->skip,&scan->out,NULL);
+        for (size_t i=0;i<n;i++) {
+            PgCompAcc *a=lp_idmap_lookup(scan->observed,scan->out.v+i);
+            if (a) a->last_path=scan->epoch;
+        }
+    }
     for (size_t k=g.p.n;k--;) {
         lp_id child=lp_path_id(g.p,k);
         bool blank=skip_whitespace(scan->skip,&child);
@@ -1307,7 +1319,7 @@ void lp_pg_collect_continuations(const lp_id *ids, int n, lp_idmap *acc){
     lp_pg_lookup_entity_tiers(ids,(size_t)n,tiers);
     SuffixScan scan={.ids=ids,.tiers=tiers,.n=n,.start=start,.owner=CurrentMemoryContext,
                      .wanted=lp_idmap_sized(sizeof(uint64)),.skip=&skip,.observed=acc,
-                     .ascend=lp_idmap_sized(sizeof(int32))};
+                     .ascend=lp_idmap_sized(sizeof(int32)),.direct=lp_idmap_new()};
     PG_TRY(); {
         /* Each extra pass requires a previously unseen blank segment.
          * New boundaries can expose another separator or parent. Do not
@@ -1315,6 +1327,7 @@ void lp_pg_collect_continuations(const lp_id *ids, int n, lp_idmap *acc){
         do {
             lp_idmap_clear(acc);
             lp_idmap_clear(scan.ascend);
+            lp_idmap_clear(scan.direct);
             /* A singleton is already the exact key of the suffix scan.
              * Re-adding it here would count all its direct successors twice. */
             if (start>0 || start<n-1) {
@@ -1339,6 +1352,7 @@ void lp_pg_collect_continuations(const lp_id *ids, int n, lp_idmap *acc){
         lp_idmap_free(skip.checked);
         lp_idmap_free(skip.blanks);
         lp_idmap_free(scan.ascend);
+        lp_idmap_free(scan.direct);
         lp_idmap_free(scan.wanted);
         lp_vec_free(&scan.out);
         pfree(tiers);

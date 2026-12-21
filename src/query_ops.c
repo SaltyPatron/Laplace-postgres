@@ -374,14 +374,17 @@ static void pull_pending(lp_idmap *pending,lp_idmap *edges,PgRoutes *routes,lp_i
             ids[count++]=*id;
     }
     QClaimCollect col={.id_member=*member,.routes=routes,.anchors=ids};
-    lp_pg_claims_each_direct(ids,(int)count,fan,bits,NULL,0,directed ? 1 : 3,
+    lp_id *refused=NULL;
+    int nrefused=routes ? lp_pg_route_refusals(routes,&refused) : 0;
+    lp_pg_claims_each_direct(ids,(int)count,fan,bits,refused,nrefused,directed ? 1 : 3,
                              middles,nmiddles,3,NULL,0,lp_pg_q_claim_hit,&col);
+    if (refused) pfree(refused);
     if (routes) lp_pg_routes_resolve(routes);
     for (size_t i=0;i<count;i++)
         *(QClaimVec *)lp_idmap_get(edges,ids+i,NULL)=(QClaimVec){0};
     for (size_t i=0;i<col.rows.n;i++) {
         QClaimRow row=col.rows.v[i];
-        if (routes && lp_pg_internal_head(routes,&row.rel)) row.local=true;
+        if (routes && lp_pg_internal_head(routes,&row.rel)) continue;
         QClaimVec *v=lp_idmap_lookup(edges,ids+row.src_idx);
         lp_push(v,row);
     }

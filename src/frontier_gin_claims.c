@@ -8,13 +8,14 @@
  * frontier. Qualification precedes the caller's fan: masks, middle refusals,
  * tier and a real standing must all survive. ID order makes bounded results
  * independent of heap order; per-input duplicates retain their ordinals. */
-typedef struct {CarrierLocation carrier;Datum path;lp_mask mask;int16 tier;bool known,selected;double rating,deviation,volatility;int64 matches;} ClaimStanding;
+typedef struct {CarrierLocation carrier;Datum path;lp_mask mask;int16 tier;bool known,selected,inbound_only;double rating,deviation,volatility;int64 matches;} ClaimStanding;
 typedef struct {
     PresenceOutput output;lp_idmap *wanted,*parents,*required,*opposite,*refused;lp_id *refuse,*include;int nrefuse,ninclude,*links;
     bool each,done,has_scope;const lp_id *witnesses;int nwitnesses;Oid idarr;
     uint64 limit,sent,saturated,epoch;
     size_t window,pending,bytes_pending;
     bool selecting,defer_path,rank_edges,strand;
+    PgRoutes *emit_routes;
     const lp_id *exclude_target;
     double k, per_hop;
     int floor,single_floor,endpoint;int64 arity;lp_mask256 bits;
@@ -116,6 +117,19 @@ static bool claim_nominate(TupleTableSlot *slot,void *context)
           || ((read->endpoint&2) && lp_idmap_find(read->wanted,&last)>=0 && lp_idmap_find(read->opposite,&first)>=0)))return true;
     }
     if(!claim_middle_allowed(read,path.p))return true;
+    /* Restrict proposals before standing and fan selection. An assignment
+     * is directional. Its value may itself be an explicit input. */
+    bool inbound_only=false;
+    if(read->emit_routes){
+        lp_claim_parts c;
+        if(!lp_claim_decode(path.p,&c))return true;
+        if(lp_pg_local_step(read->emit_routes,&c,carrier_mask,path.p,true) &&
+           (!c.has_relation || !lp_pg_route_lateral(read->emit_routes,&c.rel))){
+            if(!(read->endpoint&2) || lp_idmap_find(read->wanted,&c.obj)<0 ||
+               lp_pg_local_step(read->emit_routes,&c,carrier_mask,path.p,false))return true;
+            inbound_only=true;
+        }
+    }
     if(read->each){
         bool eligible=false;
         for(size_t i=claim_first_position(read->endpoint,path.p.n);i<path.p.n;
@@ -134,6 +148,7 @@ static bool claim_nominate(TupleTableSlot *slot,void *context)
         memset(standing,0,sizeof(*standing));Size sz=VARSIZE_ANY(detoasted);
         bytea *copied=MemoryContextAlloc(read->tuple_context,sz);memcpy(copied,detoasted,sz);
         standing->path=PointerGetDatum(copied);standing->tier=(int16)tier;standing->mask=carrier_mask;
+        standing->inbound_only=inbound_only;
     }
     standing->carrier=(CarrierLocation){slot->tts_tableOid,slot->tts_tid};
     if(fresh && read->limit<UINT64_MAX){
@@ -154,7 +169,7 @@ static void claim_standing(TupleTableSlot *slot,const PresenceKey *key,void *con
     ClaimRead *read=context;ClaimStanding *standing=lp_idmap_at(read->parents,(size_t)key->ordinal-1);
     Datum values[4];
     for(int i=0;i<4;i++){bool missing;values[i]=slot_getattr(slot,read->standing[i],&missing);if(missing)ereport(ERROR,(errmsg("Native claim standing is null")));}
-    *standing=(ClaimStanding){.carrier=standing->carrier,.path=standing->path,.mask=standing->mask,.tier=standing->tier,.known=true,.rating=DatumGetFloat8(values[0]),
+    *standing=(ClaimStanding){.carrier=standing->carrier,.path=standing->path,.mask=standing->mask,.tier=standing->tier,.inbound_only=standing->inbound_only,.known=true,.rating=DatumGetFloat8(values[0]),
         .deviation=DatumGetFloat8(values[1]),.volatility=DatumGetFloat8(values[2]),.matches=DatumGetInt64(values[3])};
 }
 static void claim_emit_cached(ClaimRead *read,const PresenceKey *key)
@@ -181,6 +196,7 @@ static void claim_emit_cached(ClaimRead *read,const PresenceKey *key)
         if(++read->epoch==0){for(size_t i=0;i<lp_idmap_count(read->wanted);i++){ClaimKey *k=lp_idmap_at(read->wanted,i);k->epoch[0]=k->epoch[1]=0;}read->epoch=1;}
         for(size_t i=claim_first_position(read->endpoint,geometry.p.n);i<geometry.p.n;
             i=claim_next_position(read->endpoint,i,geometry.p.n)){
+            if(standing->inbound_only && !i)continue;
             lp_id id=lp_path_id(geometry.p,i);int64 at=lp_idmap_find(read->wanted,&id);if(at<0)continue;
             if(read->exclude_target){
                 lp_id target=lp_path_id(geometry.p,i==0?geometry.p.n-1:0);
@@ -231,8 +247,16 @@ static void rank_claim_window(ClaimRead *read,bool selecting)
     Oid target;
     PresenceKey *unknown_keys=palloc_extended((n?n:1)*sizeof(*unknown_keys),MCXT_ALLOC_HUGE);
     size_t n_unknown=0;
+    if(read->emit_routes)lp_pg_routes_resolve(read->emit_routes);
     for(size_t i=0;i<n;i++){
         const ClaimStanding *st=lp_idmap_at(read->parents,i);
+        if(read->emit_routes && !st->known){
+            Geo g=geo_of(st->path);
+            lp_claim_parts c;
+            bool skip=lp_claim_decode(g.p,&c) && c.has_relation && lp_pg_internal_head(read->emit_routes,&c.rel);
+            geo_free(&g);
+            if(skip)continue;
+        }
         if(!st->known)unknown_keys[n_unknown++]=(PresenceKey){.id=*lp_idmap_key(read->parents,i),.ordinal=(int64)i+1};
     }
     if(n_unknown>0){
@@ -390,7 +414,7 @@ void lp_pg_ranked_edges(const lp_id *ids, int count, int64 prefix, const PgEdgeQ
     if (!count || (q->scoped && !q->nwitnesses) || (q->middle && !q->nmiddle)) return;
     ClaimRead read={
         .each=true,.limit=(uint64)prefix,.endpoint=q->directed?1:3,.arity=q->strand?0:3,
-        .strand=q->strand,.exclude_target=q->exclude_target,
+        .strand=q->strand,.exclude_target=q->exclude_target,.emit_routes=q->emit_routes,
         .bits=lp_pg_gin_low_mask(lp_pg_kind_mask(LP_KIND_CLAIM)),.rank_edges=true,.k=q->k,.per_hop=q->per_hop,
         .has_scope=q->scoped,.witnesses=q->witnesses,.nwitnesses=q->nwitnesses,.idarr=q->idarr,
         .refuse=(lp_id *)q->refuse,.nrefuse=q->nrefuse,.include=(lp_id *)q->middle,.ninclude=q->nmiddle,

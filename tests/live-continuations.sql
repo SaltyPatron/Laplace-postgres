@@ -15,10 +15,12 @@ CREATE TEMP TABLE ws ON COMMIT DROP AS
 SELECT array_agg(laplace_text_id(chr(cp))) ids FROM unnest(ARRAY[
 9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,
 8232,8233,8239,8287,12288]) cp;
+-- A previously absent spelling may occur in newly witnessed text.
+-- Compare its full evidence against the same reference in either case.
+CREATE TEMP TABLE keys ON COMMIT DROP AS
+ SELECT s, laplace_text_id(s) k FROM unnest(ARRAY['dog','god','otter','whozqulqqa']) s;
 CREATE TEMP VIEW reference AS
-WITH keys AS (
- SELECT s, laplace_text_id(s) k FROM unnest(ARRAY['dog','god','otter']) s
-), paths AS MATERIALIZED (
+WITH paths AS MATERIALIZED (
  SELECT k.s,k.k,h.entity, array_agg(u.id ORDER BY u.ord)
      FILTER (WHERE u.id<>ALL(ws.ids)) ids
  FROM keys k CROSS JOIN ws CROSS JOIN LATERAL laplace_holders(ARRAY[k.k],'{}',false,
@@ -69,14 +71,14 @@ CREATE TEMP TABLE expected ON COMMIT DROP AS
  WHERE content<>r.id::text AND content<>'';
 CREATE TEMP TABLE actual ON COMMIT DROP AS
  SELECT s,id,best_span span,total_times times,total_paths paths,label content
- FROM unnest(ARRAY['dog','god','otter']) s CROSS JOIN LATERAL pg_temp.completions(s,2147483647);
+ FROM keys CROSS JOIN LATERAL pg_temp.completions(s,2147483647);
 
 -- The text API omits opaque handles. Inspect them separately.
 SELECT s,count(*) AS handles,sum(times) AS occurrences,sum(paths) AS supporting_paths
 FROM expected GROUP BY s ORDER BY s;
 DO $$
 BEGIN
- IF (SELECT count(DISTINCT s) FROM expected)<>3 OR EXISTS (
+ IF (SELECT count(DISTINCT s) FROM expected WHERE s IN ('dog','god','otter'))<>3 OR EXISTS (
     (TABLE expected EXCEPT ALL TABLE actual) UNION ALL
     (TABLE actual EXCEPT ALL TABLE expected)
  ) THEN RAISE EXCEPTION 'direct and parent successors differ from the expanded trajectory reference'; END IF;
@@ -90,17 +92,17 @@ CREATE TEMP TABLE wanted ON COMMIT DROP AS
  FROM (SELECT DISTINCT ON (s,content) * FROM expected
        ORDER BY s,content,paths DESC,times DESC) u;
 DO $$
-DECLARE k integer;
+DECLARE requested integer; absent blake3 := laplace_text_id('whozqulqqa');
 BEGIN
- FOREACH k IN ARRAY ARRAY[1,8,40,2147483647] LOOP
+ FOREACH requested IN ARRAY ARRAY[1,8,40,2147483647] LOOP
    IF EXISTS (
     WITH got AS MATERIALIZED (
-      SELECT s,reply,eff_mu,witnesses,ordinality FROM unnest(ARRAY['dog','god','otter']) s
+      SELECT s,reply,eff_mu,witnesses,ordinality FROM keys
       CROSS JOIN LATERAL pg_temp.intent('complete',blake3_send(laplace_text_id(s)),
-        NULL,NULL,NULL,NULL,NULL,3,8,k) WITH ORDINALITY
-    ), want AS (SELECT * FROM wanted WHERE ord<=k)
+        NULL,NULL,NULL,NULL,NULL,3,8,requested) WITH ORDINALITY
+    ), want AS (SELECT * FROM wanted WHERE ord<=requested)
     (TABLE got EXCEPT ALL TABLE want) UNION ALL (TABLE want EXCEPT ALL TABLE got)
-   ) THEN RAISE EXCEPTION 'intent replies differ at requested count %',k; END IF;
+   ) THEN RAISE EXCEPTION 'intent replies differ at requested count %',requested; END IF;
  END LOOP;
  IF EXISTS (
     WITH page AS MATERIALIZED (
@@ -114,7 +116,10 @@ BEGIN
       UNION ALL
       (SELECT reply,times,paths FROM page EXCEPT ALL SELECT content,times::float8,paths FROM expected WHERE s='dog')) x
  ) THEN RAISE EXCEPTION 'walk breadth changed the evidence'; END IF;
- IF EXISTS (SELECT FROM pg_temp.intent('complete',blake3_send(laplace_text_id('whozqulqqa'))))
+ WHILE EXISTS (SELECT FROM entity WHERE id=absent) LOOP
+   absent := laplace_compose(ARRAY[absent,absent]);
+ END LOOP;
+ IF EXISTS (SELECT FROM pg_temp.intent('complete',blake3_send(absent)))
  THEN RAISE EXCEPTION 'unsupported handle acquired a continuation'; END IF;
 END $$;
 EXPLAIN (ANALYZE,BUFFERS,TIMING OFF)

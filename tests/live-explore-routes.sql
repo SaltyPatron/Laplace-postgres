@@ -53,4 +53,40 @@ BEGIN
 END $$;
 SELECT root,kind,count(*) FROM graph GROUP BY 1,2 ORDER BY 1,2;
 SELECT round,occ,count(*) FROM evidence GROUP BY 1,2 ORDER BY 1,2;
+CREATE TEMP TABLE trace ON COMMIT DROP AS
+SELECT 'question' AS sample, t.* FROM laplace_forward_trace('How does lightning work?',32,5,0.,10,4,8) t
+UNION ALL
+SELECT 'word', t.* FROM laplace_forward_trace('telephone',128,5,0.,10,2,24) t;
+CREATE TEMP TABLE trace_claims ON COMMIT DROP AS
+WITH oriented AS (
+ SELECT (CASE WHEN support_outbound THEN support_anchor_id_hex ELSE entity_id_hex END)::blake3 a,
+        (CASE WHEN support_outbound THEN entity_id_hex ELSE support_anchor_id_hex END)::blake3 b,
+        support_relation_id_hex::blake3 p, support_witnesses m, support_sources w
+ FROM trace WHERE declared_result
+)
+SELECT *,laplace_compose(ARRAY[a,p,b]) c,
+       CASE WHEN p=laplace_text_id('member') THEN laplace_compose(ARRAY[a,b]) END pair
+FROM oriented;
+DO $$
+BEGIN
+ IF (SELECT count(DISTINCT (sample,event)) FROM trace WHERE declared_result)<>4 OR
+    EXISTS (SELECT FROM trace WHERE declared_result AND
+      (support_anchor_id_hex IS NULL OR support_anchor_id_hex=entity_id_hex OR
+       support_relation_id_hex IS NULL OR support_sources<1)) THEN
+    RAISE EXCEPTION 'missing or self-supported trace events'; END IF;
+ IF EXISTS (SELECT FROM trace WHERE sample='question' AND
+    (ordered_context_count<>8 OR support_anchor_id_hex=laplace_text_id('?')::text)) THEN
+    RAISE EXCEPTION 'lost an ordered separator or promoted it to a topic'; END IF;
+ IF EXISTS (
+   WITH ids AS MATERIALIZED (SELECT c FROM trace_claims UNION SELECT pair FROM trace_claims WHERE pair IS NOT NULL),
+   paths AS MATERIALIZED (SELECT entity,laplace_parts(path) parts FROM laplace_paths(ARRAY(SELECT c FROM ids))),
+   voices AS MATERIALIZED (SELECT claim,count(DISTINCT witness) n FROM ids JOIN attestation ON claim=c GROUP BY claim),
+   verified AS MATERIALIZED (SELECT entity,parts,n,matches FROM paths JOIN voices ON voices.claim=entity
+     JOIN consensus s ON s.claim=entity)
+   SELECT FROM trace_claims t WHERE NOT EXISTS (
+     SELECT FROM verified WHERE n=t.w AND matches=t.m AND
+      ((entity=t.c AND parts=ARRAY[t.a,t.p,t.b]) OR (entity=t.pair AND parts=ARRAY[t.a,t.b])))
+ ) THEN RAISE EXCEPTION 'trace does not match ordered testimony and standing'; END IF;
+END $$;
+SELECT sample,event,count(*) FROM trace GROUP BY 1,2 ORDER BY 1,2;
 ROLLBACK;

@@ -87,10 +87,17 @@ static bool selected(const PgRoutes *r,const lp_section *s,const lp_id *id)
 int lp_pg_route_refusals(const PgRoutes *r,lp_id **ids)
 {
     const lp_section *s=r->refused;
-    if (s->count>MaxAllocSize/sizeof(lp_id)) ereport(ERROR,(errmsg("too many refused predicates")));
-    *ids=s->count ? palloc_array(lp_id,s->count) : NULL;
+    size_t n=(size_t)s->count+r->internal->count;
+    if (n>MaxAllocSize/sizeof(lp_id)) ereport(ERROR,(errmsg("too many refused predicates")));
+    *ids=n ? palloc_array(lp_id,n) : NULL;
     for (uint32 i=0;i<s->count;i++) (*ids)[i]=r->cache->pair[s->first+i].a;
-    return (int)s->count;
+    for (uint32 i=0;i<r->internal->count;i++) (*ids)[s->count+i]=r->cache->pair[r->internal->first+i].a;
+    return (int)n;
+}
+
+bool lp_pg_route_lateral(const PgRoutes *r,const lp_id *id)
+{
+    return selected(r,r->local,id);
 }
 
 /* The same ordered subtypes as COUPLE's lp_index_internal_heads. Resolve
