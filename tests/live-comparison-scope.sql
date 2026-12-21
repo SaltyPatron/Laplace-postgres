@@ -117,6 +117,32 @@ BEGIN
  THEN RAISE EXCEPTION 'roleset inherited the ambiguous spelling mask'; END IF;
 END $$;
 
+-- Preserve the target of the witnessed claim, but present the content of
+-- a language-qualified description. Derive both from the live paths.
+CREATE TEMP TABLE glosses AS
+WITH found AS MATERIALIZED (
+    SELECT r.* FROM roots CROSS JOIN LATERAL pg_temp.laplace_lexical_readings(
+      ARRAY(SELECT blake3_send(laplace_text_id(w)) FROM unnest(words) w),
+      ARRAY['skos:definition'],NULL,0,'en') r
+), proof AS MATERIALIZED (
+    SELECT entity,laplace_parts(path) p FROM laplace_paths(
+        ARRAY(SELECT DISTINCT blake3_from_bytea(claim) FROM found))
+), packages AS MATERIALIZED (
+    SELECT entity,laplace_parts(path) t FROM laplace_paths(
+        ARRAY(SELECT DISTINCT p[3] FROM proof))
+)
+SELECT target,target_label,p[3] package,laplace_text(t[1]) content
+FROM found JOIN proof ON proof.entity=blake3_from_bytea(claim)
+JOIN packages ON packages.entity=p[3]
+WHERE cardinality(t)=2 AND t[2]=laplace_text_id('eng');
+DO $$
+BEGIN
+ IF NOT EXISTS (SELECT FROM glosses) OR EXISTS (
+      SELECT FROM glosses WHERE target IS DISTINCT FROM blake3_send(package)
+       OR target_label IS DISTINCT FROM content)
+ THEN RAISE EXCEPTION 'lost the gloss package or exposed its language wrapper as prose'; END IF;
+END $$;
+
 CREATE TEMP TABLE curves AS
 SELECT * FROM pg_temp.laplace_compare_curves4d(
     blake3_send(laplace_text_id('battle')),blake3_send(laplace_text_id('communion')),160);

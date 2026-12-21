@@ -259,6 +259,17 @@ typedef struct {
     int64 witnesses;
 } LexRow;
 
+/* The proof still names the whole [description, language] package.
+ * Realize its content handle with the rest of the final label set. */
+static const lp_id *lex_reading_content(const LexRow *row,const LexScope *scope,lp_idmap *tuples)
+{
+    if (tuples && lp_idmap_find(scope->descriptions,&row->relation)>=0) {
+        const lp_claim_parts *p=lp_idmap_lookup(tuples,&row->target);
+        if (p && p->arity==2) return &p->subj;
+    }
+    return &row->target;
+}
+
 static void lex_add_row(lp_idmap *by_claim, const LexRow *cand)
 {
     bool fresh = false;
@@ -394,6 +405,7 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
     lp_idmap *witness_counts = lp_idmap_sized(sizeof(int64));
     lp_idmap *subjects=reading_roles ? lp_idmap_sized(sizeof(ArrayType *)) : NULL;
     lp_idmap *masks=reading_roles ? lp_idmap_sized(sizeof(PgEntityMeta)) : NULL;
+    lp_idmap *tuples=reading_roles ? lp_idmap_sized(sizeof(lp_claim_parts)) : NULL;
     lp_idmap *label_map = lp_idmap_sized(sizeof(PgLabelEntry));
     lp_idmap *distinct = lp_idmap_new(), *claims = lp_idmap_new(), *lbl_ids = lp_idmap_new();
     int *ordinal = palloc_array(int, nin);
@@ -411,13 +423,13 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
         if (PG_NARGS() > 4 && !PG_ARGISNULL(4)) {
             text *lang=PG_GETARG_TEXT_PP(4);
             lp_pg_ro_pref_lang_init(&scope->language,VARDATA_ANY(lang),VARSIZE_ANY_EXHDR(lang),lctx);
-            if (scope->language.active) {
-                scope->descriptions=lp_idmap_new();
-                scope->lexical=lp_idmap_new();
-                lp_pg_ro_build_desc_rels(scope->descriptions);
-                lp_pg_ro_build_lex_rels(scope->lexical);
-                scope->has_language=lp_text_id(lp_pg_text_context(),"language",8,&scope->language_id);
-            }
+        }
+        if (scope->language.active || reading_roles) {
+            scope->descriptions=lp_idmap_new();
+            scope->lexical=lp_idmap_new();
+            lp_pg_ro_build_desc_rels(scope->descriptions);
+            lp_pg_ro_build_lex_rels(scope->lexical);
+            scope->has_language=lp_text_id(lp_pg_text_context(),"language",8,&scope->language_id);
         }
         for (int i = 0; i < n; i++) {
             roots[i].senses = lp_idmap_sized(sizeof(BridgeAnchor));
@@ -444,7 +456,7 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
         /* Resolve language evidence across all roots before taking any
          * per-occurrence prefix. Keep neutral targets with no language claim. */
         RfRawStrand *targets=NULL;
-        if (scope->language.active) {
+        if (scope->language.active || reading_roles) {
             size_t count=0;
             for (int i=0;i<n;i++)
                 count=add_size(count,lp_idmap_count(roots[i].by_claim));
@@ -460,7 +472,7 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
                     }
                 }
                 lp_pg_ro_score_strand_langs(targets,count,&scope->language,scope->descriptions,
-                                             scope->lexical,&scope->language_id,scope->has_language,NULL);
+                                             scope->lexical,&scope->language_id,scope->has_language,tuples);
             }
         }
         size_t offset=0;
@@ -486,7 +498,7 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
                 lp_idmap_put(lbl_ids, &r->subject, NULL);
                 if (subjects) lp_idmap_put(subjects,&r->subject,NULL);
                 lp_idmap_put(lbl_ids, &r->relation, NULL);
-                lp_idmap_put(lbl_ids, &r->target, NULL);
+                lp_idmap_put(lbl_ids, lex_reading_content(r,scope,tuples), NULL);
             }
         }
         if (targets) pfree(targets);
@@ -530,7 +542,7 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
 
                 text *t_subj = label_text_or_hex(label_map, &r->subject);
                 text *t_rel  = label_text_or_hex(label_map, &r->relation);
-                text *t_tgt  = label_text_or_hex(label_map, &r->target);
+                text *t_tgt  = label_text_or_hex(label_map, lex_reading_content(r,scope,tuples));
 
                 Datum v[16] = {
                     Int32GetDatum(r->hop),
@@ -585,6 +597,7 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
         lp_idmap_free(witness_counts);
         if (subjects) lp_idmap_free(subjects);
         if (masks) lp_idmap_free(masks);
+        if (tuples) lp_idmap_free(tuples);
         MemoryContextDelete(lctx);
         if (rel_ids) pfree(rel_ids);
     }
