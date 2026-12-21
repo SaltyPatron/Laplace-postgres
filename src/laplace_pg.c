@@ -1306,15 +1306,24 @@ Datum laplace_srf_support(PG_FUNCTION_ARGS) {
                 } else if (strcmp(fn, "laplace_browse_entities") == 0) {
                     est = srf_const_int32(fe->args, 3, &est) ? est : 50.0;
                     matched = true;
-                } else if (strcmp(fn, "laplace_lexical_resolve") == 0 || strcmp(fn, "laplace_named_entities") == 0) {
+                } else if (strcmp(fn, "laplace_lexical_resolve_many") == 0 || strcmp(fn, "laplace_lexical_resolve") == 0) {
+                    /* Cost hint only. An unbounded query has no known row count. */
+                    if (srf_const_int32(fe->args, 2, &est)) {
+                        if (has_arr) est *= arr_n;
+                        matched = true;
+                    }
+                } else if (strcmp(fn, "laplace_named_entities") == 0) {
                     est = srf_const_int32(fe->args, 2, &est) ? est : 20.0;
                     matched = true;
                 } else if (strcmp(fn, "laplace_taxonomy_tree") == 0 || strcmp(fn, "laplace_search_code") == 0) {
                     est = srf_const_int32(fe->args, 4, &est) ? est : 64.0;
                     matched = true;
                 } else if (strcmp(fn, "laplace_entity_claims") == 0) {
-                    est = srf_const_int32(fe->args, 3, &est) ? est : 64.0;
-                    matched = true;
+                    /* Argument 3 is filter_meta. The per-id limit is argument 2. */
+                    if (srf_const_int32(fe->args, 2, &est) && est >= 0) {
+                        if (has_arr) est *= arr_n;
+                        matched = true;
+                    }
                 } else if (strcmp(fn, "laplace_walk_trace") == 0) {
                     est = srf_const_int32(fe->args, 2, &est) ? est : 64.0;
                     matched = true;
@@ -1322,10 +1331,15 @@ Datum laplace_srf_support(PG_FUNCTION_ARGS) {
                     est = 10000.0;
                     matched = true;
                 } else if (strcmp(fn, "laplace_response_field") == 0) {
-                    double k = 32.0;
-                    (void)srf_const_int32(fe->args, 1, &k);
-                    est = (has_arr ? arr_n : 8.0) * k * 2.0;
-                    matched = true;
+                    double k, rounds, nearest;
+                    /* Per root: one containment group plus one strand group
+                     * per round. Shape nominations are global to the field. */
+                    if (has_arr && srf_const_int32(fe->args, 1, &k) &&
+                        srf_const_int32(fe->args, 2, &rounds) &&
+                        srf_const_int32(fe->args, 3, &nearest)) {
+                        est = arr_n * k * (rounds + 1) + nearest;
+                        matched = true;
+                    }
                 } else if (has_arr && (strcmp(fn, "laplace_below") == 0 || strcmp(fn, "laplace_containers") == 0 ||
                                        strcmp(fn, "laplace_paths") == 0 || strcmp(fn, "laplace_contained") == 0)) {
                     est = arr_n * 16.0;

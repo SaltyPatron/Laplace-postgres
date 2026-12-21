@@ -96,10 +96,6 @@ typedef struct {
     int64 matches;
 } BridgeAnchor;
 
-typedef struct {
-    lp_idmap *by_id; /* lp_id -> BridgeAnchor */
-} BridgeMapCollect;
-
 static void bridge_record(lp_idmap *by_id, const lp_id *target, const lp_id *via_claim,
                           double conf, int64 matches)
 {
@@ -115,146 +111,126 @@ static void bridge_record(lp_idmap *by_id, const lp_id *target, const lp_id *via
         ba->matches = matches;
     }
 }
-
-static void bridge_sense_hit(const PgClaimHit *hit, void *context)
-{
-    BridgeMapCollect *c = context;
-    if (!hit->path) return;
-    Geo g = geo_of(hit->path);
-    lp_id part[4];
-    if (lp_path_len(g.p) != 3 || lp_path_expand(g.p, part, 4) != 3) return;
-    bridge_record(c->by_id, &part[2], &hit->entity,
-                  lex_confidence(hit->rating, hit->deviation), hit->matches);
-}
-
-static void bridge_member2_hit(const PgClaimHit *hit, void *context)
-{
-    BridgeMapCollect *c = context;
-    if (!hit->path) return;
-    Geo g = geo_of(hit->path);
-    lp_id part[4];
-    if (lp_path_len(g.p) != 2 || lp_path_expand(g.p, part, 4) != 2) return;
-    bridge_record(c->by_id, &part[0], &hit->entity,
-                  lex_confidence(hit->rating, hit->deviation), hit->matches);
-}
-
+/* The ordinal returned by claims_each identifies an input occurrence.
+ * A sense shared by two subjects must carry both routes to the next read. */
 typedef struct {
-    lp_idmap *sense_map;  /* sense_id -> BridgeAnchor */
-    lp_idmap *out_map;    /* synset_id -> BridgeAnchor */
-} SensePhysCollect;
+    lp_idmap *senses, *bridges, *by_claim;
+    size_t begin, end;
+} LexRoot;
+typedef struct {
+    int root;
+    BridgeAnchor via;
+} LexOrigin;
+typedef struct {
+    LexRoot *roots;
+    const lp_id *terms;
+    const LexOrigin *origins;
+    int count;
+} LexBatch;
 
-static void sense_phys_visit(const lp_id *id, Datum path, Datum mask, void *context)
-{
+static int lex_position(const PgClaimHit *hit,const LexBatch *b){
+    if (hit->i<1 || hit->i>b->count)
+        ereport(ERROR,(errmsg("invalid lexical input ordinal")));
+    return (int)(hit->i-1);
+}
+
+static void bridge_hit(const PgClaimHit *hit,void *context){
+    LexBatch *b=context;
+    int pos=lex_position(hit,b);
+    int root=b->origins ? b->origins[pos].root : pos;
+    Geo g=geo_of(hit->path);
+    lp_claim_parts parts;
+    bool ok=lp_claim_decode(g.p,&parts);
+    geo_free(&g);
+    if (!ok || (parts.arity!=2 && parts.arity!=3))
+        ereport(ERROR,(errmsg("unexpected lexical bridge arity")));
+    bool sense=parts.arity==3 && !b->origins;
+    const lp_id *other=parts.arity==2 ? &parts.subj : &parts.obj;
+    if (!sense && lp_id_eq(other,b->terms+root)) return;
+    bridge_record(sense ? b->roots[root].senses : b->roots[root].bridges,other,&hit->entity,
+                  lex_confidence(hit->rating,hit->deviation),hit->matches);
+}
+
+static void sense_phys_visit(const lp_id *id,Datum path,Datum mask,void *context){
     (void)mask;
-    SensePhysCollect *c = context;
-    const BridgeAnchor *src = lp_idmap_lookup(c->sense_map, id);
-    if (!src || !path) return;
-    Geo g = geo_of(path);
-    lp_claim_parts claim;
-    if (!lp_claim_decode(g.p, &claim) || !claim.has_relation) return;
-    bridge_record(c->out_map, &claim.obj, &src->via_claim, src->confidence, src->matches);
+    Geo g=geo_of(path);
+    lp_claim_parts parts;
+    if (lp_claim_decode(g.p,&parts) && parts.has_relation)
+        *(lp_id *)lp_idmap_get(context,id,NULL)=parts.obj;
+    geo_free(&g);
 }
 
-typedef struct {
-    const lp_id *senses;
-    int nsenses;
-    lp_idmap *sense_map;
-    lp_idmap *out_map;
-} SenseRefCollect;
-
-static void sense_ref_hit(const PgClaimHit *hit, void *context)
-{
-    SenseRefCollect *c = context;
-    int idx = (int)hit->i - 1;
-    if (idx < 0 || idx >= c->nsenses || !hit->path) return;
-    Geo g = geo_of(hit->path);
-    lp_id part[4];
-    if (lp_path_len(g.p) != 3 || lp_path_expand(g.p, part, 4) != 3) return;
-    bridge_record(c->out_map, &part[2], &hit->entity,
-                  lex_confidence(hit->rating, hit->deviation), hit->matches);
-}
-
-/* Discover sense & synset bridge nodes reachable from `term` via:
- *  1) [term, 'lexical sense' | 'sense' | 'reference', mid]
- *  2) physicality of `mid` when 3+ parts ([lemma, lang, synset]) -> synset
- *  3) [mid, 'reference', synset] -> synset
- *  4) binary membership [synset, term] (when include_binary is true)
- * `term` itself is excluded from `out_bridges`. */
-static void discover_sense_bridges(const lp_id *term, bool include_binary,
-                                   lp_idmap *out_bridges)
-{
-    lp_text *tx = lp_pg_text_context();
-    lp_mask claim_mask = lp_pg_kind_mask(LP_KIND_CLAIM);
-
-    lp_id sense_rels[3];
-    int nsrels = 0;
-    if (lp_text_id(tx, "lexical sense", 13, &sense_rels[nsrels])) nsrels++;
-    if (lp_text_id(tx, "sense", 5, &sense_rels[nsrels])) nsrels++;
-    if (lp_text_id(tx, "reference", 9, &sense_rels[nsrels])) nsrels++;
-    if (nsrels == 0) return;
-
-    lp_id id_reference = { { 0 } };
-    bool has_ref = lp_text_id(tx, "reference", 9, &id_reference);
-
-    lp_idmap *senses = lp_idmap_sized(sizeof(BridgeAnchor));
-    lp_idmap *all = lp_idmap_sized(sizeof(BridgeAnchor));
-
-    PG_TRY();
-    {
-        /* 1. Direct sense/reference links from term */
-        BridgeMapCollect bc = { .by_id = senses };
-        lp_pg_claims_each_direct(term, 1, -1, claim_mask,
-                                 NULL, 0, 1, sense_rels, nsrels, 3, NULL, 0,
-                                 bridge_sense_hit, &bc);
-
-        size_t ns = lp_idmap_count(senses);
-        for (size_t i = 0; i < ns; i++) {
-            const BridgeAnchor *ba = lp_idmap_at(senses, i);
-            if (!lp_id_eq(&ba->bridge_id, term))
-                bridge_record(all, &ba->bridge_id, &ba->via_claim, ba->confidence, ba->matches);
+static int bridge_inputs(LexBatch *batch,bool senses,lp_id **ids,LexOrigin **origins){
+    size_t count=0;
+    for (int i=0;i<batch->count;i++) {
+        LexRoot *r=batch->roots+i;
+        size_t n=lp_idmap_count(senses ? r->senses : r->bridges);
+        if (n>MaxAllocSize/sizeof(LexOrigin)-count)
+            ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("lexical associations exceed addressable memory")));
+        count+=n;
+    }
+    if (!count) return 0;
+    *ids=palloc(count*sizeof(lp_id));
+    *origins=palloc(count*sizeof(LexOrigin));
+    size_t at=0;
+    for (int i=0;i<batch->count;i++) {
+        LexRoot *r=batch->roots+i;
+        lp_idmap *map=senses ? r->senses : r->bridges;
+        for (size_t j=0;j<lp_idmap_count(map);j++) {
+            const BridgeAnchor *via=lp_idmap_at(map,j);
+            (*ids)[at]=via->bridge_id;
+            (*origins)[at++]=(LexOrigin){i,*via};
         }
+    }
+    return (int)count;
+}
 
-        if (ns > 0) {
-            const lp_id *sense_ids = lp_idmap_keys(senses);
-            /* 2. Physicality [lemma, lang, synset] unpacking */
-            SensePhysCollect spc = { .sense_map = senses, .out_map = all };
-            lp_pg_lookup_paths(sense_ids, ns, false, sense_phys_visit, &spc);
-
-            /* 3. [sense, 'reference', synset] claims */
-            if (has_ref) {
-                SenseRefCollect src = {
-                    .senses = sense_ids,
-                    .nsenses = (int)ns,
-                    .sense_map = senses,
-                    .out_map = all
-                };
-                lp_pg_claims_each_direct(sense_ids, (int)ns, -1, claim_mask,
-                                         NULL, 0, 1, &id_reference, 1, 3, NULL, 0,
-                                         sense_ref_hit, &src);
+static void lex_bridges(LexBatch *batch,bool include_binary){
+    lp_mask mask=lp_pg_kind_mask(LP_KIND_CLAIM);
+    lp_text *tx=lp_pg_text_context();
+    lp_id relations[3];
+    if (!lp_text_id(tx,"lexical sense",13,relations) ||
+        !lp_text_id(tx,"sense",5,relations+1) ||
+        !lp_text_id(tx,"reference",9,relations+2))
+        ereport(ERROR,(errmsg("cannot resolve lexical relation handles")));
+    lp_pg_claims_each_direct(batch->terms,batch->count,-1,mask,NULL,0,1,relations,
+                             lengthof(relations),3,NULL,0,bridge_hit,batch);
+    /* A sense may be an endpoint itself, or carry a structured concept.
+     * Include both routes and retain the backing claim on each. */
+    lp_id *ids=NULL;
+    LexOrigin *owners=NULL;
+    int n=bridge_inputs(batch,true,&ids,&owners);
+    if (n) {
+        lp_idmap *physical=lp_idmap_sized(sizeof(lp_id));
+        PG_TRY(); {
+            lp_pg_lookup_paths(ids,(size_t)n,false,sense_phys_visit,physical);
+            for (int i=0;i<n;i++) {
+                const LexOrigin *o=owners+i;
+                const lp_id *targets[]={ids+i,lp_idmap_lookup(physical,ids+i)};
+                for (size_t j=0;j<lengthof(targets);j++)
+                    if (targets[j] && !lp_id_eq(targets[j],batch->terms+o->root))
+                        bridge_record(batch->roots[o->root].bridges,targets[j],&o->via.via_claim,
+                                      o->via.confidence,o->via.matches);
             }
-        }
-
-        /* 4. Binary synset membership [synset, term] */
-        if (include_binary) {
-            BridgeMapCollect b2 = { .by_id = all };
-            lp_pg_claims_each_direct(term, 1, -1, claim_mask,
-                                     NULL, 0, 2, NULL, 0, 2, NULL, 0,
-                                     bridge_member2_hit, &b2);
-        }
-
-        for (size_t i = 0; i < lp_idmap_count(all); i++) {
-            const BridgeAnchor *ba = lp_idmap_at(all, i);
-            if (!lp_id_eq(&ba->bridge_id, term))
-                bridge_record(out_bridges, &ba->bridge_id, &ba->via_claim, ba->confidence, ba->matches);
-        }
+        } PG_FINALLY(); {
+            lp_idmap_free(physical);
+        } PG_END_TRY();
+        LexBatch refs={batch->roots,batch->terms,owners,n};
+        lp_pg_claims_each_direct(ids,n,-1,mask,NULL,0,1,relations+2,1,3,NULL,0,bridge_hit,&refs);
+        pfree(ids);pfree(owners);
     }
-    PG_FINALLY();
-    {
-        lp_idmap_free(all);
-        lp_idmap_free(senses);
-    }
-    PG_END_TRY();
+    if (include_binary)
+        lp_pg_claims_each_direct(batch->terms,batch->count,-1,mask,NULL,0,2,NULL,0,2,NULL,0,
+                                 bridge_hit,batch);
 }
+
+static void discover_sense_bridges(const lp_id *term,bool include_binary,lp_idmap *bridges){
+    LexRoot root={.senses=lp_idmap_sized(sizeof(BridgeAnchor)),.bridges=bridges};
+    LexBatch batch={&root,term,NULL,1};
+    PG_TRY(); { lex_bridges(&batch,include_binary); }
+    PG_FINALLY(); { lp_idmap_free(root.senses); } PG_END_TRY();
+}
+
 
 /* ---------------------------------------------------------------- 1. laplace_lexical_resolve */
 
@@ -273,14 +249,6 @@ typedef struct {
     int64 witnesses;
 } LexRow;
 
-typedef struct {
-    lp_idmap *by_claim;      /* claim -> LexRow */
-    lp_id term;              /* root seed term; suppress circular echoes returning to term */
-    int32 hop;
-    const BridgeAnchor *bridges; /* NULL for hop 1 */
-    int nbridges;
-} LexCollect;
-
 static void lex_add_row(lp_idmap *by_claim, const LexRow *cand)
 {
     bool fresh = false;
@@ -294,18 +262,21 @@ static void lex_add_row(lp_idmap *by_claim, const LexRow *cand)
 
 static void lex_claim_hit(const PgClaimHit *hit, void *context)
 {
-    LexCollect *c = context;
-    if (!hit->path) return;
+    LexBatch *batch = context;
+    int pos = lex_position(hit, batch);
+    int root = batch->origins ? batch->origins[pos].root : pos;
     Geo g = geo_of(hit->path);
-    lp_id part[4];
-    if (lp_path_len(g.p) != 3 || lp_path_expand(g.p, part, 4) != 3) return;
-    if (lp_id_eq(&part[2], &c->term)) return;
-
+    lp_claim_parts parts;
+    bool ok = lp_claim_decode(g.p, &parts);
+    geo_free(&g);
+    if (!ok || parts.arity != 3)
+        ereport(ERROR, (errmsg("unexpected lexical claim arity")));
+    if (lp_id_eq(&parts.obj, batch->terms + root)) return;
     LexRow row = {
-        .hop = c->hop,
-        .subject = part[0],
-        .relation = part[1],
-        .target = part[2],
+        .hop = batch->origins ? 2 : 1,
+        .subject = parts.subj,
+        .relation = parts.rel,
+        .target = parts.obj,
         .claim = hit->entity,
         .has_via = false,
         .rating = hit->rating,
@@ -314,13 +285,11 @@ static void lex_claim_hit(const PgClaimHit *hit, void *context)
         .matches = hit->matches,
         .witnesses = hit->matches
     };
-    if (c->bridges) {
-        int idx = (int)hit->i - 1;
-        if (idx < 0 || idx >= c->nbridges) return;
+    if (batch->origins) {
         row.has_via = true;
-        row.via_claim = c->bridges[idx].via_claim;
+        row.via_claim = batch->origins[pos].via.via_claim;
     }
-    lex_add_row(c->by_claim, &row);
+    lex_add_row(batch->roots[root].by_claim, &row);
 }
 
 static int cmp_lex_row(const void *a, const void *b)
@@ -353,10 +322,18 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
     Tuplestorestate *ts = set_begin(fcinfo, "laplace_lexical_resolve", &td);
 
     if (PG_ARGISNULL(0)) PG_RETURN_NULL();
-    lp_id term;
-    parse_bytea_id(PG_GETARG_BYTEA_PP(0), "laplace_lexical_resolve", "term", &term);
+    bool many = get_fn_expr_argtype(fcinfo->flinfo, 0) == BYTEAARRAYOID;
+    if (td->natts != (many ? 15 : 14))
+        ereport(ERROR, (errmsg("lexical resolver result does not match its input signature")));
+    lp_id scalar, *input = &scalar;
+    int nin = 1;
+    if (many)
+        input = lp_pg_parse_bytea_ids(PG_GETARG_ARRAYTYPE_P(0), &nin, "laplace_lexical_resolve", true, false);
+    else
+        parse_bytea_id(PG_GETARG_BYTEA_PP(0), "laplace_lexical_resolve", "term", &scalar);
 
-    int32 lim = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 20;
+    bool all = PG_NARGS() < 3 || PG_ARGISNULL(2);
+    int32 lim = all ? 0 : PG_GETARG_INT32(2);
     int32 max_text = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_INT32(3) : 0;
     if (lim < 0)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -370,68 +347,74 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
     lp_id *rel_ids = has_rels
         ? parse_relation_names(PG_GETARG_ARRAYTYPE_P(1), "laplace_lexical_resolve", "relation_names", &nrels)
         : NULL;
-    if (lim == 0 || (has_rels && nrels == 0)) {
+    if (!nin || (!all && lim == 0) || (has_rels && nrels == 0)) {
         if (rel_ids) pfree(rel_ids);
         PG_RETURN_NULL();
     }
 
     MemoryContext lctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_lexical_resolve", ALLOCSET_DEFAULT_SIZES);
-    lp_idmap *by_claim = lp_idmap_sized(sizeof(LexRow));
-    lp_idmap *bridges = lp_idmap_sized(sizeof(BridgeAnchor));
     lp_idmap *witness_counts = lp_idmap_sized(sizeof(int64));
     lp_idmap *label_map = lp_idmap_sized(sizeof(PgLabelEntry));
+    lp_idmap *distinct = lp_idmap_new(), *claims = lp_idmap_new(), *lbl_ids = lp_idmap_new();
+    int *ordinal = palloc_array(int, nin);
+    for (int i = 0; i < nin; i++)
+        ordinal[i] = (int)lp_idmap_put(distinct, input + i, NULL);
+    int n = (int)lp_idmap_count(distinct);
+    LexRoot *roots = palloc0_array(LexRoot, n);
+    LexBatch batch = {roots, lp_idmap_keys(distinct), NULL, n};
+    /* The PG_FINALLY block must see the current vector after longjmp. */
+    lp_vec(LexRow) *ranked = palloc0(sizeof(*ranked));
 
     PG_TRY();
     {
-        lp_mask claim_mask = lp_pg_kind_mask(LP_KIND_CLAIM);
-
-
-        /* Hop 1: direct [term, rel, obj] claims */
-        LexCollect c1 = { .by_claim = by_claim, .term = term, .hop = 1, .bridges = NULL, .nbridges = 0 };
-        lp_pg_claims_each_direct(&term, 1, -1, claim_mask,
-                                 NULL, 0, 1,
-                                 has_rels ? rel_ids : NULL, has_rels ? nrels : 0,
-                                 3, NULL, 0,
-                                 lex_claim_hit, &c1);
-
-        /* Hop 2: sense/synset-bridged [term, sense_rel, sense] -> [sense/synset, rel, obj] */
-
-        discover_sense_bridges(&term, true, bridges);
-
-        size_t nb = lp_idmap_count(bridges);
-        if (nb > 0) {
-            BridgeAnchor *barr = palloc(sizeof(BridgeAnchor) * nb);
-            lp_id *bids = palloc(sizeof(lp_id) * nb);
-            for (size_t i = 0; i < nb; i++) {
-                barr[i] = *(BridgeAnchor *)lp_idmap_at(bridges, i);
-                bids[i] = barr[i].bridge_id;
-            }
-
-            LexCollect c2 = { .by_claim = by_claim, .term = term, .hop = 2, .bridges = barr, .nbridges = (int)nb };
-            lp_pg_claims_each_direct(bids, (int)nb, -1, claim_mask,
-                                     NULL, 0, 1,
-                                     has_rels ? rel_ids : NULL, has_rels ? nrels : 0,
-                                     3, NULL, 0,
-                                     lex_claim_hit, &c2);
-            pfree(bids);
-            pfree(barr);
+        for (int i = 0; i < n; i++) {
+            roots[i].senses = lp_idmap_sized(sizeof(BridgeAnchor));
+            roots[i].bridges = lp_idmap_sized(sizeof(BridgeAnchor));
+            roots[i].by_claim = lp_idmap_sized(sizeof(LexRow));
+        }
+        /* One indexed read per relation/direction across the whole input.
+         * Resolve direct claims and sense-mediated claims before ranking. */
+        lp_mask mask = lp_pg_kind_mask(LP_KIND_CLAIM);
+        lp_pg_claims_each_direct(batch.terms, n, -1, mask, NULL, 0, 1, rel_ids, nrels,
+                                 3, NULL, 0, lex_claim_hit, &batch);
+        lex_bridges(&batch, true);
+        lp_id *ids = NULL;
+        LexOrigin *owners = NULL;
+        int nb = bridge_inputs(&batch, false, &ids, &owners);
+        if (nb) {
+            LexBatch reached = {roots, batch.terms, owners, nb};
+            lp_pg_claims_each_direct(ids, nb, -1, mask, NULL, 0, 1, rel_ids, nrels,
+                                     3, NULL, 0, lex_claim_hit, &reached);
+            pfree(ids);
+            pfree(owners);
         }
 
-        size_t total = lp_idmap_count(by_claim);
-        if (total > 0) {
-            LexRow *rows = palloc(sizeof(LexRow) * total);
-            for (size_t i = 0; i < total; i++)
-                rows[i] = *(LexRow *)lp_idmap_at(by_claim, i);
+        /* A requested output count is per occurrence. Witnesses and labels
+         * are independent of occurrence and need only one lookup per key. */
+        for (int i = 0; i < n; i++) {
+            LexRoot *root = roots + i;
+            size_t total = lp_idmap_count(root->by_claim);
+            root->begin = ranked->n;
+            for (size_t j = 0; j < total; j++)
+                lp_push(ranked, *(LexRow *)lp_idmap_at(root->by_claim, j));
             if (total > 1)
-                lp_sort(rows, total, sizeof(LexRow), cmp_lex_row);
-
-            size_t emit_n = Min(total, (size_t)lim);
-
-            /* Batch distinct witness counts from attestation PK */
-            lp_id *claim_ids = palloc(sizeof(lp_id) * emit_n);
-            for (size_t i = 0; i < emit_n; i++) claim_ids[i] = rows[i].claim;
-            PgAttrRows att = { 0 };
-            lp_pg_read_attestation_pk(claim_ids, (int)emit_n, NULL, &att, NULL);
+                lp_sort(ranked->v + root->begin, total, sizeof(LexRow), cmp_lex_row);
+            if (!all) ranked->n = root->begin + Min(total, (size_t)lim);
+            root->end = ranked->n;
+            for (size_t j = root->begin; j < root->end; j++) {
+                const LexRow *r = ranked->v + j;
+                lp_idmap_put(claims, &r->claim, NULL);
+                lp_idmap_put(lbl_ids, &r->subject, NULL);
+                lp_idmap_put(lbl_ids, &r->relation, NULL);
+                lp_idmap_put(lbl_ids, &r->target, NULL);
+            }
+        }
+        size_t nclaims = lp_idmap_count(claims);
+        if (nclaims > PG_INT32_MAX)
+            ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("lexical claim count exceeds index reader range")));
+        if (nclaims) {
+            PgAttrRows att = {0};
+            lp_pg_read_attestation_pk(lp_idmap_keys(claims), (int)nclaims, NULL, &att, NULL);
             if (att.n > 0) {
                 LexAttPair *pairs = palloc(sizeof(LexAttPair) * att.n);
                 for (size_t i = 0; i < att.n; i++)
@@ -451,24 +434,14 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
                 pfree(pairs);
             }
             lp_vec_free(&att);
-            pfree(claim_ids);
-
-            /* Batch-realize all subject, relation, and target labels in one pass */
-            lp_idmap *lbl_ids = lp_idmap_new();
-            for (size_t i = 0; i < emit_n; i++) {
-                lp_idmap_put(lbl_ids, &rows[i].subject, NULL);
-                lp_idmap_put(lbl_ids, &rows[i].relation, NULL);
-                lp_idmap_put(lbl_ids, &rows[i].target, NULL);
-            }
-            if (lp_idmap_count(lbl_ids) > 0) {
-                lp_pg_realize_labels_map(lp_idmap_keys(lbl_ids), lp_idmap_count(lbl_ids),
-                                         max_text, false, lctx, label_map);
-            }
-            lp_idmap_free(lbl_ids);
-
-            for (size_t i = 0; i < emit_n; i++) {
+            lp_pg_realize_labels_map(lp_idmap_keys(lbl_ids), lp_idmap_count(lbl_ids),
+                                     max_text, false, lctx, label_map);
+        }
+        for (int k = 0; k < nin; k++) {
+            const LexRoot *root = roots + ordinal[k];
+            for (size_t i = root->begin; i < root->end; i++) {
                 CHECK_FOR_INTERRUPTS();
-                const LexRow *r = &rows[i];
+                const LexRow *r = ranked->v + i;
                 int64 wits = r->witnesses;
                 const int64 *wc = lp_idmap_lookup(witness_counts, &r->claim);
                 if (wc && *wc > 0) wits = *wc;
@@ -477,7 +450,7 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
                 text *t_rel  = label_text_or_hex(label_map, &r->relation);
                 text *t_tgt  = label_text_or_hex(label_map, &r->target);
 
-                Datum v[14] = {
+                Datum v[15] = {
                     Int32GetDatum(r->hop),
                     lex_id_bytea(&r->subject),
                     PointerGetDatum(t_subj),
@@ -491,9 +464,10 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
                     Float8GetDatum(r->deviation),
                     Float8GetDatum(r->confidence),
                     Int64GetDatum(r->matches),
-                    Int64GetDatum(wits)
+                    Int64GetDatum(wits),
+                    Int32GetDatum(k + 1)
                 };
-                bool nl[14] = {
+                bool nl[15] = {
                     false, false, false, false, false, false, false, false,
                     !r->has_via, false, false, false, false, false
                 };
@@ -508,15 +482,21 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
                 pfree(DatumGetPointer(v[7]));
                 if (!nl[8]) pfree(DatumGetPointer(v[8]));
             }
-            pfree(rows);
         }
     }
     PG_FINALLY();
     {
+        lp_vec_free(ranked);
+        for (int i = 0; i < n; i++) {
+            lp_idmap_free(roots[i].senses);
+            lp_idmap_free(roots[i].bridges);
+            lp_idmap_free(roots[i].by_claim);
+        }
+        lp_idmap_free(distinct);
+        lp_idmap_free(claims);
+        lp_idmap_free(lbl_ids);
         lp_idmap_free(label_map);
         lp_idmap_free(witness_counts);
-        lp_idmap_free(bridges);
-        lp_idmap_free(by_claim);
         MemoryContextDelete(lctx);
         if (rel_ids) pfree(rel_ids);
     }

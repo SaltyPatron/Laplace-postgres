@@ -493,13 +493,15 @@ COMMENT ON FUNCTION @extschema@.laplace_salience(@extschema@.blake3[],@extschema
 COMMENT ON FUNCTION @extschema@.laplace_salience_df(@extschema@.blake3[])
     IS 'Visible trajectory membership df per input, including duplicate positions. Total is the same estimated population used by laplace_salience. No span or outcome calculation.';
 
--- High-level zero-SPI Native read operators retiring C# inline SQL CTE pyramids.
+-- NULL keep traverses all eligible bindings within the requested rounds.
+-- A positive keep explicitly requests a bounded field, not an exhaustive one.
+-- The two-round field consists of root evidence and its immediate continuations.
 CREATE OR REPLACE FUNCTION @extschema@.laplace_response_field(
     seeds bytea[],
-    keep integer DEFAULT 32,
+    keep integer DEFAULT NULL,
     max_rounds integer DEFAULT 2,
     nearest integer DEFAULT 0,
-    max_text integer DEFAULT 160,
+    max_text integer DEFAULT 0,
     OUT round integer,
     OUT occ integer,
     OUT source bytea,
@@ -620,7 +622,7 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_browse_entities(
 CREATE OR REPLACE FUNCTION @extschema@.laplace_lexical_resolve(
     term bytea,
     relation_names text[],
-    lim integer DEFAULT 20,
+    lim integer DEFAULT NULL,
     max_text integer DEFAULT 0,
     OUT hop integer,
     OUT subject bytea,
@@ -637,6 +639,32 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_lexical_resolve(
     OUT matches bigint,
     OUT witnesses bigint) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 20 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_lexical_resolve';
+
+-- Resolve distinct roots together, then replay each occurrence (one-based).
+-- NULL requests the full relation-filtered set. An explicit count limits
+-- presentation per root only after direct and mediated claims are combined.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_lexical_resolve_many(
+    terms bytea[],
+    relation_names text[],
+    lim integer DEFAULT NULL,
+    max_text integer DEFAULT 0,
+    OUT hop integer,
+    OUT subject bytea,
+    OUT subject_label text,
+    OUT relation bytea,
+    OUT relation_label text,
+    OUT target bytea,
+    OUT target_label text,
+    OUT claim bytea,
+    OUT via_claim bytea,
+    OUT rating double precision,
+    OUT deviation double precision,
+    OUT confidence double precision,
+    OUT matches bigint,
+    OUT witnesses bigint,
+    OUT ordinal integer) RETURNS SETOF record
+    LANGUAGE c STABLE SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_lexical_resolve';
 
 CREATE OR REPLACE FUNCTION @extschema@.laplace_taxonomy_tree(

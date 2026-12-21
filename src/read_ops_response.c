@@ -164,7 +164,12 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
     Tuplestorestate *ts = set_begin(fcinfo, "laplace_response_field", &td);
     if (PG_ARGISNULL(0)) PG_RETURN_NULL();
 
-    int32 keep = (PG_NARGS() > 1 && !PG_ARGISNULL(1)) ? PG_GETARG_INT32(1) : 32;
+    /* Unspecified breadth must not discard a binding before the next
+     * requested round. A positive keep is an explicit bounded traversal,
+     * per origin and route. No allocation uses the unbounded sentinel. */
+    bool bounded = PG_NARGS() > 1 && !PG_ARGISNULL(1);
+    int32 requested = bounded ? PG_GETARG_INT32(1) : 0;
+    size_t keep = bounded ? (size_t)requested : SIZE_MAX;
     int32 max_rounds = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 2;
     int32 nearest = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_INT32(3) : 0;
     int32 max_text = (PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? PG_GETARG_INT32(4) : 160;
@@ -177,10 +182,10 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
             pref_lang_str = pnstrdup(VARDATA_ANY(pt), (Size)pref_lang_len);
     }
 
-    if (keep < 1) {
+    if (bounded && requested < 1) {
         if (pref_lang_str) pfree(pref_lang_str);
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                        errmsg("laplace_response_field: keep must be >= 1 (got %d)", keep)));
+                        errmsg("laplace_response_field: keep must be >= 1 (got %d)", requested)));
     }
     if (max_rounds < 1) {
         if (pref_lang_str) pfree(pref_lang_str);
@@ -259,7 +264,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                 if (buckets[o].n > 1)
                     lp_sort(buckets[o].v, buckets[o].n, sizeof(RfRawStrand), lp_pg_ro_cmp_raw_strand);
                 lp_idmap_clear(dedup);
-                int kept = 0;
+                size_t kept = 0;
                 for (size_t i = 0; i < buckets[o].n && kept < keep; i++) {
                     const RfRawStrand *s = &buckets[o].v[i];
                     bool fresh = false;
@@ -329,7 +334,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                 size_t written = start, kept = 0;
                 for (size_t i = start; i < rows.n; i++) {
                     if (rows.v[i].occ != occ) { occ = rows.v[i].occ; kept = 0; }
-                    if (kept++ < (size_t)keep) rows.v[written++] = rows.v[i];
+                    if (kept++ < keep) rows.v[written++] = rows.v[i];
                 }
                 rows.n = written;
             }
@@ -486,7 +491,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                     if (occ_hits[o].n > 1)
                         lp_sort(occ_hits[o].v, occ_hits[o].n, sizeof(RfRawStrand), lp_pg_ro_cmp_raw_strand);
                     lp_idmap_clear(dedup);
-                    int kept = 0;
+                    size_t kept = 0;
                     for (size_t i = 0; i < occ_hits[o].n && kept < keep; i++) {
                         const RfRawStrand *s = &occ_hits[o].v[i];
                         const RfRoundSeed *rs = &rseeds.v[s->seed_idx];

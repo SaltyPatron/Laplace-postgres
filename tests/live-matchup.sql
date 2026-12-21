@@ -43,4 +43,17 @@ BEGIN
 END $$;
 SELECT round,occ,count(*) FROM pg_temp.laplace_response_field(ARRAY[decode('fb4a699eb6f2f0321b07939be4ad1e10','hex'),decode('4d5d85c3e0e96d5e0469a85b8220203d','hex')],24,2,0,0,'eng') GROUP BY 1,2;
 SELECT side,count(*) FROM unnest(ARRAY[decode('fb4a699eb6f2f0321b07939be4ad1e10','hex'),decode('4d5d85c3e0e96d5e0469a85b8220203d','hex')]) WITH ORDINALITY AS u(id,side) CROSS JOIN LATERAL pg_temp.laplace_lexical_resolve(u.id,ARRAY['definition','definitions','definition of the synset','synset gloss','skos:definition','short definition','gloss','example','examples','example sentence'],24,0) r GROUP BY side;
+-- The unbounded default must equal the complete eligible field. The
+-- positive request must be a subset, including every returned binding.
+CREATE TEMP TABLE full_field AS SELECT * FROM pg_temp.laplace_response_field(ARRAY[decode('fb4a699eb6f2f0321b07939be4ad1e10','hex'),decode('4d5d85c3e0e96d5e0469a85b8220203d','hex')],NULL,2,0,0,NULL);
+CREATE TEMP TABLE all_rows AS SELECT * FROM pg_temp.laplace_response_field(ARRAY[decode('fb4a699eb6f2f0321b07939be4ad1e10','hex'),decode('4d5d85c3e0e96d5e0469a85b8220203d','hex')],2147483647,2,0,0,NULL);
+DO $$
+BEGIN
+ IF EXISTS ((TABLE full_field EXCEPT ALL TABLE all_rows) UNION ALL
+            (TABLE all_rows EXCEPT ALL TABLE full_field)) OR EXISTS (
+   SELECT occ,round,route,target,claim FROM result
+   EXCEPT ALL SELECT occ,round,route,target,claim FROM full_field
+ ) THEN RAISE EXCEPTION 'incomplete default field'; END IF;
+END $$;
+SELECT round,route,occ,count(*) FROM full_field GROUP BY 1,2,3 ORDER BY 1,2,3;
 ROLLBACK;
