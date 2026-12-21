@@ -8,7 +8,7 @@
  * frontier. Qualification precedes the caller's fan: masks, middle refusals,
  * tier and a real standing must all survive. ID order makes bounded results
  * independent of heap order; per-input duplicates retain their ordinals. */
-typedef struct {CarrierLocation carrier;Datum path;int16 tier;bool known,selected;double rating,deviation,volatility;int64 matches;} ClaimStanding;
+typedef struct {CarrierLocation carrier;Datum path;lp_mask mask;int16 tier;bool known,selected;double rating,deviation,volatility;int64 matches;} ClaimStanding;
 typedef struct {
     PresenceOutput output;lp_idmap *wanted,*parents,*required,*opposite,*refused;lp_id *refuse,*include;int nrefuse,ninclude,*links;
     bool each,done,has_scope;const lp_id *witnesses;int nwitnesses;Oid idarr;
@@ -74,6 +74,7 @@ static bool claim_nominate(TupleTableSlot *slot,void *context)
     ClaimRead *read=context;bool missing;Datum value=slot_getattr(slot,read->mask,&missing);
     if(missing)ereport(ERROR,(errmsg("Native claim mask is null")));
     if(!lp_pg_gin_mask_matches(value,&read->bits))return true;
+    lp_mask carrier_mask=lp_pg_phys_mask_w0(value);
     value=slot_getattr(slot,read->tier,&missing);
     if(missing)ereport(ERROR,(errmsg("Native claim tier is null")));
     int tier=DatumGetInt16(value);
@@ -85,7 +86,7 @@ static bool claim_nominate(TupleTableSlot *slot,void *context)
         ClaimStanding *standing=lp_idmap_at(read->parents,at);
         if(fresh){
             memset(standing,0,sizeof(*standing));
-            standing->tier=(int16)tier;
+            standing->tier=(int16)tier;standing->mask=carrier_mask;
         }
         standing->carrier=(CarrierLocation){slot->tts_tableOid,slot->tts_tid};
         if(fresh && read->limit<UINT64_MAX){
@@ -132,7 +133,7 @@ static bool claim_nominate(TupleTableSlot *slot,void *context)
     if(fresh){
         memset(standing,0,sizeof(*standing));Size sz=VARSIZE_ANY(detoasted);
         bytea *copied=MemoryContextAlloc(read->tuple_context,sz);memcpy(copied,detoasted,sz);
-        standing->path=PointerGetDatum(copied);standing->tier=(int16)tier;
+        standing->path=PointerGetDatum(copied);standing->tier=(int16)tier;standing->mask=carrier_mask;
     }
     standing->carrier=(CarrierLocation){slot->tts_tableOid,slot->tts_tid};
     if(fresh && read->limit<UINT64_MAX){
@@ -153,7 +154,7 @@ static void claim_standing(TupleTableSlot *slot,const PresenceKey *key,void *con
     ClaimRead *read=context;ClaimStanding *standing=lp_idmap_at(read->parents,(size_t)key->ordinal-1);
     Datum values[4];
     for(int i=0;i<4;i++){bool missing;values[i]=slot_getattr(slot,read->standing[i],&missing);if(missing)ereport(ERROR,(errmsg("Native claim standing is null")));}
-    *standing=(ClaimStanding){.carrier=standing->carrier,.path=standing->path,.tier=standing->tier,.known=true,.rating=DatumGetFloat8(values[0]),
+    *standing=(ClaimStanding){.carrier=standing->carrier,.path=standing->path,.mask=standing->mask,.tier=standing->tier,.known=true,.rating=DatumGetFloat8(values[0]),
         .deviation=DatumGetFloat8(values[1]),.volatility=DatumGetFloat8(values[2]),.matches=DatumGetInt64(values[3])};
 }
 static void claim_emit_cached(ClaimRead *read,const PresenceKey *key)
@@ -166,7 +167,7 @@ static void claim_emit_cached(ClaimRead *read,const PresenceKey *key)
         if(read->selecting)standing->selected=true;
         else if(!read->each){
             if(read->visit){
-                PgClaimHit hit={.i=0,.entity=key->id,.path=path,.rating=standing->rating,
+                PgClaimHit hit={.i=0,.entity=key->id,.path=path,.mask=standing->mask,.rating=standing->rating,
                     .deviation=standing->deviation,.volatility=standing->volatility,.matches=standing->matches};
                 read->visit(&hit,read->visit_context);
             }else{
@@ -192,7 +193,7 @@ static void claim_emit_cached(ClaimRead *read,const PresenceKey *key)
             else if(part->epoch[1-dir]!=read->epoch){
                 for(int input=part->head;input>=0;input=read->links[input]){
                     if(read->visit){
-                        PgClaimHit hit={.i=(int64)input+1,.entity=key->id,.path=path,.rating=standing->rating,
+                        PgClaimHit hit={.i=(int64)input+1,.entity=key->id,.path=path,.mask=standing->mask,.rating=standing->rating,
                             .deviation=standing->deviation,.volatility=standing->volatility,.matches=standing->matches};
                         read->visit(&hit,read->visit_context);
                     }else{

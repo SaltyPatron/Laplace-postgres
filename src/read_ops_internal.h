@@ -79,6 +79,7 @@ typedef struct {
     double confidence;
     int64 matches;
     bool outbound;
+    bool assignment;
     int16 lang_tier; /* 2 = preferred lang, 1 = neutral, 0 = foreign lang */
 } RfRawStrand;
 

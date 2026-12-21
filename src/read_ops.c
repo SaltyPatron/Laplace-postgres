@@ -223,7 +223,8 @@ void lp_pg_ro_strand_hit(const PgClaimHit *hit, void *context)
     if (idx < 0 || idx >= c->nanchors || !hit->path) return;
     Geo g = geo_of(hit->path);
     lp_claim_parts claim;
-    if (!lp_claim_decode(g.p, &claim)) return;
+    if (!lp_claim_decode(g.p, &claim)) { geo_free(&g); return; }
+    geo_free(&g);
     lp_id ends[] = { claim.subj, claim.obj };
     int other = lp_tuple_other(ends, lengthof(ends), &c->anchors[idx]);
     if (other < 0) return;
@@ -246,6 +247,16 @@ void lp_pg_ro_strand_hit(const PgClaimHit *hit, void *context)
     s->confidence = lp_pg_ro_standing_confidence(hit->rating, hit->deviation);
     s->matches = hit->matches;
     s->outbound = lp_id_eq(&claim.subj, &c->anchors[idx]);
+    /* Only a directed binary assignment to an entity bank slot, confirmed
+     * by the carrier's own mask, establishes an intrinsic property. The
+     * same object in a predicate-bearing claim remains a participant. */
+    s->assignment=false;
+    if (s->outbound && claim.arity==2) {
+        int32_t slot;
+        const lp_bank *bank=lp_highway_bank_of(lp_pg_highway(),&s->target,&slot);
+        s->assignment=bank && slot>=0 && !strcmp(bank->carrier,"entity") &&
+                      lp_mask_has(hit->mask,bank,(uint32)slot);
+    }
     s->lang_tier = 1;
 }
 

@@ -99,6 +99,7 @@ typedef struct {
     double distance;
     bool has_outbound;
     bool outbound;
+    bool assignment;
     RfOrigins origins;
     lp_id *bindings;
     int nbindings;
@@ -285,6 +286,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                     r->tier = 0;
                     r->has_outbound = true;
                     r->outbound = s->outbound;
+                    r->assignment = s->assignment;
                     rf_origins_add(&r->origins, o + 1, rfctx);
                     r->bindings = MemoryContextAlloc(rfctx, sizeof(lp_id));
                     r->bindings[0] = s->claim;
@@ -422,13 +424,16 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
         size_t begin = 0;
         for (int64 rnd = 2; rnd <= max_rounds; rnd++) {
             CHECK_FOR_INTERRUPTS();
-            /* Expand every distinct target from the preceding round once.
-             * Merge all origins and binding claims before marking it visited. */
+            /* An intrinsic assignment answers a property of its subject.
+             * Its inverse names other bearers of that property, not a
+             * continuation of the subject. Retain the direct evidence and
+             * skip only that route before merging origins. An independent
+             * relationship to this handle still opens the next round. */
             lp_vec(RfRoundSeed) rseeds = { 0 };
             lp_idmap *rseed_idx = lp_idmap_new();
             for (size_t i = begin; i < rows.n; i++) {
                 const RfRow *r = &rows.v[i];
-                if (r->route != 0 || lp_idmap_find(expanded_anchors, &r->target) >= 0) continue;
+                if (r->route != 0 || r->assignment || lp_idmap_find(expanded_anchors, &r->target) >= 0) continue;
                 bool fresh;
                 size_t slot = lp_idmap_put(rseed_idx, &r->target, &fresh);
                 if (fresh) {
@@ -521,6 +526,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                         r->tier = 0;
                         r->has_outbound = true;
                         r->outbound = s->outbound;
+                        r->assignment = s->assignment;
                         rf_origins_merge(&r->origins, &rs->origins, rfctx);
                         size_t nb = rs->bindings.n;
                         bool has_self = false;
@@ -586,7 +592,9 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
             lp_idmap_put(label_ids, &r->target, NULL);
             if (r->has_relation) lp_idmap_put(label_ids, &r->relation, NULL);
 
-            if (r->origins.n > 0) {
+            /* The mask can coincide on two unrelated subjects. Its two
+             * attestations remain visible, but that equality is not an edge. */
+            if (!r->assignment && r->origins.n > 0) {
                 bool fresh = false;
                 RfOrigins *eo = lp_idmap_get(entity_origins, &r->target, &fresh);
                 if (fresh) memset(eo, 0, sizeof(*eo));
@@ -632,7 +640,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                     }
                 }
             }
-            const RfOrigins *eo = lp_idmap_lookup(entity_origins, &r->target);
+            const RfOrigins *eo = r->assignment ? NULL : lp_idmap_lookup(entity_origins, &r->target);
             if (eo) {
                 for (int k = 0; k < eo->n; k++) {
                     if (!rf_origins_has(&r->origins, eo->v[k]))

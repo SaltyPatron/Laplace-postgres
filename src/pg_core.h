@@ -284,6 +284,7 @@ void lp_pg_mark_holders_exist(const lp_id *ids, const int16 *tiers, size_t count
 typedef struct {
     int64 i; lp_id entity; Datum path;
     double rating, deviation, volatility; int64 matches;
+    lp_mask mask;
 } PgClaimHit;
 typedef void (*lp_pg_claim_visit)(const PgClaimHit *hit, void *context);
 typedef struct {
