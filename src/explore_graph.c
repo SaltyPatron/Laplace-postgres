@@ -428,6 +428,15 @@ static void missing_standings(Graph *g,lp_idmap *claims)
     lp_idmap *unknown=lp_idmap_new();
     for(size_t k=0;k<lp_idmap_count(claims);k++){
         const lp_id *claim=lp_idmap_key(claims,k);
+        /* Discovery can offer peers only at the current endpoints. A path
+         * containing a frontier ID solely in predicate position cannot
+         * offer either endpoint. Leave its standing unknown until a later
+         * frontier needs it or the induced read selects it. */
+        if (claims == g->projections) {
+            const RelationParts *p = lp_idmap_at(claims,k);
+            if (front_index(g,&p->subject)<0 && front_index(g,&p->object)<0)
+                continue;
+        }
         if(lp_idmap_find(g->standing,claim)<0)lp_idmap_put(unknown,claim,NULL);
     }
     size_t n=lp_idmap_count(unknown);

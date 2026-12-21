@@ -238,11 +238,38 @@ BEGIN
     ALTER OPERATOR FAMILY @extschema@.laplace_coord_ops USING gist ADD
       OPERATOR 17 @extschema@.<=>(@extschema:postgis@.geometry, @extschema:postgis@.geometry) FOR ORDER BY pg_catalog.float_ops;
   END IF;
-  CREATE INDEX IF NOT EXISTS entity_hilbert ON @extschema@.entity (hilbert, id);
-  CREATE INDEX IF NOT EXISTS entity_atom_hilbert ON @extschema@.entity (hilbert, id)
-    WHERE @extschema@.laplace_is_atom_id(id);
-  CREATE INDEX IF NOT EXISTS entity_coord ON @extschema@.entity USING gist (coord @extschema@.laplace_point4d_ops);
-  CREATE INDEX IF NOT EXISTS entity_mask ON @extschema@.entity USING gin (mask @extschema@.laplace_mask_ops) WITH (gin_pending_list_limit = 32768);
+  -- Even CREATE INDEX IF NOT EXISTS requests a table lock conflicting
+  -- with active ingest. Check the owning relation and usability first.
+  -- An invalid index or a name collision must fail reconciliation.
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_index
+    WHERE indexrelid = pg_catalog.to_regclass('@extschema@.entity_hilbert')
+      AND indrelid = '@extschema@.entity'::regclass AND indisvalid AND indisready AND indislive
+  ) THEN
+    CREATE INDEX entity_hilbert ON @extschema@.entity (hilbert, id);
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_index
+    WHERE indexrelid = pg_catalog.to_regclass('@extschema@.entity_atom_hilbert')
+      AND indrelid = '@extschema@.entity'::regclass AND indisvalid AND indisready AND indislive
+  ) THEN
+    CREATE INDEX entity_atom_hilbert ON @extschema@.entity (hilbert, id)
+      WHERE @extschema@.laplace_is_atom_id(id);
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_index
+    WHERE indexrelid = pg_catalog.to_regclass('@extschema@.entity_coord')
+      AND indrelid = '@extschema@.entity'::regclass AND indisvalid AND indisready AND indislive
+  ) THEN
+    CREATE INDEX entity_coord ON @extschema@.entity USING gist (coord @extschema@.laplace_point4d_ops);
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_index
+    WHERE indexrelid = pg_catalog.to_regclass('@extschema@.entity_mask')
+      AND indrelid = '@extschema@.entity'::regclass AND indisvalid AND indisready AND indislive
+  ) THEN
+    CREATE INDEX entity_mask ON @extschema@.entity USING gin (mask @extschema@.laplace_mask_ops) WITH (gin_pending_list_limit = 32768);
+  END IF;
   IF EXISTS (
     SELECT 1
     FROM pg_catalog.pg_index ix
@@ -257,9 +284,21 @@ BEGIN
   END IF;
   -- Every GIN probe must also inspect unsorted pending entries on every
   -- selected tier. Keep the PostgreSQL 4 MiB default for live path reads.
-  CREATE INDEX IF NOT EXISTS physicality_paths ON @extschema@.physicality USING gin (path @extschema@.laplace_path_ops, mask @extschema@.laplace_mask256_ops) WITH (gin_pending_list_limit = 4096);
-  CREATE INDEX IF NOT EXISTS physicality_assertions ON @extschema@.physicality USING gin (path @extschema@.laplace_path_ops)
-    WITH (gin_pending_list_limit = 4096) WHERE @extschema@.laplace_path_has_roles(path,6::smallint);
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_index
+    WHERE indexrelid = pg_catalog.to_regclass('@extschema@.physicality_paths')
+      AND indrelid = '@extschema@.physicality'::regclass AND indisvalid AND indisready AND indislive
+  ) THEN
+    CREATE INDEX physicality_paths ON @extschema@.physicality USING gin (path @extschema@.laplace_path_ops, mask @extschema@.laplace_mask256_ops) WITH (gin_pending_list_limit = 4096);
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_index
+    WHERE indexrelid = pg_catalog.to_regclass('@extschema@.physicality_assertions')
+      AND indrelid = '@extschema@.physicality'::regclass AND indisvalid AND indisready AND indislive
+  ) THEN
+    CREATE INDEX physicality_assertions ON @extschema@.physicality USING gin (path @extschema@.laplace_path_ops)
+      WITH (gin_pending_list_limit = 4096) WHERE @extschema@.laplace_path_has_roles(path,6::smallint);
+  END IF;
   -- Only leaf indexes store postings and support ALTER INDEX SET.
   -- Reconcile the old override while preserving operator settings.
   FOR path_index IN
@@ -275,18 +314,42 @@ BEGIN
   END LOOP;
   -- kind.file is bit 3 in manifest/slots/kind.tsv. Page in ID order without
   -- expanding every file posting or inspecting unrelated structure rows.
-  CREATE INDEX IF NOT EXISTS physicality_files ON @extschema@.physicality (entity, tier)
-    WHERE @extschema@.laplace_mask256_has(mask, 3::smallint);
-  CREATE UNIQUE INDEX IF NOT EXISTS attestation_witness_reg
-    ON @extschema@.attestation (claim) INCLUDE (lineage, trust)
-    WHERE claim OPERATOR(@extschema@.=) witness;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_index
+    WHERE indexrelid = pg_catalog.to_regclass('@extschema@.physicality_files')
+      AND indrelid = '@extschema@.physicality'::regclass AND indisvalid AND indisready AND indislive
+  ) THEN
+    CREATE INDEX physicality_files ON @extschema@.physicality (entity, tier)
+      WHERE @extschema@.laplace_mask256_has(mask, 3::smallint);
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_index
+    WHERE indexrelid = pg_catalog.to_regclass('@extschema@.attestation_witness_reg')
+      AND indrelid = '@extschema@.attestation'::regclass AND indisvalid AND indisready AND indislive
+  ) THEN
+    CREATE UNIQUE INDEX attestation_witness_reg
+      ON @extschema@.attestation (claim) INCLUDE (lineage, trust)
+      WHERE claim OPERATOR(@extschema@.=) witness;
+  END IF;
   -- Registration is one zero-game self row. This complementary projection
   -- allows witness totals and filtered inventories to use index-only scans.
-  CREATE INDEX IF NOT EXISTS attestation_testimony_by_witness
-    ON @extschema@.attestation (witness) WHERE games > 0;
-  CREATE INDEX IF NOT EXISTS consensus_standing ON @extschema@.consensus
-    (@extschema@.laplace_confidence(rating, deviation, 2::double precision) DESC, matches DESC, claim)
-    WHERE matches > 0;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_index
+    WHERE indexrelid = pg_catalog.to_regclass('@extschema@.attestation_testimony_by_witness')
+      AND indrelid = '@extschema@.attestation'::regclass AND indisvalid AND indisready AND indislive
+  ) THEN
+    CREATE INDEX attestation_testimony_by_witness
+      ON @extschema@.attestation (witness) WHERE games > 0;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_index
+    WHERE indexrelid = pg_catalog.to_regclass('@extschema@.consensus_standing')
+      AND indrelid = '@extschema@.consensus'::regclass AND indisvalid AND indisready AND indislive
+  ) THEN
+    CREATE INDEX consensus_standing ON @extschema@.consensus
+      (@extschema@.laplace_confidence(rating, deviation, 2::double precision) DESC, matches DESC, claim)
+      WHERE matches > 0;
+  END IF;
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'laplace_modular_web') THEN
     EXECUTE pg_catalog.format('GRANT CONNECT ON DATABASE %I TO laplace_modular_web', pg_catalog.current_database());
     GRANT USAGE ON SCHEMA @extschema@ TO laplace_modular_web;
