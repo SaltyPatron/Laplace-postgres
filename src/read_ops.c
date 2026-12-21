@@ -94,6 +94,13 @@ static bool standing_read_slot(TupleTableSlot *slot, AttrNumber ac, AttrNumber a
     return true;
 }
 
+static uint32 claim_prefix(const lp_id *id,uint32 mask)
+{
+    uint32 bits;
+    memcpy(&bits,id->b,sizeof bits);
+    return bits & mask;
+}
+
 static bool standing_part_advance(StandingPartCursor *pc, int64 min_matches)
 {
     if (pc->use_fallback) {
@@ -105,8 +112,22 @@ static bool standing_part_advance(StandingPartCursor *pc, int64 min_matches)
         pc->active = false;
         return false;
     }
-    while (index_getnext_slot(pc->iscan, ForwardScanDirection, pc->slot)) {
+    while (pc->bands ? index_getnext_tid(pc->iscan, ForwardScanDirection)!=NULL :
+                       index_getnext_slot(pc->iscan, ForwardScanDirection, pc->slot)) {
         CHECK_FOR_INTERRUPTS();
+        if (pc->bands) {
+            /* Intersect the packed middle-position set with the claim
+             * key carried by consensus_standing before touching the heap.
+             * Only a visible tuple can win or exhaust a band. */
+            bool missing;
+            Datum claim=index_getattr(pc->iscan->xs_itup,3,pc->iscan->xs_itupdesc,&missing);
+            if (missing) ereport(ERROR,(errmsg("null claim in consensus_standing")));
+            const lp_id *id=(const lp_id *)DatumGetPointer(claim);
+            if (!(pc->prefix[claim_prefix(id,pc->prefix_mask)] & *pc->remaining)) continue;
+            const uint32 *mask=lp_idmap_lookup(pc->bands,id);
+            if (!mask || !(*mask & *pc->remaining)) continue;
+            if (!index_fetch_heap(pc->iscan,pc->slot)) continue;
+        }
         bool ok = standing_read_slot(pc->slot, pc->a_claim, pc->a_rating, pc->a_dev,
                                      pc->a_vol, pc->a_matches, min_matches, &pc->cur);
         ExecClearTuple(pc->slot);
@@ -121,7 +142,13 @@ static bool standing_part_advance(StandingPartCursor *pc, int64 min_matches)
 
 void lp_pg_ro_standing_merge_open(StandingMerge *m, int64 min_matches)
 {
+    lp_pg_ro_band_merge_open(m,min_matches,NULL,NULL);
+}
+
+void lp_pg_ro_band_merge_open(StandingMerge *m,int64 min_matches,lp_idmap *bands,const uint32 *remaining)
+{
     memset(m, 0, sizeof(*m));
+    m->advance=-1;
     m->min_matches = min_matches;
     m->ctx = AllocSetContextCreate(CurrentMemoryContext, "StandingMerge", ALLOCSET_DEFAULT_SIZES);
 
@@ -136,6 +163,17 @@ void lp_pg_ro_standing_merge_open(StandingMerge *m, int64 min_matches)
     m->nparts = nparts;
     m->parts = MemoryContextAllocZero(m->ctx, (Size)Max(nparts, 1) * sizeof(StandingPartCursor));
     Snapshot snap = GetActiveSnapshot();
+    /* One byte of band membership per hash prefix. Collisions can only
+     * request the full 128-bit comparison. All partitions share it. */
+    uint8 *prefix=NULL;
+    uint32 size=1;
+    if (bands) {
+        size_t bytes=Min((size_t)work_mem*1024,Min(MaxAllocSize,lp_idmap_count(bands)*sizeof(lp_id)));
+        while (size<=bytes/2) size*=2;
+        prefix=MemoryContextAllocZero(m->ctx,size);
+        for (size_t i=0;i<lp_idmap_count(bands);i++)
+            prefix[claim_prefix(lp_idmap_key(bands,i),size-1)]|=*(const uint32 *)lp_idmap_at(bands,i);
+    }
 
     for (int p = 0; p < nparts; p++) {
         CHECK_FOR_INTERRUPTS();
@@ -149,12 +187,18 @@ void lp_pg_ro_standing_merge_open(StandingMerge *m, int64 min_matches)
 
         Oid idx_oid = (min_matches >= 1) ? find_consensus_standing_index(pc->part, pc->a_claim, pc->a_matches) : InvalidOid;
         if (OidIsValid(idx_oid)) {
+            pc->bands=bands;
+            pc->prefix=prefix;
+            pc->prefix_mask=size-1;
+            pc->remaining=remaining;
             pc->idx = index_open(idx_oid, AccessShareLock);
             pc->slot = table_slot_create(pc->part, NULL);
             pc->iscan = index_beginscan(pc->part, pc->idx, snap, NULL, 0, 0);
+            pc->iscan->xs_want_itup=bands!=NULL;
             index_rescan(pc->iscan, NULL, 0, NULL, 0);
             (void)standing_part_advance(pc, min_matches);
         } else {
+            if (bands) ereport(ERROR,(errmsg("banded reads require a valid consensus_standing index")));
             pc->use_fallback = true;
             lp_vec(StandingRow) rows = { 0 };
             TableScanDesc tscan = table_beginscan(pc->part, snap, 0, NULL);
@@ -184,6 +228,10 @@ void lp_pg_ro_standing_merge_open(StandingMerge *m, int64 min_matches)
 
 bool lp_pg_ro_standing_merge_next(StandingMerge *m, StandingRow *out)
 {
+    if (m->advance>=0) {
+        (void)standing_part_advance(&m->parts[m->advance],m->min_matches);
+        m->advance=-1;
+    }
     int best = -1;
     for (int p = 0; p < m->nparts; p++) {
         if (!m->parts[p].active) continue;
@@ -192,7 +240,7 @@ bool lp_pg_ro_standing_merge_next(StandingMerge *m, StandingRow *out)
     }
     if (best < 0) return false;
     *out = m->parts[best].cur;
-    (void)standing_part_advance(&m->parts[best], m->min_matches);
+    m->advance=best;
     return true;
 }
 

@@ -57,6 +57,10 @@ typedef struct {
     size_t fallback_n;
     size_t fallback_pos;
     bool use_fallback;
+    lp_idmap *bands;
+    const uint8 *prefix;
+    uint32 prefix_mask;
+    const uint32 *remaining;
     StandingRow cur;
     bool active;
 } StandingPartCursor;
@@ -64,6 +68,7 @@ typedef struct {
 typedef struct {
     StandingPartCursor *parts;
     int nparts;
+    int advance;
     int64 min_matches;
     MemoryContext ctx;
 } StandingMerge;
@@ -121,6 +126,7 @@ void lp_pg_ro_json_append_escaped(StringInfo out, const char *s, int len);
 
 int lp_pg_ro_cmp_standing_row_desc(const void *a, const void *b);
 void lp_pg_ro_standing_merge_open(StandingMerge *m, int64 min_matches);
+void lp_pg_ro_band_merge_open(StandingMerge *m,int64 min_matches,lp_idmap *bands,const uint32 *remaining);
 bool lp_pg_ro_standing_merge_next(StandingMerge *m, StandingRow *out);
 void lp_pg_ro_standing_merge_close(StandingMerge *m);
 

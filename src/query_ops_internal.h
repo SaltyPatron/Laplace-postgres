@@ -32,12 +32,15 @@ typedef struct {
     double rating, deviation, volatility, conf;
     int64 matches;
     int src_idx;
+    bool local;
 } QClaimRow;
 typedef lp_vec(QClaimRow) QClaimVec;
 
 typedef struct {
     QClaimVec rows;
     lp_id id_member;
+    PgRoutes *routes;
+    const lp_id *anchors;
 } QClaimCollect;
 
 typedef struct {
@@ -48,6 +51,7 @@ typedef struct {
     double deviation;
     int64 matches;
     bool forward_edge;
+    bool terminal;
 } QPullMeta;
 
 typedef struct {

@@ -81,6 +81,7 @@ typedef struct {
     lp_idmap *predicates, *claims;
     int tier;
     MemoryContext owner;
+    uint32 populated;
 } LbQualified;
 
 static void lb_qualify(const PgHolderHit *hit, void *context)
@@ -95,6 +96,7 @@ static void lb_qualify(const PgHolderHit *hit, void *context)
     lp_id predicate = lp_path_id(g.p, lp_path_run(g.p, 0) >= 2 ? 0 : 1);
     const uint32 *mask = lp_idmap_lookup(q->predicates, &predicate);
     if (!mask) return;
+    q->populated|=*mask;
     MemoryContext previous = MemoryContextSwitchTo(q->owner);
     *(uint32 *)lp_idmap_get(q->claims, &hit->entity, NULL) = *mask;
     MemoryContextSwitchTo(previous);
@@ -507,12 +509,31 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
              * qualified ID competes, even for sparse bands. Page size only
              * bounds the retained sort prefix, never the GIN posting lists. */
             LbQualified q = {pred_to_mask, lp_idmap_sized(sizeof(uint32)),
-                             has_target_tier ? target_tier : -1, lbctx};
+                             has_target_tier ? target_tier : -1, lbctx, 0};
             lp_pg_holders_bounded_direct(lp_idmap_keys(pred_to_mask), (int)lp_idmap_count(pred_to_mask),
                 NULL, 0, false, has_target_tier ? (int16)(target_tier-1) : -1,
                 has_target_tier ? target_tier : -1, -1, 1, lp_pg_kind_mask(LP_KIND_CLAIM),
                 0, lb_qualify, &q);
             size_t total = lp_idmap_count(q.claims), window = frontier_window_ids();
+            /* Within a standing-ordered scan the first complete page for
+             * each band is final. A small set, a different sort order or
+             * nonpositive matches still uses the complete PK intersection. */
+            if (!sort_by_matches && min_matches>=1 && total>window && need<total) {
+                uint32 remaining=q.populated;
+                lp_pg_ro_band_merge_open(&merge,min_matches,q.claims,&remaining);
+                StandingRow sr;
+                while (remaining && lp_pg_ro_standing_merge_next(&merge,&sr)) {
+                    const uint32 *mask=lp_idmap_lookup(q.claims,&sr.claim);
+                    for (int bi=0;bi<n_bands;bi++) {
+                        uint32 bit=1u<<bi;
+                        if (!(remaining & *mask & bit)) continue;
+                        lp_push(&band_rows[bi],sr);
+                        if (band_rows[bi].n==need) remaining &= ~bit;
+                    }
+                }
+                lp_pg_ro_standing_merge_close(&merge);
+                total=0;
+            }
             for (size_t begin = 0; begin < total; begin += window) {
                 size_t count = Min(total - begin, window);
                 const lp_id *ids = lp_idmap_keys(q.claims) + begin;

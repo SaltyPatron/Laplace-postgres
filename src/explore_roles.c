@@ -15,7 +15,7 @@ struct PgRoutes {
     const lp_highway *hw;
     const lp_tier0_record *t0;
     const lp_perfcache *cache;
-    const lp_section *local,*only,*internal;
+    const lp_section *local,*only,*internal,*refused;
     lp_id image;
     lp_idmap *pending,*heads;
     size_t count;
@@ -28,7 +28,7 @@ PgRoutes *lp_pg_routes(void)
     const lp_perfcache *cache=lp_perfcache_map(file);
     const lp_tier0_record *t0=lp_pg_tier0();
     const lp_highway *hw=lp_pg_highway();
-    if (!cache || strcmp(cache->module,"pull-routes-v1") || !lp_perfcache_bound(cache,t0))
+    if (!cache || strcmp(cache->module,"pull-routes-v2") || !lp_perfcache_bound(cache,t0))
         ereport(ERROR,(errmsg("missing, invalid or stale laplace.routes at %s",file),
                        errhint("Compile the pull image with laplace firmware --routes FILE.")));
     const lp_section *binding=lp_perfcache_section(cache,"binding");
@@ -50,11 +50,12 @@ PgRoutes *lp_pg_routes(void)
     r->local=lp_perfcache_section(cache,"local");
     r->only=lp_perfcache_section(cache,"only");
     r->internal=lp_perfcache_section(cache,"internal");
-    if (!r->local || !r->only || !r->internal) ereport(ERROR,(errmsg("incomplete pull route image")));
+    r->refused=lp_perfcache_section(cache,"refused");
+    if (!r->local || !r->only || !r->internal || !r->refused) ereport(ERROR,(errmsg("incomplete pull route image")));
     for (size_t i=0;i<cache->nsections;i++) {
         const lp_section *s=cache->section+i;
         if (s->kind!=LP_PERFCACHE_PAIRS) ereport(ERROR,(errmsg("invalid pull selector section")));
-        if (s==r->local || s==r->only || s==r->internal || s==binding) continue;
+        if (s==r->local || s==r->only || s==r->internal || s==r->refused || s==binding) continue;
         char *end;
         size_t position=strtoul(s->name+2,&end,10);
         if (s->name[1]!='/' || !strchr("apb",s->name[0]) || end==s->name+2 || *end!='/' ||
@@ -81,6 +82,15 @@ void lp_pg_routes_free(PgRoutes *r)
 static bool selected(const PgRoutes *r,const lp_section *s,const lp_id *id)
 {
     return lp_perfcache_pair(r->cache,s,id,&r->image)!=NULL;
+}
+
+int lp_pg_route_refusals(const PgRoutes *r,lp_id **ids)
+{
+    const lp_section *s=r->refused;
+    if (s->count>MaxAllocSize/sizeof(lp_id)) ereport(ERROR,(errmsg("too many refused predicates")));
+    *ids=s->count ? palloc_array(lp_id,s->count) : NULL;
+    for (uint32 i=0;i<s->count;i++) (*ids)[i]=r->cache->pair[s->first+i].a;
+    return (int)s->count;
 }
 
 /* The same ordered subtypes as COUPLE's lp_index_internal_heads. Resolve
@@ -120,7 +130,7 @@ bool lp_pg_local_step(PgRoutes *r,const lp_claim_parts *c,lp_mask mask,lp_path p
         if (bank && slot>=0 && lp_mask_has(mask,bank,(uint32)slot) &&
             (!strcmp(bank->carrier,"entity") || selected(r,r->internal,&c->obj))) return true;
     } else if (c->arity==3) {
-        if (selected(r,r->local,&c->rel) || selected(r,r->internal,&c->rel) ||
+        if (selected(r,r->refused,&c->rel) || selected(r,r->local,&c->rel) || selected(r,r->internal,&c->rel) ||
             (r->only->count && !selected(r,r->only,&c->rel))) return true;
         if (r->internal->count && lp_tier0_codepoint(r->t0,&c->rel)<0) {
             bool fresh;

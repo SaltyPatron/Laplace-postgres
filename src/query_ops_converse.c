@@ -280,7 +280,7 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
         lp_mask claim_bits = lp_pg_kind_mask(LP_KIND_CLAIM);
 
         if (is_session) {
-            QClaimCollect col = { { 0 }, id_member };
+            QClaimCollect col = { .id_member=id_member };
             lp_pg_claims_each_direct(&topic, 1, -1, claim_bits, NULL, 0, 0, NULL, 0, 0, NULL, 0, lp_pg_q_claim_hit, &col);
             lp_idmap *req = lp_idmap_new();
             for (size_t i = 0; i < col.rows.n; i++) {
@@ -316,7 +316,7 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
             lp_idmap *seeds = lp_idmap_new();
             lp_pg_q_expand_lexical_seeds(&topic, (lang_str && lang_len > 0) ? lang_set : NULL, seeds);
 
-            QClaimCollect dcol = { { 0 }, id_member };
+            QClaimCollect dcol = { .id_member=id_member };
             if (npreds > 0 && lp_idmap_count(seeds) > 0) {
                 lp_pg_claims_each_direct(lp_idmap_keys(seeds), (int)lp_idmap_count(seeds), -1, claim_bits,
                                          NULL, 0, 1, pred_ids, npreds, 0,
@@ -325,7 +325,7 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
                                          lp_pg_q_claim_hit, &dcol);
             }
 
-            QClaimCollect xcol = { { 0 }, id_member };
+            QClaimCollect xcol = { .id_member=id_member };
             if (is_describe) {
                 lp_pg_claims_each_direct(&topic, 1, -1, claim_bits, NULL, 0, 1, NULL, 0, 0, NULL, 0, lp_pg_q_claim_hit, &xcol);
             }
@@ -562,7 +562,7 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
             lp_idmap *seeds = lp_idmap_new();
             lp_pg_q_expand_lexical_seeds(&topic, NULL, seeds);
 
-            QClaimCollect col = { { 0 }, id_member };
+            QClaimCollect col = { .id_member=id_member };
             lp_pg_claims_each_direct(lp_idmap_keys(seeds), (int)lp_idmap_count(seeds),
                                      -1, claim_bits, NULL, 0, 3,
                                      band_preds, n_band_preds, 0, NULL, 0, lp_pg_q_claim_hit, &col);

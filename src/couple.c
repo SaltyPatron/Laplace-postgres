@@ -1292,6 +1292,17 @@ void lp_pg_collect_continuations(const lp_id *ids, int n, lp_idmap *acc){
     int start=n-1;
     while (start>=0 && skip_whitespace(&skip,ids+start)) start--;
     if (start<0) { lp_idmap_free(skip.checked); lp_idmap_free(skip.blanks); return; }
+    /* Keep every trailing separator in the ordered suffix. When a
+     * preceding content handle exists, intersect its postings with the
+     * separators before looking for parent continuations. A separator
+     * by itself is still an addressable observation. */
+    for (int i=start;i>=0;i--) {
+        int64_t cp=lp_tier0_codepoint(skip.t0,ids+i);
+        if (skip_whitespace(&skip,ids+i) ||
+            (cp>=0 && lp_is_separator_cp(fl,(uint32_t)cp))) continue;
+        start=i;
+        break;
+    }
     int16 *tiers=palloc(sizeof(int16)*(size_t)n);
     lp_pg_lookup_entity_tiers(ids,(size_t)n,tiers);
     SuffixScan scan={.ids=ids,.tiers=tiers,.n=n,.start=start,.owner=CurrentMemoryContext,
@@ -1306,10 +1317,14 @@ void lp_pg_collect_continuations(const lp_id *ids, int n, lp_idmap *acc){
             lp_idmap_clear(scan.ascend);
             /* A singleton is already the exact key of the suffix scan.
              * Re-adding it here would count all its direct successors twice. */
-            if (start>0) {
+            if (start>0 || start<n-1) {
                 lp_id comp;
-                lp_id_compose(ids,(size_t)start+1,&comp);
-                *(int32 *)lp_idmap_get(scan.ascend,&comp,NULL)=start+1;
+                int end=n;
+                while (end>start+1 && skip_whitespace(&skip,ids+end-1)) end--;
+                if (end>1) {
+                    lp_id_compose(ids,(size_t)end,&comp);
+                    *(int32 *)lp_idmap_get(scan.ascend,&comp,NULL)=end;
+                }
             }
             int16 floor=tiers[start];
             for (int i=start+1;i<n;i++) floor=Max(floor,tiers[i]);

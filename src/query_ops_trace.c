@@ -234,15 +234,14 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
         /* 1. Coupled direct claims */
         lp_id id_member = { { 0 } };
         lp_text_id(lp_pg_text_context(), "member", 6, &id_member);
-        QClaimCollect ccol = { { 0 }, id_member };
-        lp_id refuse_rels[9];
-        const char *const ref_names[] = {
-            "pronunciation", "pronunciation of a form", "variety of language", "other form",
-            "identifies", "syntactic behaviour", "type", "identifier vocabulary", "CLDR short name of sequence"
-        };
-        int nrefuse = lp_pg_q_text_ids_from_names(ref_names, lengthof(ref_names), refuse_rels);
+        QClaimCollect ccol = { .id_member=id_member };
+        PgRoutes *routes=lp_pg_routes();
+        lp_id *refuse_rels;
+        int nrefuse=lp_pg_route_refusals(routes,&refuse_rels);
         lp_pg_claims_each_direct(parts.v, (int)parts.n, fanout, lp_pg_kind_mask(LP_KIND_CLAIM),
-                                 refuse_rels, nrefuse, 0, NULL, 0, 0, NULL, 0, lp_pg_q_claim_hit, &ccol);
+                                 refuse_rels, nrefuse, 3, NULL, 0, 0, NULL, 0, lp_pg_q_claim_hit, &ccol);
+        if (refuse_rels) pfree(refuse_rels);
+        lp_pg_routes_free(routes);
 
         /* 2. Multi-hop route pull */
         lp_pg_q_run_frontier_pull(parts.v, (int)parts.n, NULL, 0, hops, fanout,
@@ -300,9 +299,6 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
                 ep->top_rd = cr->deviation;
                 ep->outbound = outb;
             }
-            lp_idmap_put(all_claims, &cr->claim, NULL);
-            lp_idmap_put(req_labels, &ent, NULL);
-            lp_idmap_put(req_labels, &cr->rel, NULL);
         }
 
         for (size_t i = 0; i < lp_idmap_count(acc); i++) {
@@ -318,12 +314,22 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
             ep->stride_used = a->best_span > 0 ? (a->best_span + 1) : stride_cnt;
             ep->seq_occ = a->total_times;
             ep->cov_occ = (int)a->total_paths;
-            lp_idmap_put(req_labels, &a->id, NULL);
         }
 
+        /* Select on handles. Only selected routes and emissions need
+         * labels and witness counts. Totals still cover every candidate. */
+        lp_vec(QTraceOrder) rord = { 0 };
         for (int64 i = 0; i < nclosed; i++) {
-            const QPullMeta *pm = (const QPullMeta *)lp_idmap_lookup(pmeta, &closed[i]);
-            lp_idmap_put(req_labels, &closed[i], NULL);
+            const lp_reached *r = lp_frontier_find(f, &closed[i]);
+            if (!r || r->hops <= 0) continue;
+            QTraceOrder qo = { r->hops, r->cost, closed[i] };
+            lp_push(&rord, qo);
+        }
+        if (rord.n > 1) lp_sort(rord.v, rord.n, sizeof(QTraceOrder), cmp_qtrace_order);
+        int rcap = Min((int)rord.n, top_k);
+        for (int i=0;i<rcap;i++) {
+            const QPullMeta *pm = lp_idmap_lookup(pmeta, &rord.v[i].id);
+            lp_idmap_put(req_labels, &rord.v[i].id, NULL);
             if (pm) {
                 lp_idmap_put(all_claims, &pm->claim, NULL);
                 lp_idmap_put(req_labels, &pm->from, NULL);
@@ -331,6 +337,24 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
             }
         }
 
+        int cand_total = (int)lp_idmap_count(pool_map);
+        QEmitPool *earr = cand_total ? palloc_array(QEmitPool,cand_total) : NULL;
+        double top_conf = 0.0;
+        for (int i=0;i<cand_total;i++) {
+            earr[i]=*(const QEmitPool *)lp_idmap_at(pool_map,(size_t)i);
+            top_conf=Max(top_conf,earr[i].best_conf);
+        }
+        if (cand_total>1) lp_sort(earr,cand_total,sizeof(QEmitPool),cmp_qemit_pool);
+        double clamped_sp=Min(1.0,Max(0.0,spread));
+        int emit_lim=Max(1,Min(steps,top_k)),emitted=0;
+        for (int i=0;i<cand_total && emitted<emit_lim;i++) {
+            if (clamped_sp>0.0 && top_conf>0.0 && earr[i].best_conf<top_conf*(1.0-clamped_sp)) continue;
+            const QEmitPool *ep=&earr[i];
+            lp_idmap_put(req_labels,&ep->entity,NULL);
+            if (ep->has_via) lp_idmap_put(all_claims,&ep->top_via,NULL);
+            if (ep->has_rel) lp_idmap_put(req_labels,&ep->top_rel,NULL);
+            earr[emitted++]=*ep;
+        }
         /* Testimony source counts + standings on referenced claims */
         lp_idmap *src_cnt_map = lp_idmap_sized(sizeof(int32));
         lp_idmap *st_map = lp_idmap_sized(sizeof(PgStandingEntry));
@@ -342,19 +366,7 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
         if (lp_idmap_count(req_labels) > 0)
             lp_pg_realize_labels_map(lp_idmap_keys(req_labels), lp_idmap_count(req_labels), 0, false, fctx, lmap);
 
-        int cand_total = (int)lp_idmap_count(pool_map);
-
         /* Emit 'route' rows */
-        lp_vec(QTraceOrder) rord = { 0 };
-        for (int64 i = 0; i < nclosed; i++) {
-            const lp_reached *r = lp_frontier_find(f, &closed[i]);
-            if (!r || r->hops <= 0) continue;
-            QTraceOrder qo = { r->hops, r->cost, closed[i] };
-            lp_push(&rord, qo);
-        }
-        if (rord.n > 1) lp_sort(rord.v, rord.n, sizeof(QTraceOrder), cmp_qtrace_order);
-
-        int rcap = Min((int)rord.n, top_k);
         for (int i = 0; i < rcap; i++) {
             const QPullMeta *pm = (const QPullMeta *)lp_idmap_lookup(pmeta, &rord.v[i].id);
             if (!pm) continue;
@@ -405,21 +417,9 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
 
         /* Emit 'emit' rows */
         if (cand_total > 0) {
-            QEmitPool *earr = (QEmitPool *)palloc(sizeof(QEmitPool) * (Size)cand_total);
-            double top_conf = 0.0;
-            for (int i = 0; i < cand_total; i++) {
-                earr[i] = *(const QEmitPool *)lp_idmap_at(pool_map, (size_t)i);
-                if (earr[i].best_conf > top_conf) top_conf = earr[i].best_conf;
-            }
-            if (cand_total > 1) lp_sort(earr, (size_t)cand_total, sizeof(QEmitPool), cmp_qemit_pool);
-
-            double clamped_sp = spread < 0.0 ? 0.0 : (spread > 1.0 ? 1.0 : spread);
-            int emit_lim = Max(1, Min(steps, top_k));
             int step_no = 0;
-            for (int i = 0; i < cand_total && step_no < emit_lim; i++) {
+            for (int i = 0; i < emitted; i++) {
                 const QEmitPool *ep = &earr[i];
-                if (clamped_sp > 0.0 && top_conf > 0.0 && ep->best_conf < top_conf * (1.0 - clamped_sp))
-                    continue;
                 step_no++;
 
                 char ehx[33], rhx[33];
