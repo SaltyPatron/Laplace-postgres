@@ -211,6 +211,8 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_clean_partitions(partitions oid[]
 CREATE OR REPLACE FUNCTION @extschema@.laplace_schema_indexes() RETURNS void
     LANGUAGE plpgsql
     AS $$
+DECLARE
+  path_index regclass;
 BEGIN
   IF NOT EXISTS (
     SELECT 1
@@ -253,9 +255,24 @@ BEGIN
   ) THEN
     DROP INDEX @extschema@.physicality_paths;
   END IF;
-  CREATE INDEX IF NOT EXISTS physicality_paths ON @extschema@.physicality USING gin (path @extschema@.laplace_path_ops, mask @extschema@.laplace_mask256_ops) WITH (gin_pending_list_limit = 262144);
+  -- Every GIN probe must also inspect unsorted pending entries on every
+  -- selected tier. Keep the PostgreSQL 4 MiB default for live path reads.
+  CREATE INDEX IF NOT EXISTS physicality_paths ON @extschema@.physicality USING gin (path @extschema@.laplace_path_ops, mask @extschema@.laplace_mask256_ops) WITH (gin_pending_list_limit = 4096);
   CREATE INDEX IF NOT EXISTS physicality_assertions ON @extschema@.physicality USING gin (path @extschema@.laplace_path_ops)
-    WITH (gin_pending_list_limit = 262144) WHERE @extschema@.laplace_path_has_roles(path,6::smallint);
+    WITH (gin_pending_list_limit = 4096) WHERE @extschema@.laplace_path_has_roles(path,6::smallint);
+  -- Only leaf indexes store postings and support ALTER INDEX SET.
+  -- Reconcile the old override while preserving operator settings.
+  FOR path_index IN
+    SELECT t.relid
+    FROM (VALUES ('@extschema@.physicality_paths'::regclass),
+                 ('@extschema@.physicality_assertions'::regclass)) AS roots(idx)
+    CROSS JOIN LATERAL pg_catalog.pg_partition_tree(roots.idx) t
+    JOIN pg_catalog.pg_class c ON c.oid = t.relid
+    WHERE t.isleaf AND c.reloptions @> ARRAY['gin_pending_list_limit=262144']
+    ORDER BY t.level, t.relid
+  LOOP
+    EXECUTE pg_catalog.format('ALTER INDEX %s SET (gin_pending_list_limit = 4096)', path_index);
+  END LOOP;
   -- kind.file is bit 3 in manifest/slots/kind.tsv. Page in ID order without
   -- expanding every file posting or inspecting unrelated structure rows.
   CREATE INDEX IF NOT EXISTS physicality_files ON @extschema@.physicality (entity, tier)
