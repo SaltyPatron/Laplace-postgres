@@ -1167,35 +1167,94 @@ Datum laplace_fills_closure(PG_FUNCTION_ARGS){
 }
 
 /* Ordered continuation operators. */
-/* A blank composed segment (for example an entire run of spaces) is
- * itself a handle. Check its packed children in one batch, using the
- * same Unicode property as the scalar path. No surface label is needed. */
+/* A separator can itself contain composed runs. Only a path whose
+ * scalar children are all whitespace needs any further descent. */
+typedef struct { lp_id id; size_t at,end; } BlankTest;
+typedef struct {
+    LexicalSkip *skip;
+    lp_vec(BlankTest) tests;
+    lp_vec(lp_id) children;
+    lp_idmap *open;
+} BlankBatch;
+
 static void blank_segment(const lp_id *id,Datum path,Datum mask,void *ctx){
-    LexicalSkip *skip=ctx;
+    BlankBatch *b=ctx;
+    LexicalSkip *skip=b->skip;
     (void)mask;
     if (!path) return;
     Geo g=geo_of(path);
     bool blank=g.p.n>0;
+    size_t start=b->children.n;
     for (size_t i=0;blank && i<g.p.n;i++) {
         lp_id child=lp_path_id(g.p,i);
-        blank=couple_is_ws_id(skip->t0,skip->flags,skip->white,&child);
+        if (skip_whitespace(skip,&child)) continue;
+        if (lp_tier0_codepoint(skip->t0,&child)>=0 ||
+            (lp_idmap_find(skip->checked,&child)>=0 && lp_idmap_find(b->open,&child)<0))
+            blank=false;
+        else lp_push(&b->children,child);
     }
-    if (blank) lp_idmap_put(skip->blanks,id,NULL);
+    if (!blank) b->children.n=start;
+    else if (start==b->children.n) lp_idmap_put(skip->blanks,id,NULL);
+    else {
+        lp_idmap_put(b->open,id,NULL);
+        lp_push(&b->tests,((BlankTest){*id,start,b->children.n}));
+    }
     geo_free(&g);
 }
 
 static bool discover_blanks(LexicalSkip *skip,const lp_id *ids,size_t n){
-    size_t before=lp_idmap_count(skip->blanks);
     lp_vec(lp_id) pending={0};
+    size_t old=lp_idmap_count(skip->checked);
     for (size_t i=0;i<n;i++) {
         if (lp_tier0_codepoint(skip->t0,ids+i)>=0) continue;
         bool fresh;
         lp_idmap_put(skip->checked,ids+i,&fresh);
         if (fresh) lp_push(&pending,ids[i]);
     }
-    if (pending.n) lp_pg_lookup_paths(pending.v,pending.n,false,blank_segment,skip);
+    if (!pending.n) return false;
+    size_t roots=pending.n;
+    BlankBatch b={.skip=skip,.open=lp_idmap_new()};
+    PG_TRY(); {
+        while (pending.n || b.tests.n) {
+            CHECK_FOR_INTERRUPTS();
+            /* A sibling in this same set may be its nested separator. */
+            if (pending.n) {
+                for (size_t j=0;j<pending.n;j++) lp_idmap_put(b.open,pending.v+j,NULL);
+                lp_pg_lookup_paths(pending.v,pending.n,false,blank_segment,&b);
+            }
+            pending.n=0;
+            lp_idmap_clear(b.open);
+            for (size_t j=0;j<b.tests.n;j++) lp_idmap_put(b.open,&b.tests.v[j].id,NULL);
+            size_t kept=0;
+            for (size_t j=0;j<b.tests.n;j++) {
+                BlankTest test=b.tests.v[j];
+                while (test.at<test.end && lp_idmap_find(skip->blanks,b.children.v+test.at)>=0)
+                    test.at++;
+                if (test.at==test.end) lp_idmap_put(skip->blanks,&test.id,NULL);
+                else {
+                    const lp_id *child=b.children.v+test.at;
+                    bool fresh;
+                    lp_idmap_put(skip->checked,child,&fresh);
+                    if (fresh) {
+                        lp_push(&pending,*child);
+                        lp_idmap_put(b.open,child,NULL);
+                    }
+                    if (lp_idmap_find(b.open,child)>=0) b.tests.v[kept++]=test;
+                }
+            }
+            if (!pending.n && kept==b.tests.n && kept)
+                ereport(ERROR,(errmsg("cyclic separator composition")));
+            b.tests.n=kept;
+        }
+    } PG_FINALLY(); {
+        lp_idmap_free(b.open);
+        lp_vec_free(&b.tests);
+        lp_vec_free(&b.children);
+    } PG_END_TRY();
     lp_vec_free(&pending);
-    return before!=lp_idmap_count(skip->blanks);
+    for (size_t i=0;i<roots;i++)
+        if (lp_idmap_find(skip->blanks,lp_idmap_key(skip->checked,old+i))>=0) return true;
+    return false;
 }
 
 bool lp_pg_continuation_label(const PgLabelEntry *entry){
