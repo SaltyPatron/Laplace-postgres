@@ -395,7 +395,7 @@ static void claim_peer_hit(const PgClaimHit *hit, void *context)
     ph->parts.object = object;
     ph->parts.binary = (len == 2);
     ph->assignment = len == 2 && lp_id_eq(&subject,anchor) &&
-                     lp_pg_intrinsic_assignment(&object,hit->mask);
+                     lp_pg_assignment_value(&object,hit->mask,p);
     if (len == 3) ph->parts.predicate = lp_path_id(p, lp_path_run(p, 0) > 1 ? 0 : 1);
     else memset(&ph->parts.predicate, 0, sizeof(lp_id));
     lp_rating r = { hit->rating, hit->deviation, hit->volatility };

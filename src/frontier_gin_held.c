@@ -20,6 +20,7 @@ typedef struct { uint64 times,visit; } HeldEdgeTimes;
 typedef struct {
     lp_idmap *nodes,*front,*next,*keys;lp_strmap *edges;AttrNumber id,path,mask;int64 cap;uint64 epoch,saturated,visit;
     lp_vec(HeldFirst) first;lp_vec(lp_vertex) vertices;size_t max_nodes;bool cut;MemoryContext owner;
+    lp_idmap *headers;
 } HeldWalk;
 static HeldNode *held_node(HeldWalk *walk,const lp_id *id,bool *fresh)
 {
@@ -36,6 +37,8 @@ static void held_holder(HeldWalk *walk,const lp_id *holder,Datum value)
     if(lp_path_decode(geometry.p,v,count)!=count)
         ereport(ERROR,(errcode(ERRCODE_DATA_EXCEPTION),errmsg("laplace_held_files: invalid stored path")));
     bool file=v[0].said==LP_SAID_METADATA,held=false;uint64 gained=0;
+    if(file && walk->headers && lp_idmap_find(walk->front,&v[0].id)>=0)
+        lp_idmap_put(walk->headers,holder,NULL);
     for(size_t k=0;k<count;k++){
         if(v[k].said==LP_SAID_METADATA)continue;
         if(lp_idmap_find(walk->front,&v[k].id)<0)continue;
@@ -201,8 +204,38 @@ static void held_length_row(const lp_id *id,Datum value,Datum mask,void *context
     (void)mask;HeldLength *read=context;Geo geometry=geo_of(value);bool fresh;
     *(int64 *)lp_idmap_get(read->length,id,&fresh)=(int64)lp_path_len(geometry.p);
 }
+/* File metadata is never general search content. Only a retained source
+ * that the walk reached independently can provide a code hit. Connect the
+ * file to that exact path without passing through names or annotations. */
+static void held_originals(HeldWalk *walk)
+{
+    size_t n=lp_idmap_count(walk->headers);
+    if(!n)return;
+    if(n>INT_MAX)ereport(ERROR,(errmsg("file count exceeds metadata reader range")));
+    PgFileMetadata *meta=palloc0_array(PgFileMetadata,n);
+    lp_pg_file_originals(lp_idmap_keys(walk->headers),(int)n,meta);
+    for(size_t i=0;i<n;i++){
+        if(!meta[i].has_original)continue;
+        int64 root=lp_idmap_find(walk->nodes,&meta[i].original);
+        if(root<0)continue;
+        const lp_id *file=lp_idmap_key(walk->headers,i);
+        uint64 keys=((const HeldNode *)lp_idmap_at(walk->nodes,root))->keys;
+        if(!keys || lp_id_eq(file,&meta[i].original))continue;
+        bool fresh;
+        HeldNode *node=held_node(walk,file,&fresh);
+        node->file=true;
+        node->keys|=keys;
+        node->first=(uint32)root;
+        node->ordinal=1;
+        uint32 pair[2]={(uint32)lp_idmap_find(walk->nodes,file),(uint32)root};
+        HeldEdgeTimes *edge=lp_strmap_get(walk->edges,pair,sizeof pair,&fresh);
+        if(fresh)*edge=(HeldEdgeTimes){.times=1};
+    }
+    pfree(meta);
+}
+
 void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk,
-                             int64 cap, int64 most,
+                             int64 cap, int64 most, bool search_original,
                              uint64 *out_hubs, int32 *out_levels, bool *out_cut,
                              lp_pg_held_file_visit visit, void *context)
 {
@@ -211,7 +244,7 @@ void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk,
                        errmsg("file search: a bigint match mask represents at most 64 distinct keys")));
     HeldWalk walk={.nodes=lp_idmap_sized(sizeof(HeldNode)),.front=lp_idmap_new(),.next=lp_idmap_new(),
         .keys=lp_idmap_sized(sizeof(HeldKey)),.edges=lp_strmap_sized(sizeof(HeldEdgeTimes)),.cap=cap,.max_nodes=(size_t)most,
-        .owner=CurrentMemoryContext};
+        .owner=CurrentMemoryContext,.headers=search_original?lp_idmap_new():NULL};
     lp_idmap *scope=NULL;uint64 hubs=0;int levels=0;
     HeldDown down={.keys=(size_t)Min(count,64),.all=(size_t)Max(count,0),.memo=lp_idmap_sized(sizeof(uint64)*(size_t)Max(Min(count,64),1))};
     HeldLength lengths={lp_idmap_sized(sizeof(int64))};
@@ -249,6 +282,7 @@ void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk,
                 levels++;
             }
         }
+        if(walk.headers)held_originals(&walk);
         if(trunk){
             HeldScope scan={lp_idmap_new(),lp_idmap_new(),trunk};
             lp_idmap *front=lp_idmap_new();lp_idmap_put(front,trunk,NULL);
@@ -283,7 +317,13 @@ void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk,
         for(size_t i=0;i<nodes;i++){
             const HeldNode *node=lp_idmap_at(walk.nodes,i);const lp_id *id=lp_idmap_key(walk.nodes,i);
             if(!node->file || !node->keys || (scope && lp_idmap_find(scope,id)<0))continue;
-            uint32 unit=held_unit(&walk,&down,(uint32)i);
+            /* When syntax covers all keys, count its occurrences only.
+             * The extracted claims can repeat the very same source spans. */
+            uint32 root=(uint32)i;
+            if(walk.headers && node->ordinal==1 &&
+               ((const HeldNode *)lp_idmap_at(walk.nodes,node->first))->keys==node->keys)
+                root=node->first;
+            uint32 unit=held_unit(&walk,&down,root);
             lp_push(&files,(uint32)i);lp_push(&units,unit);lp_push(&unit_ids,*lp_idmap_key(walk.nodes,unit));
         }
         int16 *tiers=palloc0(sizeof(int16)*Max(unit_ids.n,1));
@@ -316,6 +356,7 @@ void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk,
         }
         lp_vec_free(&files);lp_vec_free(&units);lp_vec_free(&unit_ids);
     }PG_FINALLY();{
+        if(walk.headers)lp_idmap_free(walk.headers);
         lp_idmap_free(walk.nodes);lp_idmap_free(walk.front);lp_idmap_free(walk.next);lp_idmap_free(walk.keys);
         lp_strmap_free(walk.edges);lp_vec_free(&down.stack);lp_idmap_free(down.memo);lp_idmap_free(lengths.length);
         lp_vec_free(&walk.vertices);lp_vec_free(&walk.first);if(scope)lp_idmap_free(scope);
@@ -356,7 +397,7 @@ Datum laplace_held_files(PG_FUNCTION_ARGS)
     const lp_id *trunk = PG_ARGISNULL(1) ? NULL : (const lp_id *)DatumGetPointer(PG_GETARG_DATUM(1));
     uint64 hubs = 0; int32 levels = 0; bool cut = false;
     HeldFileEmitCtx ectx = { fcinfo, output, descriptor, 0 };
-    lp_pg_held_files_direct(ids, count, trunk, cap, most, &hubs, &levels, &cut, held_file_emit, &ectx);
+    lp_pg_held_files_direct(ids, count, trunk, cap, most, false, &hubs, &levels, &cut, held_file_emit, &ectx);
     if(!ectx.emitted){
         Datum values[]={(Datum)0,Int64GetDatum(0),Int64GetDatum((int64)hubs),Int32GetDatum(levels),BoolGetDatum(cut),(Datum)0,(Datum)0,(Datum)0,(Datum)0};
         bool nulls[lengthof(values)]={true,false,false,false,false,true,true,true,true};set_put(fcinfo,output,descriptor,values,nulls);

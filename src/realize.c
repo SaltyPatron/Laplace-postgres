@@ -92,7 +92,13 @@ static void read_levels(lp_idmap *t, MemoryContext keep, bool labels,const lp_id
         for(;at<stop;at++)if(!((TNode *)lp_idmap_at(t,at))->have)want[nwant++]=*lp_idmap_key(t,at);
         if(!nwant){pfree(want);continue;}
         front.found=0;lp_pg_lookup_paths(want,nwant,labels,text_frontier_row,&front);
-        if(!labels && front.found!=nwant)ereport(ERROR,(errmsg("laplace_text: no physicality for an entity")));
+        if(!labels && front.found!=nwant)for(size_t i=0;i<nwant;i++){
+          const TNode *me=lp_idmap_lookup(t,want+i);
+          if(!me || !me->have){
+            char hex[33]; lp_id_hex(want+i,hex);
+            ereport(ERROR,(errmsg("laplace_text: no physicality for entity %s",hex)));
+          }
+        }
         if(labels)for(size_t i=0;i<nwant;i++){
           TNode *me=lp_idmap_at(t,(size_t)lp_idmap_find(t,want+i));
           if(!me->have){me->have=true;me->opaque=true;}
@@ -823,8 +829,13 @@ Datum laplace_code_symbols(PG_FUNCTION_ARGS){
                     lp_push(&all_claims, cur.id);
                 }
             }
-            /* Collect file content text leaves (matching fo_tree_text) */
-            if (include_text) {
+            /* Records can omit punctuation and contain attestations. When
+             * the grammar retained the source, realize its exact path once. */
+            if (include_text && meta[i].has_original) {
+                lp_push(&fs->text_parts, meta[i].original);
+                lp_push(&fs->text_runs, 1);
+                tnode(text_tree, &meta[i].original);
+            } else if (include_text) {
                 for (size_t k = 0; k < fn->n; k++) {
                     uint32 sd = fn->v[k].said;
                     if (sd == LP_SAID_METADATA || sd == LP_SAID_CLAIM) continue;
@@ -1070,7 +1081,7 @@ Datum laplace_search_code(PG_FUNCTION_ARGS){
         /* This SQL result has no partial-result flags. Unlike held_files it
          * must not skip common keys or silently return an incomplete page. */
         bool cut = false;
-        lp_pg_held_files_direct(terms, nt, NULL, -1, PG_INT64_MAX, NULL, NULL, &cut, code_search_hit, &cands);
+        lp_pg_held_files_direct(terms, nt, NULL, -1, PG_INT64_MAX, true, NULL, NULL, &cut, code_search_hit, &cands);
         if (cut) ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
                                 errmsg("laplace_search_code: containment walk exceeded index capacity")));
         if (cands.n > 0) {

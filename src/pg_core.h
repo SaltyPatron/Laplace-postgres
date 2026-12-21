@@ -24,7 +24,7 @@ const lp_tier0_record *lp_pg_tier0(void);
 lp_text *lp_pg_text_context(void);
 const lp_layout *lp_pg_flags(void);
 const lp_highway *lp_pg_highway(void);
-bool lp_pg_intrinsic_assignment(const lp_id *target,lp_mask mask);
+bool lp_pg_assignment_value(const lp_id *target,lp_mask mask,lp_path path);
 /* The chess perf-cache laplace.chess names; required: an error rather than NULL when none is configured or there. */
 const lp_perfcache *lp_pg_chess(bool required);
 /* Typed mask accessors: entity.mask is pass-by-value bigint (64-bit),
@@ -381,7 +381,7 @@ typedef struct {
 } PgHeldFileHit;
 typedef void (*lp_pg_held_file_visit)(const PgHeldFileHit *hit, void *context);
 void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk,
-                             int64 cap, int64 most,
+                             int64 cap, int64 most, bool search_original,
                              uint64 *out_hubs, int32 *out_levels, bool *out_cut,
                              lp_pg_held_file_visit visit, void *context);
 
@@ -436,8 +436,10 @@ void lp_pg_collect_continuations(const lp_id *ids, int n, lp_idmap *acc);
 void lp_pg_append_json_escaped(StringInfo out, const char *s, int len);
 typedef struct {
     text *pathname, *filename, *syntax;
-    bool is_file;
+    lp_id original;
+    bool is_file, has_original;
 } PgFileMetadata;
+void lp_pg_file_originals(const lp_id *ids, int n, PgFileMetadata *out);
 /* Results are indexed by input occurrence, in the caller's memory context. */
 void lp_pg_file_metadata(const lp_id *ids, int n, PgFileMetadata *out);
 

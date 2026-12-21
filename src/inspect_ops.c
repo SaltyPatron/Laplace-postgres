@@ -43,7 +43,9 @@ typedef struct {
  * tuples. Those belong to individual records and cannot name the file. */
 static int32 file_fields(const InspPath *p)
 {
-    return p->n > 1 && !p->saids[0] && p->saids[1] == LP_SAID_TUPLE ? 1 : p->n;
+    /* The second field can be the retained source. Later annotation
+     * tuples cannot supply file fields. */
+    return p->n > 1 && !p->saids[0] && p->saids[1] == LP_SAID_TUPLE ? 2 : p->n;
 }
 
 typedef struct {
@@ -86,7 +88,7 @@ typedef struct {
     bool is_file;
 } FileMetaState;
 
-void lp_pg_file_metadata(const lp_id *ids, int n, PgFileMetadata *out)
+static void file_metadata(const lp_id *ids, int n, PgFileMetadata *out, bool render)
 {
     MemoryContext fctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_file_metadata", ALLOCSET_DEFAULT_SIZES);
     lp_idmap *headers = lp_idmap_sized(sizeof(FileHeader));
@@ -167,6 +169,10 @@ void lp_pg_file_metadata(const lp_id *ids, int n, PgFileMetadata *out)
                         st[i].has_syntax = true;
                     } else if (lp_id_eq(&kv->parts[0], &k_packaging)) {
                         wrapped = true;
+                        if (!out[i].has_original) {
+                            out[i].original = kv->parts[1];
+                            out[i].has_original = true;
+                        }
                     }
                 }
                 if ((wrapped || !rp->saids[0]) &&
@@ -179,6 +185,7 @@ void lp_pg_file_metadata(const lp_id *ids, int n, PgFileMetadata *out)
         }
         lp_vec_free(&level);
 
+        if (render) {
         /* Look up physicality of pathname_id when distinct from filename_id so
          * multi-segment pathnames [dir1, dir2, ..., filename] join with '/'. */
         lp_vec(lp_id) path_ids = { 0 };
@@ -267,6 +274,7 @@ void lp_pg_file_metadata(const lp_id *ids, int n, PgFileMetadata *out)
              * insufficient evidence that a trunk represents a file. */
             m->is_file = st[i].is_file || st[i].has_pathname || st[i].has_filename;
         }
+        }
     }
     PG_FINALLY();
     {
@@ -276,6 +284,16 @@ void lp_pg_file_metadata(const lp_id *ids, int n, PgFileMetadata *out)
         MemoryContextDelete(fctx);
     }
     PG_END_TRY();
+}
+
+void lp_pg_file_originals(const lp_id *ids, int n, PgFileMetadata *out)
+{
+    file_metadata(ids, n, out, false);
+}
+
+void lp_pg_file_metadata(const lp_id *ids, int n, PgFileMetadata *out)
+{
+    file_metadata(ids, n, out, true);
 }
 
 PG_FUNCTION_INFO_V1(laplace_file_metadata);
