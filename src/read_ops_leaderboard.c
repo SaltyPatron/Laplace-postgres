@@ -207,7 +207,7 @@ static void lb_resolve_ili_labels(const lp_id *ili_ids, size_t n_ili,
         if (sc.hits.n > 0) {
             if (pl->active)
                 lp_pg_ro_score_strand_langs(sc.hits.v, sc.hits.n, pl, desc_rels, lex_rels,
-                                            &id_language, has_id_language, ctx);
+                                            &id_language, has_id_language, ctx,NULL);
 
             /* Batch-fetch physicality of targets so we can unpack [lemma, lang, ili] and [gloss, lang]. */
             lp_idmap *tset = lp_idmap_new();

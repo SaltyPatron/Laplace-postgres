@@ -252,7 +252,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
             lp_pg_routes_resolve(properties);
             if (pref_lang.active)
                 lp_pg_ro_score_strand_langs(sc1.hits.v, sc1.hits.n, &pref_lang, desc_rels, lex_rels,
-                                            &id_language, has_id_language, rfctx);
+                                            &id_language, has_id_language, rfctx,NULL);
             typedef lp_vec(RfRawStrand) StrandBucket;
             StrandBucket *buckets = palloc0(sizeof(StrandBucket) * (Size)nocc);
             for (size_t i = 0; i < sc1.hits.n; i++) {
@@ -478,7 +478,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                 lp_pg_routes_resolve(properties);
                 if (pref_lang.active)
                     lp_pg_ro_score_strand_langs(scr.hits.v, scr.hits.n, &pref_lang, desc_rels, lex_rels,
-                                                &id_language, has_id_language, rfctx);
+                                                &id_language, has_id_language, rfctx,NULL);
                 typedef lp_vec(RfRawStrand) StrandBucket;
                 StrandBucket *occ_hits = palloc0(sizeof(StrandBucket) * (Size)nocc);
                 for (size_t i = 0; i < scr.hits.n; i++) {

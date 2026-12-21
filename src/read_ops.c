@@ -655,19 +655,27 @@ static void rf_explicit_lang_hit(const PgClaimHit *hit, void *context)
     else if (is_pref) *slot = 2;
 }
 
+/* Language is a property of the stored assertion or the language slot of
+ * a tuple. A word sharing a container with a language code proves neither. */
 typedef struct {
-    bool *matched;
-    const int *orig_idx;
-    int nwords;
-} RfWordLangProbe;
+    lp_idmap *slots;
+    lp_mask tuple_mask;
+    lp_idmap *concepts;
+} RfLanguageSlots;
 
-static void rf_word_lang_hit(const PgHolderHit *hit, void *context)
+static void rf_language_slot(const lp_id *id,Datum path,Datum mask,void *context)
 {
-    /* Any hit (including cap=1 hub overflow) proves the word is attested with the language code. */
-    RfWordLangProbe *p = context;
-    int64 idx = hit->ordinal - 1;
-    if (idx >= 0 && idx < p->nwords)
-        p->matched[p->orig_idx[idx]] = true;
+    RfLanguageSlots *batch=context;
+    if (!(lp_pg_phys_mask_w0(mask) & batch->tuple_mask)) return;
+    Geo g=geo_of(path);
+    lp_claim_parts parts;
+    if (g.p.n<=3 && lp_claim_decode(g.p,&parts) && (parts.arity==2 || parts.arity==3)) {
+        const lp_id *code=parts.arity==2 ? &parts.obj : &parts.rel;
+        *(lp_id *)lp_idmap_get(batch->slots,id,NULL)=*code;
+        if (parts.arity==3 && batch->concepts)
+            *(lp_id *)lp_idmap_get(batch->concepts,id,NULL)=parts.obj;
+    }
+    geo_free(&g);
 }
 
 void lp_pg_ro_score_strand_langs(RfRawStrand *hits, size_t nhits,
@@ -676,190 +684,68 @@ void lp_pg_ro_score_strand_langs(RfRawStrand *hits, size_t nhits,
                                  const lp_idmap *lex_rels,
                                  const lp_id *id_language,
                                  bool has_id_language,
-                                 MemoryContext ctx)
+                                 MemoryContext ctx, lp_idmap *concepts)
 {
-    for (size_t i = 0; i < nhits; i++) hits[i].lang_tier = 1;
-    if (!pl || !pl->active || nhits == 0) return;
+    for (size_t i=0;i<nhits;i++) hits[i].lang_tier=1;
+    if (!pl || !pl->active || !nhits) return;
 
-    lp_mask claim_mask = lp_pg_kind_mask(LP_KIND_CLAIM);
-    lp_mask tuple_mask = lp_pg_kind_mask(LP_KIND_TUPLE);
-    const lp_tier0_record *t0 = lp_pg_tier0();
-
-    /* Step A: Batch-lookup physicality(path, mask) for all candidate targets. */
-    lp_idmap *tgt_set = lp_idmap_new();
-    for (size_t i = 0; i < nhits; i++) lp_idmap_put(tgt_set, &hits[i].target, NULL);
-
-    lp_idmap *tgt_paths = lp_idmap_sized(sizeof(RfTargetPath));
-    RfTargetPathCollect tpc = { .map = tgt_paths, .ctx = ctx };
-    lp_pg_lookup_paths(lp_idmap_keys(tgt_set), lp_idmap_count(tgt_set), true, lp_pg_ro_target_path_visit, &tpc);
-    lp_idmap_free(tgt_set);
-
-    /* Step B: Inspect 3-vertex lexical senses [lemma, lang, concept] and 2-vertex [text, lang] values. */
-    lp_idmap *check_lang_ids = lp_idmap_new();
-    for (size_t i = 0; i < nhits; i++) {
-        const RfTargetPath *tp = lp_idmap_lookup(tgt_paths, &hits[i].target);
-        if (!tp) continue;
-        if ((tp->mask & claim_mask) != 0 && (tp->mask & tuple_mask) == 0) continue;
-        if (tp->nv == 3) {
-            if (lp_idmap_find(pl->lang_set, &tp->v[1]) >= 0) {
-                hits[i].lang_tier = 2;
-            } else {
-                lp_idmap_put(check_lang_ids, &tp->v[1], NULL);
-            }
-        } else if (tp->nv == 2) {
-            bool is_lang_rel = (lp_idmap_find(desc_rels, &hits[i].relation) >= 0 ||
-                                lp_idmap_find(lex_rels, &hits[i].relation) >= 0);
-            if (lp_idmap_find(pl->lang_set, &tp->v[1]) >= 0) {
-                hits[i].lang_tier = 2;
-            } else if (((tp->mask & tuple_mask) != 0 || is_lang_rel)) {
-                lp_idmap_put(check_lang_ids, &tp->v[1], NULL);
-            }
-        }
-    }
-
-    if (lp_idmap_count(check_lang_ids) > 0) {
-        lp_idmap *lang_txt = lp_idmap_sized(sizeof(PgLabelEntry));
-        lp_pg_realize_text_map(lp_idmap_keys(check_lang_ids), lp_idmap_count(check_lang_ids), 16, ctx, lang_txt);
-        for (size_t i = 0; i < nhits; i++) {
-            if (hits[i].lang_tier != 1) continue;
-            const RfTargetPath *tp = lp_idmap_lookup(tgt_paths, &hits[i].target);
-            if (!tp) continue;
-            if ((tp->mask & claim_mask) != 0 && (tp->mask & tuple_mask) == 0) continue;
-            bool check = (tp->nv == 3) ||
-                         (tp->nv == 2 && ((tp->mask & tuple_mask) != 0 ||
-                                          lp_idmap_find(desc_rels, &hits[i].relation) >= 0 ||
-                                          lp_idmap_find(lex_rels, &hits[i].relation) >= 0));
-            if (!check) continue;
-            const PgLabelEntry *le = lp_idmap_lookup(lang_txt, &tp->v[1]);
-            if (le && !le->is_hex && le->text && lp_pg_ro_is_iso_lang_code(le->text, le->len))
-                hits[i].lang_tier = 0;
-        }
-        lp_idmap_free(lang_txt);
-    }
-    lp_idmap_free(check_lang_ids);
-
-    /* Step C: Score remaining undecided descriptive targets (definition / example / gloss). */
-    lp_idmap *desc_tgts = lp_idmap_new();
-    for (size_t i = 0; i < nhits; i++) {
-        if (hits[i].lang_tier == 1 && lp_idmap_find(desc_rels, &hits[i].relation) >= 0)
-            lp_idmap_put(desc_tgts, &hits[i].target, NULL);
-    }
-
-    size_t ndesc = lp_idmap_count(desc_tgts);
-    if (ndesc > 0) {
-        lp_idmap *desc_tier = lp_idmap_sized(sizeof(int16));
-
-        /* C1: Explicit [target, "language", lang_id] claims. */
+    lp_idmap *descriptions=lp_idmap_new(), *pending=lp_idmap_new();
+    lp_idmap *known=lp_idmap_sized(sizeof(int16)), *codes=lp_idmap_new();
+    lp_idmap *labels=lp_idmap_sized(sizeof(PgLabelEntry));
+    RfLanguageSlots slots={lp_idmap_sized(sizeof(lp_id)),lp_pg_kind_mask(LP_KIND_TUPLE),concepts};
+    PG_TRY(); {
+        /* Intersect the complete description set with the language predicate
+         * in the forward direction before touching any description path. */
         if (has_id_language) {
-            RfExplicitLangCollect elc = {
-                .targets = lp_idmap_keys(desc_tgts),
-                .ntargets = (int)ndesc,
-                .pref_langs = pl->lang_set,
-                .explicit_tier = desc_tier
-            };
-            lp_pg_claims_each_direct(lp_idmap_keys(desc_tgts), (int)ndesc, -1, claim_mask,
-                                     NULL, 0, 1, id_language, 1, 3, NULL, 0,
-                                     rf_explicit_lang_hit, &elc);
-        }
-
-        /* C2: Constituent-word probe against preferred language codes for targets without explicit language claims. */
-        if (pl->code_ids.n > 0) {
-            /* Probe each distinct constituent once. Display length, script and
-             * position in the description do not determine language evidence. */
-            typedef struct { lp_id target; lp_vec(lp_id) words; } DescWords;
-            lp_vec(DescWords) samples = { 0 };
-            lp_idmap *probe_set = lp_idmap_sized(sizeof(int));
-            lp_idmap *seen = lp_idmap_new();
-            for (size_t i = 0; i < ndesc; i++) {
-                const lp_id *tid = lp_idmap_key(desc_tgts, i);
-                if (lp_idmap_find(desc_tier, tid) >= 0) continue;
-                const RfTargetPath *tp = lp_idmap_lookup(tgt_paths, tid);
-                if (!tp || !tp->nv) continue;
-                DescWords ds = { .target = *tid };
-                lp_idmap_clear(seen);
-                for (int k = 0; k < tp->nv; k++) {
-                    if (lp_tier0_codepoint(t0, &tp->v[k]) >= 0) continue;
-                    bool fresh;
-                    lp_idmap_put(seen, &tp->v[k], &fresh);
-                    if (fresh) lp_push(&ds.words, tp->v[k]);
-                }
-                if (!ds.words.n) lp_push(&ds.words, *tid);
-                for (size_t k = 0; k < ds.words.n; k++) {
-                    size_t slot = lp_idmap_put(probe_set, &ds.words.v[k], NULL);
-                    if (slot >= PG_INT32_MAX)
-                        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("language probe exceeds ordinal range")));
-                    *(int *)lp_idmap_at(probe_set, slot) = (int)slot;
-                }
-                lp_push(&samples, ds);
+            for (size_t i=0;i<nhits;i++)
+                if (lp_idmap_find(desc_rels,&hits[i].relation)>=0)
+                    lp_idmap_put(descriptions,&hits[i].target,NULL);
+            size_t n=lp_idmap_count(descriptions);
+            if (n>PG_INT32_MAX)
+                ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("too many language targets")));
+            if (n) {
+                RfExplicitLangCollect elc={lp_idmap_keys(descriptions),(int)n,pl->lang_set,known};
+                lp_pg_claims_each_direct(elc.targets,elc.ntargets,-1,lp_pg_kind_mask(LP_KIND_CLAIM),
+                                          NULL,0,1,id_language,1,3,NULL,0,rf_explicit_lang_hit,&elc);
             }
-            lp_idmap_free(seen);
-            size_t nprobe = lp_idmap_count(probe_set);
-            const lp_id *probe_words = lp_idmap_keys(probe_set);
-            if (nprobe) {
-                bool *wmatched = palloc0(sizeof(bool) * nprobe);
-                lp_id *rem_words = palloc(sizeof(lp_id) * nprobe);
-                int *rem_orig = palloc(sizeof(int) * nprobe);
-                for (size_t ci = 0; ci < pl->code_ids.n; ci++) {
-                    int nrem = 0;
-                    for (size_t wi = 0; wi < nprobe; wi++) {
-                        if (!wmatched[wi]) {
-                            rem_words[nrem] = probe_words[wi];
-                            rem_orig[nrem] = (int)wi;
-                            nrem++;
-                        }
-                    }
-                    if (nrem == 0) break;
-                    RfWordLangProbe wp = { .matched = wmatched, .orig_idx = rem_orig, .nwords = nrem };
-                    lp_pg_holders_bounded_direct(rem_words, nrem,
-                                                 &pl->code_ids.v[ci], 1,
-                                                 true, 0, 2, 1, 3, 0, 0,
-                                                 rf_word_lang_hit, &wp);
-                }
-                for (size_t ci = 0; ci < pl->code_ids.n; ci++) {
-                    int nrem = 0;
-                    for (size_t wi = 0; wi < nprobe; wi++) {
-                        if (!wmatched[wi]) {
-                            rem_words[nrem] = probe_words[wi];
-                            rem_orig[nrem] = (int)wi;
-                            nrem++;
-                        }
-                    }
-                    if (nrem == 0) break;
-                    RfWordLangProbe wp = { .matched = wmatched, .orig_idx = rem_orig, .nwords = nrem };
-                    lp_pg_holders_bounded_direct(rem_words, nrem,
-                                                 &pl->code_ids.v[ci], 1,
-                                                 true, 2, 3, 1, 3, 0, 1,
-                                                 rf_word_lang_hit, &wp);
-                }
-                pfree(rem_orig);
-                pfree(rem_words);
-                for (size_t i = 0; i < samples.n; i++) {
-                    const DescWords *ds = &samples.v[i];
-                    size_t matched = 0;
-                    for (size_t k = 0; k < ds->words.n; k++) {
-                        const int *widx = lp_idmap_lookup(probe_set, &ds->words.v[k]);
-                        if (widx && *widx >= 0 && (size_t)*widx < nprobe && wmatched[*widx])
-                            matched++;
-                    }
-                    bool pass = matched * 2 >= ds->words.n;
-                    *(int16 *)lp_idmap_get(desc_tier, &ds->target, NULL) = pass ? 2 : 0;
-                }
-                pfree(wmatched);
+        }
+        for (size_t i=0;i<nhits;i++) {
+            const RfRawStrand *s=&hits[i];
+            if (lp_idmap_find(known,&s->target)>=0) continue;
+            if (s->assignment && lp_idmap_find(lex_rels,&s->relation)<0 &&
+                lp_idmap_find(desc_rels,&s->relation)<0) continue;
+            lp_idmap_put(pending,&s->target,NULL);
+        }
+        /* An ISO code is itself a composition. A tuple carrying it is at
+         * least tier two. Inspect the mask before detoasting the carrier. */
+        lp_pg_lookup_paths_tiers(lp_idmap_keys(pending),lp_idmap_count(pending),true,2,-1,
+                                  rf_language_slot,&slots);
+        for (size_t i=0;i<lp_idmap_count(slots.slots);i++) {
+            const lp_id *code=lp_idmap_at(slots.slots,i);
+            if (lp_idmap_find(pl->lang_set,code)<0) lp_idmap_put(codes,code,NULL);
+        }
+        if (lp_idmap_count(codes))
+            lp_pg_realize_text_map(lp_idmap_keys(codes),lp_idmap_count(codes),16,ctx,labels);
+        for (size_t i=0;i<nhits;i++) {
+            const int16 *tier=lp_idmap_lookup(known,&hits[i].target);
+            if (tier) { hits[i].lang_tier=*tier; continue; }
+            const lp_id *code=lp_idmap_lookup(slots.slots,&hits[i].target);
+            if (!code) continue;
+            if (lp_idmap_find(pl->lang_set,code)>=0) hits[i].lang_tier=2;
+            else {
+                const PgLabelEntry *le=lp_idmap_lookup(labels,code);
+                if (le && !le->is_hex && le->text && lp_pg_ro_is_iso_lang_code(le->text,le->len))
+                    hits[i].lang_tier=0;
             }
-            lp_idmap_free(probe_set);
-            for (size_t i = 0; i < samples.n; i++) lp_vec_free(&samples.v[i].words);
-            lp_vec_free(&samples);
         }
-
-        for (size_t i = 0; i < nhits; i++) {
-            if (hits[i].lang_tier != 1) continue;
-            if (lp_idmap_find(desc_rels, &hits[i].relation) < 0) continue;
-            const int16 *dt = lp_idmap_lookup(desc_tier, &hits[i].target);
-            if (dt) hits[i].lang_tier = *dt;
-        }
-        lp_idmap_free(desc_tier);
-    }
-
-    lp_idmap_free(desc_tgts);
-    lp_idmap_free(tgt_paths);
+        elog(DEBUG1,"Laplace language qualification: %zu targets, %zu explicit, %zu tagged tuples",
+             nhits,lp_idmap_count(known),lp_idmap_count(slots.slots));
+    } PG_FINALLY(); {
+        lp_idmap_free(slots.slots);
+        lp_idmap_free(descriptions);
+        lp_idmap_free(pending);
+        lp_idmap_free(known);
+        lp_idmap_free(codes);
+        lp_idmap_free(labels);
+    } PG_END_TRY();
 }

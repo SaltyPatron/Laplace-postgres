@@ -194,10 +194,10 @@ typedef struct {
 
 /* Use exactly the response field's qualification on the packed targets.
  * Exclude foreign senses before collapsing alternate routes to a highway. */
-static void lex_qualify(LexScope *scope, RfRawStrand *hits, size_t n)
+static void lex_qualify(LexScope *scope, RfRawStrand *hits, size_t n, lp_idmap *concepts)
 {
     lp_pg_ro_score_strand_langs(hits,n,&scope->language,scope->descriptions,
-                               scope->lexical,&scope->language_id,scope->has_language,scope->ctx);
+                               scope->lexical,&scope->language_id,scope->has_language,scope->ctx,concepts);
 }
 
 static void lex_bridges(LexBatch *batch,bool include_binary,LexScope *scope){
@@ -215,24 +215,24 @@ static void lex_bridges(LexBatch *batch,bool include_binary,LexScope *scope){
     lp_id *ids=NULL;
     LexOrigin *owners=NULL;
     int n=bridge_inputs(batch,true,&ids,&owners);
-    if (n && scope && scope->language.active) {
-        RfRawStrand *hits=palloc0_array(RfRawStrand,n);
-        for (int i=0;i<n;i++) hits[i].target=ids[i];
-        lex_qualify(scope,hits,n);
-        int kept=0;
-        for (int i=0;i<n;i++) {
-            if (!hits[i].lang_tier) continue;
-            ids[kept]=ids[i];
-            owners[kept++]=owners[i];
-        }
-        pfree(hits);
-        if (!kept) { pfree(ids); pfree(owners); }
-        n=kept;
-    }
     if (n) {
         lp_idmap *physical=lp_idmap_sized(sizeof(lp_id));
         PG_TRY(); {
-            lp_pg_lookup_paths(ids,(size_t)n,false,sense_phys_visit,physical);
+            if (scope && scope->language.active) {
+                RfRawStrand *hits=palloc0_array(RfRawStrand,n);
+                for (int i=0;i<n;i++) hits[i].target=ids[i];
+                lex_qualify(scope,hits,n,physical);
+                int kept=0;
+                for (int i=0;i<n;i++) {
+                    if (!hits[i].lang_tier) continue;
+                    ids[kept]=ids[i];
+                    owners[kept++]=owners[i];
+                }
+                pfree(hits);
+                n=kept;
+            } else {
+                lp_pg_lookup_paths(ids,(size_t)n,false,sense_phys_visit,physical);
+            }
             for (int i=0;i<n;i++) {
                 const LexOrigin *o=owners+i;
                 const lp_id *targets[]={ids+i,lp_idmap_lookup(physical,ids+i)};
@@ -245,7 +245,7 @@ static void lex_bridges(LexBatch *batch,bool include_binary,LexScope *scope){
             lp_idmap_free(physical);
         } PG_END_TRY();
         LexBatch refs={batch->roots,batch->terms,owners,n};
-        lp_pg_claims_each_direct(ids,n,-1,mask,NULL,0,1,relations+2,1,3,NULL,0,bridge_hit,&refs);
+        if (n) lp_pg_claims_each_direct(ids,n,-1,mask,NULL,0,1,relations+2,1,3,NULL,0,bridge_hit,&refs);
         pfree(ids);pfree(owners);
     }
     if (include_binary)
@@ -449,7 +449,7 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
                         targets[at++].relation=r->relation;
                     }
                 }
-                lex_qualify(scope,targets,count);
+                lex_qualify(scope,targets,count,NULL);
             }
         }
         size_t offset=0;

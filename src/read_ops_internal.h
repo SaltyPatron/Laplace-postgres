@@ -155,6 +155,6 @@ void lp_pg_ro_score_strand_langs(RfRawStrand *hits, size_t nhits,
                                  const lp_idmap *lex_rels,
                                  const lp_id *id_language,
                                  bool has_id_language,
-                                 MemoryContext ctx);
+                                 MemoryContext ctx, lp_idmap *concepts);
 
 #endif
