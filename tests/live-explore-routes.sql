@@ -89,4 +89,35 @@ BEGIN
  ) THEN RAISE EXCEPTION 'trace does not match ordered testimony and standing'; END IF;
 END $$;
 SELECT sample,event,count(*) FROM trace GROUP BY 1,2 ORDER BY 1,2;
+-- The loader treats scalar roots as ROM entries. Their assignments still
+-- have packed claim masks. Stored subjects must carry the same UPOS flags.
+CREATE TEMP TABLE assignments ON COMMIT DROP AS
+WITH keys AS (
+ SELECT array_agg(laplace_text_id(s)) a
+ FROM unnest(ARRAY['dog','telephone','Jefferson','lightning','work','How','does','?']) s
+), carriers AS MATERIALIZED (
+ SELECT mask,laplace_parts(path) p FROM keys,
+ LATERAL laplace_holders_with_standings(a,'{}',true,(-1)::smallint,(-1)::bigint,1::smallint,NULL,1::smallint)
+), binary_tags AS MATERIALIZED (
+ SELECT p[1] subject,p[2] tag,mask FROM carriers WHERE cardinality(p)=2
+), tag_keys AS (
+ SELECT array_agg(DISTINCT tag) ids FROM binary_tags
+), slots AS MATERIALIZED (
+ SELECT ids[i] tag,laplace_mask_slot(b.bank,content) bits
+ FROM tag_keys CROSS JOIN LATERAL laplace_labels(ids)
+ CROSS JOIN LATERAL laplace_bank_of(ids[i]) b WHERE b.bank='upos'
+), subjects AS MATERIALIZED (
+ SELECT a[ord] subject,mask FROM keys,LATERAL laplace_posting_stats(a,true,false)
+)
+SELECT subject,tag,bits,t.mask path_mask,s.mask subject_mask,laplace_is_atom_id(subject) atom
+FROM binary_tags t JOIN slots USING(tag) LEFT JOIN subjects s USING(subject);
+DO $$
+BEGIN
+ IF (SELECT count(DISTINCT subject) FROM assignments)<>8 OR
+    EXISTS (SELECT FROM assignments WHERE bits IS NULL OR bits=0 OR
+            (path_mask & bits) IS DISTINCT FROM bits OR
+            (NOT atom AND (subject_mask & bits) IS DISTINCT FROM bits))
+ THEN RAISE EXCEPTION 'witnessed UPOS tags disagree with carrier masks'; END IF;
+END $$;
+SELECT atom,count(*) AS assignments FROM assignments GROUP BY 1 ORDER BY 1;
 ROLLBACK;
