@@ -510,6 +510,7 @@ static void fold_publish_attest_items(MeasureAttestItemVec *items)
             && (!items->v[i].has_lin || lp_id_eq(&items->v[keep - 1].lineage, &items->v[i].lineage))) {
             MeasureAttestItem *dst = &items->v[keep - 1];
             const MeasureAttestItem *src = &items->v[i];
+            if (dst->claim_tier != src->claim_tier) dst->claim_tier = 0;
             int64 total_games = dst->games + src->games;
             double dst_wins = dst->has_wins ? dst->wins : dst->score * (double)dst->games;
             double src_wins = src->has_wins ? src->wins : src->score * (double)src->games;
@@ -581,6 +582,9 @@ static void scan_pending_leaf(Oid scan_oid, Oid native_id, Oid att_oid, Partitio
     AttrNumber ppos = lp_pg_attr_require_attnum(scan_oid, "position", INT4OID, NULL);
     AttrNumber ptrust = lp_pg_attr_require_attnum(scan_oid, "trust", InvalidOid, NULL);
     AttrNumber pwins = get_attnum(scan_oid, "wins");
+    AttrNumber ptier = get_attnum(scan_oid, "claim_tier");
+    if (ptier != InvalidAttrNumber && get_atttype(scan_oid, ptier) != INT2OID)
+        ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH), errmsg("pending claim_tier must be smallint")));
     Oid tg = get_atttype(scan_oid, pg_col);
     Oid ttok = get_atttype(scan_oid, ptok);
     Oid tscore = get_atttype(scan_oid, pscore);
@@ -603,6 +607,15 @@ static void scan_pending_leaf(Oid scan_oid, Oid native_id, Oid att_oid, Partitio
         if (!((bucket_mask >> (m.claim.b[0] >> 4)) & 1u)) { ExecClearTuple(pslot); continue; }
         if (sub_mask != 0xFFFFu && !((sub_mask >> (m.claim.b[0] & 0x0Fu)) & 1u)) { ExecClearTuple(pslot); continue; }
         if (range) range->rows++;
+        if (ptier != InvalidAttrNumber) {
+            bool missing = false;
+            Datum value = slot_getattr(pslot, ptier, &missing);
+            if (!missing) {
+                int16 tier = DatumGetInt16(value);
+                if (tier < 1 || tier > 255) lp_pg_attr_series_invalid();
+                m.claim_tier = (uint8)tier;
+            }
+        }
         if (has_wit_override) {
             m.witness = *wit_override;
         } else {
@@ -942,12 +955,13 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
     lp_idmap *derived_claims = NULL;
     uint16_t derived_buckets = 0;
     if (derive_affected && bucket_mask != 0 && items.n > 0) {
-        derived_claims = lp_idmap_new();
+        derived_claims = lp_idmap_sized(sizeof(uint8));
         for (size_t i = 0; i < items.n; i++) {
-            if (i == 0 || !lp_id_eq(&items.v[i - 1].claim, &items.v[i].claim)) {
-                lp_idmap_put(derived_claims, &items.v[i].claim, NULL);
-                derived_buckets |= (uint16_t)(1u << (items.v[i].claim.b[0] >> 4));
-            }
+            bool fresh;
+            uint8 *tier = lp_idmap_get(derived_claims, &items.v[i].claim, &fresh);
+            if (fresh) *tier = items.v[i].claim_tier;
+            else if (*tier != items.v[i].claim_tier) *tier = 0;
+            derived_buckets |= (uint16_t)(1u << (items.v[i].claim.b[0] >> 4));
         }
     }
     lp_vec_free(&items);
@@ -956,7 +970,7 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
     int64 consensus_rows = 0;
     if (derive_affected) {
         if (derived_claims && lp_idmap_count(derived_claims) > 0)
-            consensus_rows = lp_pg_attr_attest_stage_core(InvalidOid, native_id, derived_claims, derived_buckets);
+            consensus_rows = lp_pg_attr_attest_tiered(InvalidOid, native_id, derived_claims, derived_buckets, derived_claims);
         if (derived_claims) lp_idmap_free(derived_claims);
     } else if (OidIsValid(affected_oid) && bucket_mask != 0 && sub_mask != 0) {
         lp_idmap *claims = lp_idmap_new();

@@ -361,6 +361,7 @@ BEGIN
   CREATE TABLE stage.lp_pending_9999991 (
     LIKE stage.attestation INCLUDING DEFAULTS,
     wins double precision NOT NULL,
+    claim_tier smallint,
     CHECK(games>0 AND games<=9007199254740992 AND wins>=0 AND wins<=games)
   ) PARTITION BY RANGE (claim);
   FOR i IN 0..15 LOOP
@@ -390,6 +391,12 @@ BEGIN
   END IF;
   SELECT ctid INTO STRICT old_att FROM attestation WHERE claim=c_part AND witness=w_part;
   SELECT ctid INTO STRICT old_standing FROM consensus WHERE claim=c_part;
+  UPDATE stage.lp_pending_9999991 SET claim_tier=(SELECT tier FROM physicality WHERE entity=c_part);
+  BEGIN
+    UPDATE stage.lp_pending_9999991 SET claim_tier=256;
+    PERFORM laplace_stage_publish_attestations('stage.lp_pending_9999991','stage.lp_pending_9999991',NULL,b_mask,w_part);
+    RAISE EXCEPTION 'invalid claim tier accepted';
+  EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
   SELECT * INTO pub FROM laplace_stage_publish_attestations('stage.lp_pending_9999991','stage.lp_pending_9999991',NULL,b_mask,w_part);
   IF pub.admitted <> 0 OR pub.consensus_rows <> 1
      OR NOT EXISTS (SELECT FROM attestation WHERE claim=c_part AND witness=w_part AND ctid=old_att)

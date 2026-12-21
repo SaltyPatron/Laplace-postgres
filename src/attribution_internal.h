@@ -87,6 +87,7 @@ typedef struct {
     double score, trust, wins;
     int32 pos;
     bool has_lin, has_pos, has_trust, has_wins;
+    uint8 claim_tier;
     Oid partition;
     ItemPointerData tid;
     bool found, unchanged;
@@ -152,6 +153,7 @@ void lp_pg_attr_eval_series_for_claims(Oid pending_oid, Oid native_id, lp_idmap 
                                        MemoryContext result_ctx, PgEvaluatedSeries *out);
 int64 lp_pg_attr_write_consensus_items(ConsensusWriteItem *items, size_t count, Oid native_id);
 int64 lp_pg_attr_attest_stage_core(Oid pending_oid, Oid native_id, lp_idmap *claims, uint16_t buckets);
+int64 lp_pg_attr_attest_tiered(Oid pending_oid, Oid native_id, lp_idmap *claims, uint16_t buckets, lp_idmap *tiers);
 int64 lp_pg_attr_accumulate_series_core(Oid pending_oid, Oid delta_oid, Oid affected_oid, const char *caller_name);
 
 /* Witness registration & slot writers defined in attribution_witness.c */

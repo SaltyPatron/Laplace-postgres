@@ -162,8 +162,55 @@ static void scan_pending_for_claims(Oid pending_oid, Oid native_id, PgSeriesBatc
     table_close(pending, NoLock);
 }
 
-void lp_pg_attr_eval_series_for_claims(Oid pending_oid, Oid native_id, lp_idmap *claims,
-                                       MemoryContext result_ctx, PgEvaluatedSeries *out)
+/* Group the client-computed claim set once. Only the stored carrier and
+ * kind mask establish a claim. A different structural altitude can occur
+ * for an existing ID, so resolve any misses together across partitions. */
+static void verify_claim_set(lp_idmap *claims, lp_idmap *tiers)
+{
+    const lp_id *ids = lp_idmap_keys(claims);
+    size_t count = lp_idmap_count(claims);
+    PgClaimFrontier verified = {0};
+    lp_pg_claim_bind(&verified.binding);
+    if (!tiers) {
+        lp_pg_lookup_paths(ids, count, true, lp_pg_claim_frontier_row, &verified);
+    } else {
+        size_t sizes[256] = {0}, starts[256], next[256], offset = 0;
+        uint8 *levels = palloc(count);
+        lp_id *ordered = palloc_extended(count * sizeof(*ordered), MCXT_ALLOC_HUGE);
+        for (size_t i = 0; i < count; i++) {
+            const uint8 *tier = claims == tiers ? lp_idmap_at(tiers, i) : lp_idmap_lookup(tiers, ids + i);
+            levels[i] = tier ? *tier : 0;
+            sizes[levels[i]]++;
+        }
+        for (int level = 0; level < 256; level++) {
+            starts[level] = next[level] = offset;
+            offset += sizes[level];
+        }
+        for (size_t i = 0; i < count; i++) ordered[next[levels[i]]++] = ids[i];
+        verified.front = lp_idmap_new();
+        for (int level = 1; level < 256; level++) {
+            if (sizes[level])
+                lp_pg_lookup_paths_tiers(ordered + starts[level], sizes[level], true, level, level,
+                                         lp_pg_claim_frontier_row, &verified);
+        }
+        size_t misses = sizes[0];
+        if (lp_idmap_count(verified.front) != count - sizes[0]) {
+            for (size_t i = sizes[0]; i < count; i++)
+                if (lp_idmap_find(verified.front, ordered + i) < 0) ordered[misses++] = ordered[i];
+            ereport(WARNING, (errmsg("claim verification: %llu tier misses require cross-partition lookup",
+                                    (unsigned long long)(misses - sizes[0]))));
+        }
+        if (misses) lp_pg_lookup_paths(ordered, misses, true, lp_pg_claim_frontier_row, &verified);
+        size_t distinct = lp_idmap_count(verified.front);
+        lp_idmap_free(verified.front);
+        if (distinct != count) lp_pg_attr_series_invalid();
+    }
+    MemoryContextDelete(verified.binding.context);
+    if (verified.found != count) lp_pg_attr_series_invalid();
+}
+
+static void eval_series(Oid pending_oid, Oid native_id, lp_idmap *claims, lp_idmap *tiers,
+                        MemoryContext result_ctx, PgEvaluatedSeries *out)
 {
     memset(out, 0, sizeof *out);
     size_t count = lp_idmap_count(claims);
@@ -182,11 +229,7 @@ void lp_pg_attr_eval_series_for_claims(Oid pending_oid, Oid native_id, lp_idmap 
     batch->pairs = lp_strmap_sized(1);
     batch->trusts = lp_strmap_sized(sizeof(double));
 
-    PgClaimFrontier verified = {0};
-    lp_pg_claim_bind(&verified.binding);
-    lp_pg_lookup_paths(lp_idmap_keys(batch->claims), count, true, lp_pg_claim_frontier_row, &verified);
-    MemoryContextDelete(verified.binding.context);
-    if (verified.found != count) lp_pg_attr_series_invalid();
+    verify_claim_set(claims, tiers);
 
     if (OidIsValid(pending_oid))
         scan_pending_for_claims(pending_oid, native_id, batch);
@@ -278,6 +321,12 @@ void lp_pg_attr_eval_series_for_claims(Oid pending_oid, Oid native_id, lp_idmap 
     out->standings = standings;
     out->present = present;
     out->count = count;
+}
+
+void lp_pg_attr_eval_series_for_claims(Oid pending_oid, Oid native_id, lp_idmap *claims,
+                                       MemoryContext result_ctx, PgEvaluatedSeries *out)
+{
+    eval_series(pending_oid, native_id, claims, NULL, result_ctx, out);
 }
 
 PG_FUNCTION_INFO_V1(laplace_series_snapshot);
@@ -468,6 +517,11 @@ int64 lp_pg_attr_write_consensus_items(ConsensusWriteItem *items, size_t count, 
 
 int64 lp_pg_attr_attest_stage_core(Oid pending_oid, Oid native_id, lp_idmap *claims, uint16_t buckets)
 {
+    return lp_pg_attr_attest_tiered(pending_oid, native_id, claims, buckets, NULL);
+}
+
+int64 lp_pg_attr_attest_tiered(Oid pending_oid, Oid native_id, lp_idmap *claims, uint16_t buckets, lp_idmap *tiers)
+{
     size_t total = lp_idmap_count(claims);
     if (total == 0) return 0;
 
@@ -480,7 +534,7 @@ int64 lp_pg_attr_attest_stage_core(Oid pending_oid, Oid native_id, lp_idmap *cla
     PG_TRY(); {
         if (total <= LP_PG_CONSENSUS_CHUNK_CLAIMS) {
             PgEvaluatedSeries eval = {0};
-            lp_pg_attr_eval_series_for_claims(pending_oid, native_id, claims, CurrentMemoryContext, &eval);
+            eval_series(pending_oid, native_id, claims, tiers, CurrentMemoryContext, &eval);
             if (eval.count > 0) {
                 ConsensusWriteItem *items = palloc_extended(sizeof(*items) * eval.count, MCXT_ALLOC_HUGE);
                 for (size_t i = 0; i < eval.count; i++) {
@@ -518,7 +572,7 @@ int64 lp_pg_attr_attest_stage_core(Oid pending_oid, Oid native_id, lp_idmap *cla
 
                     MemoryContextSwitchTo(chunk_ctx);
                     PgEvaluatedSeries eval = {0};
-                    lp_pg_attr_eval_series_for_claims(pending_oid, native_id, chunk_claims, chunk_ctx, &eval);
+                    eval_series(pending_oid, native_id, chunk_claims, tiers, chunk_ctx, &eval);
                     lp_idmap_free(chunk_claims);
                     chunk_claims = NULL;
 
