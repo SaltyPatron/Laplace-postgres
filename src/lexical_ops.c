@@ -2,8 +2,7 @@
  *   - laplace_lexical_resolve: 1-hop direct + 2-hop sense/synset-bridged claim resolution
  *   - laplace_taxonomy_tree:   multi-depth upward & downward taxonomy traversal
  */
-#include "pg_core.h"
-#include "geo.h"
+#include "read_ops_internal.h"
 #include "catalog/pg_type.h"
 #include "lib/stringinfo.h"
 #include "utils/builtins.h"
@@ -185,7 +184,23 @@ static int bridge_inputs(LexBatch *batch,bool senses,lp_id **ids,LexOrigin **ori
     return (int)count;
 }
 
-static void lex_bridges(LexBatch *batch,bool include_binary){
+typedef struct {
+    RfPrefLang language;
+    lp_idmap *descriptions, *lexical;
+    lp_id language_id;
+    bool has_language;
+    MemoryContext ctx;
+} LexScope;
+
+/* Use exactly the response field's qualification on the packed targets.
+ * Exclude foreign senses before collapsing alternate routes to a highway. */
+static void lex_qualify(LexScope *scope, RfRawStrand *hits, size_t n)
+{
+    lp_pg_ro_score_strand_langs(hits,n,&scope->language,scope->descriptions,
+                               scope->lexical,&scope->language_id,scope->has_language,scope->ctx);
+}
+
+static void lex_bridges(LexBatch *batch,bool include_binary,LexScope *scope){
     lp_mask mask=lp_pg_kind_mask(LP_KIND_CLAIM);
     lp_text *tx=lp_pg_text_context();
     lp_id relations[3];
@@ -200,6 +215,20 @@ static void lex_bridges(LexBatch *batch,bool include_binary){
     lp_id *ids=NULL;
     LexOrigin *owners=NULL;
     int n=bridge_inputs(batch,true,&ids,&owners);
+    if (n && scope && scope->language.active) {
+        RfRawStrand *hits=palloc0_array(RfRawStrand,n);
+        for (int i=0;i<n;i++) hits[i].target=ids[i];
+        lex_qualify(scope,hits,n);
+        int kept=0;
+        for (int i=0;i<n;i++) {
+            if (!hits[i].lang_tier) continue;
+            ids[kept]=ids[i];
+            owners[kept++]=owners[i];
+        }
+        pfree(hits);
+        if (!kept) { pfree(ids); pfree(owners); }
+        n=kept;
+    }
     if (n) {
         lp_idmap *physical=lp_idmap_sized(sizeof(lp_id));
         PG_TRY(); {
@@ -227,7 +256,7 @@ static void lex_bridges(LexBatch *batch,bool include_binary){
 static void discover_sense_bridges(const lp_id *term,bool include_binary,lp_idmap *bridges){
     LexRoot root={.senses=lp_idmap_sized(sizeof(BridgeAnchor)),.bridges=bridges};
     LexBatch batch={&root,term,NULL,1};
-    PG_TRY(); { lex_bridges(&batch,include_binary); }
+    PG_TRY(); { lex_bridges(&batch,include_binary,NULL); }
     PG_FINALLY(); { lp_idmap_free(root.senses); } PG_END_TRY();
 }
 
@@ -362,11 +391,24 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
     int n = (int)lp_idmap_count(distinct);
     LexRoot *roots = palloc0_array(LexRoot, n);
     LexBatch batch = {roots, lp_idmap_keys(distinct), NULL, n};
+    LexScope *scope = palloc0_object(LexScope);
+    scope->ctx = lctx;
     /* The PG_FINALLY block must see the current vector after longjmp. */
     lp_vec(LexRow) *ranked = palloc0(sizeof(*ranked));
 
     PG_TRY();
     {
+        if (PG_NARGS() > 4 && !PG_ARGISNULL(4)) {
+            text *lang=PG_GETARG_TEXT_PP(4);
+            lp_pg_ro_pref_lang_init(&scope->language,VARDATA_ANY(lang),VARSIZE_ANY_EXHDR(lang),lctx);
+            if (scope->language.active) {
+                scope->descriptions=lp_idmap_new();
+                scope->lexical=lp_idmap_new();
+                lp_pg_ro_build_desc_rels(scope->descriptions);
+                lp_pg_ro_build_lex_rels(scope->lexical);
+                scope->has_language=lp_text_id(lp_pg_text_context(),"language",8,&scope->language_id);
+            }
+        }
         for (int i = 0; i < n; i++) {
             roots[i].senses = lp_idmap_sized(sizeof(BridgeAnchor));
             roots[i].bridges = lp_idmap_sized(sizeof(BridgeAnchor));
@@ -377,7 +419,7 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
         lp_mask mask = lp_pg_kind_mask(LP_KIND_CLAIM);
         lp_pg_claims_each_direct(batch.terms, n, -1, mask, NULL, 0, 1, rel_ids, nrels,
                                  3, NULL, 0, lex_claim_hit, &batch);
-        lex_bridges(&batch, true);
+        lex_bridges(&batch, true, scope);
         lp_id *ids = NULL;
         LexOrigin *owners = NULL;
         int nb = bridge_inputs(&batch, false, &ids, &owners);
@@ -389,14 +431,40 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
             pfree(owners);
         }
 
+        /* Resolve language evidence across all roots before taking any
+         * per-occurrence prefix. Keep neutral targets with no language claim. */
+        RfRawStrand *targets=NULL;
+        if (scope->language.active) {
+            size_t count=0;
+            for (int i=0;i<n;i++)
+                count=add_size(count,lp_idmap_count(roots[i].by_claim));
+            if (count) {
+                targets=palloc0_array(RfRawStrand,count);
+                size_t at=0;
+                for (int i=0;i<n;i++) {
+                    lp_idmap *rows=roots[i].by_claim;
+                    for (size_t j=0;j<lp_idmap_count(rows);j++) {
+                        const LexRow *r=lp_idmap_at(rows,j);
+                        targets[at].target=r->target;
+                        targets[at++].relation=r->relation;
+                    }
+                }
+                lex_qualify(scope,targets,count);
+            }
+        }
+        size_t offset=0;
         /* A requested output count is per occurrence. Witnesses and labels
          * are independent of occurrence and need only one lookup per key. */
         for (int i = 0; i < n; i++) {
             LexRoot *root = roots + i;
             size_t total = lp_idmap_count(root->by_claim);
             root->begin = ranked->n;
-            for (size_t j = 0; j < total; j++)
+            for (size_t j = 0; j < total; j++) {
+                if (targets && !targets[offset+j].lang_tier) continue;
                 lp_push(ranked, *(LexRow *)lp_idmap_at(root->by_claim, j));
+            }
+            offset+=total;
+            total=ranked->n-root->begin;
             if (total > 1)
                 lp_sort(ranked->v + root->begin, total, sizeof(LexRow), cmp_lex_row);
             if (!all) ranked->n = root->begin + Min(total, (size_t)lim);
@@ -409,6 +477,7 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
                 lp_idmap_put(lbl_ids, &r->target, NULL);
             }
         }
+        if (targets) pfree(targets);
         size_t nclaims = lp_idmap_count(claims);
         if (nclaims > PG_INT32_MAX)
             ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("lexical claim count exceeds index reader range")));
@@ -487,6 +556,9 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
     PG_FINALLY();
     {
         lp_vec_free(ranked);
+        lp_pg_ro_pref_lang_free(&scope->language);
+        if (scope->descriptions) lp_idmap_free(scope->descriptions);
+        if (scope->lexical) lp_idmap_free(scope->lexical);
         for (int i = 0; i < n; i++) {
             lp_idmap_free(roots[i].senses);
             lp_idmap_free(roots[i].bridges);

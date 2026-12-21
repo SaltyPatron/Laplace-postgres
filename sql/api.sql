@@ -667,6 +667,31 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_lexical_resolve_many(
     LANGUAGE c STABLE SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_lexical_resolve';
 
+-- Explicit language scope for callers projecting a language-qualified field.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_lexical_resolve_many(
+    terms bytea[],
+    relation_names text[],
+    lim integer,
+    max_text integer,
+    preferred_lang text,
+    OUT hop integer,
+    OUT subject bytea,
+    OUT subject_label text,
+    OUT relation bytea,
+    OUT relation_label text,
+    OUT target bytea,
+    OUT target_label text,
+    OUT claim bytea,
+    OUT via_claim bytea,
+    OUT rating double precision,
+    OUT deviation double precision,
+    OUT confidence double precision,
+    OUT matches bigint,
+    OUT witnesses bigint,
+    OUT ordinal integer) RETURNS SETOF record
+    LANGUAGE c STABLE SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_lexical_resolve';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_taxonomy_tree(
     root bytea,
     up_relations text[],
@@ -1134,6 +1159,17 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_compare_curves4d(
     OUT frechet double precision,
     OUT dtw double precision,
     OUT hausdorff double precision) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_compare_curves4d';
+
+-- Labeled vertices use the same expanded path as the distance operators.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_compare_curves4d(
+    x_id bytea, y_id bytea, max_text integer,
+    OUT side integer, OUT ordinal integer,
+    OUT x double precision, OUT y double precision,
+    OUT z double precision, OUT m double precision,
+    OUT frechet double precision, OUT dtw double precision, OUT hausdorff double precision,
+    OUT child bytea, OUT child_label text) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_compare_curves4d';
 

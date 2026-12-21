@@ -1017,6 +1017,12 @@ Datum laplace_compare_curves4d(PG_FUNCTION_ARGS)
     TupleDesc td;
     Tuplestorestate *ts = set_begin(fcinfo, "laplace_compare_curves4d", &td);
     if (PG_ARGISNULL(0) || PG_ARGISNULL(1)) PG_RETURN_NULL();
+    bool labeled=PG_NARGS()>2;
+    if (td->natts!=(labeled ? 11 : 9))
+        ereport(ERROR,(errmsg("curve result does not match its input signature")));
+    int32 max_text=labeled && !PG_ARGISNULL(2) ? PG_GETARG_INT32(2) : 0;
+    if (max_text<0)
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("max_text must be nonnegative")));
 
     bytea *xb = PG_GETARG_BYTEA_PP(0), *yb = PG_GETARG_BYTEA_PP(1);
     if (VARSIZE_ANY_EXHDR(xb) != sizeof(lp_id) || VARSIZE_ANY_EXHDR(yb) != sizeof(lp_id))
@@ -1029,6 +1035,8 @@ Datum laplace_compare_curves4d(PG_FUNCTION_ARGS)
     MemoryContext cctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_compare_curves4d", ALLOCSET_DEFAULT_SIZES);
     lp_idmap *pmap = lp_idmap_sized(sizeof(ExpCurvePath));
     lp_idmap *cmap = lp_idmap_sized(sizeof(PgCoord4));
+    lp_idmap *labels=labeled ? lp_idmap_sized(sizeof(PgLabelEntry)) : NULL;
+    lp_idmap *selected=labeled ? lp_idmap_new() : NULL;
 
     PG_TRY();
     {
@@ -1046,11 +1054,20 @@ Datum laplace_compare_curves4d(PG_FUNCTION_ARGS)
         double dtw = both ? lp_dtw4(ca, na, cb, nb, NULL) : 0.0;
         double hd = both ? lp_hausdorff4(ca, na, cb, nb) : 0.0;
 
+        const lp_id *children[2];
+        for (int s=0;s<2;s++) {
+            const ExpCurvePath *path=lp_idmap_lookup(pmap,pair+s);
+            children[s]=path ? path->children : pair+s;
+            if (labeled)
+                for (size_t i=0;i<(s ? nb : na);i++) lp_idmap_put(selected,children[s]+i,NULL);
+        }
+        if (labeled && lp_idmap_count(selected))
+            lp_pg_realize_labels_map(lp_idmap_keys(selected),lp_idmap_count(selected),max_text,false,cctx,labels);
         for (int s = 0; s < 2; s++) {
             const double *pts = (s == 0) ? ca : cb;
             size_t npts = (s == 0) ? na : nb;
             for (size_t i = 0; i < npts; i++) {
-                Datum v[9] = {
+                Datum v[11] = {
                     Int32GetDatum(s + 1),
                     Int32GetDatum((int32)(i + 1)),
                     Float8GetDatum(pts[i * 4 + 0]),
@@ -1061,13 +1078,27 @@ Datum laplace_compare_curves4d(PG_FUNCTION_ARGS)
                     both ? Float8GetDatum(dtw) : (Datum)0,
                     both ? Float8GetDatum(hd) : (Datum)0
                 };
-                bool nl[9] = { false, false, false, false, false, false, !both, !both, !both };
+                bool nl[11] = { false, false, false, false, false, false, !both, !both, !both, true, true };
+                if (labeled) {
+                    const lp_id *child=children[s]+i;
+                    const PgLabelEntry *label=lp_idmap_lookup(labels,child);
+                    v[9]=PointerGetDatum(bytes_datum(child->b,sizeof(lp_id)));
+                    nl[9]=false;
+                    if (label && label->text) {
+                        v[10]=PointerGetDatum(cstring_to_text_with_len(label->text,label->len));
+                        nl[10]=false;
+                    }
+                }
                 set_put(fcinfo, ts, td, v, nl);
+                if (!nl[9]) pfree(DatumGetPointer(v[9]));
+                if (!nl[10]) pfree(DatumGetPointer(v[10]));
             }
         }
     }
     PG_FINALLY();
     {
+        if (labels) lp_idmap_free(labels);
+        if (selected) lp_idmap_free(selected);
         lp_idmap_free(cmap);
         lp_idmap_free(pmap);
         MemoryContextDelete(cctx);
