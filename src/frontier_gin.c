@@ -957,7 +957,7 @@ Datum laplace_holders_with_standings(PG_FUNCTION_ARGS)
                     for(size_t i=0;i<nu;i++)keys[i]=(PresenceKey){.id=*lp_idmap_key(col.by_entity,i),.ordinal=(int64)i+1};
                     struct { HolderStandingCollect *c; AttrNumber st[4]; } sctx={.c=&col};
                     for(int j=0;j<4;j++)sctx.st[j]=get_attnum(starget,scols[j+1]);
-                    lp_pg_indexed_keys(sparent,scol,keys,nu,collect_holder_standing,&sctx);
+                    lp_pg_standing_keys(sparent,scol,keys,nu,collect_holder_standing,&sctx);
                     pfree(keys);table_close(sparent,NoLock);
                 }
             }

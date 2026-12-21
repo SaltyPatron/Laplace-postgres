@@ -773,7 +773,7 @@ void lp_pg_lookup_standings(const lp_id *ids, size_t count, lp_idmap *out_map)
         get_attnum(target, "volatility"), get_attnum(target, "matches"),
         out_map
     };
-    lp_pg_indexed_keys(parent, column, keys, count, standing_map_visit, &ctx);
+    lp_pg_standing_keys(parent, column, keys, count, standing_map_visit, &ctx);
     pfree(keys);
     table_close(parent, NoLock);
 }

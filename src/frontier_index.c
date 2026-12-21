@@ -2,6 +2,54 @@
  * stored row readers (laplace_entities, laplace_physicalities, laplace_standings,
  * laplace_standings_scoped), and path frontier lookup (lp_pg_lookup_paths). */
 #include "frontier_index_internal.h"
+#include "nodes/tidbitmap.h"
+
+/* A consensus window is consumed by ID/ordinal, never heap order. Collect
+ * matching PK locations before fetching tuples so that PG18 can schedule
+ * heap reads in block order. Recheck every ID (including lossy pages) and
+ * scatter all duplicate ordinals. The snapshot and array are the same as
+ * for the ordered index path. */
+static void standing_bitmap(Relation table,Relation index,Snapshot snap,ScanKey key,
+                            AttrNumber attr,PresenceKey *keys,size_t begin,size_t end,
+                            TupleConversionMap *conversion,TupleTableSlot *projected,
+                            TupleTableSlot *slot,NativeKeyVisit visit,void *context)
+{
+    TIDBitmap *pages=tbm_create((size_t)work_mem*1024,NULL);
+    IndexScanDesc scan=index_beginscan_bitmap(index,snap,NULL,1);
+    index_rescan(scan,key,1,NULL,0);
+    index_getbitmap(scan,pages);
+    index_endscan(scan);
+    if(!tbm_is_empty(pages)){
+        TableScanDesc heap=table_beginscan_bm(table,snap,0,NULL);
+        heap->st.rs_tbmiterator=tbm_begin_iterate(pages,NULL,InvalidDsaPointer);
+        bool recheck;
+        uint64 lossy=0,exact=0;
+        while(table_scan_bitmap_next_tuple(heap,slot,&recheck,&lossy,&exact)){
+            CHECK_FOR_INTERRUPTS();
+            bool missing;
+            Datum found=slot_getattr(slot,attr,&missing);
+            if(missing)ereport(ERROR,(errmsg("Native standing reader: null claim ID")));
+            const lp_id *id=(const lp_id *)DatumGetPointer(found);
+            size_t lo=begin,hi=end;
+            while(lo<hi){
+                size_t mid=lo+(hi-lo)/2;
+                if(memcmp(keys[mid].id.b,id->b,sizeof(lp_id))<0)lo=mid+1;
+                else hi=mid;
+            }
+            if(lo<end && lp_id_eq(&keys[lo].id,id)){
+                TupleTableSlot *row=conversion?execute_attr_map_slot(conversion->attrMap,slot,projected):slot;
+                do{visit(row,keys+lo,context);lo++;}while(lo<end && lp_id_eq(&keys[lo].id,id));
+                if(projected)ExecClearTuple(projected);
+            }
+            ExecClearTuple(slot);
+        }
+        tbm_end_iterate(&heap->st.rs_tbmiterator);
+        table_endscan(heap);
+        elog(DEBUG1,"Laplace standing bitmap keys=%zu exact_pages=" UINT64_FORMAT " lossy_pages=" UINT64_FORMAT,
+             end-begin,exact,lossy);
+    }
+    tbm_free(pages);
+}
 
 typedef struct {
     const char *name;
@@ -209,8 +257,9 @@ static int tier_probe_priority(int16 lo, int16 hi, bool is_paths)
 
 /* Shared indexed membership kernel for client frontiers and the final flat
  * overlap verification. Neither path reads coordinates to establish identity. */
-void lp_pg_fi_indexed_keys_until(Relation parent, const char *column, PresenceKey *keys, size_t count,
-                                 NativeKeyVisit visit, void *context, const bool *done, bool presence_only)
+static void indexed_keys_until(Relation parent, const char *column, PresenceKey *keys, size_t count,
+                               NativeKeyVisit visit, void *context, const bool *done, bool presence_only,
+                               bool unordered_standings)
 {
     if (!count) return;
     Oid target = RelationGetRelid(parent);
@@ -439,6 +488,13 @@ void lp_pg_fi_indexed_keys_until(Relation parent, const char *column, PresenceKe
             ScanKeyData scan_key;
             ScanKeyEntryInitialize(&scan_key, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
                 index->rd_indcollation[0], get_opcode(equality), PointerGetDatum(wanted));
+            if(unordered_standings && nvals>1){
+                standing_bitmap(table,index,snap,&scan_key,stored_attribute,keys,begin,end,
+                                conversion,projected,slot,visit,context);
+                pfree(wanted);
+                begin=end;
+                continue;
+            }
             index_rescan(scan, &scan_key, 1, NULL, 0);
             size_t at = begin;
             if (index_only) {
@@ -481,6 +537,18 @@ void lp_pg_fi_indexed_keys_until(Relation parent, const char *column, PresenceKe
         if (projected) { ExecDropSingleTupleTableSlot(projected); free_conversion_map(conversion); }
         index_close(index, NoLock); table_close(table, NoLock); p_begin = p_end;
     }
+}
+
+void lp_pg_fi_indexed_keys_until(Relation parent,const char *column,PresenceKey *keys,size_t count,
+                                 NativeKeyVisit visit,void *context,const bool *done,bool presence_only)
+{
+    indexed_keys_until(parent,column,keys,count,visit,context,done,presence_only,false);
+}
+
+void lp_pg_standing_keys(Relation parent,const char *column,PresenceKey *keys,size_t count,
+                         NativeKeyVisit visit,void *context)
+{
+    indexed_keys_until(parent,column,keys,count,visit,context,NULL,false,true);
 }
 
 void lp_pg_indexed_keys(Relation parent, const char *column, PresenceKey *keys, size_t count,

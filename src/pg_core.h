@@ -110,6 +110,8 @@ typedef struct { FunctionCallInfo fcinfo; Tuplestorestate *output; TupleDesc des
 typedef void (*NativeKeyVisit)(TupleTableSlot *slot,const PresenceKey *key,void *context);
 Oid lp_pg_enrichment_partition(Oid target, struct PartitionKeyData *key, struct PartitionDescData *partitions, Datum value);
 void lp_pg_indexed_keys(Relation parent,const char *column,PresenceKey *keys,size_t count,NativeKeyVisit visit,void *context);
+/* For standing reductions keyed by input ordinal, independent of visit order. */
+void lp_pg_standing_keys(Relation parent,const char *column,PresenceKey *keys,size_t count,NativeKeyVisit visit,void *context);
 void lp_pg_indexed_keys_tiers(Relation parent,const char *column,PresenceKey *keys,size_t count,int16 min_tier,int16 max_tier,NativeKeyVisit visit,void *context);
 void lp_pg_acquired_rows(Relation parent,PresenceKey *keys,size_t count,lp_idmap *carriers,NativeKeyVisit visit,void *context,const bool *done);
 Relation lp_pg_read_parent(Oid target,const char **column,const char *const *selected,int columns);

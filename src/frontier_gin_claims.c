@@ -256,7 +256,7 @@ static void rank_claim_window(ClaimRead *read,bool selecting)
             const char *standing_columns[]={"claim","rating","deviation","volatility","matches"};target=lp_pg_relation("consensus");
             Relation standings=lp_pg_read_parent(target,&column,standing_columns,lengthof(standing_columns));
             for(int i=0;i<4;i++)read->standing[i]=get_attnum(target,standing_columns[i+1]);
-            lp_pg_indexed_keys(standings,column,unknown_keys,n_unknown,claim_standing,read);table_close(standings,NoLock);
+            lp_pg_standing_keys(standings,column,unknown_keys,n_unknown,claim_standing,read);table_close(standings,NoLock);
         }
     }
     pfree(unknown_keys);
