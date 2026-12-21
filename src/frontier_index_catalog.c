@@ -435,27 +435,9 @@ Datum laplace_attestation_count(PG_FUNCTION_ARGS)
             Relation part = table_open(parts[p], AccessShareLock);
             AttrNumber ac = get_attnum(parts[p], "claim");
             AttrNumber aw = get_attnum(parts[p], "witness");
-            Oid widx_oid = InvalidOid;
-            List *idxs = RelationGetIndexList(part);
-            ListCell *lc;
-            foreach(lc, idxs) {
-                Oid ioid = lfirst_oid(lc);
-                Relation cand = index_open(ioid, AccessShareLock);
-                if (cand->rd_rel->relam == BTREE_AM_OID && cand->rd_index &&
-                    cand->rd_index->indisvalid && cand->rd_index->indisready && cand->rd_index->indislive &&
-                    cand->rd_indpred == NIL && cand->rd_index->indnkeyatts >= 1 &&
-                    cand->rd_index->indkey.values[0] == aw) {
-                    widx_oid = ioid;
-                    index_close(cand, NoLock);
-                    break;
-                }
-                index_close(cand, NoLock);
-            }
-            list_free(idxs);
-
+            Relation idx = lp_pg_testimony_index(part, aw, get_attnum(parts[p], "games"));
             TupleTableSlot *slot = table_slot_create(part, NULL);
-            if (OidIsValid(widx_oid)) {
-                Relation idx = index_open(widx_oid, AccessShareLock);
+            if (idx) {
                 Oid eq_op = get_opfamily_member(idx->rd_opfamily[0], native_id, native_id, BTEqualStrategyNumber);
                 ScanKeyData sk;
                 ScanKeyEntryInitialize(&sk, 0, 1, BTEqualStrategyNumber, native_id,

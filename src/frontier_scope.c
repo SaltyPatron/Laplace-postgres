@@ -32,7 +32,7 @@ static bool covers_testimony(Relation idx,AttrNumber games){
            (fn==F_INT8GT && DatumGetInt64(c->constvalue)==0);
 }
 
-static Relation witness_index(Relation tab,AttrNumber witness,AttrNumber games){
+Relation lp_pg_testimony_index(Relation tab,AttrNumber witness,AttrNumber games){
     List *list=RelationGetIndexList(tab);
     ListCell *cell;
     Relation found=NULL;
@@ -76,7 +76,7 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
         Relation tab=table_open(part,AccessShareLock);
         AttrNumber ac=get_attnum(part,"claim"),aw=get_attnum(part,"witness");
         AttrNumber ag=get_attnum(part,"games");
-        Relation idx=witness_index(tab,aw,ag);
+        Relation idx=lp_pg_testimony_index(tab,aw,ag);
         if (!idx){
             table_close(tab,NoLock);
             p->abandon=true;
@@ -124,7 +124,7 @@ void lp_pg_testimony_claims(const lp_id *witnesses,size_t count,lp_idmap *claims
     if (!count) return;
     if (count>(MaxAllocSize-ARR_OVERHEAD_NONULLS(1))/sizeof(lp_id) ||
         !direct_claims(&p,witnesses,(int)count))
-        ereport(ERROR,(errmsg("witness retirement requires a complete indexed testimony scan")));
+        ereport(ERROR,(errmsg("witness lookup requires a complete indexed testimony scan")));
 }
 
 static void scope_path(const lp_id *parent,Datum path,Datum mask,void *context){

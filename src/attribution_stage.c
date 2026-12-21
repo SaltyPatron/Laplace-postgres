@@ -876,10 +876,17 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
                     lp_push(&probe_claims, items.v[i].claim);
             }
             if (probe_claims.n > 0) {
-                Relation idx = index_open(pkOid, AccessShareLock);
+                /* A whole leaf for one named reading can be compared in
+                 * witness order. Subranges must use claim keys to avoid
+                 * reading that same witness once for every interval. */
+                bool whole = ranged && !range.lo && !range.hi && has_wit_override &&
+                    has_single_w && !multi_w && lp_id_eq(&wit_override, &single_w);
+                Relation idx = whole ? lp_pg_testimony_index(w.rel, aw, ag) : NULL;
+                bool by_witness = idx != NULL;
+                if (!idx) idx = index_open(pkOid, AccessShareLock);
                 Oid eq_op = get_opfamily_member(idx->rd_opfamily[0], native_id, native_id, BTEqualStrategyNumber);
                 RegProcedure eq_proc = get_opcode(eq_op);
-                bool use_witness_key = (has_single_w && !multi_w && idx->rd_index &&
+                bool use_witness_key = (!by_witness && has_single_w && !multi_w && idx->rd_index &&
                                         idx->rd_index->indnkeyatts >= 2 &&
                                         idx->rd_index->indkey.values[0] == ac &&
                                         idx->rd_index->indkey.values[1] == aw);
@@ -887,13 +894,20 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
                 Oid weq_op = use_witness_key ? get_opfamily_member(idx->rd_opfamily[1], native_id, native_id, BTEqualStrategyNumber) : InvalidOid;
                 RegProcedure weq_proc = use_witness_key ? get_opcode(weq_op) : InvalidOid;
                 IndexScanDesc iscan = index_beginscan(w.rel, idx, w.snap, NULL, nkeys, 0);
-                for (size_t off = 0; off < probe_claims.n; off += array_ids) {
+                size_t stride = by_witness ? probe_claims.n : array_ids;
+                for (size_t off = 0; off < probe_claims.n; off += stride) {
                     CHECK_FOR_INTERRUPTS();
-                    size_t chunk = Min(array_ids, probe_claims.n - off);
-                    ArrayType *wanted = id_array_of(native_id, probe_claims.v + off, (int)chunk);
+                    ArrayType *wanted = NULL;
                     ScanKeyData sk[2];
-                    ScanKeyEntryInitialize(&sk[0], SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
-                                           idx->rd_indcollation[0], eq_proc, PointerGetDatum(wanted));
+                    if (by_witness) {
+                        ScanKeyEntryInitialize(&sk[0], 0, 1, BTEqualStrategyNumber, native_id,
+                                               idx->rd_indcollation[0], eq_proc, PointerGetDatum(&single_w));
+                    } else {
+                        size_t chunk = Min(array_ids, probe_claims.n - off);
+                        wanted = id_array_of(native_id, probe_claims.v + off, (int)chunk);
+                        ScanKeyEntryInitialize(&sk[0], SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
+                                               idx->rd_indcollation[0], eq_proc, PointerGetDatum(wanted));
+                    }
                     if (use_witness_key) {
                         ScanKeyEntryInitialize(&sk[1], 0, 2, BTEqualStrategyNumber, native_id,
                                                idx->rd_indcollation[1], weq_proc, PointerGetDatum(&single_w));
@@ -924,7 +938,7 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
                         }
                         ExecClearTuple(w.old_slot);
                     }
-                    pfree(wanted);
+                    if (wanted) pfree(wanted);
                 }
                 index_endscan(iscan);
                 index_close(idx, NoLock);
