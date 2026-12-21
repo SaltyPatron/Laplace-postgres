@@ -38,7 +38,7 @@ SELECT (EXISTS (TABLE expected) AND NOT EXISTS (TABLE errors)) AS exact_tiers \g
 \if :exact_tiers
 \echo PASS equality and ordinals across shared tiers
 \else
-DO $ BEGIN RAISE EXCEPTION 'populated tier or testimony check failed'; END $;
+DO $check$ BEGIN RAISE EXCEPTION 'populated tier or testimony check failed'; END $check$;
 \endif
 
 -- Every occurrence must be indistinguishable from that same input alone,
@@ -73,6 +73,6 @@ FROM counts \gset
 \if :exact_occurrences
 \echo PASS testimony matches independent reads for repeated claims and both endpoint roles
 \else
-DO $ BEGIN RAISE EXCEPTION 'populated tier or testimony check failed'; END $;
+DO $check$ BEGIN RAISE EXCEPTION 'populated tier or testimony check failed'; END $check$;
 \endif
 ROLLBACK;

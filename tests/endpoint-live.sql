@@ -32,5 +32,5 @@ FROM differences
 \echo :parity_origins :parity_side :fan :parity_before_rows :parity_after_rows :parity_differences
 \if :parity_identical
 \else
-    DO $ BEGIN RAISE EXCEPTION 'Ordered endpoint rows differ'; END $;
+    DO $check$ BEGIN RAISE EXCEPTION 'Ordered endpoint rows differ'; END $check$;
 \endif
