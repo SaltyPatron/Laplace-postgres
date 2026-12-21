@@ -148,22 +148,20 @@ void lp_pg_q_expand_lexical_seeds(const lp_id *topic, const lp_idmap *lang_set,
                              NULL, 0, 1, sense_rels, nsense, 3, NULL, 0, lp_pg_q_claim_hit, &col);
     if (col.rows.n == 0) return;
 
-    lp_idmap *pmap = lp_idmap_sized(sizeof(QPath3));
+    lp_idmap *pmap = lp_idmap_sized(sizeof(lp_claim_parts));
     lp_vec(lp_id) sids = { 0 };
     for (size_t i = 0; i < col.rows.n; i++) lp_push(&sids, col.rows.v[i].obj);
-    lp_pg_lookup_paths(sids.v, sids.n, false, lp_pg_q_path3_visit, pmap);
+    lp_pg_language_tuples(sids.v, sids.n, pmap);
 
     lp_vec(lp_id) kept_senses = { 0 };
     for (size_t i = 0; i < sids.n; i++) {
-        const QPath3 *sp = (const QPath3 *)lp_idmap_lookup(pmap, &sids.v[i]);
-        if (lang_set && lp_idmap_count(lang_set) > 0) {
-            if (!sp || sp->nparts < 2 || lp_idmap_find((lp_idmap *)lang_set, &sp->p1) < 0)
-                continue;
-        }
+        const lp_claim_parts *sp = lp_idmap_lookup(pmap, &sids.v[i]);
+        bool bound = sp && sp->arity == 3 && lp_id_eq(&sp->subj, topic);
+        if (lang_set && lp_idmap_count(lang_set) > 0 &&
+            (!bound || lp_idmap_find(lang_set, &sp->rel) < 0)) continue;
         lp_idmap_put(out_seeds, &sids.v[i], NULL);
         lp_push(&kept_senses, sids.v[i]);
-        if (sp && sp->nparts >= 3)
-            lp_idmap_put(out_seeds, &sp->p2, NULL);
+        if (bound) lp_idmap_put(out_seeds, &sp->obj, NULL);
     }
 
     if (kept_senses.n > 0) {
@@ -668,7 +666,8 @@ static void prompt_language_evidence(lp_idmap *words, lp_idmap *counts)
     if (!languages) ereport(ERROR, (errmsg("The active highway lacks the language list")));
 
     QClaimCollect claims = { 0 };
-    lp_idmap *senses = lp_idmap_sized(sizeof(QPath3));
+    lp_idmap *senses = lp_idmap_sized(sizeof(lp_claim_parts));
+    lp_idmap *targets = lp_idmap_new();
     lp_idmap *seen = lp_idmap_new();
     PG_TRY();
     {
@@ -677,17 +676,16 @@ static void prompt_language_evidence(lp_idmap *words, lp_idmap *counts)
                                  lp_pg_q_claim_hit, &claims);
         for (size_t i = 0; i < claims.rows.n; i++) {
             const QClaimRow *row = &claims.rows.v[i];
-            if (!lp_id_eq(&row->rel, &language)) lp_idmap_put(senses, &row->obj, NULL);
+            if (!lp_id_eq(&row->rel, &language)) lp_idmap_put(targets, &row->obj, NULL);
         }
-        if (lp_idmap_count(senses))
-            lp_pg_lookup_paths(lp_idmap_keys(senses), lp_idmap_count(senses), false, lp_pg_q_path3_visit, senses);
+        lp_pg_language_tuples(lp_idmap_keys(targets), lp_idmap_count(targets), senses);
         for (size_t i = 0; i < claims.rows.n; i++) {
             const QClaimRow *row = &claims.rows.v[i];
             lp_id lang = row->obj;
             if (!lp_id_eq(&row->rel, &language)) {
-                const QPath3 *sense = lp_idmap_lookup(senses, &row->obj);
-                if (!sense || sense->nparts != 3 || !lp_id_eq(&sense->p0, &row->subj)) continue;
-                lang = sense->p1;
+                const lp_claim_parts *sense = lp_idmap_lookup(senses, &row->obj);
+                if (!sense || sense->arity != 3 || !lp_id_eq(&sense->subj, &row->subj)) continue;
+                lang = sense->rel;
             }
             if (lp_highway_slot(hw, languages, &lang) < 0) continue;
             /* One vote per supported occurrence in each language, irrespective
@@ -705,6 +703,7 @@ static void prompt_language_evidence(lp_idmap *words, lp_idmap *counts)
         lp_vec_free(&claims.rows);
         lp_idmap_free(seen);
         lp_idmap_free(senses);
+        lp_idmap_free(targets);
     }
     PG_END_TRY();
 }

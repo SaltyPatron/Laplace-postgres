@@ -646,9 +646,12 @@ static void rf_explicit_lang_hit(const PgClaimHit *hit, void *context)
     int idx = (int)hit->i - 1;
     if (idx < 0 || idx >= c->ntargets || !hit->path) return;
     Geo g = geo_of(hit->path);
-    lp_id part[4];
-    if (lp_path_len(g.p) != 3 || lp_path_expand(g.p, part, 4) != 3) return;
-    bool is_pref = (lp_idmap_find(c->pref_langs, &part[2]) >= 0);
+    lp_claim_parts parts;
+    bool valid=lp_claim_decode(g.p,&parts) && parts.arity==3 &&
+               lp_id_eq(&parts.subj,&c->targets[idx]);
+    geo_free(&g);
+    if (!valid) return;
+    bool is_pref = lp_idmap_find(c->pref_langs, &parts.obj)>=0;
     bool fresh = false;
     int16 *slot = lp_idmap_get(c->explicit_tier, &c->targets[idx], &fresh);
     if (fresh) *slot = is_pref ? 2 : 0;
@@ -660,7 +663,8 @@ static void rf_explicit_lang_hit(const PgClaimHit *hit, void *context)
 typedef struct {
     lp_idmap *slots;
     lp_mask tuple_mask;
-    lp_idmap *concepts;
+    const lp_highway *highway;
+    const lp_list *languages;
 } RfLanguageSlots;
 
 static void rf_language_slot(const lp_id *id,Datum path,Datum mask,void *context)
@@ -671,11 +675,22 @@ static void rf_language_slot(const lp_id *id,Datum path,Datum mask,void *context
     lp_claim_parts parts;
     if (g.p.n<=3 && lp_claim_decode(g.p,&parts) && (parts.arity==2 || parts.arity==3)) {
         const lp_id *code=parts.arity==2 ? &parts.obj : &parts.rel;
-        *(lp_id *)lp_idmap_get(batch->slots,id,NULL)=*code;
-        if (parts.arity==3 && batch->concepts)
-            *(lp_id *)lp_idmap_get(batch->concepts,id,NULL)=parts.obj;
+        if (lp_highway_slot(batch->highway,batch->languages,code)>=0)
+            *(lp_claim_parts *)lp_idmap_get(batch->slots,id,NULL)=parts;
     }
     geo_free(&g);
+}
+
+void lp_pg_language_tuples(const lp_id *ids,size_t count,lp_idmap *out)
+{
+    if (!count) return;
+    const lp_highway *hw=lp_pg_highway();
+    const lp_list *languages=lp_highway_list(hw,"language");
+    if (!languages) ereport(ERROR,(errmsg("The active highway lacks the language list")));
+    RfLanguageSlots slots={out,lp_pg_kind_mask(LP_KIND_TUPLE),hw,languages};
+    /* An ISO code is itself a composition. A tuple carrying it is at
+     * least tier two. Check its mask before detoasting its carrier. */
+    lp_pg_lookup_paths_tiers(ids,count,true,2,-1,rf_language_slot,&slots);
 }
 
 void lp_pg_ro_score_strand_langs(RfRawStrand *hits, size_t nhits,
@@ -684,19 +699,19 @@ void lp_pg_ro_score_strand_langs(RfRawStrand *hits, size_t nhits,
                                  const lp_idmap *lex_rels,
                                  const lp_id *id_language,
                                  bool has_id_language,
-                                 MemoryContext ctx, lp_idmap *concepts)
+                                 lp_idmap *tuples)
 {
     for (size_t i=0;i<nhits;i++) hits[i].lang_tier=1;
-    if (!pl || !pl->active || !nhits) return;
+    bool active=pl && pl->active;
+    if (!nhits || (!active && !tuples)) return;
 
     lp_idmap *descriptions=lp_idmap_new(), *pending=lp_idmap_new();
-    lp_idmap *known=lp_idmap_sized(sizeof(int16)), *codes=lp_idmap_new();
-    lp_idmap *labels=lp_idmap_sized(sizeof(PgLabelEntry));
-    RfLanguageSlots slots={lp_idmap_sized(sizeof(lp_id)),lp_pg_kind_mask(LP_KIND_TUPLE),concepts};
+    lp_idmap *known=lp_idmap_sized(sizeof(int16));
+    lp_idmap *slots=tuples ? tuples : lp_idmap_sized(sizeof(lp_claim_parts));
     PG_TRY(); {
         /* Intersect the complete description set with the language predicate
          * in the forward direction before touching any description path. */
-        if (has_id_language) {
+        if (active && has_id_language) {
             for (size_t i=0;i<nhits;i++)
                 if (lp_idmap_find(desc_rels,&hits[i].relation)>=0)
                     lp_idmap_put(descriptions,&hits[i].target,NULL);
@@ -716,36 +731,22 @@ void lp_pg_ro_score_strand_langs(RfRawStrand *hits, size_t nhits,
                 lp_idmap_find(desc_rels,&s->relation)<0) continue;
             lp_idmap_put(pending,&s->target,NULL);
         }
-        /* An ISO code is itself a composition. A tuple carrying it is at
-         * least tier two. Inspect the mask before detoasting the carrier. */
-        lp_pg_lookup_paths_tiers(lp_idmap_keys(pending),lp_idmap_count(pending),true,2,-1,
-                                  rf_language_slot,&slots);
-        for (size_t i=0;i<lp_idmap_count(slots.slots);i++) {
-            const lp_id *code=lp_idmap_at(slots.slots,i);
-            if (lp_idmap_find(pl->lang_set,code)<0) lp_idmap_put(codes,code,NULL);
-        }
-        if (lp_idmap_count(codes))
-            lp_pg_realize_text_map(lp_idmap_keys(codes),lp_idmap_count(codes),16,ctx,labels);
-        for (size_t i=0;i<nhits;i++) {
+        lp_pg_language_tuples(lp_idmap_keys(pending),lp_idmap_count(pending),slots);
+        for (size_t i=0;active && i<nhits;i++) {
             const int16 *tier=lp_idmap_lookup(known,&hits[i].target);
             if (tier) { hits[i].lang_tier=*tier; continue; }
-            const lp_id *code=lp_idmap_lookup(slots.slots,&hits[i].target);
-            if (!code) continue;
-            if (lp_idmap_find(pl->lang_set,code)>=0) hits[i].lang_tier=2;
-            else {
-                const PgLabelEntry *le=lp_idmap_lookup(labels,code);
-                if (le && !le->is_hex && le->text && lp_pg_ro_is_iso_lang_code(le->text,le->len))
-                    hits[i].lang_tier=0;
-            }
+            const lp_claim_parts *parts=lp_idmap_lookup(slots,&hits[i].target);
+            if (!parts) continue;
+            const lp_id *code=parts->arity==2 ? &parts->obj : &parts->rel;
+            hits[i].lang_tier=lp_idmap_find(pl->lang_set,code)>=0 ? 2 : 0;
         }
         elog(DEBUG1,"Laplace language qualification: %zu targets, %zu explicit, %zu tagged tuples",
-             nhits,lp_idmap_count(known),lp_idmap_count(slots.slots));
+             nhits,lp_idmap_count(known),lp_idmap_count(slots));
     } PG_FINALLY(); {
-        lp_idmap_free(slots.slots);
+        if (!tuples) lp_idmap_free(slots);
         lp_idmap_free(descriptions);
         lp_idmap_free(pending);
         lp_idmap_free(known);
-        lp_idmap_free(codes);
-        lp_idmap_free(labels);
+
     } PG_END_TRY();
 }

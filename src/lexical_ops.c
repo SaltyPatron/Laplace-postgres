@@ -150,15 +150,6 @@ static void bridge_hit(const PgClaimHit *hit,void *context){
                   lex_confidence(hit->rating,hit->deviation),hit->matches);
 }
 
-static void sense_phys_visit(const lp_id *id,Datum path,Datum mask,void *context){
-    (void)mask;
-    Geo g=geo_of(path);
-    lp_claim_parts parts;
-    if (lp_claim_decode(g.p,&parts) && parts.has_relation)
-        *(lp_id *)lp_idmap_get(context,id,NULL)=parts.obj;
-    geo_free(&g);
-}
-
 static int bridge_inputs(LexBatch *batch,bool senses,lp_id **ids,LexOrigin **origins){
     size_t count=0;
     for (int i=0;i<batch->count;i++) {
@@ -189,16 +180,7 @@ typedef struct {
     lp_idmap *descriptions, *lexical;
     lp_id language_id;
     bool has_language;
-    MemoryContext ctx;
 } LexScope;
-
-/* Use exactly the response field's qualification on the packed targets.
- * Exclude foreign senses before collapsing alternate routes to a highway. */
-static void lex_qualify(LexScope *scope, RfRawStrand *hits, size_t n, lp_idmap *concepts)
-{
-    lp_pg_ro_score_strand_langs(hits,n,&scope->language,scope->descriptions,
-                               scope->lexical,&scope->language_id,scope->has_language,scope->ctx,concepts);
-}
 
 static void lex_bridges(LexBatch *batch,bool include_binary,LexScope *scope){
     lp_mask mask=lp_pg_kind_mask(LP_KIND_CLAIM);
@@ -216,31 +198,30 @@ static void lex_bridges(LexBatch *batch,bool include_binary,LexScope *scope){
     LexOrigin *owners=NULL;
     int n=bridge_inputs(batch,true,&ids,&owners);
     if (n) {
-        lp_idmap *physical=lp_idmap_sized(sizeof(lp_id));
+        lp_idmap *physical=lp_idmap_sized(sizeof(lp_claim_parts));
         PG_TRY(); {
-            if (scope && scope->language.active) {
-                RfRawStrand *hits=palloc0_array(RfRawStrand,n);
-                for (int i=0;i<n;i++) hits[i].target=ids[i];
-                lex_qualify(scope,hits,n,physical);
-                int kept=0;
-                for (int i=0;i<n;i++) {
-                    if (!hits[i].lang_tier) continue;
-                    ids[kept]=ids[i];
-                    owners[kept++]=owners[i];
-                }
-                pfree(hits);
-                n=kept;
-            } else {
-                lp_pg_lookup_paths(ids,(size_t)n,false,sense_phys_visit,physical);
-            }
+            lp_pg_language_tuples(ids,n,physical);
+            int kept=0;
             for (int i=0;i<n;i++) {
                 const LexOrigin *o=owners+i;
-                const lp_id *targets[]={ids+i,lp_idmap_lookup(physical,ids+i)};
+                const lp_claim_parts *tuple=lp_idmap_lookup(physical,ids+i);
+                const lp_id *concept=NULL;
+                /* A witnessed roleset, for example, is a valid endpoint in
+                 * its own right. Only a bound lexical tuple supplies another. */
+                if (tuple && tuple->arity==3 && lp_id_eq(&tuple->subj,batch->terms+o->root)) {
+                    if (scope && scope->language.active &&
+                        lp_idmap_find(scope->language.lang_set,&tuple->rel)<0) continue;
+                    concept=&tuple->obj;
+                }
+                ids[kept]=ids[i];
+                owners[kept++]=*o;
+                const lp_id *targets[]={ids+i,concept};
                 for (size_t j=0;j<lengthof(targets);j++)
                     if (targets[j] && !lp_id_eq(targets[j],batch->terms+o->root))
                         bridge_record(batch->roots[o->root].bridges,targets[j],&o->via.via_claim,
                                       o->via.confidence,o->via.matches);
             }
+            n=kept;
         } PG_FINALLY(); {
             lp_idmap_free(physical);
         } PG_END_TRY();
@@ -392,7 +373,6 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
     LexRoot *roots = palloc0_array(LexRoot, n);
     LexBatch batch = {roots, lp_idmap_keys(distinct), NULL, n};
     LexScope *scope = palloc0_object(LexScope);
-    scope->ctx = lctx;
     /* The PG_FINALLY block must see the current vector after longjmp. */
     lp_vec(LexRow) *ranked = palloc0(sizeof(*ranked));
 
@@ -449,7 +429,8 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
                         targets[at++].relation=r->relation;
                     }
                 }
-                lex_qualify(scope,targets,count,NULL);
+                lp_pg_ro_score_strand_langs(targets,count,&scope->language,scope->descriptions,
+                                             scope->lexical,&scope->language_id,scope->has_language,NULL);
             }
         }
         size_t offset=0;

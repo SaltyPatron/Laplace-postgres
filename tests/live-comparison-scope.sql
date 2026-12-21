@@ -62,6 +62,33 @@ BEGIN
  THEN RAISE EXCEPTION 'lost repeated input bindings'; END IF;
 END $$;
 
+-- A roleset is itself a witnessed endpoint. Its final number is not
+-- evidence for following all claims about that number. Use the actual
+-- stored paths so the test also covers nested identifier composition.
+CREATE TEMP TABLE roles AS
+SELECT row_number() OVER (ORDER BY w)::int ord, laplace_text_id(w) root,
+       id, (laplace_parts(path))[3] suffix
+FROM (VALUES ('whiff','d7301c127cb170101b9d73a2a25a8d2a'::blake3),
+             ('jealous','509c025b9a0872ac40941aa3ef18e562'::blake3),
+             ('slaughter','06fc0c0855cdde0e063cad61ccb30834'::blake3)) v(w,id)
+JOIN physicality ON entity=id
+WHERE (laplace_parts(path))[1]=laplace_text_id(w)
+  AND (laplace_parts(path))[2]=laplace_text_id('.');
+CREATE TEMP TABLE role_hits AS
+SELECT lang,ordinal,blake3_from_bytea(subject) subject,via_claim
+FROM (VALUES (NULL::text),('en')) scope(lang)
+CROSS JOIN LATERAL pg_temp.laplace_lexical_resolve_many(
+    ARRAY(SELECT blake3_send(root) FROM roles ORDER BY ord),NULL,NULL,0,lang);
+DO $$
+BEGIN
+ IF (SELECT count(*) FROM roles)<>3 OR
+    (SELECT count(*) FROM (SELECT DISTINCT lang,ordinal FROM role_hits
+     JOIN roles ON ordinal=ord AND subject=id WHERE via_claim IS NOT NULL) h)<>6
+ THEN RAISE EXCEPTION 'lost a witnessed roleset endpoint'; END IF;
+ IF EXISTS (SELECT FROM role_hits JOIN roles ON ordinal=ord AND subject=suffix)
+ THEN RAISE EXCEPTION 'followed a roleset suffix as a concept'; END IF;
+END $$;
+
 CREATE TEMP TABLE curves AS
 SELECT * FROM pg_temp.laplace_compare_curves4d(
     blake3_send(laplace_text_id('battle')),blake3_send(laplace_text_id('communion')),160);

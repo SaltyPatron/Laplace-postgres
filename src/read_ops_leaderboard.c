@@ -199,23 +199,14 @@ static void lb_resolve_ili_labels(const lp_id *ili_ids, size_t n_ili,
     lp_pg_ro_build_lex_rels(lex_rels);
 
     if (n_ili_rels > 0) {
-        lp_mask tuple_mask = lp_pg_kind_mask(LP_KIND_TUPLE);
         RfStrandCollect sc = { .anchors = ili_ids, .nanchors = (int)n_ili };
         lp_pg_claims_each_direct(ili_ids, (int)n_ili, 48, claim_mask,
                                  NULL, 0, 0, ili_rels, n_ili_rels, 3, NULL, 0,
                                  lp_pg_ro_strand_hit, &sc);
         if (sc.hits.n > 0) {
-            if (pl->active)
-                lp_pg_ro_score_strand_langs(sc.hits.v, sc.hits.n, pl, desc_rels, lex_rels,
-                                            &id_language, has_id_language, ctx,NULL);
-
-            /* Batch-fetch physicality of targets so we can unpack [lemma, lang, ili] and [gloss, lang]. */
-            lp_idmap *tset = lp_idmap_new();
-            for (size_t i = 0; i < sc.hits.n; i++) lp_idmap_put(tset, &sc.hits.v[i].target, NULL);
-            lp_idmap *tpaths = lp_idmap_sized(sizeof(RfTargetPath));
-            RfTargetPathCollect tpc = { .map = tpaths, .ctx = ctx };
-            lp_pg_lookup_paths(lp_idmap_keys(tset), lp_idmap_count(tset), true, lp_pg_ro_target_path_visit, &tpc);
-            lp_idmap_free(tset);
+            lp_idmap *tpaths = lp_idmap_sized(sizeof(lp_claim_parts));
+            lp_pg_ro_score_strand_langs(sc.hits.v, sc.hits.n, pl, desc_rels, lex_rels,
+                                        &id_language, has_id_language, tpaths);
 
             lp_idmap *best_map = lp_idmap_sized(sizeof(LbIliBest));
             for (size_t i = 0; i < sc.hits.n; i++) {
@@ -230,10 +221,9 @@ static void lb_resolve_ili_labels(const lp_id *ili_ids, size_t n_ili,
                                     (has_syn_lemma && lp_id_eq(&s->relation, &id_syn_lemma));
                 if (is_lemma_rel) {
                     lp_id lem_id = s->target;
-                    const RfTargetPath *tp = lp_idmap_lookup(tpaths, &s->target);
-                    if (tp && tp->nv == 3 &&
-                        (lp_id_eq(&tp->v[2], ili) || ((tp->mask & tuple_mask) != 0) || !(tp->mask & claim_mask)))
-                        lem_id = tp->v[0];
+                    const lp_claim_parts *tp = lp_idmap_lookup(tpaths, &s->target);
+                    if (tp && tp->arity == 3 && lp_id_eq(&tp->obj, ili))
+                        lem_id = tp->subj;
                     if (!b->has_lemma ||
                         s->lang_tier > b->lemma_tier ||
                         (s->lang_tier == b->lemma_tier && s->confidence > b->lemma_conf) ||
@@ -246,9 +236,8 @@ static void lb_resolve_ili_labels(const lp_id *ili_ids, size_t n_ili,
                     }
                 } else if (lp_idmap_find(desc_rels, &s->relation) >= 0) {
                     lp_id gloss_id = s->target;
-                    const RfTargetPath *tp = lp_idmap_lookup(tpaths, &s->target);
-                    if (tp && tp->nv == 2 && (((tp->mask & tuple_mask) != 0) || !(tp->mask & claim_mask)))
-                        gloss_id = tp->v[0];
+                    const lp_claim_parts *tp = lp_idmap_lookup(tpaths, &s->target);
+                    if (tp && tp->arity == 2) gloss_id = tp->subj;
                     if (!b->has_gloss ||
                         s->lang_tier > b->gloss_tier ||
                         (s->lang_tier == b->gloss_tier && s->confidence > b->gloss_conf) ||
@@ -664,7 +653,7 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
             lp_idmap_free(claim_set);
 
             /* Collect all constituent part IDs and classify structured claims/tuples vs plain text/numeric entities
-             * so numeric/scalar entities like "112" render as exact text ("112"), never RLE "[1 × 2 · 2]". */
+             * so numeric/scalar entities like "112" render as exact text ("112"), never RLE "[1 Ã— 2 Â· 2]". */
             lp_idmap *all_part_ids = lp_idmap_new();
             for (size_t i = 0; i < final_rows.n; i++) {
                 const LbPartsEntry *pe = lp_idmap_lookup(paths_map, &final_rows.v[i].st.claim);
@@ -717,7 +706,7 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
                                          max_text, false, lbctx, label_map);
             }
 
-            /* Resolve bare CILI ILI IDs (i\d+) in parts_json to human-readable "lemma — short gloss". */
+            /* Resolve bare CILI ILI IDs (i\d+) in parts_json to human-readable "lemma â€” short gloss". */
             lp_vec(lp_id) ili_ids = { 0 };
             for (size_t i = 0; i < lp_idmap_count(plain_text_ids); i++) {
                 const lp_id *pid = lp_idmap_key(plain_text_ids, i);

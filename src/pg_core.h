@@ -91,6 +91,9 @@ char *lp_pg_sql(const char *sql);
 typedef void (*lp_pg_path_visit)(const lp_id *id,Datum path,Datum mask,void *context);
 void lp_pg_lookup_paths(const lp_id *ids,size_t count,bool masks,lp_pg_path_visit visit,void *context);
 void lp_pg_lookup_paths_tiers(const lp_id *ids,size_t count,bool masks,int16 min_tier,int16 max_tier,lp_pg_path_visit visit,void *context);
+/* Packed [text,language] and [lemma,language,concept] only. The output
+ * maps the tuple ID to lp_claim_parts, with language checked in the ROM. */
+void lp_pg_language_tuples(const lp_id *ids,size_t count,lp_idmap *out);
 /* Witness metadata uses the same snapshot/ACL/primary-index owner. A missing
  * lineage is NULL; missing witness IDs produce no callback. */
 typedef void (*lp_pg_witness_visit)(const lp_id *id,const lp_id *lineage,double trust,void *context);
