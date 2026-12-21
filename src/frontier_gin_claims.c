@@ -372,17 +372,10 @@ static void run_claims_query(ClaimRead *read,const lp_id *ids,int count,const lp
             read->defer_path=false;
             rank_claim_window(read,false);
         }else{
-            /* Endpoint keys already select first/last vertices. Combining each
-             * disjunction with the corpus-wide CLAIM posting walks that same
-             * posting on each rescan. Form the endpoint bitmap per partition.
-             * claim_nominate rechecks the entire mask on each visible row before
-             * detoasting or fetching standings. Keep other masks in GIN. */
-            lp_mask256 index_bits=read->bits;
-            const lp_mask256 claim=lp_pg_gin_low_mask(lp_pg_kind_mask(LP_KIND_CLAIM));
-            if(read->endpoint && !memcmp(&index_bits,&claim,sizeof claim))
-                index_bits=(lp_mask256){0};
+            /* Endpoints also occur on non-claim paths. Intersect the mask
+             * before heap access and recheck the visible carrier below. */
             lp_pg_gin_scan_container_rows(paths,column,read->wanted,read->each?3:7,read->required,true,
-                read->endpoint,read->opposite,index_bits,false,0,gin_min_floor,-1,claim_nominate,read);
+                read->endpoint,read->opposite,read->bits,false,0,gin_min_floor,-1,claim_nominate,read);
             table_close(paths,NoLock);
             rank_claim_window(read,false);
         }
@@ -505,7 +498,7 @@ void lp_pg_scan_claims_by_mask(lp_mask bits, lp_pg_path_visit visit, void *conte
     int nparts = lp_pg_canonical_partitions("physicality", &parts, NULL, NULL, NULL);
     Snapshot snapshot = GetActiveSnapshot();
     MemoryContext scratch = AllocSetContextCreate(CurrentMemoryContext, "Native mask scan tuple", ALLOCSET_SMALL_SIZES);
-    Size bm_mem = Min((Size)work_mem * 1024, (Size)32 * 1024 * 1024);
+    Size bm_mem = (Size)work_mem * 1024;
 
     PG_TRY();
     {

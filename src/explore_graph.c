@@ -33,7 +33,7 @@ typedef struct {
     bool binary;
 } RelationParts;
 typedef struct {
-    lp_idmap *nodes, *projections, *standing, *counts;
+    lp_idmap *nodes, *projections, *standing, *counts, *retired, *expanded;
     lp_id *front;
     int n, fan, limit;
     uint32 family_mask;
@@ -202,6 +202,21 @@ typedef struct {
     int n;
 } UpCtx;
 
+static bool parents_complete(int64 ordinal, void *ctx)
+{
+    UpCtx *u=ctx;
+    Graph *g=u->g;
+    int i=u->map[ordinal-1];
+    /* At most this many IDs can be taken by ALL lanes of this layer.
+     * One extra distinct ID proves truncation even if every admission
+     * collides with this lane. Tier filters qualify later, so cannot stop. */
+    uint64 slots=Min((uint64)g->n*g->fan,(uint64)g->limit-lp_idmap_count(g->nodes));
+    if(lp_idmap_count(g->next[i].lane[UP])<=slots)return false;
+    if((g->family_mask & GF_CONSENSUS) && !g->min_witnesses)
+        lp_idmap_put(g->retired,&g->front[i],NULL);
+    return true;
+}
+
 static void parents(const PgHolderHit *hit,void *ctx)
 {
     UpCtx *u=ctx;
@@ -365,7 +380,11 @@ static void claim_peer_hit(const PgClaimHit *hit, void *context)
     lp_id peer;
     if (lp_id_eq(&subject, anchor) && !lp_id_eq(&object, anchor)) peer = object;
     else if (lp_id_eq(&object, anchor) && !lp_id_eq(&subject, anchor)) peer = subject;
-    else return;
+    else {
+        if ((pc->g->family_mask & GF_PATH) && !pc->g->min_witnesses)
+            project_tuple(pc->g,&hit->entity,p);
+        return;
+    }
     PeerHit *ph = lp_vec_add(&pc->hits);
     ph->front_idx = i;
     ph->claim = hit->entity;
@@ -398,6 +417,27 @@ static int peer_hit_order(const void *a, const void *b)
 
 static int pair_order(const void *a, const void *b);
 
+/* Ranked endpoint hits carry standings. Resolve only the remaining
+ * structural projections, at most once per snapshot, including misses. */
+static void missing_standings(Graph *g,lp_idmap *claims)
+{
+    lp_idmap *unknown=lp_idmap_new();
+    for(size_t k=0;k<lp_idmap_count(claims);k++){
+        const lp_id *claim=lp_idmap_key(claims,k);
+        if(lp_idmap_find(g->standing,claim)<0)lp_idmap_put(unknown,claim,NULL);
+    }
+    size_t n=lp_idmap_count(unknown);
+    if(n){
+        lp_pg_lookup_standings(lp_idmap_keys(unknown),n,g->standing);
+        for(size_t k=0;k<n;k++){
+            bool fresh;
+            PgStandingEntry *st=lp_idmap_get(g->standing,lp_idmap_key(unknown,k),&fresh);
+            if(fresh)*st=(PgStandingEntry){0};
+        }
+    }
+    lp_idmap_free(unknown);
+}
+
 static void discover(Graph *g)
 {
     if (g->family_mask & GF_ATTESTATION)
@@ -417,7 +457,10 @@ static void discover(Graph *g)
     if (n_up>0 && (g->family_mask & GF_PATH)) {
         UpCtx u={.g=g,.map=up_map,.n=n_up};
         /* A preview can consist entirely of tuples or visited parents. */
-        lp_pg_holders_direct(up_ids,n_up,NULL,0,true,-1,-1,3,0,0,parents,&u);
+        if (g->has_min_tier || g->has_max_tier)
+            lp_pg_holders_direct(up_ids,n_up,NULL,0,true,-1,-1,3,0,0,parents,&u);
+        else
+            lp_pg_holders_until(up_ids,n_up,parents,parents_complete,&u);
     }
     if (n_up>0 && (g->family_mask & GF_CONSENSUS)) {
         PeerCtx pc={.g=g,.map=up_map,.n=n_up};
@@ -426,6 +469,7 @@ static void discover(Graph *g)
         lp_pg_claims_each_direct(up_ids, n_up, -1, g->claim_bit,
                                  NULL, 0, 3, NULL, 0, 0, NULL, 0,
                                  claim_peer_hit, &pc);
+        for(int k=0;k<n_up;k++)lp_idmap_put(g->expanded,&up_ids[k],NULL);
         if (pc.hits.n > 1)
             lp_sort(pc.hits.v, pc.hits.n, sizeof(PeerHit), peer_hit_order);
         lp_idmap *wit_counts = NULL;
@@ -503,7 +547,7 @@ static void discover(Graph *g)
         lp_vec_free(&a);
     }
     if ((g->family_mask & GF_CONSENSUS) && g->min_witnesses == 0 && lp_idmap_count(g->projections) > 0) {
-        lp_pg_lookup_standings(lp_idmap_keys(g->projections),lp_idmap_count(g->projections),g->standing);
+        missing_standings(g,g->projections);
         for (size_t k=0; k<lp_idmap_count(g->projections); k++) {
             const lp_id *id=lp_idmap_key(g->projections,k);
             const PgStandingEntry *st=lp_idmap_lookup(g->standing,id);
@@ -692,12 +736,32 @@ static int pair_order(const void *a,const void *b)
     int c=memcmp(x->claim.b,y->claim.b,sizeof(lp_id));
     return c?c:memcmp(x->trunk.b,y->trunk.b,sizeof(lp_id));
 }
+static void induced_claim(const PgClaimHit *hit,void *context)
+{
+    project_tuple(context,&hit->entity,geo_of(hit->path).p);
+}
+
 static void induced(Graph *g)
 {
     const lp_id *ids=lp_idmap_keys(g->nodes);
     size_t n=lp_idmap_count(g->nodes);
     if (g->family_mask & GF_PATH)
         lp_pg_lookup_paths(ids,n,true,placements,g);
+    /* A retired parent scan may have encountered the anchor only in
+     * predicate position. Recover those cross-branch edges with BOTH
+     * endpoints constrained to the final admitted set. */
+    if (lp_idmap_count(g->retired)){
+        /* Expanded endpoints were already exhausted in both directions. */
+        int count=0;
+        lp_id *rest=palloc_array(lp_id,n);
+        for(size_t i=0;i<n;i++)
+            if(lp_idmap_find(g->expanded,&ids[i])<0)rest[count++]=ids[i];
+        if(count)
+            lp_pg_claims_each_direct(rest,count,-1,g->claim_bit,NULL,0,1,
+                                     lp_idmap_keys(g->retired),(int)lp_idmap_count(g->retired),
+                                     3,rest,count,induced_claim,g);
+        pfree(rest);
+    }
     lp_idmap *claims=lp_idmap_new();
     if (g->family_mask & GF_ATTESTATION)
         for(size_t i=0;i<n;i++) lp_idmap_put(claims,&ids[i],NULL);
@@ -710,7 +774,7 @@ static void induced(Graph *g)
     }
     PgAttrRows a={0};
     if (lp_idmap_count(claims) > 0) {
-        lp_pg_lookup_standings(lp_idmap_keys(claims),lp_idmap_count(claims),g->standing);
+        missing_standings(g,claims);
         lp_pg_read_attestation_pk(lp_idmap_keys(claims),(int)lp_idmap_count(claims),NULL,&a,NULL);
     }
     if(a.n>1) lp_sort(a.v,a.n,sizeof(*a.v),pair_order);
@@ -814,12 +878,16 @@ Datum laplace_graph_walk(PG_FUNCTION_ARGS)
     if(!hops || !g.fan || g.limit<=1) PG_RETURN_NULL();
     g.claim_bit=lp_pg_kind_mask(LP_KIND_CLAIM);
     g.nodes=lp_idmap_sized(sizeof(Step));
+    g.retired=lp_idmap_new();
+    g.expanded=lp_idmap_new();
     g.projections=lp_idmap_sized(sizeof(RelationParts));
     g.standing=lp_idmap_sized(sizeof(PgStandingEntry));
     g.counts=lp_idmap_sized(sizeof(int64));
     *(Step *)lp_idmap_get(g.nodes,(const lp_id *)PG_GETARG_POINTER(0),NULL)=(Step){0};
     walk(&g,hops);
     induced(&g);
+    lp_idmap_free(g.retired);
+    lp_idmap_free(g.expanded);
     lp_idmap_free(g.counts);lp_idmap_free(g.standing);
     lp_idmap_free(g.projections);lp_idmap_free(g.nodes);
     PG_RETURN_NULL();

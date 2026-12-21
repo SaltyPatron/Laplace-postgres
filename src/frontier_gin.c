@@ -115,6 +115,8 @@ typedef struct {
     uint64 epoch,required_epoch,saturated,retired;Tuplestorestate *pending;MemoryContext owner;
     void (*emit_hit)(const PgHolderHit *hit,Datum mask,void *ctx);
     void *emit_ctx;
+    lp_pg_holder_complete complete;
+    void *complete_ctx;
     int64 *claim_counts;
     bool preview;
     int min_distinct;
@@ -184,7 +186,10 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
     }
     ArrayType *single_keys=(!chunked_or && unique<=budget && !indexed_opposite && !nom_cap)?id_array_of(element,lp_idmap_keys(wanted),(int)unique):NULL;
     lp_id *nom_buf=(nom_cap && (endpoint || h_kinds))?palloc(sizeof(lp_id)*(1+2*Min(budget,unique))):NULL;
-    Size bm_mem=Min((Size)work_mem*1024,(Size)32*1024*1024);
+    /* Let PostgreSQL's work_mem govern bitmap precision. A second,
+     * lower ceiling makes broad postings lossy even when the exact TIDs
+     * fit the session budget, forcing heap-wide path rechecks. */
+    Size bm_mem=(Size)work_mem*1024;
     if(intersect)bm_mem/=2;
     TIDBitmap *bitmap=tbm_create(bm_mem,NULL);
     AttrNumber parent_path=get_attnum(RelationGetRelid(parent),"path");
@@ -295,6 +300,7 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             retry=false;
             uint64 prior=tracked?tracked->retired:0;
             uint64 nominated=0;
+            uint64 lossy=0,exact=0;
             visited=0;bitmap_scans=0;
             if(profiling)INSTR_TIME_SET_CURRENT(start);
             TIDBitmap *qualifier=NULL;
@@ -366,7 +372,7 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
                 TableScanDesc heap=table_beginscan_bm(table,snapshot,0,NULL);
                 heap->st.rs_tbmiterator=tbm_begin_iterate(bitmap,NULL,InvalidDsaPointer);
                 TupleTableSlot *slot=table_slot_create(table,NULL);
-                bool recheck;uint64 lossy=0,exact=0;
+                bool recheck;
                 while(table_scan_bitmap_next_tuple(heap,slot,&recheck,&lossy,&exact)){
                     visited++;
                     CHECK_FOR_INTERRUPTS();
@@ -407,7 +413,8 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
                 INSTR_TIME_SUBTRACT(finished,acquired);
                 INSTR_TIME_SUBTRACT(acquired,start);
                 elog(DEBUG1,"Laplace bitmap %s strategy=%u keys=%zu scans=%zu visited=" UINT64_FORMAT
-                     " gin_ms=%.3f heap_ms=%.3f",RelationGetRelationName(table),nomination,unique,bitmap_scans,visited,
+                     " exact_pages=" UINT64_FORMAT " lossy_pages=" UINT64_FORMAT
+                     " gin_ms=%.3f heap_ms=%.3f",RelationGetRelationName(table),nomination,unique,bitmap_scans,visited,exact,lossy,
                      INSTR_TIME_GET_MILLISEC(acquired),INSTR_TIME_GET_MILLISEC(finished));
             }
         }while(retry);
@@ -600,6 +607,21 @@ static bool holder_row(TupleTableSlot *slot,void *context)
             continue;
         }
         if(read->count_only){key->held[kind]++;continue;}
+        if(read->complete){
+            if(key->held[0])continue;
+            holder_emit(read,(size_t)at,values,nulls);
+            /* One posting can serve repeated input ordinals. Retire it only
+             * when every consumer has enough distinct, qualified parents. */
+            int ordinal=key->head;
+            while(ordinal>=0 && read->complete((int64)ordinal+1,read->complete_ctx))
+                ordinal=read->links[ordinal];
+            if(ordinal<0){
+                key->held[0]=key->held[1]=1;
+                read->retired++;
+                read->saturated+=2;
+            }
+            continue;
+        }
         if(read->cap<0){holder_emit(read,(size_t)at,values,nulls);continue;}
         if(key->held[kind]>(uint64)read->cap)continue;
         uint64 cur=++key->held[kind];
@@ -703,6 +725,16 @@ static void direct_holder_visit(const PgHolderHit *hit,Datum mask,void *ctx)
     typedef struct { lp_pg_holder_visit visit; void *context; } DirectHolderCtx;
     DirectHolderCtx *d=ctx; (void)mask;
     d->visit(hit,d->context);
+}
+void lp_pg_holders_until(const lp_id *ids,int count,lp_pg_holder_visit visit,
+                         lp_pg_holder_complete complete,void *context)
+{
+    if(count<=0)return;
+    struct { lp_pg_holder_visit visit; void *context; } cb={visit,context};
+    HolderRead read={.owner=CurrentMemoryContext,.per_part=true,.floor=-1,.ceil=-1,
+        .cap=0,.kinds=3,.preview=true,.emit_hit=direct_holder_visit,.emit_ctx=&cb,
+        .complete=complete,.complete_ctx=context};
+    run_holders_query(&read,ids,count,NULL,0);
 }
 void lp_pg_preview_fallback(const lp_id *ids,int count,int64 cap,lp_pg_holder_visit visit,void *context)
 {

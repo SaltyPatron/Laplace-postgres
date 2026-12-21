@@ -270,6 +270,9 @@ int lp_pg_knn4d(const double query[4], int k, bool angular, int16 min_tier, bool
 
 typedef struct { int64 ordinal; lp_id entity; Datum path; int16 tier; int16 kind; bool hub; } PgHolderHit;
 typedef void (*lp_pg_holder_visit)(const PgHolderHit *hit, void *context);
+typedef bool (*lp_pg_holder_complete)(int64 ordinal, void *context);
+void lp_pg_holders_until(const lp_id *ids,int count,lp_pg_holder_visit visit,
+                         lp_pg_holder_complete complete,void *context);
 void lp_pg_preview_holders(const lp_id *ids,int count,int64 cap,lp_pg_holder_visit visit,void *context);
 void lp_pg_claim_holder_counts(const lp_id *ids, int count, int64 *claims);
 void lp_pg_holders_direct(const lp_id *ids, int count, const lp_id *required, int nrequired,
