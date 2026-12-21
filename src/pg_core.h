@@ -87,6 +87,7 @@ void lp_pg_lookup_paths_tiers(const lp_id *ids,size_t count,bool masks,int16 min
 typedef void (*lp_pg_witness_visit)(const lp_id *id,const lp_id *lineage,double trust,void *context);
 void lp_pg_lookup_witnesses(const lp_id *ids,size_t count,bool lineage,lp_pg_witness_visit visit,void *context);
 void lp_pg_scan_all_witnesses(lp_pg_witness_visit visit,void *context);
+void lp_pg_testimony_claims(const lp_id *witnesses,size_t count,lp_idmap *claims);
 /* Complete direct-container frontier through canonical GIN indexes, with
  * PostgreSQL bitmap visibility/lossy rechecks and ascending parent-ID visits. */
 void lp_pg_lookup_containers(const lp_id *ids,size_t count,bool masks,bool assertions,lp_pg_path_visit visit,void *context);

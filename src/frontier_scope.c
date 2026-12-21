@@ -12,6 +12,7 @@ typedef struct {
     const lp_tier0_record *atoms;
     size_t remaining;
     bool abandon;
+    bool testimony_only;
 } ScopeProbe;
 
 /* Accept a full leading witness index or the canonical games > 0
@@ -74,7 +75,8 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
         Oid part=parts[i];
         Relation tab=table_open(part,AccessShareLock);
         AttrNumber ac=get_attnum(part,"claim"),aw=get_attnum(part,"witness");
-        Relation idx=witness_index(tab,aw,get_attnum(part,"games"));
+        AttrNumber ag=get_attnum(part,"games");
+        Relation idx=witness_index(tab,aw,ag);
         if (!idx){
             table_close(tab,NoLock);
             p->abandon=true;
@@ -87,9 +89,18 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
         IndexScanDesc scan=index_beginscan(tab,idx,GetActiveSnapshot(),NULL,1,0);
         index_rescan(scan,&sk,1,NULL,0);
         TupleTableSlot *slot=table_slot_create(tab,NULL);
+        bool filter_registration=p->testimony_only && RelationGetIndexPredicate(idx)==NIL;
         while (!p->abandon && index_getnext_slot(scan,ForwardScanDirection,slot)){
             CHECK_FOR_INTERRUPTS();
             bool missing;
+            if (filter_registration) {
+                Datum games=slot_getattr(slot,ag,&missing);
+                if (missing) ereport(ERROR,(errmsg("null games in witness index")));
+                if (!DatumGetInt64(games)) {
+                    ExecClearTuple(slot);
+                    continue;
+                }
+            }
             Datum id=slot_getattr(slot,ac,&missing);
             if (missing) ereport(ERROR,(errmsg("null claim in witness index")));
             remember(p,p->claims,(const lp_id *)DatumGetPointer(id));
@@ -103,6 +114,17 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
     pfree(wanted);
     table_close(parent,NoLock);
     return !p->abandon;
+}
+
+/* Registration is deleted separately by the (claim,witness) primary key.
+ * Unlike nomination, retirement requires every testimony row, including
+ * claims whose content is shared with the surviving source. */
+void lp_pg_testimony_claims(const lp_id *witnesses,size_t count,lp_idmap *claims){
+    ScopeProbe p={.claims=claims,.remaining=SIZE_MAX,.testimony_only=true};
+    if (!count) return;
+    if (count>(MaxAllocSize-ARR_OVERHEAD_NONULLS(1))/sizeof(lp_id) ||
+        !direct_claims(&p,witnesses,(int)count))
+        ereport(ERROR,(errmsg("witness retirement requires a complete indexed testimony scan")));
 }
 
 static void scope_path(const lp_id *parent,Datum path,Datum mask,void *context){

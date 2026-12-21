@@ -591,8 +591,34 @@ static void forget_bfs_visit(const lp_id *id, Datum path, Datum mask, void *cont
     }
     if (keys) pfree(keys);
 
-    if ((lp_pg_phys_mask_w0(mask) & c->claim_bit) != 0 && lp_path_len(geo_of(path).p) >= 2)
+    if (c->claims && (lp_pg_phys_mask_w0(mask) & c->claim_bit) != 0 && lp_path_len(geo_of(path).p) >= 2)
         lp_idmap_put(c->claims, id, NULL);
+}
+
+/* Compare whole frontiers before fetching paths. A shared composition
+ * retains all descendants, even when another path reaches it at a different
+ * depth. The orphan sweep still checks incoming references outside both
+ * sources. Structural sharing says nothing about the witness's votes. */
+static lp_idmap *forget_advance(lp_idmap *frontier, lp_idmap *seen,
+                                lp_idmap *other, lp_idmap *claims, lp_mask claim_bit)
+{
+    lp_idmap *next = lp_idmap_new();
+    ForgetBfsCtx ctx = {.seen=seen, .next=next, .claims=claims, .claim_bit=claim_bit};
+    const lp_id *keys = lp_idmap_keys(frontier);
+    size_t n = lp_idmap_count(frontier);
+    lp_id *unique = NULL;
+    if (other && n) {
+        unique = palloc_extended(sizeof(*unique) * n, MCXT_ALLOC_HUGE);
+        size_t count = 0;
+        for (size_t i = 0; i < n; i++)
+            if (lp_idmap_find(other, keys+i) < 0) unique[count++] = keys[i];
+        keys = unique;
+        n = count;
+    }
+    if (n) lp_pg_lookup_paths(keys, n, claims != NULL, forget_bfs_visit, &ctx);
+    if (unique) pfree(unique);
+    lp_idmap_free(frontier);
+    return next;
 }
 
 typedef struct {
@@ -715,6 +741,9 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
 
     lp_vec(lp_id) attested_wits = {0};
     lp_pg_scan_all_witnesses(forget_collect_wit, &attested_wits);
+    bool retained = false;
+    for (size_t i=0; has_exclude && i<attested_wits.n; i++)
+        if (lp_id_eq(&attested_wits.v[i], &exclude_trunk)) { retained=true; break; }
 
     lp_idmap *witness_started_recs = lp_idmap_new();
     lp_idmap *roots = lp_idmap_new();
@@ -758,15 +787,21 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
             lp_idmap_put(frontier, &root_list.v[i], NULL);
         }
         lp_mask claim_bit = lp_pg_kind_mask(LP_KIND_CLAIM);
+        lp_idmap *keep = NULL, *keep_frontier = NULL;
+        if (retained) {
+            keep = lp_idmap_new();
+            keep_frontier = lp_idmap_new();
+            lp_idmap_put(keep, &exclude_trunk, NULL);
+            lp_idmap_put(keep_frontier, &exclude_trunk, NULL);
+        }
         while (lp_idmap_count(frontier) > 0) {
             CHECK_FOR_INTERRUPTS();
-            lp_idmap *next = lp_idmap_new();
-            ForgetBfsCtx bctx = { .seen = seen, .next = next, .claims = valid_claims, .claim_bit = claim_bit };
-            lp_pg_lookup_paths(lp_idmap_keys(frontier), lp_idmap_count(frontier), true, forget_bfs_visit, &bctx);
-            lp_idmap_free(frontier);
-            frontier = next;
+            if (keep_frontier && lp_idmap_count(keep_frontier))
+                keep_frontier = forget_advance(keep_frontier, keep, seen, NULL, 0);
+            frontier = forget_advance(frontier, seen, keep, valid_claims, claim_bit);
         }
         lp_idmap_free(frontier);
+        if (keep_frontier) lp_idmap_free(keep_frontier);
 
         /* Keep only candidates present in entity (matching JOIN entity in forget.c). */
         size_t nseen = lp_idmap_count(seen);
@@ -775,7 +810,9 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
         if (nseen > 0) lp_pg_present(seen_keys, nseen, present);
         lp_idmap *candidates = lp_idmap_new();
         for (size_t i = 0; i < nseen; i++)
-            if (present[i]) lp_idmap_put(candidates, &seen_keys[i], NULL);
+            if (present[i] && (!keep || lp_idmap_find(keep, &seen_keys[i]) < 0))
+                lp_idmap_put(candidates, &seen_keys[i], NULL);
+        if (keep) lp_idmap_free(keep);
         pfree(present);
         lp_idmap_free(seen);
 
@@ -793,6 +830,13 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
         /* Filter valid_claims to those present in candidates. */
         lp_idmap *claims_to_replay = lp_idmap_new();
         uint16_t claim_buckets = 0;
+        if (retained) {
+            lp_pg_testimony_claims(root_list.v, root_list.n, claims_to_replay);
+            for (size_t i=0; i<lp_idmap_count(claims_to_replay); i++)
+                claim_buckets |= (uint16_t)(1u << (lp_idmap_key(claims_to_replay,i)->b[0] >> 4));
+            elog(DEBUG1,"Laplace retirement: %zu structural candidates, %zu distinct testimony claims",
+                 lp_idmap_count(candidates),lp_idmap_count(claims_to_replay));
+        }
         for (size_t i = 0; i < lp_idmap_count(valid_claims); i++) {
             const lp_id *cid = lp_idmap_key(valid_claims, i);
             if (lp_idmap_find(candidates, cid) >= 0) {
@@ -808,7 +852,7 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
 
         const Oid *att_parts = NULL, *att_pks = NULL;
         int n_att = lp_pg_canonical_partitions("attestation", &att_parts, &att_pks, NULL, NULL);
-        if (lp_idmap_count(candidates) > root_list.n) {
+        if (retained || lp_idmap_count(candidates) > root_list.n) {
             /* Only claim entities (claims_to_replay + stale_cons) and witness self-registration
              * roots can appear as attestation.claim; non-claim words/paragraphs never do. */
             lp_idmap *del_keys_map = lp_idmap_new();
