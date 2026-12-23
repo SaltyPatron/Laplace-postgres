@@ -282,14 +282,16 @@ BEGIN
   ) THEN
     DROP INDEX @extschema@.physicality_paths;
   END IF;
-  -- Every GIN probe must also inspect unsorted pending entries on every
-  -- selected tier. Keep the PostgreSQL 4 MiB default for live path reads.
+  -- Keep physicality GIN pending lists aligned with entity_mask (32 MiB):
+  -- large enough to avoid mid-wave ginInsertCleanup exclusive-lock staircases
+  -- across 8-16 parallel ingest writers while remaining bounded for live reads
+  -- (and flushed to 0 pending pages by source-end GIN maintenance).
   IF NOT EXISTS (
     SELECT 1 FROM pg_catalog.pg_index
     WHERE indexrelid = pg_catalog.to_regclass('@extschema@.physicality_paths')
       AND indrelid = '@extschema@.physicality'::regclass AND indisvalid AND indisready AND indislive
   ) THEN
-    CREATE INDEX physicality_paths ON @extschema@.physicality USING gin (path @extschema@.laplace_path_ops, mask @extschema@.laplace_mask256_ops) WITH (gin_pending_list_limit = 4096);
+    CREATE INDEX physicality_paths ON @extschema@.physicality USING gin (path @extschema@.laplace_path_ops, mask @extschema@.laplace_mask256_ops) WITH (gin_pending_list_limit = 32768);
   END IF;
   IF NOT EXISTS (
     SELECT 1 FROM pg_catalog.pg_index
@@ -297,20 +299,20 @@ BEGIN
       AND indrelid = '@extschema@.physicality'::regclass AND indisvalid AND indisready AND indislive
   ) THEN
     CREATE INDEX physicality_assertions ON @extschema@.physicality USING gin (path @extschema@.laplace_path_ops)
-      WITH (gin_pending_list_limit = 4096) WHERE @extschema@.laplace_path_has_roles(path,6::smallint);
+      WITH (gin_pending_list_limit = 32768) WHERE @extschema@.laplace_path_has_roles(path,6::smallint);
   END IF;
   -- Only leaf indexes store postings and support ALTER INDEX SET.
-  -- Reconcile the old override while preserving operator settings.
+  -- Reconcile legacy 4 MiB / 256 MiB leaf settings to 32 MiB.
   FOR path_index IN
     SELECT t.relid
     FROM (VALUES ('@extschema@.physicality_paths'::regclass),
                  ('@extschema@.physicality_assertions'::regclass)) AS roots(idx)
     CROSS JOIN LATERAL pg_catalog.pg_partition_tree(roots.idx) t
     JOIN pg_catalog.pg_class c ON c.oid = t.relid
-    WHERE t.isleaf AND c.reloptions @> ARRAY['gin_pending_list_limit=262144']
+    WHERE t.isleaf AND (c.reloptions @> ARRAY['gin_pending_list_limit=262144'] OR c.reloptions @> ARRAY['gin_pending_list_limit=4096'])
     ORDER BY t.level, t.relid
   LOOP
-    EXECUTE pg_catalog.format('ALTER INDEX %s SET (gin_pending_list_limit = 4096)', path_index);
+    EXECUTE pg_catalog.format('ALTER INDEX %s SET (gin_pending_list_limit = 32768)', path_index);
   END LOOP;
   -- kind.file is bit 3 in manifest/slots/kind.tsv. Page in ID order without
   -- expanding every file posting or inspecting unrelated structure rows.

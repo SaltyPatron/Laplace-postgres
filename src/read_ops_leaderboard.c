@@ -168,12 +168,9 @@ static void lb_resolve_ili_labels(const lp_id *ili_ids, size_t n_ili,
     lp_text *tx = lp_pg_text_context();
     lp_mask claim_mask = lp_pg_kind_mask(LP_KIND_CLAIM);
 
-    RfPrefLang fallback_pl = { 0 };
-    const RfPrefLang *pl = caller_pl;
-    if (!pl || !pl->active) {
-        lp_pg_ro_pref_lang_init(&fallback_pl, "eng", 3, ctx);
-        pl = &fallback_pl;
-    }
+    /* When no caller language preference is provided, leave language neutral
+     * so all attested languages compete solely on Glicko-2 standing and match count. */
+    const RfPrefLang *pl = (caller_pl && caller_pl->active) ? caller_pl : NULL;
 
     static const char *const ili_rel_names[] = {
         "words in the synset", "synset containing lemma",
@@ -319,7 +316,6 @@ static void lb_resolve_ili_labels(const lp_id *ili_ids, size_t n_ili,
 
     lp_idmap_free(lex_rels);
     lp_idmap_free(desc_rels);
-    lp_pg_ro_pref_lang_free(&fallback_pl);
 }
 
 const PgGovernedBandDef *lp_pg_governed_bands(int *out_count)

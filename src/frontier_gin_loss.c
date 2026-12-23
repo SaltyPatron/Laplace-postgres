@@ -18,6 +18,7 @@ typedef struct {
     Tuplesortstate *sort;
     lp_idmap *wanted;
     lp_mask bits;
+    bool require_marked;
     AttrNumber id, path, mask;
     bool *seen;
 } LossScan;
@@ -26,9 +27,12 @@ static bool loss_project(TupleTableSlot *slot, void *context)
 {
     LossScan *s = context;
     bool missing;
-    if (s->bits) {
+    bool is_claim = false;
+    if (s->bits || s->require_marked) {
         Datum m = slot_getattr(slot, s->mask, &missing);
-        if (missing || (lp_pg_phys_mask_w0(m) & s->bits) != s->bits) return true;
+        if (missing) return true;
+        is_claim = (lp_pg_phys_mask_w0(m) & lp_pg_kind_mask(LP_KIND_CLAIM)) != 0;
+        if (s->bits && (lp_pg_phys_mask_w0(m) & s->bits) != s->bits) return true;
     }
     Datum id = slot_getattr(slot, s->id, &missing);
     if (missing) ereport(ERROR, (errmsg("Native loss holder is null")));
@@ -41,7 +45,7 @@ static bool loss_project(TupleTableSlot *slot, void *context)
     LossProjection *p = palloc0(add_size(offsetof(LossProjection, hits),
         mul_size(sizeof(LossHit), Min(nv, lp_idmap_count(s->wanted)))));
     p->id = *(const lp_id *)DatumGetPointer(id);
-    p->route = s->bits ? 0 : 1;
+    p->route = (s->bits || is_claim) ? 0 : 1;
     double sum = 0, weight = 0;
     for (size_t i = 0; i < nv; i++) {
         bool marked = v[i].said == LP_SAID_RECORD || v[i].said == LP_SAID_CLAIM || v[i].outcome != 0;
@@ -66,9 +70,16 @@ static bool loss_project(TupleTableSlot *slot, void *context)
         if (isnan(hit->score)) hit->score = p->scored ? sum / weight : 0;
         hit->score = Min(1.0, Max(0.0, hit->score));
     }
+    if (s->require_marked && !is_claim && !p->scored) return true;
     size_t bytes = offsetof(LossProjection, hits) + p->n * sizeof(LossHit);
     tuplesort_putdatum(s->sort, PointerGetDatum(bytes_datum((const uint8 *)p, bytes)), false);
     return true;              /* the GIN visitor resets its per-tuple context */
+}
+
+static void loss_from_scope(TupleTableSlot *slot, const PresenceKey *key, void *context)
+{
+    (void)key;
+    loss_project(slot, context);
 }
 
 typedef struct {
@@ -78,7 +89,7 @@ typedef struct {
 } LossRow;
 
 static void loss_reduce(lp_idmap *batch, lp_idmap *roots, const lp_id *scope, int nscope,
-                        double *win, double *loss)
+                        bool already_scoped, double *win, double *loss)
 {
     int n = (int)lp_idmap_count(batch);
     PgAttrRows rows = {0};
@@ -95,7 +106,7 @@ static void loss_reduce(lp_idmap *batch, lp_idmap *roots, const lp_id *scope, in
         r->loss += w * (1.0 - mean);
     }
     lp_vec_free(&rows);
-    if (nscope > 0) {
+    if (nscope > 0 && !already_scoped) {
         lp_id *check = palloc_array(lp_id, n);
         bool *allowed = palloc_array(bool, n);
         int m = 0;
@@ -103,13 +114,13 @@ static void loss_reduce(lp_idmap *batch, lp_idmap *roots, const lp_id *scope, in
             LossRow *r = lp_idmap_at(batch, i);
             if (r->p->scored && !r->trust) check[m++] = r->p->id;
         }
-        if (m) lp_pg_filter_witness_ancestors(check, m, scope, nscope, allowed);
+        if (m) lp_pg_filter_witness_entities(check, (size_t)m, scope, nscope, allowed);
         for (int i = 0; i < m; i++)
             ((LossRow *)lp_idmap_lookup(batch, &check[i]))->allowed = allowed[i];
     }
     for (int i = 0; i < n; i++) {
         LossRow *r = lp_idmap_at(batch, i);
-        if (nscope > 0 && !r->trust && !r->allowed) continue;
+        if (nscope > 0 && !already_scoped && !r->trust && !r->allowed) continue;
         for (int j = 0; j < r->p->n; j++) {
             LossHit h = r->p->hits[j];
             double w = r->trust > 0 ? r->trust : 1.0;
@@ -142,12 +153,26 @@ void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
             if (!glue[i]) *(int *)lp_idmap_get(s.wanted, &ids[i], NULL) = i;
         for (int i = 0; i < nscope; i++) lp_idmap_put(roots, &scope[i], NULL);
         /* Posting predictions are ranking inputs. Neither they nor the
-         * child's tier establish absence of an outcome on a parent. */
-        lp_pg_gin_scan_container_rows(parent, column, s.wanted, 3, NULL, false, 0, NULL,
-                                      lp_pg_gin_low_mask(s.bits), false, 0, -1, -1, loss_project, &s);
-        s.bits = 0;
-        lp_pg_gin_scan_container_rows(parent, column, s.wanted, 3, NULL, false, 0, NULL,
-                                      (lp_mask256){0}, true, 0, -1, -1, loss_project, &s);
+         * child's tier establish absence of an outcome on a parent.
+         * When scoped to a bounded witness subgraph, scan only the
+         * authorized entities via PK instead of scanning global GIN. */
+        bool already_scoped = false;
+        PresenceKey *authorized = NULL;
+        size_t nauthorized = 0;
+        if (nscope > 0 && lp_pg_scope_subgraph(scope, nscope, 4096, &authorized, &nauthorized)) {
+            s.bits = 0;
+            s.require_marked = true;
+            if (nauthorized > 0)
+                lp_pg_indexed_keys_tiers(parent, column, authorized, nauthorized, -1, -1, loss_from_scope, &s);
+            pfree(authorized);
+            already_scoped = true;
+        } else {
+            lp_pg_gin_scan_container_rows(parent, column, s.wanted, 3, NULL, false, 0, NULL,
+                                          lp_pg_gin_low_mask(s.bits), false, 0, -1, -1, loss_project, &s);
+            s.bits = 0;
+            lp_pg_gin_scan_container_rows(parent, column, s.wanted, 3, NULL, false, 0, NULL,
+                                          (lp_mask256){0}, true, 0, -1, -1, loss_project, &s);
+        }
         tuplesort_performsort(s.sort);
         MemoryContextSwitchTo(buf);
         lp_id last = {0};
@@ -168,13 +193,13 @@ void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
             *r = (LossRow){.p = p};
             bytes += len + sizeof(LossRow) + sizeof(lp_id);
             if (bytes >= (size_t)work_mem * 1024 || lp_idmap_count(batch) == INT_MAX) {
-                loss_reduce(batch, roots, scope, nscope, win, loss);
+                loss_reduce(batch, roots, scope, nscope, already_scoped, win, loss);
                 lp_idmap_clear(batch);
                 MemoryContextReset(buf);
                 bytes = 0;
             }
         }
-        if (lp_idmap_count(batch)) loss_reduce(batch, roots, scope, nscope, win, loss);
+        if (lp_idmap_count(batch)) loss_reduce(batch, roots, scope, nscope, already_scoped, win, loss);
         for (int i = 0; i < n; i++) contrast[i] = (loss[i] - win[i]) / (loss[i] + win[i] + 1.0);
     } PG_FINALLY(); {
         MemoryContextSwitchTo(caller);

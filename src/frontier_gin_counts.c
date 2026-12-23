@@ -14,9 +14,14 @@ typedef struct {
     Relation table;
     Snapshot snap;
     Buffer vm;
+    BlockNumber vm_blk;
+    bool vm_all_vis;
+    IndexFetchTableData *fetch;
+    TupleTableSlot *slot;
     Pending *pending;
     size_t next;
     int64 count;
+    int64 limit;
 } PostingCount;
 
 static int tid_order(const void *a, const void *b)
@@ -63,8 +68,20 @@ static bool pending_members(GinState *gin, int col, lp_idmap *wanted, Pending *e
 
 static inline bool posting_visible(PostingCount *c, ItemPointer tid)
 {
-    return VM_ALL_VISIBLE(c->table,ItemPointerGetBlockNumber(tid),&c->vm) ||
-        table_index_fetch_tuple_check(c->table,tid,c->snap,NULL);
+    BlockNumber blk = ItemPointerGetBlockNumber(tid);
+    if (blk != c->vm_blk) {
+        c->vm_blk = blk;
+        c->vm_all_vis = VM_ALL_VISIBLE(c->table, blk, &c->vm);
+    }
+    if (c->vm_all_vis) return true;
+    if (!c->fetch) {
+        c->fetch = table_index_fetch_begin(c->table);
+        c->slot = table_slot_create(c->table, NULL);
+    }
+    bool call_again = false;
+    bool ok = table_index_fetch_tuple(c->fetch, tid, c->snap, c->slot, &call_again, NULL);
+    if (ok) ExecClearTuple(c->slot);
+    return ok;
 }
 
 static void merge_postings(PostingCount *c, ItemPointer items, int n)
@@ -73,14 +90,20 @@ static void merge_postings(PostingCount *c, ItemPointer items, int n)
     for (int i=0;i<n;i++) {
         while (c->next<p->n && ginCompareItemPointers(p->v+c->next,items+i)<=0) {
             ItemPointer tid=p->v+c->next++;
-            if (!ItemPointerEquals(tid,items+i) && posting_visible(c,tid)) c->count++;
+            if (!ItemPointerEquals(tid,items+i) && posting_visible(c,tid)) {
+                c->count++;
+                if (c->limit>0 && c->count>=c->limit) return;
+            }
         }
-        if (posting_visible(c,items+i)) c->count++;
+        if (posting_visible(c,items+i)) {
+            c->count++;
+            if (c->limit>0 && c->count>=c->limit) return;
+        }
     }
 }
 
-static int64 count_postings(GinState *gin, int col, Relation table, Snapshot snap,
-                            const lp_id *id, Pending *pending)
+static int64 count_postings_capped(GinState *gin, int col, Relation table, Snapshot snap,
+                                   const lp_id *id, Pending *pending, int64 limit)
 {
     if (pending->n>1) {
         lp_sort(pending->v,pending->n,sizeof(ItemPointerData),tid_order);
@@ -91,7 +114,8 @@ static int64 count_postings(GinState *gin, int col, Relation table, Snapshot sna
         }
         pending->n=unique;
     }
-    PostingCount count={.table=table,.snap=snap,.vm=InvalidBuffer,.pending=pending};
+    PostingCount count={.table=table,.snap=snap,.vm=InvalidBuffer,.vm_blk=InvalidBlockNumber,
+                        .vm_all_vis=false,.pending=pending,.limit=limit};
     Datum key=lp_pg_gin_path_member_key(id);
     GinBtreeData entry;
     ginPrepareEntryScan(&entry,(OffsetNumber)col,key,GIN_CAT_NORM_KEY,gin);
@@ -112,7 +136,7 @@ static int64 count_postings(GinState *gin, int col, Relation table, Snapshot sna
         merge_postings(&count,items,n);
         pfree(items);
     }
-    if (BlockNumberIsValid(root)) {
+    if (BlockNumberIsValid(root) && !(count.limit>0 && count.count>=count.limit)) {
         GinBtreeData tree;
         GinBtreeStack *stack=ginScanBeginPostingTree(&tree,gin->index,root);
         Buffer buf=stack->buffer;
@@ -133,16 +157,25 @@ static int64 count_postings(GinState *gin, int col, Relation table, Snapshot sna
                 if (n) last=items[n-1];
                 pfree(items);
                 LockBuffer(buf,GIN_SHARE);
+                if (count.limit>0 && count.count>=count.limit) break;
             }
             if (GinPageRightMost(page)) break;
             buf=ginStepRight(buf,gin->index,GIN_SHARE);
         }
         UnlockReleaseBuffer(buf);
     }
-    while (count.next<pending->n)
+    while (count.next<pending->n && !(count.limit>0 && count.count>=count.limit))
         if (posting_visible(&count,pending->v+count.next++)) count.count++;
+    if (count.slot) ExecDropSingleTupleTableSlot(count.slot);
+    if (count.fetch) table_index_fetch_end(count.fetch);
     if (BufferIsValid(count.vm)) ReleaseBuffer(count.vm);
     return count.count;
+}
+
+static int64 count_postings(GinState *gin, int col, Relation table, Snapshot snap,
+                            const lp_id *id, Pending *pending)
+{
+    return count_postings_capped(gin, col, table, snap, id, pending, 0);
 }
 
 static int64 recheck_bitmap(Relation table, AttrNumber path, TIDBitmap *bitmap,
@@ -187,6 +220,8 @@ static int64 count_members(Relation table, AttrNumber path, IndexScanDesc scan,
         TBMPrivateIterator *it=tbm_begin_private_iterate(bitmap);
         TBMIterateResult page;
         Buffer vm=InvalidBuffer;
+        IndexFetchTableData *fetch=NULL;
+        TupleTableSlot *slot=NULL;
         bool recheck=false;
         while (tbm_private_iterate(it,&page)) {
             CHECK_FOR_INTERRUPTS();
@@ -199,14 +234,26 @@ static int64 count_members(Relation table, AttrNumber path, IndexScanDesc scan,
             else {
                 /* A GIN posting alone does not prove snapshot visibility.
                  * An uncommitted insert, a delete or a HOT chain must be
-                 * resolved before this TID can change any weight. */
+                 * resolved before this TID can change any weight. Reuse one
+                 * index-fetch descriptor so consecutive TIDs on the same page
+                 * keep the heap buffer pinned instead of re-reading per tuple. */
+                if (!fetch) {
+                    fetch=table_index_fetch_begin(table);
+                    slot=table_slot_create(table,NULL);
+                }
                 for (int i=0;i<tuples;i++) {
                     ItemPointerData tid;
                     ItemPointerSet(&tid,page.blockno,offsets[i]);
-                    if (table_index_fetch_tuple_check(table,&tid,scan->xs_snapshot,NULL)) count++;
+                    bool call_again=false;
+                    if (table_index_fetch_tuple(fetch,&tid,scan->xs_snapshot,slot,&call_again,NULL)) {
+                        count++;
+                        ExecClearTuple(slot);
+                    }
                 }
             }
         }
+        if (slot) ExecDropSingleTupleTableSlot(slot);
+        if (fetch) table_index_fetch_end(fetch);
         if (BufferIsValid(vm)) ReleaseBuffer(vm);
         tbm_end_private_iterate(it);
         /* A lossy page stores no tuple count. Re-evaluate the complete
@@ -256,38 +303,109 @@ int64 lp_pg_member_counts(Oid phys_oid, const lp_id *ids,
         /* This normalization estimate is separate from every measured df
          * and intersection. Its population is independent of prompt order. */
         total+=lp_pg_gin_part_rows(table,part,ncanon && pks?pks[p]:InvalidOid,pending,snap);
-        IndexScanDesc scan=index_beginscan_bitmap(index,snap,NULL,1);
-        ScanKeyData key;
-        ScanKeyEntryInitialize(&key,0,col,7,array_type,index->rd_indcollation[col-1],operation,(Datum)0);
-        GinState gin;
-        initGinState(&gin,index);
         size_t nkeys=lp_idmap_count(wanted);
-        Pending *entries=palloc0_array(Pending,nkeys);
-        bool direct=pending_members(&gin,col,wanted,entries);
-        int64 *here=palloc0_array(int64,nu);
-        for (int i=0;i<nu;i++) {
-            /* Tier belongs to a physicality path. A single observed tier
-             * is not a global bound on other uses of this identity. */
-            here[i]=direct ? count_postings(&gin,col,table,snap,ids+i,entries+lp_idmap_find(wanted,ids+i))
-                           : count_members(table,path,scan,&key,element,ids+i,1);
-            df[i]+=here[i];
+        if (nkeys > 0) {
+            IndexScanDesc scan=NULL;
+            ScanKeyData key;
+            GinState gin;
+            initGinState(&gin,index);
+            Pending *entries=palloc0_array(Pending,nkeys);
+            bool direct=pending_members(&gin,col,wanted,entries);
+            if (!direct) {
+                scan=index_beginscan_bitmap(index,snap,NULL,1);
+                ScanKeyEntryInitialize(&key,0,col,7,array_type,index->rd_indcollation[col-1],operation,(Datum)0);
+            }
+            int64 *here=palloc0_array(int64,nu ? nu : 1);
+            for (int i=0;i<nu;i++) {
+                /* Tier belongs to a physicality path. A single observed tier
+                 * is not a global bound on other uses of this identity. */
+                here[i]=direct ? count_postings(&gin,col,table,snap,ids+i,entries+lp_idmap_find(wanted,ids+i))
+                               : count_members(table,path,scan,&key,element,ids+i,1);
+                df[i]+=here[i];
+            }
+            for (int i=0;i<nv;i++)
+                variant_df[i]+=direct ? count_postings(&gin,col,table,snap,variants+i,entries+lp_idmap_find(wanted,variants+i))
+                                      : count_members(table,path,scan,&key,element,variants+i,1);
+            for (size_t i=0;i<nkeys;i++) lp_vec_free(entries+i);
+            pfree(entries);
+            for (int i=0;i<npairs;i++) {
+                int a=pairs[i].ua,b=pairs[i].ub;
+                if (!here[a] || !here[b]) continue;
+                if (!scan) {
+                    scan=index_beginscan_bitmap(index,snap,NULL,1);
+                    ScanKeyEntryInitialize(&key,0,col,7,array_type,index->rd_indcollation[col-1],operation,(Datum)0);
+                }
+                lp_id both[]={ids[a],ids[b]};
+                pairs[i].co+=count_members(table,path,scan,&key,element,both,2);
+            }
+            pfree(here);
+            if (scan) index_endscan(scan);
         }
-        for (int i=0;i<nv;i++)
-            variant_df[i]+=direct ? count_postings(&gin,col,table,snap,variants+i,entries+lp_idmap_find(wanted,variants+i))
-                                  : count_members(table,path,scan,&key,element,variants+i,1);
-        for (size_t i=0;i<nkeys;i++) lp_vec_free(entries+i);
-        pfree(entries);
-        for (int i=0;i<npairs;i++) {
-            int a=pairs[i].ua,b=pairs[i].ub;
-            if (!here[a] || !here[b]) continue;
-            lp_id both[]={ids[a],ids[b]};
-            pairs[i].co+=count_members(table,path,scan,&key,element,both,2);
-        }
-        pfree(here);
-        index_endscan(scan);
         index_close(index,NoLock);
         table_close(table,NoLock);
     }
     lp_idmap_free(wanted);
     return total;
+}
+
+/* Exact MVCC observation-hub pre-retirement for laplace_forward_holders.
+ * Pass 1 already counted exact visible claims (held[1]) per key. Because claims
+ * and observations partition physicality, any key whose visible total postings
+ * exceed cap + held[1] has strictly > cap observations. Stopping count_postings
+ * at cap + 1 + held[1] retires million-posting stopwords in ~0.1 ms instead of
+ * building and discarding multi-million-TID GIN bitmaps during Pass 2. */
+void lp_pg_pre_retire_obs_hubs(Oid phys_oid, lp_idmap *wanted, int64 cap,
+                               uint64 *saturated_out, uint64 *retired_out)
+{
+    size_t nkeys=lp_idmap_count(wanted);
+    if (!nkeys || cap<0 || GinFuzzySearchLimit) return;
+    Oid element=get_atttype(phys_oid,get_attnum(phys_oid,"entity"));
+    Oid array_type=get_array_type(element);
+    const Oid *parts=NULL;
+    int ncanon=lp_pg_canonical_partitions("physicality",&parts,NULL,NULL,NULL);
+    Snapshot snap=GetActiveSnapshot();
+    int64 *seen=palloc0_array(int64,nkeys);
+    size_t active=0;
+    for (size_t i=0;i<nkeys;i++) {
+        HolderKey *hk=lp_idmap_at(wanted,i);
+        if (hk->held[0]<=(uint64)cap) active++;
+    }
+    const lp_id *keys=lp_idmap_keys(wanted);
+    for (int p=0;p<(ncanon?ncanon:1) && active>0;p++) {
+        CHECK_FOR_INTERRUPTS();
+        Oid part=ncanon?parts[p]:phys_oid;
+        Relation table=table_open(part,AccessShareLock);
+        if (table->rd_rel->relkind==RELKIND_PARTITIONED_TABLE || !RelationGetNumberOfBlocks(table)) {
+            table_close(table,NoLock);
+            continue;
+        }
+        AttrNumber path=get_attnum(part,"path");
+        int col=0;
+        Oid operation=InvalidOid;
+        Relation index=lp_pg_gin_part_index(phys_oid,table,path,array_type,7,NIL,false,p,&col,&operation);
+        GinState gin;
+        initGinState(&gin,index);
+        Pending *entries=palloc0_array(Pending,nkeys);
+        if (pending_members(&gin,col,wanted,entries)) {
+            for (size_t i=0;i<nkeys;i++) {
+                HolderKey *hk=lp_idmap_at(wanted,i);
+                if (hk->held[0]>(uint64)cap) continue;
+                int64 target=cap+1+(int64)hk->held[1];
+                int64 rem=target-seen[i];
+                if (rem<=0) continue;
+                seen[i]+=count_postings_capped(&gin,col,table,snap,keys+i,entries+i,rem);
+                if (seen[i]>=target) {
+                    hk->held[0]=(uint64)cap+1;
+                    (*saturated_out)++;
+                    (*retired_out)++;
+                    active--;
+                }
+            }
+        }
+        for (size_t i=0;i<nkeys;i++) lp_vec_free(entries+i);
+        pfree(entries);
+        index_close(index,NoLock);
+        table_close(table,NoLock);
+    }
+    pfree(seen);
 }

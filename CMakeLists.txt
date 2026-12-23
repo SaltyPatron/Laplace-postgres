@@ -53,22 +53,35 @@ endforeach()
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/laplace_function_bindings.h" CONTENT "static const FunctionBinding bindings[]={\n${_bindings}};\n")
 add_library(laplace_pg MODULE
   src/laplace_pg.c
+  src/laplace_pg_observe.c
   src/realize.c
+  src/realize_code.c
   src/gin_path.c
   src/gin_mask.c
   src/couple.c
+  src/couple_forward.c
+  src/couple_roles.c
+  src/couple_continuations.c
+  src/couple_spectral.c
   src/gist4d.c
+  src/gist4d_knn.c
+  src/gist4d_hilbert.c
   src/projection.c
   src/provenance.c
+  src/provenance_audit.c
   src/attribution.c
   src/attribution_witness.c
   src/attribution_stage.c
+  src/attribution_publish.c
   src/attribution_series.c
+  src/attribution_accumulate.c
   src/attribution_sweep.c
+  src/attribution_forget.c
   src/frontier_index.c
   src/frontier_index_lookup.c
   src/frontier_index_catalog.c
   src/frontier_gin.c
+  src/frontier_gin_holders.c
   src/frontier_gin_held.c
   src/frontier_gin_claims.c
   src/frontier_scope.c
@@ -88,12 +101,21 @@ add_library(laplace_pg MODULE
   src/read_ops_leaderboard.c
   src/read_ops_band_frontier.c
   src/lexical_ops.c
+  src/lexical_taxonomy.c
+  src/lexical_senses.c
   src/predications.c
   src/aligned_readings.c
   src/chess_read.c
+  src/chess_player.c
   src/chess_roster.c
+  src/chess_roster_waves.c
+  src/chess_continuations.c
   src/facet_ops.c
+  src/facet_records.c
+  src/facet_claims.c
   src/explore_ops.c
+  src/explore_curves.c
+  src/explore_relations.c
   src/explore_roles.c
   src/explore_graph.c
   src/walk_overlap.c

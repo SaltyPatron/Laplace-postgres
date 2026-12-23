@@ -879,9 +879,12 @@ static uint32 parse_families(ArrayType *arr)
 PG_FUNCTION_INFO_V1(laplace_graph_walk);
 Datum laplace_graph_walk(PG_FUNCTION_ARGS)
 {
+    Graph g={.family_mask=GF_ALL,.call=fcinfo};
+    g.rows=set_begin(fcinfo,"laplace_graph_walk",&g.desc);
     if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2) || PG_ARGISNULL(3))
         PG_RETURN_NULL();
-    Graph g={.fan=PG_GETARG_INT32(2),.limit=PG_GETARG_INT32(3),.family_mask=GF_ALL,.call=fcinfo};
+    g.fan=PG_GETARG_INT32(2);
+    g.limit=PG_GETARG_INT32(3);
     int hops=PG_GETARG_INT32(1);
     if (PG_NARGS() >= 5 && !PG_ARGISNULL(4))
         g.family_mask = parse_families(PG_GETARG_ARRAYTYPE_P(4));
@@ -904,7 +907,6 @@ Datum laplace_graph_walk(PG_FUNCTION_ARGS)
     if (g.min_witnesses < 0)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_graph_walk: min_witnesses cannot be negative")));
 
-    g.rows=set_begin(fcinfo,"laplace_graph_walk",&g.desc);
     if(hops<0 || g.fan<0 || g.limit<0)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("negative graph bound")));
     if(!hops || !g.fan || g.limit<=1) PG_RETURN_NULL();

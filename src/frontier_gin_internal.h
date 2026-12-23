@@ -31,6 +31,10 @@ typedef struct { uint64 epoch, held[2]; int head; } HolderKey;
 typedef struct { uint64 epoch[2], sent[2], nom_epoch[2], nominated[2]; int head, floor; } ClaimKey;
 bool lp_pg_scope_candidates(Relation paths,const lp_id *operands,int count,
                             const lp_id *scope,int nscope,PresenceKey **result,size_t *size);
+bool lp_pg_scope_subgraph(const lp_id *scope,int nscope,size_t budget,
+                          PresenceKey **result,size_t *size);
+bool lp_pg_scope_filter_downward(const lp_id *entities,size_t count,
+                                 const lp_id *scope,int nscope,bool *allowed);
 typedef bool (*ContainerVisit)(TupleTableSlot *slot, void *context);
 void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
                          const lp_id *scope, int nscope, double *contrast);
@@ -78,5 +82,25 @@ typedef struct { int ua, ub; int64 co; bool stored; } SalPair;
 int64 lp_pg_member_counts(Oid phys_oid, const lp_id *ids,
                           int nu, int64 *df, const lp_id *variants, int nv, int64 *variant_df,
                           SalPair *pairs, int npairs);
+void lp_pg_pre_retire_obs_hubs(Oid phys_oid, lp_idmap *wanted, int64 cap,
+                               uint64 *saturated_out, uint64 *retired_out);
 int64 lp_pg_gin_part_rows(Relation table, Oid relid, Oid pk_oid, int64 pending, Snapshot snap);
 void lp_pg_preview_fallback(const lp_id *ids,int count,int64 cap,lp_pg_holder_visit visit,void *context);
+
+typedef struct {
+    PresenceOutput output;lp_idmap *wanted,*required,*seen;int *links;
+    AttrNumber id,path,tier,mask;int floor,ceil,kinds,endpoint;bool per_part,count_only;int64 cap;lp_mask256 bits;
+    uint64 epoch,required_epoch,saturated,retired;Tuplestorestate *pending;MemoryContext owner;
+    void (*emit_hit)(const PgHolderHit *hit,Datum mask,void *ctx);
+    void *emit_ctx;
+    lp_pg_holder_complete complete;
+    void *complete_ctx;
+    int64 *claim_counts;
+    bool preview;
+    int min_distinct;
+    bool claims_unbounded;
+    const lp_id *scope;
+    int nscope;
+    bool scope_applied;
+} HolderRead;
+void lp_pg_gin_run_holders_query(HolderRead *read,const lp_id *ids,int count,const lp_id *required,int nrequired);

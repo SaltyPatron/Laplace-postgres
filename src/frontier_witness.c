@@ -1,4 +1,4 @@
-#include "pg_core.h"
+#include "frontier_gin_internal.h"
 #include "geo.h"
 #include "laplace/highway.h"
 #include <limits.h>
@@ -88,6 +88,7 @@ static void prove_witness_scope(const lp_id *entities, size_t count, const lp_id
     if (!entities || !allowed || !count) return;
     memset(allowed, 0, count * sizeof *allowed);
     if (!witnesses || nwitnesses <= 0) return;
+    if (lp_pg_scope_filter_downward(entities, count, witnesses, nwitnesses, allowed)) return;
     MemoryContext caller = CurrentMemoryContext;
     MemoryContext work = AllocSetContextCreate(caller, "Witness reachability", ALLOCSET_DEFAULT_SIZES);
     MemoryContextSwitchTo(work);

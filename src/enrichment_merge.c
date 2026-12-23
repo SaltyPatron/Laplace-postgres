@@ -1,5 +1,6 @@
 /* Stage-to-canonical bulk merge kernel (laplace_merge_stage). */
 #include "enrichment_internal.h"
+#include "portability/instr_time.h"
 
 typedef struct {
     lp_id id;
@@ -303,6 +304,25 @@ static uint64 merge_insert_table(Relation parent, const char *relname, bool is_p
                         bool is_entity_mask_gin = (!is_paths && indexRel->rd_rel->relam == GIN_AM_OID &&
                                                    indexInfo->ii_NumIndexKeyAttrs == 1 &&
                                                    indexInfo->ii_IndexAttrNumbers[0] == a_mask);
+                        /* Fast C pre-filters for known sparse partial indexes avoid
+                         * TupleTableSlot + ExecQual interpreter overhead on 95-100%
+                         * of non-matching rows while still confirming matches with
+                         * PostgreSQL's compiled ii_PredicateState below. */
+                        bool is_atom_hilbert_pred = (!is_paths && indexInfo->ii_Predicate != NIL &&
+                                                     indexRel->rd_rel->relam == BTREE_AM_OID &&
+                                                     indexInfo->ii_NumIndexKeyAttrs == 2 &&
+                                                     indexInfo->ii_IndexAttrNumbers[0] == a_hilb &&
+                                                     indexInfo->ii_IndexAttrNumbers[1] == a_id);
+                        bool is_file_phys_pred = (is_paths && indexInfo->ii_Predicate != NIL &&
+                                                  indexRel->rd_rel->relam == BTREE_AM_OID &&
+                                                  indexInfo->ii_NumIndexKeyAttrs == 2 &&
+                                                  indexInfo->ii_IndexAttrNumbers[0] == a_id &&
+                                                  indexInfo->ii_IndexAttrNumbers[1] == a_tier);
+                        bool is_roles_phys_pred = (is_paths && indexInfo->ii_Predicate != NIL &&
+                                                   indexRel->rd_rel->relam == GIN_AM_OID &&
+                                                   indexInfo->ii_NumIndexKeyAttrs == 1 &&
+                                                   indexInfo->ii_IndexAttrNumbers[0] == a_carrier);
+                        const lp_tier0_record *t0 = is_atom_hilbert_pred ? lp_pg_tier0() : NULL;
                         if (indexInfo->ii_Predicate != NIL && indexInfo->ii_PredicateState == NULL)
                             indexInfo->ii_PredicateState = ExecPrepareQual(indexInfo->ii_Predicate, estate);
                         IndexUniqueCheck checkUnique = indexInfo->ii_Unique
@@ -313,6 +333,11 @@ static uint64 merge_insert_table(Relation parent, const char *relname, bool is_p
                             CHECK_FOR_INTERRUPTS();
                             const MergeRow *r = pass[k];
                             if (is_entity_mask_gin && r->mask.w[0] == 0) continue;
+                            if (is_atom_hilbert_pred && t0 && !lp_tier0_contains(t0, &r->id)) continue;
+                            if (is_file_phys_pred && !(r->mask.w[0] & (UINT64_C(1) << LP_KIND_FILE))) continue;
+                            if (is_roles_phys_pred &&
+                                !lp_pg_path_has_roles(r->carrier, (uint8)((1u << LP_SAID_CLAIM) | (1u << LP_SAID_RECORD))))
+                                continue;
                             ExecClearTuple(s);
                             memset(s->tts_isnull, 0, (size_t)natts * sizeof(bool));
                             s->tts_values[a_id - 1] = PointerGetDatum(&r->id);
@@ -505,7 +530,10 @@ Datum laplace_merge_stage(PG_FUNCTION_ARGS)
     MergeRowVec erows = {0}, prows = {0};
     MergeRowVec e_conc = {0}, p_conc = {0};
     MergeRowVec e_exist = {0}, p_exist = {0};
+    instr_time t0, t1, t2, t3, t4, t5;
+    INSTR_TIME_SET_CURRENT(t0);
     stage_load_and_validate(stage_e, stage_p, ent_oid, path_oid, merge_ctx, &erows, &prows);
+    INSTR_TIME_SET_CURRENT(t1);
 
     /* Close stage relations before truncate while keeping ShareLock to EOT. */
     table_close(stage_e, NoLock);
@@ -535,9 +563,19 @@ Datum laplace_merge_stage(PG_FUNCTION_ARGS)
                 if (!DatumGetBool(DirectFunctionCall2(pg_try_advisory_xact_lock_int4,
                                                       Int32GetDatum(1279348804), Int32GetDatum(b)))) {
                     exclusive_buckets = false;
+                    ereport(LOG, (errmsg("laplace_merge_stage: bucket 0x%02x advisory lock contended; falling back to speculative row insert (%zu rows)",
+                                         b, n)));
                     break;
                 }
             }
+        }
+        /* Refresh active snapshot AFTER acquiring bucket advisory locks so any
+         * concurrent writer that committed before releasing its lock is visible
+         * to lp_pg_present_tiers (prevents READ COMMITTED TOCTOU unique errors). */
+        bool pushed_snap = false;
+        if (exclusive_buckets) {
+            PushActiveSnapshot(GetLatestSnapshot());
+            pushed_snap = true;
         }
         lp_id *probe_ids = palloc(n * sizeof(lp_id));
         int16 *probe_tiers = palloc(n * sizeof(int16));
@@ -550,14 +588,18 @@ Datum laplace_merge_stage(PG_FUNCTION_ARGS)
                 probe_tiers[np] = erows.v[i].tier;
                 probe_idx[np++] = i;
             }
-        if (np > 0) {
-            lp_pg_present_tiers(probe_ids, probe_tiers, np, probe_res);
-            for (size_t k = 0; k < np; k++)
-                if (probe_res[k]) {
-                    erows.v[probe_idx[k]].present = true;
-                    prows.v[probe_idx[k]].present = true;
-                }
-        }
+        PG_TRY(); {
+            if (np > 0) {
+                lp_pg_present_tiers(probe_ids, probe_tiers, np, probe_res);
+                for (size_t k = 0; k < np; k++)
+                    if (probe_res[k]) {
+                        erows.v[probe_idx[k]].present = true;
+                        prows.v[probe_idx[k]].present = true;
+                    }
+            }
+        } PG_FINALLY(); {
+            if (pushed_snap) PopActiveSnapshot();
+        } PG_END_TRY();
         pfree(probe_ids); pfree(probe_tiers); pfree(probe_idx); pfree(probe_res);
     }
 
@@ -576,16 +618,38 @@ Datum laplace_merge_stage(PG_FUNCTION_ARGS)
     HTAB *touched_parts = hash_create("Merge touched physicality partitions", Max(npparts, 1), &hctl, HASH_ELEM | HASH_BLOBS);
 
     /* Fail fast on known-row compatibility before inserting novel rows, then insert novel, then enrich concurrently landed. */
+    INSTR_TIME_SET_CURRENT(t2);
     Snapshot snap = GetActiveSnapshot();
     uint64 updated_rows = merge_enrich_subset(ent_parent, false, e_idtype, neparts, eparts, epks, e_exist.v, e_exist.n, snap, NULL);
     updated_rows += merge_enrich_subset(path_parent, true, p_idtype, npparts, pparts, ppks, p_exist.v, p_exist.n, snap, touched_parts);
+    INSTR_TIME_SET_CURRENT(t3);
 
     uint64 entity_rows = merge_insert_table(ent_parent, "entity", false, e_idtype, neparts, eparts, epks, erows.v, erows.n, &e_conc, NULL, exclusive_buckets);
+    INSTR_TIME_SET_CURRENT(t4);
     uint64 physicality_rows = merge_insert_table(path_parent, "physicality", true, p_idtype, npparts, pparts, ppks, prows.v, prows.n, &p_conc, touched_parts, exclusive_buckets);
+    INSTR_TIME_SET_CURRENT(t5);
     if (entity_rows != physicality_rows)
         ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
                         errmsg("laplace_merge_stage: unpaired entity/physicality insert count (%llu != %llu)",
                                (unsigned long long)entity_rows, (unsigned long long)physicality_rows)));
+    {
+        instr_time d_tot = t5;
+        INSTR_TIME_SUBTRACT(d_tot, t0);
+        double tot_ms = INSTR_TIME_GET_MILLISEC(d_tot);
+        if (message_level_is_interesting(DEBUG1) || tot_ms >= 500.0) {
+            instr_time d_stage = t1, d_probe = t2, d_enr = t3, d_ent = t4, d_phy = t5;
+            INSTR_TIME_SUBTRACT(d_stage, t0);
+            INSTR_TIME_SUBTRACT(d_probe, t1);
+            INSTR_TIME_SUBTRACT(d_enr, t2);
+            INSTR_TIME_SUBTRACT(d_ent, t3);
+            INSTR_TIME_SUBTRACT(d_phy, t4);
+            ereport(tot_ms >= 500.0 ? LOG : DEBUG1,
+                    (errmsg("laplace_merge_stage(%zu rows, %llu ins, fast=%d): total=%.1fms stage=%.1fms probe=%.1fms enrich=%.1fms entity=%.1fms phys=%.1fms",
+                            erows.n, (unsigned long long)entity_rows, (int)exclusive_buckets, tot_ms,
+                            INSTR_TIME_GET_MILLISEC(d_stage), INSTR_TIME_GET_MILLISEC(d_probe),
+                            INSTR_TIME_GET_MILLISEC(d_enr), INSTR_TIME_GET_MILLISEC(d_ent), INSTR_TIME_GET_MILLISEC(d_phy))));
+        }
+    }
 
     if (e_conc.n > 0 || p_conc.n > 0) {
         Snapshot latest = RegisterSnapshot(GetLatestSnapshot());

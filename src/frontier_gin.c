@@ -109,18 +109,6 @@ static bool container_endpoint_matches(TupleTableSlot *slot,AttrNumber path,lp_i
  * partition. Per-part mode preserves request occurrences. A cap classifies
  * each key's claim and observation sets independently: a saturated set emits
  * one hub marker and none of whichever rows the heap happened to return. */
-typedef struct {
-    PresenceOutput output;lp_idmap *wanted,*required,*seen;int *links;
-    AttrNumber id,path,tier,mask;int floor,ceil,kinds,endpoint;bool per_part,count_only;int64 cap;lp_mask256 bits;
-    uint64 epoch,required_epoch,saturated,retired;Tuplestorestate *pending;MemoryContext owner;
-    void (*emit_hit)(const PgHolderHit *hit,Datum mask,void *ctx);
-    void *emit_ctx;
-    lp_pg_holder_complete complete;
-    void *complete_ctx;
-    int64 *claim_counts;
-    bool preview;
-    int min_distinct;
-} HolderRead;
 static bool holder_row(TupleTableSlot *slot,void *context);
 static bool key_active(lp_idmap *wanted,size_t at,uint64 h_kinds,uint64 nom_cap,int dir){
     if(h_kinds){const HolderKey *hk=lp_idmap_at(wanted,at);return ((h_kinds&1) && hk->held[1]<nom_cap) || ((h_kinds&2) && hk->held[0]<nom_cap);}
@@ -173,7 +161,7 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
     /* Intersect the required posting set once per tier. Giving GIN a
      * large OR and a required key in one scan made it walk the full
      * array for every match. Both bitmaps recheck against the full sets. */
-    bool anchors_first=required_any && strategy==3 && !indexed_opposite && !nom_cap && nrequired>unique;
+    bool anchors_first=required_any && strategy==3 && !indexed_opposite && !nom_cap && nrequired>merge_width && nrequired>unique;
     bool intersect=anchors_first || (required_keys && strategy==3 && !indexed_opposite && !nom_cap &&
                    unique>merge_width && (visit==holder_row || required_any));
     bool chunked_or=(!indexed_opposite && (!required_keys || intersect) &&
@@ -462,6 +450,8 @@ void lp_pg_lookup_containers(const lp_id *ids,size_t count,bool masks,bool asser
             get_attnum(RelationGetRelid(parent),"path"),
             masks?get_attnum(RelationGetRelid(parent),"mask"):InvalidAttrNumber,
             parents,visit,context};
+        /* Never prune by child entity tier here: nested witness trunks may carry
+         * independent tier metadata and must not hide provenance. */
         lp_pg_gin_scan_container_rows(parent,column,wanted,3,NULL,false,0,NULL,(lp_mask256){0},assertions,0,-1,-1,direct_container_visit,&out);
         table_close(parent,NoLock);
     }PG_FINALLY();{lp_idmap_free(wanted);lp_idmap_free(parents);}PG_END_TRY();
@@ -622,12 +612,17 @@ static bool holder_row(TupleTableSlot *slot,void *context)
             }
             continue;
         }
-        if(read->cap<0){holder_emit(read,(size_t)at,values,nulls);continue;}
+        if(read->cap<0 || (read->claims_unbounded && kind==1)){
+            if(read->claims_unbounded && kind==1)key->held[1]++;
+            holder_emit(read,(size_t)at,values,nulls);
+            continue;
+        }
         if(key->held[kind]>(uint64)read->cap)continue;
         uint64 cur=++key->held[kind];
         if(cur>(uint64)read->cap){
             read->saturated++;
-            if(!key_active(read->wanted,(size_t)at,read->kinds,(uint64)read->cap+1,0))read->retired++;
+            int cap_kinds=read->claims_unbounded ? (read->kinds & ~1) : read->kinds;
+            if(!key_active(read->wanted,(size_t)at,cap_kinds,(uint64)read->cap+1,0))read->retired++;
             continue;
         }
         /* The graph displays a partial neighborhood, including hubs. Keep the
@@ -638,11 +633,25 @@ static bool holder_row(TupleTableSlot *slot,void *context)
         tuplestore_putvalues(read->pending,read->output.descriptor,values,nulls);
         MemoryContextSwitchTo(previous);
     }
-    if(read->count_only)return true;
+    if(read->count_only || read->claims_unbounded)return true;
     size_t groups=lp_idmap_count(read->wanted)*((read->kinds&1?1:0)+(read->kinds&2?1:0));
     return read->cap<0 || read->saturated<groups;
 }
-static void run_holders_query(HolderRead *read,const lp_id *ids,int count,const lp_id *required,int nrequired)
+static void holder_from_scope(TupleTableSlot *slot,const PresenceKey *key,void *context)
+{
+    HolderRead *read=context;
+    (void)key;
+    if(!read->per_part && !read->count_only && read->min_distinct<=1){
+        if(read->endpoint){
+            if(!container_endpoint_matches(slot,read->path,read->wanted,read->endpoint))return;
+        }else{
+            uint64 dummy=0;
+            if(!lp_pg_gin_container_matches(slot,read->path,read->wanted,false,&dummy))return;
+        }
+    }
+    holder_row(slot,read);
+}
+void lp_pg_gin_run_holders_query(HolderRead *read,const lp_id *ids,int count,const lp_id *required,int nrequired)
 {
     if(!count)return;
     const char *selected[]={"entity","path","tier","mask"},*column;Oid target=lp_pg_relation("physicality");
@@ -675,12 +684,46 @@ static void run_holders_query(HolderRead *read,const lp_id *ids,int count,const 
         for(int i=0;i<nrequired;i++){bool fresh;size_t at=lp_idmap_put(read->required,required+i,&fresh);if(fresh)*(uint64 *)lp_idmap_at(read->required,at)=0;}
         /* One GIN union per partition. Count per distinct key and kind on
          * the decoded path, retaining the caller's duplicate ordinals. */
-        uint64 h_cap=(!read->count_only && read->cap>=0 && (uint64)read->cap<((UINT64_C(1)<<60)-1))
+        uint64 h_cap=(!read->count_only && !read->claims_unbounded && read->cap>=0 && (uint64)read->cap<((UINT64_C(1)<<60)-1))
             ? (((uint64)read->kinds<<60)|((uint64)read->cap+1)) : 0;
         lp_mask256 bits=read->bits;
         if(read->kinds==1) bits.w[0]|=lp_pg_kind_mask(LP_KIND_CLAIM);
-        lp_pg_gin_scan_container_rows(parent,column,read->wanted,3,read->required,false,
-            read->endpoint,NULL,bits,false,h_cap,(int16)read->floor,(int16)read->ceil,holder_row,read);
+        PresenceKey *authorized=NULL;
+        size_t nauthorized=0;
+        if(read->scope && read->nscope>0 &&
+           lp_pg_scope_subgraph(read->scope,read->nscope,4096,&authorized,&nauthorized)){
+            if(nauthorized>0)
+                lp_pg_indexed_keys_tiers(parent,column,authorized,nauthorized,
+                    (int16)(read->floor>=0?read->floor+1:-1),(int16)(read->ceil>0?read->ceil:-1),holder_from_scope,read);
+            pfree(authorized);
+            read->scope_applied=true;
+        }else if(read->claims_unbounded && read->kinds==3 && !read->count_only && read->cap>=0 &&
+                 (uint64)read->cap<((UINT64_C(1)<<60)-1)){
+            /* Run unbounded claims through the LP_KIND_CLAIM mask bit first,
+             * then capped observations with early hub retirement so common
+             * words never scan hundreds of thousands of observation rows. */
+            lp_mask256 claim_bits=bits;
+            claim_bits.w[0]|=lp_pg_kind_mask(LP_KIND_CLAIM);
+            read->kinds=1;
+            lp_pg_gin_scan_container_rows(parent,column,read->wanted,3,read->required,false,
+                read->endpoint,NULL,claim_bits,false,0,(int16)read->floor,(int16)read->ceil,holder_row,read);
+            read->kinds=2;
+            read->claims_unbounded=false;
+            bool plain_bits=true;
+            for(int w=0;w<LP_MASK256_WORDS;w++)if(bits.w[w])plain_bits=false;
+            if(!nrequired && !read->endpoint && plain_bits && read->floor<0 && read->ceil<=0 && !read->scope)
+                lp_pg_pre_retire_obs_hubs(target,read->wanted,read->cap,&read->saturated,&read->retired);
+            if(read->retired<lp_idmap_count(read->wanted)){
+                uint64 obs_cap=(UINT64_C(2)<<60)|((uint64)read->cap+1);
+                lp_pg_gin_scan_container_rows(parent,column,read->wanted,3,read->required,false,
+                    read->endpoint,NULL,bits,false,obs_cap,(int16)read->floor,(int16)read->ceil,holder_row,read);
+            }
+            read->kinds=3;
+            read->claims_unbounded=true;
+        }else{
+            lp_pg_gin_scan_container_rows(parent,column,read->wanted,3,read->required,false,
+                read->endpoint,NULL,bits,false,h_cap,(int16)read->floor,(int16)read->ceil,holder_row,read);
+        }
         if(read->count_only && !read->emit_hit){
             for(int i=0;i<count;i++){
                 int64 at=lp_idmap_find(read->wanted,ids+i);
@@ -708,6 +751,7 @@ static void run_holders_query(HolderRead *read,const lp_id *ids,int count,const 
             }
             ExecDropSingleTupleTableSlot(slot);tuplestore_end(read->pending);read->pending=NULL;
             for(size_t at=0;at<lp_idmap_count(read->wanted);at++)for(int kind=0;kind<2;kind++){
+                if(read->claims_unbounded && kind==1)continue;
                 if(((HolderKey *)lp_idmap_at(read->wanted,at))->held[kind]<=(uint64)read->cap)continue;
                 Datum values[]={0,0,0,0,0,Int16GetDatum((int16)kind),BoolGetDatum(true)};
                 bool nulls[]={false,true,true,true,true,false,false};holder_emit(read,at,values,nulls);
@@ -734,7 +778,7 @@ void lp_pg_holders_until(const lp_id *ids,int count,lp_pg_holder_visit visit,
     HolderRead read={.owner=CurrentMemoryContext,.per_part=true,.floor=-1,.ceil=-1,
         .cap=0,.kinds=3,.preview=true,.emit_hit=direct_holder_visit,.emit_ctx=&cb,
         .complete=complete,.complete_ctx=context};
-    run_holders_query(&read,ids,count,NULL,0);
+    lp_pg_gin_run_holders_query(&read,ids,count,NULL,0);
 }
 void lp_pg_preview_fallback(const lp_id *ids,int count,int64 cap,lp_pg_holder_visit visit,void *context)
 {
@@ -742,7 +786,7 @@ void lp_pg_preview_fallback(const lp_id *ids,int count,int64 cap,lp_pg_holder_vi
     struct { lp_pg_holder_visit visit; void *context; } cb={visit,context};
     HolderRead read={.owner=CurrentMemoryContext,.per_part=true,.floor=-1,.ceil=-1,
         .cap=cap,.kinds=3,.preview=true,.emit_hit=direct_holder_visit,.emit_ctx=&cb};
-    run_holders_query(&read,ids,count,NULL,0);
+    lp_pg_gin_run_holders_query(&read,ids,count,NULL,0);
 }
 void lp_pg_holders_bounded_direct(const lp_id *ids,int count,const lp_id *required,int nrequired,
                                   bool per_part,int16 floor,int16 ceil,int64 cap,int16 kinds,
@@ -757,239 +801,11 @@ void lp_pg_holders_bounded_direct(const lp_id *ids,int count,const lp_id *requir
     struct { lp_pg_holder_visit visit; void *context; } cb={visit,context};
     HolderRead read={.owner=CurrentMemoryContext,.per_part=per_part,.floor=floor,.ceil=ceil,.cap=cap,
         .kinds=kinds,.bits=lp_pg_gin_low_mask(bits),.endpoint=endpoint,.emit_hit=direct_holder_visit,.emit_ctx=&cb};
-    run_holders_query(&read,ids,count,required,nrequired);
+    lp_pg_gin_run_holders_query(&read,ids,count,required,nrequired);
 }
 void lp_pg_holders_direct(const lp_id *ids,int count,const lp_id *required,int nrequired,
                           bool per_part,int16 floor,int64 cap,int16 kinds,
                           lp_mask bits,int16 endpoint,lp_pg_holder_visit visit,void *context)
 {
     lp_pg_holders_bounded_direct(ids,count,required,nrequired,per_part,floor,-1,cap,kinds,bits,endpoint,visit,context);
-}
-PG_FUNCTION_INFO_V1(laplace_holders);
-Datum laplace_holders(PG_FUNCTION_ARGS)
-{
-    if(PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2) || PG_ARGISNULL(3) || PG_ARGISNULL(4) || PG_ARGISNULL(5))
-        PG_RETURN_NULL();
-    HolderRead read={.output.fcinfo=fcinfo,.owner=CurrentMemoryContext,
-        .per_part=PG_GETARG_BOOL(2),.floor=PG_GETARG_INT16(3),.cap=PG_GETARG_INT64(4),.kinds=PG_GETARG_INT16(5)};
-    read.output.output=set_begin(fcinfo,"laplace_holders",&read.output.descriptor);
-    if(PG_NARGS()>6 && !PG_ARGISNULL(6))lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(6),&read.bits);
-    if(PG_NARGS()>7 && !PG_ARGISNULL(7)){
-        read.endpoint=PG_GETARG_INT16(7);
-        if(read.endpoint<0 || read.endpoint>3)
-            ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_holders: endpoint must be 0 (any), 1 (first), 2 (last), or 3 (either)")));
-    }
-    if(read.kinds==1)read.bits.w[0]|=lp_pg_kind_mask(LP_KIND_CLAIM);
-    if(read.cap < -1 || (!read.per_part && read.cap>=0) || read.kinds<1 || read.kinds>3)
-        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_holders: cap requires per-part mode; kinds must select claims (1), observations (2), or both (3)")));
-    int count,nrequired;lp_id *ids=ids_of(PG_GETARG_ARRAYTYPE_P(0),&count),*required=ids_of(PG_GETARG_ARRAYTYPE_P(1),&nrequired);
-    if(!count){pfree(ids);pfree(required);PG_RETURN_NULL();}
-    run_holders_query(&read,ids,count,required,nrequired);
-    pfree(ids);pfree(required);PG_RETURN_NULL();
-}
-/* The same distinct, visible claim holders as laplace_holder_counts(..., kinds=>1).
- * No standings lookup, sorting, or per-key fan limit for a page of counts. */
-void lp_pg_claim_holder_counts(const lp_id *ids,int count,int64 *claims)
-{
-    HolderRead read={.owner=CurrentMemoryContext,.per_part=true,.count_only=true,
-        .floor=-1,.cap=-1,.kinds=1,.bits=lp_pg_gin_low_mask(lp_pg_kind_mask(LP_KIND_CLAIM)),.claim_counts=claims};
-    run_holders_query(&read,ids,count,NULL,0);
-}
-
-PG_FUNCTION_INFO_V1(laplace_holder_counts);
-Datum laplace_holder_counts(PG_FUNCTION_ARGS)
-{
-    TupleDesc td;Tuplestorestate *out=set_begin(fcinfo,"laplace_holder_counts",&td);
-    if(PG_ARGISNULL(0))return (Datum)0;
-    HolderRead read={.output={fcinfo,out,td},.owner=CurrentMemoryContext,.per_part=true,.count_only=true,
-        .floor=PG_ARGISNULL(1)?-1:PG_GETARG_INT16(1),.cap=-1,.kinds=PG_ARGISNULL(2)?3:PG_GETARG_INT16(2)};
-    if(read.kinds<1||read.kinds>3)
-        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_holder_counts: kinds must select 1, 2, or 3")));
-    if(PG_NARGS()>3 && !PG_ARGISNULL(3))lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(3),&read.bits);
-    if(PG_NARGS()>4 && !PG_ARGISNULL(4)){
-        read.endpoint=PG_GETARG_INT16(4);
-        if(read.endpoint<0||read.endpoint>3)
-            ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_holder_counts: invalid endpoint")));
-    }
-    if(read.kinds==1)read.bits.w[0]|=lp_pg_kind_mask(LP_KIND_CLAIM);
-    int count;lp_id *ids=ids_of(PG_GETARG_ARRAYTYPE_P(0),&count);
-    if(count>0)run_holders_query(&read,ids,count,NULL,0);
-    pfree(ids);
-    return (Datum)0;
-}
-
-typedef struct {
-    PgHolderHit hit;
-    Datum mask;
-    bytea *path_copy;
-    bool known;
-    double rating,deviation,volatility;
-    int64 matches;
-} HolderStandingRow;
-typedef struct {
-    lp_vec(HolderStandingRow) rows;
-    lp_idmap *by_entity;
-    int *links;
-    int nlinks;
-    MemoryContext ctx;
-} HolderStandingCollect;
-static void collect_holder_row(const PgHolderHit *hit,Datum mask,void *ctx)
-{
-    HolderStandingCollect *c=ctx;
-    MemoryContext old=MemoryContextSwitchTo(c->ctx);
-    HolderStandingRow r={.hit=*hit};
-    if(!hit->hub){
-        bytea *p=(bytea *)PG_DETOAST_DATUM(hit->path);
-        Size ps=VARSIZE_ANY(p);
-        r.path_copy=palloc(ps);memcpy(r.path_copy,p,ps);
-        r.hit.path=PointerGetDatum(r.path_copy);
-        r.mask=mask;
-    }
-    lp_push(&c->rows,r);
-    MemoryContextSwitchTo(old);
-}
-static void collect_holder_standing(TupleTableSlot *slot,const PresenceKey *key,void *ctx)
-{
-    typedef struct { HolderStandingCollect *c; AttrNumber st[4]; } StCtx;
-    StCtx *sc=ctx;
-    int idx=(int)*(int64 *)lp_idmap_at(sc->c->by_entity,(size_t)(key->ordinal-1));
-    bool n0=false,n1=false,n2=false,n3=false;
-    double rt=DatumGetFloat8(slot_getattr(slot,sc->st[0],&n0));
-    double dv=DatumGetFloat8(slot_getattr(slot,sc->st[1],&n1));
-    double vl=DatumGetFloat8(slot_getattr(slot,sc->st[2],&n2));
-    int64 mt=DatumGetInt64(slot_getattr(slot,sc->st[3],&n3));
-    if(n0||n1||n2||n3)return;
-    for(int r=idx;r>=0;r=sc->c->links[r]){
-        HolderStandingRow *row=&sc->c->rows.v[r];
-        row->known=true;row->rating=rt;row->deviation=dv;row->volatility=vl;row->matches=mt;
-    }
-}
-PG_FUNCTION_INFO_V1(laplace_holders_with_standings);
-Datum laplace_holders_with_standings(PG_FUNCTION_ARGS)
-{
-    TupleDesc td;Tuplestorestate *out=set_begin(fcinfo,"laplace_holders_with_standings",&td);
-    if(PG_ARGISNULL(0)||PG_ARGISNULL(1)||PG_ARGISNULL(2)||PG_ARGISNULL(3)||PG_ARGISNULL(4)||PG_ARGISNULL(5))
-        return (Datum)0;
-    bool has_scope=PG_NARGS()>8&&!PG_ARGISNULL(8);
-    lp_id *witnesses=NULL;int nwitnesses=0;
-    if(has_scope){
-        witnesses=ids_of(PG_GETARG_ARRAYTYPE_P(8),&nwitnesses);
-        if(!nwitnesses){pfree(witnesses);return (Datum)0;}
-    }
-    HolderStandingCollect col={.by_entity=lp_idmap_sized(sizeof(int64)),
-        .ctx=AllocSetContextCreate(CurrentMemoryContext,"HolderStandingCollect",ALLOCSET_DEFAULT_SIZES)};
-    HolderRead read={.owner=CurrentMemoryContext,.per_part=PG_GETARG_BOOL(2),.floor=PG_GETARG_INT16(3),
-        .cap=PG_GETARG_INT64(4),.kinds=PG_GETARG_INT16(5),.emit_hit=collect_holder_row,.emit_ctx=&col};
-    if(PG_NARGS()>6 && !PG_ARGISNULL(6))lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(6),&read.bits);
-    if(PG_NARGS()>7&&!PG_ARGISNULL(7)){
-        read.endpoint=PG_GETARG_INT16(7);
-        if(read.endpoint<0||read.endpoint>3)
-            ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_holders_with_standings: invalid endpoint")));
-    }
-    if(read.kinds==1)read.bits.w[0]|=lp_pg_kind_mask(LP_KIND_CLAIM);
-    if(read.cap<-1||(!read.per_part&&read.cap>=0)||read.kinds<1||read.kinds>3)
-        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_holders_with_standings: invalid cap or kinds")));
-    if(PG_NARGS()>9){
-        if(PG_ARGISNULL(9) || (read.min_distinct=PG_GETARG_INT32(9))<1 || read.per_part || read.endpoint)
-            ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("minimum distinct parts requires a positive count and whole-path output")));
-    }
-    int count,nrequired;lp_id *ids=ids_of(PG_GETARG_ARRAYTYPE_P(0),&count),*required=ids_of(PG_GETARG_ARRAYTYPE_P(1),&nrequired);
-    if(count>0){
-        run_holders_query(&read,ids,count,required,nrequired);
-        if(has_scope&&col.rows.n>0){
-            lp_id *cands=palloc(col.rows.n*sizeof *cands);
-            size_t *cand_row=palloc(col.rows.n*sizeof *cand_row);
-            size_t ncand=0;
-            for(size_t i=0;i<col.rows.n;i++){
-                if(!col.rows.v[i].hit.hub){
-                    cands[ncand]=col.rows.v[i].hit.entity;
-                    cand_row[ncand]=i;
-                    ncand++;
-                }
-            }
-            if(ncand>0){
-                bool *keep_row=palloc0(col.rows.n*sizeof *keep_row);
-                for(size_t i=0;i<col.rows.n;i++)if(col.rows.v[i].hit.hub)keep_row[i]=true;
-                bool *allowed=palloc(ncand*sizeof *allowed);
-                lp_pg_filter_witness_entities(cands,ncand,witnesses,nwitnesses,allowed);
-                for(size_t k=0;k<ncand;k++)if(allowed[k])keep_row[cand_row[k]]=true;
-                size_t kept=0;
-                for(size_t i=0;i<col.rows.n;i++)if(keep_row[i])col.rows.v[kept++]=col.rows.v[i];
-                col.rows.n=kept;
-                pfree(allowed);pfree(keep_row);
-            }
-            pfree(cand_row);pfree(cands);
-        }
-        if(col.rows.n>0){
-            col.links=palloc((Size)col.rows.n*sizeof(int));
-            for(size_t i=0;i<col.rows.n;i++){
-                if(col.rows.v[i].hit.hub){col.links[i]=-1;continue;}
-                bool fresh;size_t at=lp_idmap_put(col.by_entity,&col.rows.v[i].hit.entity,&fresh);
-                int64 *head=lp_idmap_at(col.by_entity,at);
-                col.links[i]=fresh?-1:(int)*head;
-                *head=(int64)i;
-            }
-            size_t nu=lp_idmap_count(col.by_entity);
-            if(nu>0){
-                if(has_scope){
-                    lp_idmap *solved=lp_idmap_sized(sizeof(lp_standing));
-                    Oid idarr=get_fn_expr_argtype(fcinfo->flinfo,0);
-                    PG_TRY();{
-                        lp_pg_solve_scoped_standings(lp_idmap_keys(col.by_entity),(int)nu,idarr,witnesses,nwitnesses,solved);
-                        for(size_t i=0;i<nu;i++){
-                            const lp_standing *st=lp_idmap_lookup(solved,lp_idmap_key(col.by_entity,i));
-                            if(!st)continue;
-                            int idx=(int)*(int64 *)lp_idmap_at(col.by_entity,i);
-                            for(int r=idx;r>=0;r=col.links[r]){
-                                HolderStandingRow *row=&col.rows.v[r];
-                                row->known=true;row->rating=st->rating;row->deviation=st->deviation;
-                                row->volatility=st->volatility;row->matches=(int64)st->matches;
-                            }
-                        }
-                    }PG_FINALLY();{
-                        lp_idmap_free(solved);
-                    }PG_END_TRY();
-                }else{
-                    const char *scols[]={"claim","rating","deviation","volatility","matches"},*scol;
-                    Oid starget=lp_pg_relation("consensus");
-                    Relation sparent=lp_pg_read_parent(starget,&scol,scols,lengthof(scols));
-                    PresenceKey *keys=palloc_extended(nu*sizeof(*keys),MCXT_ALLOC_HUGE);
-                    for(size_t i=0;i<nu;i++)keys[i]=(PresenceKey){.id=*lp_idmap_key(col.by_entity,i),.ordinal=(int64)i+1};
-                    struct { HolderStandingCollect *c; AttrNumber st[4]; } sctx={.c=&col};
-                    for(int j=0;j<4;j++)sctx.st[j]=get_attnum(starget,scols[j+1]);
-                    lp_pg_standing_keys(sparent,scol,keys,nu,collect_holder_standing,&sctx);
-                    pfree(keys);table_close(sparent,NoLock);
-                }
-            }
-            pfree(col.links);
-            for(size_t i=0;i<col.rows.n;i++){
-                const HolderStandingRow *r=&col.rows.v[i];
-                Datum v[11]={
-                    Int64GetDatum(r->hit.ordinal),
-                    r->hit.hub?(Datum)0:id_datum(&r->hit.entity),
-                    r->hit.path,
-                    Int16GetDatum(r->hit.tier),
-                    r->mask,
-                    Int16GetDatum(r->hit.kind),
-                    BoolGetDatum(r->hit.hub),
-                    Float8GetDatum(r->rating),
-                    Float8GetDatum(r->deviation),
-                    Float8GetDatum(r->volatility),
-                    Int64GetDatum(r->matches)
-                };
-                bool nl[11]={
-                    false,r->hit.hub,r->hit.hub,r->hit.hub,r->hit.hub,false,false,
-                    !r->known,!r->known,!r->known,!r->known
-                };
-                set_put(fcinfo,out,td,v,nl);
-                if(!r->hit.hub)pfree(DatumGetPointer(v[1]));
-            }
-        }
-    }
-    lp_vec_free(&col.rows);
-    lp_idmap_free(col.by_entity);
-    MemoryContextDelete(col.ctx);
-    if(witnesses)pfree(witnesses);
-    pfree(ids);pfree(required);
-    return (Datum)0;
 }

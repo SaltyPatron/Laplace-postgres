@@ -258,7 +258,9 @@ void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk,
             Relation parent=lp_pg_read_parent(target,&column,selected,lengthof(selected));
             walk.id=get_attnum(target,"entity");walk.path=get_attnum(target,"path");walk.mask=get_attnum(target,"mask");
             /* The top four bits carry GIN kind flags. A larger cap must take
-             * the exact scan, never wrap into a smaller posting count. */
+             * the exact scan, never wrap into a smaller posting count.
+             * Never prune by entity tier here: nested witness trunks may carry
+             * independent tier metadata and must not hide provenance. */
             uint64 h_cap=cap>=0 && (uint64)cap<((UINT64_C(1)<<60)-1)?((UINT64_C(3)<<60)|((uint64)cap+1)):0;
             lp_pg_gin_scan_container_rows(parent,column,walk.keys,3,NULL,false,0,NULL,(lp_mask256){0},false,h_cap,-1,-1,held_first,&walk);
             table_close(parent,NoLock);
@@ -384,8 +386,8 @@ static void held_file_emit(const PgHeldFileHit *hit, void *context){
 PG_FUNCTION_INFO_V1(laplace_held_files);
 Datum laplace_held_files(PG_FUNCTION_ARGS)
 {
-    if(PG_ARGISNULL(0))PG_RETURN_NULL();
     TupleDesc descriptor;Tuplestorestate *output=set_begin(fcinfo,"laplace_held_files",&descriptor);
+    if(PG_ARGISNULL(0))PG_RETURN_NULL();
     int count;lp_id *ids=ids_of(PG_GETARG_ARRAYTYPE_P(0),&count);
     int64 cap=PG_ARGISNULL(2)?-1:PG_GETARG_INT64(2),most=PG_ARGISNULL(3)?PG_INT64_MAX:PG_GETARG_INT64(3);
     if(cap<-1 || most<1)

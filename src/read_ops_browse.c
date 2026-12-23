@@ -84,24 +84,34 @@ static void browse_merge_mask(BrowsePage *page, BrowsePage *pending,
     int16 *tiers = palloc_array(int16, n);
     for (size_t i = 0; i < n; i++) ids[i] = pending->v[i].id;
     lp_pg_lookup_entity_tiers(ids, n, tiers);
-    lp_idmap_clear(standings);
-    lp_pg_lookup_standings(ids, n, standings);
+    size_t keep = 0;
+    size_t *keep_idx = palloc_array(size_t, n);
     for (size_t i = 0; i < n; i++) {
-        BrowseCand bc = pending->v[i];
-        bc.tier = Max(tiers[i], 0);
-        if (!browse_tier_ok(filter, bc.tier)) continue;
-        (*total)++;
-        const PgStandingEntry *se = lp_idmap_lookup(standings, &bc.id);
-        if (se && se->present) {
-            bc.has_standing = true;
-            bc.rating = se->rating;
-            bc.deviation = se->deviation;
-            bc.confidence = lp_pg_ro_standing_confidence(se->rating, se->deviation);
-            bc.matches = se->matches;
-        }
-        lp_push(page, bc);
+        int16 t = Max(tiers[i], 0);
+        if (!browse_tier_ok(filter, t)) continue;
+        ids[keep] = pending->v[i].id;
+        keep_idx[keep++] = i;
     }
-    pfree(tiers); pfree(ids);
+    if (keep) {
+        lp_idmap_clear(standings);
+        lp_pg_lookup_standings(ids, keep, standings);
+        for (size_t k = 0; k < keep; k++) {
+            size_t i = keep_idx[k];
+            BrowseCand bc = pending->v[i];
+            bc.tier = Max(tiers[i], 0);
+            (*total)++;
+            const PgStandingEntry *se = lp_idmap_lookup(standings, &bc.id);
+            if (se && se->present) {
+                bc.has_standing = true;
+                bc.rating = se->rating;
+                bc.deviation = se->deviation;
+                bc.confidence = lp_pg_ro_standing_confidence(se->rating, se->deviation);
+                bc.matches = se->matches;
+            }
+            lp_push(page, bc);
+        }
+    }
+    pfree(keep_idx); pfree(tiers); pfree(ids);
     pending->n = 0;
     if (page->n > 1) lp_sort(page->v, page->n, sizeof(BrowseCand), cmp_browse_cand);
     page->n = Min(page->n, need);
@@ -197,8 +207,19 @@ static void browse_discover_holders(lp_idmap *cands, const BrowseFilter *filter)
     }
     /* One union, one visit per holder. Pagination is applied to the sorted
      * qualified set and cannot affect which paths enter it. */
+    int16 floor = -1, ceil = -1;
+    if (filter->has_tiers) {
+        int16 min_t = 256;
+        for (int t = 0; t <= 255; t++) {
+            if (filter->want_tier[t]) { min_t = (int16)t; break; }
+        }
+        if (min_t <= 255) {
+            floor = min_t > 0 ? (int16)(min_t - 1) : -1;
+            ceil = filter->max_tier_filter;
+        }
+    }
     BrowseHolderCollect hc = {cands, filter};
-    lp_pg_holders_direct(ids, (int)n, NULL, 0, false, -1, -1, 3, 0, 0, browse_holder_hit, &hc);
+    lp_pg_holders_direct(ids, (int)n, NULL, 0, false, floor, ceil, 3, 0, 0, browse_holder_hit, &hc);
     pfree(ids);
 }
 

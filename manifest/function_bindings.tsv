@@ -102,6 +102,7 @@ laplace_hilbert_ranges	false
 laplace_hilbert_ranges_flat	false
 laplace_hilbert4	false
 laplace_holder_counts	false
+laplace_forward_holders	false
 laplace_holders	false
 laplace_holders_with_standings	false
 laplace_id	false

@@ -51,13 +51,12 @@ void lp_pg_lookup_witnesses(const lp_id *ids, size_t count, bool lineage, lp_pg_
     Snapshot snap = GetActiveSnapshot();
     size_t array_ids = Min((MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id), (size_t)65536u);
 
-    for (size_t begin = 0; begin < nuniq;) {
+    for (size_t pbegin = 0; pbegin < nuniq;) {
         CHECK_FOR_INTERRUPTS();
-        size_t end = begin + 1;
-        while (end < nuniq && keys[end].partition == keys[begin].partition) end++;
-        if (end - begin > array_ids) end = begin + array_ids;
+        size_t pend = pbegin + 1;
+        while (pend < nuniq && keys[pend].partition == keys[pbegin].partition) pend++;
 
-        Oid partOid = keys[begin].partition;
+        Oid partOid = keys[pbegin].partition;
         Oid auxOid = InvalidOid;
         for (int p = 0; p < nparts; p++) if (parts[p] == partOid) { auxOid = aux[p]; break; }
         if (!OidIsValid(auxOid))
@@ -65,29 +64,36 @@ void lp_pg_lookup_witnesses(const lp_id *ids, size_t count, bool lineage, lp_pg_
         Relation part = table_open(partOid, AccessShareLock);
         Relation idx = index_open(auxOid, AccessShareLock);
         AttrNumber ac = get_attnum(partOid, "claim"), al = get_attnum(partOid, "lineage"), at = get_attnum(partOid, "trust");
-
-        Datum *vals = palloc((Size)(end - begin) * sizeof(Datum));
-        for (size_t i = begin; i < end; i++) vals[i - begin] = PointerGetDatum(&keys[i].id);
-        ArrayType *wanted = construct_array(vals, (int)(end - begin), native_id, sizeof(lp_id), false, TYPALIGN_CHAR);
-        pfree(vals);
-
         Oid eq_op = get_opfamily_member(idx->rd_opfamily[0], native_id, native_id, BTEqualStrategyNumber);
-        ScanKeyData sk;
-        ScanKeyEntryInitialize(&sk, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
-            idx->rd_indcollation[0], get_opcode(eq_op), PointerGetDatum(wanted));
+        RegProcedure eq_fn = get_opcode(eq_op);
         IndexScanDesc scan = index_beginscan(part, idx, snap, NULL, 1, 0);
-        index_rescan(scan, &sk, 1, NULL, 0);
         TupleTableSlot *slot = table_slot_create(part, NULL);
-        while (index_getnext_slot(scan, ForwardScanDirection, slot)) {
+
+        for (size_t begin = pbegin; begin < pend;) {
             CHECK_FOR_INTERRUPTS();
-            WitnessPick reg;
-            witness_read_slot(slot, ac, al, at, &reg);
-            visit(&reg.id, (lineage && reg.has_lineage) ? &reg.lineage : NULL, reg.trust, context);
-            ExecClearTuple(slot);
+            size_t end = Min(begin + array_ids, pend);
+            Datum *vals = palloc((Size)(end - begin) * sizeof(Datum));
+            for (size_t i = begin; i < end; i++) vals[i - begin] = PointerGetDatum(&keys[i].id);
+            ArrayType *wanted = construct_array(vals, (int)(end - begin), native_id, sizeof(lp_id), false, TYPALIGN_CHAR);
+            pfree(vals);
+
+            ScanKeyData sk;
+            ScanKeyEntryInitialize(&sk, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
+                idx->rd_indcollation[0], eq_fn, PointerGetDatum(wanted));
+            index_rescan(scan, &sk, 1, NULL, 0);
+            while (index_getnext_slot(scan, ForwardScanDirection, slot)) {
+                CHECK_FOR_INTERRUPTS();
+                WitnessPick reg;
+                witness_read_slot(slot, ac, al, at, &reg);
+                visit(&reg.id, (lineage && reg.has_lineage) ? &reg.lineage : NULL, reg.trust, context);
+                ExecClearTuple(slot);
+            }
+            pfree(wanted);
+            begin = end;
         }
-        ExecDropSingleTupleTableSlot(slot); index_endscan(scan); pfree(wanted);
+        ExecDropSingleTupleTableSlot(slot); index_endscan(scan);
         index_close(idx, NoLock); table_close(part, NoLock);
-        begin = end;
+        pbegin = pend;
     }
     pfree(keys);
 }
