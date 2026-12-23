@@ -18,11 +18,28 @@ typedef struct {
     bool vm_all_vis;
     IndexFetchTableData *fetch;
     TupleTableSlot *slot;
+} PostingVis;
+
+typedef struct {
+    PostingVis *vis;
     Pending *pending;
     size_t next;
     int64 count;
     int64 limit;
 } PostingCount;
+
+#define LP_VM_MAPSIZE (BLCKSZ - MAXALIGN(SizeOfPageHeaderData))
+#define LP_VM_BLOCKS_PER_BYTE (BITS_PER_BYTE / BITS_PER_HEAPBLOCK)
+#define LP_VM_BLOCKS_PER_PAGE ((BlockNumber)(LP_VM_MAPSIZE * LP_VM_BLOCKS_PER_BYTE))
+
+static void posting_vis_end(PostingVis *vis)
+{
+    if (vis->slot) { ExecDropSingleTupleTableSlot(vis->slot); vis->slot = NULL; }
+    if (vis->fetch) { table_index_fetch_end(vis->fetch); vis->fetch = NULL; }
+    if (BufferIsValid(vis->vm)) { ReleaseBuffer(vis->vm); vis->vm = InvalidBuffer; }
+    vis->vm_blk = InvalidBlockNumber;
+    vis->vm_all_vis = false;
+}
 
 static int tid_order(const void *a, const void *b)
 {
@@ -66,22 +83,104 @@ static bool pending_members(GinState *gin, int col, lp_idmap *wanted, Pending *e
     return true;
 }
 
-static inline bool posting_visible(PostingCount *c, ItemPointer tid)
+static inline bool posting_visible(PostingVis *vis, ItemPointer tid)
 {
     BlockNumber blk = ItemPointerGetBlockNumber(tid);
-    if (blk != c->vm_blk) {
-        c->vm_blk = blk;
-        c->vm_all_vis = VM_ALL_VISIBLE(c->table, blk, &c->vm);
+    if (blk != vis->vm_blk) {
+        vis->vm_blk = blk;
+        vis->vm_all_vis = VM_ALL_VISIBLE(vis->table, blk, &vis->vm);
     }
-    if (c->vm_all_vis) return true;
-    if (!c->fetch) {
-        c->fetch = table_index_fetch_begin(c->table);
-        c->slot = table_slot_create(c->table, NULL);
+    if (vis->vm_all_vis) return true;
+    if (!vis->fetch) {
+        vis->fetch = table_index_fetch_begin(vis->table);
+        vis->slot = table_slot_create(vis->table, NULL);
     }
     bool call_again = false;
-    bool ok = table_index_fetch_tuple(c->fetch, tid, c->snap, c->slot, &call_again, NULL);
-    if (ok) ExecClearTuple(c->slot);
+    bool ok = table_index_fetch_tuple(vis->fetch, tid, vis->snap, vis->slot, &call_again, NULL);
+    if (ok) ExecClearTuple(vis->slot);
     return ok;
+}
+
+/* Exact MVCC proof that every heap block in [lo_blk, hi_blk] has
+ * VISIBILITYMAP_ALL_VISIBLE set. Bounded to one VM page span so sparse keys
+ * never scan wide VM ranges; any unverified or non-all-visible block falls
+ * back to per-TID verification. */
+static bool vm_range_all_visible(PostingVis *vis, BlockNumber lo_blk, BlockNumber hi_blk)
+{
+    if (hi_blk < lo_blk || (hi_blk - lo_blk) > LP_VM_BLOCKS_PER_PAGE)
+        return false;
+    vis->vm_blk = InvalidBlockNumber;
+    vis->vm_all_vis = false;
+    BlockNumber cur = lo_blk;
+    while (cur <= hi_blk) {
+        uint8 st = visibilitymap_get_status(vis->table, cur, &vis->vm);
+        if (!(st & VISIBILITYMAP_ALL_VISIBLE) || !BufferIsValid(vis->vm))
+            return false;
+        BlockNumber page_idx = cur / LP_VM_BLOCKS_PER_PAGE;
+        BlockNumber page_end = (page_idx + 1) * LP_VM_BLOCKS_PER_PAGE - 1;
+        if (page_end < cur) page_end = InvalidBlockNumber - 1;
+        BlockNumber seg_hi = hi_blk < page_end ? hi_blk : page_end;
+        if (!visibilitymap_pin_ok(seg_hi, vis->vm))
+            return false;
+        const uint8 *map = (const uint8 *)PageGetContents(BufferGetPage(vis->vm));
+        uint32 rel_lo = cur % LP_VM_BLOCKS_PER_PAGE;
+        uint32 rel_hi = seg_hi % LP_VM_BLOCKS_PER_PAGE;
+        uint32 b_lo = rel_lo >> 2;
+        uint32 b_hi = rel_hi >> 2;
+        if (b_lo == b_hi) {
+            uint8 need = 0;
+            for (uint32 k = (rel_lo & 3u); k <= (rel_hi & 3u); k++)
+                need |= (uint8)(VISIBILITYMAP_ALL_VISIBLE << (k * BITS_PER_HEAPBLOCK));
+            if ((map[b_lo] & need) != need) return false;
+        } else {
+            uint8 need_lo = 0;
+            for (uint32 k = (rel_lo & 3u); k < 4u; k++)
+                need_lo |= (uint8)(VISIBILITYMAP_ALL_VISIBLE << (k * BITS_PER_HEAPBLOCK));
+            if ((map[b_lo] & need_lo) != need_lo) return false;
+            uint32 b = b_lo + 1u;
+            while (b + 8u <= b_hi) {
+                uint64 w;
+                memcpy(&w, map + b, sizeof(w));
+                if ((w & UINT64_C(0x5555555555555555)) != UINT64_C(0x5555555555555555))
+                    return false;
+                b += 8u;
+            }
+            while (b < b_hi) {
+                if ((map[b] & 0x55u) != 0x55u) return false;
+                b++;
+            }
+            uint8 need_hi = 0;
+            for (uint32 k = 0; k <= (rel_hi & 3u); k++)
+                need_hi |= (uint8)(VISIBILITYMAP_ALL_VISIBLE << (k * BITS_PER_HEAPBLOCK));
+            if ((map[b_hi] & need_hi) != need_hi) return false;
+        }
+        if (seg_hi == hi_blk) break;
+        cur = seg_hi + 1;
+    }
+    return true;
+}
+
+/* Exact item count of a compressed GIN posting-tree leaf page without
+ * allocating or unpacking TIDs: each GinPostingList segment stores its
+ * unpacked first TID followed by varbyte-encoded deltas whose terminating
+ * byte has high bit 0. */
+static int64 gin_compressed_leaf_count(Page page, ItemPointerData *first_out)
+{
+    GinPostingList *seg = GinDataLeafPageGetPostingList(page);
+    Size size = GinDataLeafPageGetPostingListSize(page);
+    GinPostingList *end = (GinPostingList *)((char *)seg + size);
+    if (seg >= end) return 0;
+    *first_out = seg->first;
+    int64 items = 0;
+    while (seg < end) {
+        items++;
+        const unsigned char *p = seg->bytes;
+        uint16 nb = seg->nbytes;
+        for (uint16 j = 0; j < nb; j++)
+            items += ((p[j] & 0x80u) == 0);
+        seg = GinNextPostingListSegment(seg);
+    }
+    return items;
 }
 
 static void merge_postings(PostingCount *c, ItemPointer items, int n)
@@ -90,19 +189,19 @@ static void merge_postings(PostingCount *c, ItemPointer items, int n)
     for (int i=0;i<n;i++) {
         while (c->next<p->n && ginCompareItemPointers(p->v+c->next,items+i)<=0) {
             ItemPointer tid=p->v+c->next++;
-            if (!ItemPointerEquals(tid,items+i) && posting_visible(c,tid)) {
+            if (!ItemPointerEquals(tid,items+i) && posting_visible(c->vis,tid)) {
                 c->count++;
                 if (c->limit>0 && c->count>=c->limit) return;
             }
         }
-        if (posting_visible(c,items+i)) {
+        if (posting_visible(c->vis,items+i)) {
             c->count++;
             if (c->limit>0 && c->count>=c->limit) return;
         }
     }
 }
 
-static int64 count_postings_capped(GinState *gin, int col, Relation table, Snapshot snap,
+static int64 count_postings_capped(GinState *gin, int col, PostingVis *vis,
                                    const lp_id *id, Pending *pending, int64 limit)
 {
     if (pending->n>1) {
@@ -114,8 +213,7 @@ static int64 count_postings_capped(GinState *gin, int col, Relation table, Snaps
         }
         pending->n=unique;
     }
-    PostingCount count={.table=table,.snap=snap,.vm=InvalidBuffer,.vm_blk=InvalidBlockNumber,
-                        .vm_all_vis=false,.pending=pending,.limit=limit};
+    PostingCount count={.vis=vis,.pending=pending,.limit=limit};
     Datum key=lp_pg_gin_path_member_key(id);
     GinBtreeData entry;
     ginPrepareEntryScan(&entry,(OffsetNumber)col,key,GIN_CAT_NORM_KEY,gin);
@@ -147,6 +245,31 @@ static int64 count_postings_capped(GinState *gin, int col, Relation table, Snaps
         for (;;) {
             CHECK_FOR_INTERRUPTS();
             Page page=BufferGetPage(buf);
+            if (!GinPageIsDeleted(page) && GinPageIsCompressed(page) && !GinPageRightMost(page)) {
+                ItemPointerData first_tid;
+                int64 page_items=gin_compressed_leaf_count(page,&first_tid);
+                if (page_items==0) {
+                    buf=ginStepRight(buf,gin->index,GIN_SHARE);
+                    continue;
+                }
+                ItemPointer rb=GinDataPageGetRightBound(page);
+                BlockNumber lo_blk=GinItemPointerGetBlockNumber(&first_tid);
+                BlockNumber hi_blk=GinItemPointerGetBlockNumber(rb);
+                bool after_last=ItemPointerIsMin(&last) || ginCompareItemPointers(&first_tid,&last)>0;
+                bool pending_disjoint=(count.next>=pending->n) ||
+                                      (ginCompareItemPointers(pending->v+count.next,rb)>0);
+                if (after_last && pending_disjoint && hi_blk!=InvalidBlockNumber &&
+                    vm_range_all_visible(vis,lo_blk,hi_blk)) {
+                    last=*rb;
+                    if (count.limit>0 && count.count+page_items>=count.limit) {
+                        count.count=count.limit;
+                        break;
+                    }
+                    count.count+=page_items;
+                    buf=ginStepRight(buf,gin->index,GIN_SHARE);
+                    continue;
+                }
+            }
             n=0;
             items=GinPageIsDeleted(page)?NULL:GinDataLeafPageGetItems(page,&n,last);
             if (items) {
@@ -165,17 +288,14 @@ static int64 count_postings_capped(GinState *gin, int col, Relation table, Snaps
         UnlockReleaseBuffer(buf);
     }
     while (count.next<pending->n && !(count.limit>0 && count.count>=count.limit))
-        if (posting_visible(&count,pending->v+count.next++)) count.count++;
-    if (count.slot) ExecDropSingleTupleTableSlot(count.slot);
-    if (count.fetch) table_index_fetch_end(count.fetch);
-    if (BufferIsValid(count.vm)) ReleaseBuffer(count.vm);
+        if (posting_visible(vis,pending->v+count.next++)) count.count++;
     return count.count;
 }
 
-static int64 count_postings(GinState *gin, int col, Relation table, Snapshot snap,
+static int64 count_postings(GinState *gin, int col, PostingVis *vis,
                             const lp_id *id, Pending *pending)
 {
-    return count_postings_capped(gin, col, table, snap, id, pending, 0);
+    return count_postings_capped(gin, col, vis, id, pending, 0);
 }
 
 static int64 recheck_bitmap(Relation table, AttrNumber path, TIDBitmap *bitmap,
@@ -292,7 +412,7 @@ int64 lp_pg_member_counts(Oid phys_oid, const lp_id *ids,
         AttrNumber path=get_attnum(part,"path");
         int col=0;
         Oid operation=InvalidOid;
-        Relation index=lp_pg_gin_part_index(phys_oid,table,path,array_type,7,NIL,false,p,&col,&operation);
+        Relation index=lp_pg_gin_part_index(phys_oid,table,path,array_type,7,NIL,false,p,&col,&operation,NULL);
         int64 pending=0;
         if (RelationGetNumberOfBlocks(index)>GIN_METAPAGE_BLKNO) {
             Buffer mbuf=ReadBuffer(index,GIN_METAPAGE_BLKNO);
@@ -316,16 +436,18 @@ int64 lp_pg_member_counts(Oid phys_oid, const lp_id *ids,
                 ScanKeyEntryInitialize(&key,0,col,7,array_type,index->rd_indcollation[col-1],operation,(Datum)0);
             }
             int64 *here=palloc0_array(int64,nu ? nu : 1);
+            PostingVis vis={.table=table,.snap=snap,.vm=InvalidBuffer,.vm_blk=InvalidBlockNumber};
             for (int i=0;i<nu;i++) {
                 /* Tier belongs to a physicality path. A single observed tier
                  * is not a global bound on other uses of this identity. */
-                here[i]=direct ? count_postings(&gin,col,table,snap,ids+i,entries+lp_idmap_find(wanted,ids+i))
+                here[i]=direct ? count_postings(&gin,col,&vis,ids+i,entries+lp_idmap_find(wanted,ids+i))
                                : count_members(table,path,scan,&key,element,ids+i,1);
                 df[i]+=here[i];
             }
             for (int i=0;i<nv;i++)
-                variant_df[i]+=direct ? count_postings(&gin,col,table,snap,variants+i,entries+lp_idmap_find(wanted,variants+i))
+                variant_df[i]+=direct ? count_postings(&gin,col,&vis,variants+i,entries+lp_idmap_find(wanted,variants+i))
                                       : count_members(table,path,scan,&key,element,variants+i,1);
+            posting_vis_end(&vis);
             for (size_t i=0;i<nkeys;i++) lp_vec_free(entries+i);
             pfree(entries);
             for (int i=0;i<npairs;i++) {
@@ -382,18 +504,19 @@ void lp_pg_pre_retire_obs_hubs(Oid phys_oid, lp_idmap *wanted, int64 cap,
         AttrNumber path=get_attnum(part,"path");
         int col=0;
         Oid operation=InvalidOid;
-        Relation index=lp_pg_gin_part_index(phys_oid,table,path,array_type,7,NIL,false,p,&col,&operation);
+        Relation index=lp_pg_gin_part_index(phys_oid,table,path,array_type,7,NIL,false,p,&col,&operation,NULL);
         GinState gin;
         initGinState(&gin,index);
         Pending *entries=palloc0_array(Pending,nkeys);
         if (pending_members(&gin,col,wanted,entries)) {
+            PostingVis vis={.table=table,.snap=snap,.vm=InvalidBuffer,.vm_blk=InvalidBlockNumber};
             for (size_t i=0;i<nkeys;i++) {
                 HolderKey *hk=lp_idmap_at(wanted,i);
                 if (hk->held[0]>(uint64)cap) continue;
                 int64 target=cap+1+(int64)hk->held[1];
                 int64 rem=target-seen[i];
                 if (rem<=0) continue;
-                seen[i]+=count_postings_capped(&gin,col,table,snap,keys+i,entries+i,rem);
+                seen[i]+=count_postings_capped(&gin,col,&vis,keys+i,entries+i,rem);
                 if (seen[i]>=target) {
                     hk->held[0]=(uint64)cap+1;
                     (*saturated_out)++;
@@ -401,6 +524,7 @@ void lp_pg_pre_retire_obs_hubs(Oid phys_oid, lp_idmap *wanted, int64 cap,
                     active--;
                 }
             }
+            posting_vis_end(&vis);
         }
         for (size_t i=0;i<nkeys;i++) lp_vec_free(entries+i);
         pfree(entries);

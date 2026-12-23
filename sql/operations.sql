@@ -213,6 +213,7 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_schema_indexes() RETURNS void
     AS $$
 DECLARE
   path_index regclass;
+  part_name text;
 BEGIN
   IF NOT EXISTS (
     SELECT 1
@@ -268,7 +269,7 @@ BEGIN
     WHERE indexrelid = pg_catalog.to_regclass('@extschema@.entity_mask')
       AND indrelid = '@extschema@.entity'::regclass AND indisvalid AND indisready AND indislive
   ) THEN
-    CREATE INDEX entity_mask ON @extschema@.entity USING gin (mask @extschema@.laplace_mask_ops) WITH (gin_pending_list_limit = 32768);
+    CREATE INDEX entity_mask ON @extschema@.entity USING gin (mask @extschema@.laplace_mask_ops);
   END IF;
   IF EXISTS (
     SELECT 1
@@ -282,37 +283,66 @@ BEGIN
   ) THEN
     DROP INDEX @extschema@.physicality_paths;
   END IF;
-  -- Keep physicality GIN pending lists aligned with entity_mask (32 MiB):
-  -- large enough to avoid mid-wave ginInsertCleanup exclusive-lock staircases
-  -- across 8-16 parallel ingest writers while remaining bounded for live reads
-  -- (and flushed to 0 pending pages by source-end GIN maintenance).
+  -- Leave gin_pending_list_limit unset on GIN leaf indexes so serving sessions
+  -- inherit PostgreSQL's small default while bulk ingest lanes raise their
+  -- session GUC proportionally to maintenance_work_mem and drain pending lists
+  -- in parallel per index at publication (eliminating mid-wave barrier stalls).
   IF NOT EXISTS (
     SELECT 1 FROM pg_catalog.pg_index
     WHERE indexrelid = pg_catalog.to_regclass('@extschema@.physicality_paths')
       AND indrelid = '@extschema@.physicality'::regclass AND indisvalid AND indisready AND indislive
   ) THEN
-    CREATE INDEX physicality_paths ON @extschema@.physicality USING gin (path @extschema@.laplace_path_ops, mask @extschema@.laplace_mask256_ops) WITH (gin_pending_list_limit = 32768);
+    CREATE INDEX physicality_paths ON @extschema@.physicality USING gin (path @extschema@.laplace_path_ops, mask @extschema@.laplace_mask256_ops);
   END IF;
-  IF NOT EXISTS (
-    SELECT 1 FROM pg_catalog.pg_index
-    WHERE indexrelid = pg_catalog.to_regclass('@extschema@.physicality_assertions')
-      AND indrelid = '@extschema@.physicality'::regclass AND indisvalid AND indisready AND indislive
-  ) THEN
-    CREATE INDEX physicality_assertions ON @extschema@.physicality USING gin (path @extschema@.laplace_path_ops)
-      WITH (gin_pending_list_limit = 32768) WHERE @extschema@.laplace_path_has_roles(path,6::smallint);
+  -- Partial assertion indexes belong only on low tiers (t1..t4) where asserted
+  -- paths are sparse (<5-25%). Tiers t5..t8plus are 75-98% asserted records,
+  -- files, and trunks, so a second GIN index there duplicates physicality_paths
+  -- (~17 GB / 2x GIN WAL) for zero selectivity gain; frontier_gin.c uses
+  -- physicality_paths + lp_pg_path_has_roles(path, 6) qualification there.
+  IF pg_catalog.to_regclass('@extschema@.physicality_assertions') IS NOT NULL THEN
+    IF EXISTS (
+      SELECT 1 FROM pg_catalog.pg_depend d
+      JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid
+      WHERE d.classid = 'pg_catalog.pg_class'::regclass
+        AND d.objid = '@extschema@.physicality_assertions'::regclass
+        AND d.refclassid = 'pg_catalog.pg_extension'::regclass
+        AND d.deptype = 'e' AND e.extname = 'laplace'
+    ) THEN
+      ALTER EXTENSION laplace DROP INDEX @extschema@.physicality_assertions;
+    END IF;
+    DROP INDEX @extschema@.physicality_assertions;
   END IF;
-  -- Only leaf indexes store postings and support ALTER INDEX SET.
-  -- Reconcile legacy 4 MiB / 256 MiB leaf settings to 32 MiB.
-  FOR path_index IN
-    SELECT t.relid
-    FROM (VALUES ('@extschema@.physicality_paths'::regclass),
-                 ('@extschema@.physicality_assertions'::regclass)) AS roots(idx)
-    CROSS JOIN LATERAL pg_catalog.pg_partition_tree(roots.idx) t
-    JOIN pg_catalog.pg_class c ON c.oid = t.relid
-    WHERE t.isleaf AND (c.reloptions @> ARRAY['gin_pending_list_limit=262144'] OR c.reloptions @> ARRAY['gin_pending_list_limit=4096'])
-    ORDER BY t.level, t.relid
+  FOR part_name IN
+    SELECT unnest(ARRAY['physicality_t1', 'physicality_t2', 'physicality_t3', 'physicality_t4'])
   LOOP
-    EXECUTE pg_catalog.format('ALTER INDEX %s SET (gin_pending_list_limit = 32768)', path_index);
+    IF pg_catalog.to_regclass('@extschema@.' || part_name) IS NOT NULL
+       AND NOT EXISTS (
+         SELECT 1 FROM pg_catalog.pg_index
+         WHERE indexrelid = pg_catalog.to_regclass('@extschema@.' || part_name || '_assertions')
+           AND indrelid = ('@extschema@.' || part_name)::regclass
+           AND indisvalid AND indisready AND indislive
+       ) THEN
+      EXECUTE pg_catalog.format(
+        'CREATE INDEX %I ON %I.%I USING gin (path @extschema@.laplace_path_ops) WHERE @extschema@.laplace_path_has_roles(path, 6::smallint)',
+        part_name || '_assertions', '@extschema@', part_name);
+    END IF;
+  END LOOP;
+  -- Only leaf indexes store postings and support ALTER INDEX RESET.
+  -- Clear legacy hardcoded reloption overrides so session gin_pending_list_limit applies.
+  FOR path_index IN
+    SELECT ix.indexrelid
+    FROM pg_catalog.pg_inherits h
+    JOIN pg_catalog.pg_index ix ON ix.indrelid = h.inhrelid
+    JOIN pg_catalog.pg_class c ON c.oid = ix.indexrelid
+    JOIN pg_catalog.pg_am am ON am.oid = c.relam
+    WHERE h.inhparent IN ('@extschema@.entity'::regclass, '@extschema@.physicality'::regclass)
+      AND am.amname = 'gin'
+      AND (c.reloptions @> ARRAY['gin_pending_list_limit=262144']
+        OR c.reloptions @> ARRAY['gin_pending_list_limit=32768']
+        OR c.reloptions @> ARRAY['gin_pending_list_limit=4096'])
+    ORDER BY ix.indexrelid
+  LOOP
+    EXECUTE pg_catalog.format('ALTER INDEX %s RESET (gin_pending_list_limit)', path_index);
   END LOOP;
   -- kind.file is bit 3 in manifest/slots/kind.tsv. Page in ID order without
   -- expanding every file posting or inspecting unrelated structure rows.

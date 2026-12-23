@@ -209,11 +209,11 @@ BEGIN
     cl_tmp := pg_temp.put_node(ARRAY[w_eng, w_name_rel, w_english], c_mask);
     INSERT INTO consensus(claim, rating, deviation, volatility, matches) VALUES (cl_tmp, 1900.0, 40.0, 0.06, 2) ON CONFLICT DO NOTHING;
 
-    -- Attest English content words in [word, eng, syn] so word-probe detects English definitions
-    PERFORM pg_temp.put_node(ARRAY[w_kw1, w_eng, w_syn], t_mask_l);
-    PERFORM pg_temp.put_node(ARRAY[w_kw2, w_eng, w_syn], t_mask_l);
-    PERFORM pg_temp.put_node(ARRAY[w_kw_fr1, w_fra, w_syn], t_mask_l);
-    PERFORM pg_temp.put_node(ARRAY[w_kw_fr2, w_fra, w_syn], t_mask_l);
+    -- Attest explicit language claims on definitions (b4b120b: language is an attested property, not inferred from constituent co-occurrence)
+    cl_tmp := pg_temp.put_node(ARRAY[w_def_en, w_lang_rel, w_eng], c_mask);
+    INSERT INTO consensus(claim, rating, deviation, volatility, matches) VALUES (cl_tmp, 1900.0, 40.0, 0.06, 2) ON CONFLICT DO NOTHING;
+    cl_tmp := pg_temp.put_node(ARRAY[w_def_fr, w_lang_rel, w_fra], c_mask);
+    INSERT INTO consensus(claim, rating, deviation, volatility, matches) VALUES (cl_tmp, 1900.0, 40.0, 0.06, 2) ON CONFLICT DO NOTHING;
 
     -- Senses and definitions on topic & synset i999991
     cl_tmp := pg_temp.put_node(ARRAY[w_topic, w_ls_rel, w_sense_en], c_mask);
@@ -354,7 +354,7 @@ BEGIN
   IF w_lex_sense IS DISTINCT FROM laplace_text_id('lexical sense') THEN
     RAISE EXCEPTION 'test setup mismatch for lexical sense ID';
   END IF;
-  w_lex_sense_node := pg_temp.put_node(ARRAY[w_lex_word, w_en, w_lex_synset]);
+  w_lex_sense_node := pg_temp.put_node(ARRAY[w_lex_word, pg_temp.put_text('eng'), w_lex_synset], laplace_mask_slot('kind', 'tuple'));
 
   cl_lex_direct := pg_temp.put_node(ARRAY[w_lex_word, w_def, w_def_direct], c_mask);
   INSERT INTO consensus(claim, rating, deviation, volatility, matches)

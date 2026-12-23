@@ -62,6 +62,7 @@ static double measure(int shape, double shape_n, const double *a, size_t na, con
 typedef struct {
     Curves candidates;
     lp_idmap *seen;
+    lp_idmap *coord_cache;
     size_t measured, bytes, keep;
     int shape, npa;
     double shape_n, *pa;
@@ -72,19 +73,40 @@ static void rank_shapes(ShapeSelection *s){
     Curves *cv=&s->candidates;
     if (cv->n<=s->measured) return;
     MemoryContext old=MemoryContextSwitchTo(s->owner);
-    lp_idmap *coords=lp_idmap_sized(sizeof(PgCoord4));
-    for (size_t i=s->measured;i<cv->n;i++)
-        for (int j=0;j<cv->v[i].nv;j++) lp_idmap_put(coords,cv->v[i].v+j,NULL);
-    lp_pg_coords_load(coords);
+    if (!s->coord_cache) s->coord_cache=lp_idmap_sized(sizeof(PgCoord4));
+    /* Keep the persistent coordinate cache bounded so repeated flushes never
+     * refetch common constituents while staying within fixed memory. */
+    if (lp_idmap_count(s->coord_cache)>524288u) {
+        lp_idmap_free(s->coord_cache);
+        s->coord_cache=lp_idmap_sized(sizeof(PgCoord4));
+    }
+    lp_idmap *missing=lp_idmap_sized(sizeof(PgCoord4));
+    for (size_t i=s->measured;i<cv->n;i++) {
+        for (int j=0;j<cv->v[i].nv;j++) {
+            const lp_id *vid=cv->v[i].v+j;
+            if (lp_idmap_find(s->coord_cache,vid)<0)
+                lp_idmap_put(missing,vid,NULL);
+        }
+    }
+    if (lp_idmap_count(missing)>0) {
+        lp_pg_coords_load(missing);
+        size_t nm=lp_idmap_count(missing);
+        for (size_t i=0;i<nm;i++) {
+            const lp_id *vid=lp_idmap_key(missing,i);
+            const PgCoord4 *mc=lp_idmap_at(missing,i);
+            PgCoord4 *dst=lp_idmap_get(s->coord_cache,vid,NULL);
+            *dst=*mc;
+        }
+    }
+    lp_idmap_free(missing);
     double *b=curve_scratch(cv);
     for (size_t i=s->measured;i<cv->n;i++) {
         CHECK_FOR_INTERRUPTS();
         Curve *c=cv->v+i;
-        size_t nb=lp_pg_curve_points(coords,c->v,(size_t)c->nv,b);
+        size_t nb=lp_pg_curve_points(s->coord_cache,c->v,(size_t)c->nv,b);
         c->d=nb<2 ? INFINITY : measure(s->shape,s->shape_n,s->pa,(size_t)s->npa,b,nb);
     }
     pfree(b);
-    lp_idmap_free(coords);
     lp_sort(cv->v,cv->n,sizeof(Curve),by_distance);
     lp_idmap_free(s->seen);
     s->seen=lp_idmap_new();
@@ -208,6 +230,23 @@ static void couple_knn_path(const lp_id *id, Datum path, Datum mask, void *conte
     (void)mask;
     if (path) consider_shape(context,id,path);
 }
+static bool couple_bits_to_mask256(ArrayType *a, lp_mask256 *out){
+    lp_mask256_zero(out);
+    if (!a) return false;
+    Datum *v; bool *nulls; int c;
+    deconstruct_array(a, INT2OID, 2, true, TYPALIGN_SHORT, &v, &nulls, &c);
+    bool any = false;
+    for (int i = 0; i < c; i++) {
+        if (nulls[i])
+            ereport(ERROR,(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),errmsg("laplace_couple: mask bit array cannot contain nulls")));
+        int16 b = DatumGetInt16(v[i]);
+        if (b < 0 || b >= LP_MASK256_BITS)
+            ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_couple: mask bit %d out of range 0..255",(int)b)));
+        lp_mask256_set_bit(out, (uint32)b);
+        any = true;
+    }
+    return any;
+}
 PG_FUNCTION_INFO_V1(laplace_couple);
 Datum laplace_couple(PG_FUNCTION_ARGS){
     Field f = { fcinfo, NULL, NULL, InvalidOid }; f.ts = set_begin(fcinfo, "laplace_couple", &f.td);
@@ -230,6 +269,19 @@ Datum laplace_couple(PG_FUNCTION_ARGS){
     double k=PG_NARGS()>7 ? PG_GETARG_FLOAT8(7) : 2.0;
     if (!isfinite(k)) ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_couple: nonfinite k")));
     const lp_id *exclude=PG_NARGS()>8 && !PG_ARGISNULL(8) ? (const lp_id *)PG_GETARG_POINTER(8) : NULL;
+    bool has_min_tier = (PG_NARGS() > 9 && !PG_ARGISNULL(9));
+    int16 req_min_tier = has_min_tier ? PG_GETARG_INT16(9) : 0;
+    bool has_max_tier = (PG_NARGS() > 10 && !PG_ARGISNULL(10));
+    int16 req_max_tier = has_max_tier ? PG_GETARG_INT16(10) : 0;
+    if ((has_min_tier && req_min_tier < 0) || (has_max_tier && req_max_tier < 0) ||
+        (has_min_tier && has_max_tier && req_min_tier > req_max_tier))
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_couple: invalid tier range")));
+    lp_mask256 req_mask, forbid_mask;
+    lp_mask256_zero(&req_mask);
+    lp_mask256_zero(&forbid_mask);
+    bool has_req_mask = (PG_NARGS() > 11 && !PG_ARGISNULL(11)) ? couple_bits_to_mask256(PG_GETARG_ARRAYTYPE_P(11), &req_mask) : false;
+    bool has_forbid_mask = (PG_NARGS() > 12 && !PG_ARGISNULL(12)) ? couple_bits_to_mask256(PG_GETARG_ARRAYTYPE_P(12), &forbid_mask) : false;
+    bool has_mask_filter = has_req_mask || has_forbid_mask;
     if (!fan) PG_RETURN_NULL();
     /* Web 15.5: shared endpoint rank across directions. A higher degree
      * cannot invalidate already qualified strands. The legacy overloads
@@ -310,8 +362,15 @@ Datum laplace_couple(PG_FUNCTION_ARGS){
             ContainCollect cc={.f=&f,.orig_idx=g_orig,.group_n=gn,.selection=selection.npa>=2?&selection:NULL,
                 .witnesses=witnesses,.nwitnesses=nwitnesses,.exclude=exclude,
                 .owner=CurrentMemoryContext,.batch=cctx,.occ=occ,.nocc=nocc,.layout=layout,.projected=projected};
-            lp_pg_holders_direct(g_ids,gn,NULL,0,true,t,-1,2,0,0,couple_contain_hit,&cc);
-            flush_containers(&cc);
+            int16 c_floor = has_min_tier ? Max(t, (int16)(req_min_tier - 1)) : t;
+            int16 c_ceil = has_max_tier ? req_max_tier : -1;
+            if (!has_max_tier || c_floor < c_ceil) {
+                lp_pg_holders_masked_direct(g_ids,gn,NULL,0,true,c_floor,c_ceil,-1,2,
+                                            has_req_mask ? &req_mask : NULL,
+                                            has_forbid_mask ? &forbid_mask : NULL,
+                                            0,couple_contain_hit,&cc);
+                flush_containers(&cc);
+            }
             lp_vec_free(&cc.pending); lp_vec_free(&cc.ord);
         }
         if (cctx) MemoryContextDelete(cctx);
@@ -324,10 +383,14 @@ Datum laplace_couple(PG_FUNCTION_ARGS){
         if (fan>PG_INT32_MAX)
             ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("laplace_couple: GiST nomination count exceeds int32")));
         PgKnnHit *hits=palloc_array(PgKnnHit,(int)fan);
-        int16 knn_min=Max(max_occ_tier,3);
-        int16 knn_max=max_occ_tier==PG_INT16_MAX ? PG_INT16_MAX : max_occ_tier+1;
-        int nk=lp_pg_knn4d_scoped(cen,(int)fan,knn_min,max_occ_tier>=3,knn_max,
-                                  exclude,witnesses,nwitnesses,hits);
+        int16 knn_min = has_min_tier ? req_min_tier : Max(max_occ_tier, 3);
+        bool has_knn_max = has_max_tier || max_occ_tier >= 3;
+        int16 knn_max = has_max_tier ? req_max_tier : (max_occ_tier == PG_INT16_MAX ? PG_INT16_MAX : max_occ_tier + 1);
+        int nk = (!has_knn_max || knn_min <= knn_max)
+            ? lp_pg_knn4d_scoped_masked(cen, (int)fan, knn_min, has_knn_max, knn_max,
+                                        has_mask_filter, &req_mask, &forbid_mask,
+                                        exclude, witnesses, nwitnesses, hits)
+            : 0;
         if (nk>0) {
             lp_id *knn_ids=palloc_array(lp_id,nk);
             for (int i=0;i<nk;i++) {
@@ -346,6 +409,7 @@ Datum laplace_couple(PG_FUNCTION_ARGS){
         }
     }
     if (selection.pa) pfree(selection.pa);
+    lp_idmap_free(selection.coord_cache);
     lp_idmap_free(selection.seen);
     lp_vec_free(&selection.candidates);
     if (witnesses) pfree(witnesses);

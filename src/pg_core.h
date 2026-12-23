@@ -117,6 +117,7 @@ void lp_pg_walk_witnesses(ArrayType *roots,lp_pg_stored_path_visit visit,void *c
  * Only false entries are probed; missing stored IDs stay false. */
 void lp_pg_present(const lp_id *ids,size_t count,bool *present);
 void lp_pg_present_tiers(const lp_id *ids,const int16 *tiers,size_t count,bool *present);
+void lp_pg_present_physicality(const lp_id *ids,const int16 *tiers,size_t count,bool *present);
 
 typedef struct { Oid partition; lp_id id; int64 ordinal; } PresenceKey;
 typedef struct { Oid partition; ItemPointerData tuple; } CarrierLocation;
@@ -281,6 +282,9 @@ void lp_pg_read_attestation_pk(const lp_id *claims, int n, const lp_idmap *roots
 void lp_pg_read_attestation_pk_present(const lp_id *claims, int n, const lp_idmap *roots, PgAttrRows *out, lp_idmap *witnesses, lp_idmap *published);
 
 typedef struct { lp_id id; int16 tier; Datum coord; double distance; } PgKnnHit;
+int lp_pg_knn4d_scoped_masked(const double query[4], int k, int16 min_tier, bool has_max_tier, int16 max_tier,
+                              bool has_mask_filter, const lp_mask256 *req_mask, const lp_mask256 *forbid_mask,
+                              const lp_id *exclude_id, const lp_id *witnesses, int nwitnesses, PgKnnHit *out);
 int lp_pg_knn4d_scoped(const double query[4], int k, int16 min_tier, bool has_max_tier, int16 max_tier,
                        const lp_id *exclude_id, const lp_id *witnesses, int nwitnesses, PgKnnHit *out);
 int lp_pg_knn4d(const double query[4], int k, bool angular, int16 min_tier, bool has_max_tier, int16 max_tier, const lp_id *exclude_id, PgKnnHit *out, MemoryContext result_ctx);
@@ -298,6 +302,10 @@ void lp_pg_holders_direct(const lp_id *ids, int count, const lp_id *required, in
 void lp_pg_holders_bounded_direct(const lp_id *ids, int count, const lp_id *required, int nrequired,
                                   bool per_part, int16 floor, int16 ceil, int64 cap, int16 kinds,
                                   lp_mask bits, int16 endpoint, lp_pg_holder_visit visit, void *context);
+void lp_pg_holders_masked_direct(const lp_id *ids, int count, const lp_id *required, int nrequired,
+                                 bool per_part, int16 floor, int16 ceil, int64 cap, int16 kinds,
+                                 const lp_mask256 *req_mask, const lp_mask256 *forbid_mask,
+                                 int16 endpoint, lp_pg_holder_visit visit, void *context);
 void lp_pg_mark_holders_exist(const lp_id *ids, const int16 *tiers, size_t count,
                               bool *has_holder, bool *needs_fallback);
 

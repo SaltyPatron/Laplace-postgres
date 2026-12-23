@@ -5,12 +5,21 @@ SET client_min_messages = warning;
 -- The deployed database is shared: every statement runs in this rolled-back
 -- transaction, and no extension object is dropped, replaced or re-indexed.
 BEGIN;
--- The deployed assertion index is attached and valid on every canonical
--- partition, so a reader can nominate assertion parents.
+-- The deployed path index is attached and valid on every canonical partition,
+-- sparse low tiers (t1..t4) carry dedicated partial assertion indexes, and
+-- dense high tiers (t5..t8plus) avoid duplicating physicality_paths.
 DO $$ DECLARE expected bigint := (SELECT count(*) FROM pg_inherits WHERE inhparent='public.physicality'::regclass); BEGIN
  IF expected = 0 OR (SELECT count(*) FROM pg_index i JOIN pg_inherits h ON h.inhrelid=i.indexrelid
-     WHERE h.inhparent='public.physicality_assertions'::regclass AND i.indisvalid AND i.indisready) <> expected THEN
-  RAISE EXCEPTION 'the deployed assertion index is not valid on every canonical partition';
+     WHERE h.inhparent='public.physicality_paths'::regclass AND i.indisvalid AND i.indisready) <> expected THEN
+  RAISE EXCEPTION 'the deployed path index is not valid on every canonical partition';
+ END IF;
+ IF to_regclass('public.physicality_assertions') IS NOT NULL OR (
+     SELECT count(*) FROM pg_index i
+     JOIN pg_class c ON c.oid = i.indexrelid
+     WHERE c.relnamespace = 'public'::regnamespace
+       AND c.relname IN ('physicality_t1_assertions','physicality_t2_assertions','physicality_t3_assertions','physicality_t4_assertions')
+       AND i.indisvalid AND i.indisready) <> 4 THEN
+  RAISE EXCEPTION 'the deployed sparse assertion indexes do not match t1..t4';
  END IF;
  IF ARRAY[laplace_bank_bit('kind','claim'),laplace_bank_bit('kind','record'),
           laplace_bank_bit('kind','tuple'),laplace_bank_bit('kind','file')]

@@ -111,6 +111,7 @@ typedef struct {
 
 typedef struct {
     lp_id seat[2];
+    int16 tier;
     uint8_t side_mask; /* bit 0 = White is ours, bit 1 = Black is ours */
 } ChessPair;
 
@@ -122,6 +123,7 @@ typedef struct {
     lp_id eco_id;
     uint32_t date_rank;
     const char *date_str;
+    int16 tier;
     uint8_t has_date;
     uint8_t has_event;
     uint8_t has_eco;

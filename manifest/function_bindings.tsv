@@ -46,6 +46,7 @@ laplace_claims	false
 laplace_claims_each	false
 laplace_clean_partitions	false
 laplace_clean_pending_list	false
+laplace_pending_gin_indexes	false
 laplace_clean_stage	false
 laplace_code_symbols	false
 laplace_codepoint	false

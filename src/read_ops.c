@@ -273,7 +273,9 @@ void lp_pg_ro_strand_hit(const PgClaimHit *hit, void *context)
     lp_claim_parts claim;
     if (!lp_claim_decode(g.p, &claim)) { geo_free(&g); return; }
     bool outbound = lp_id_eq(&claim.subj, &c->anchors[idx]);
-    bool assignment = c->properties && lp_pg_local_step(c->properties, &claim, hit->mask, g.p, outbound);
+    bool assignment = c->properties &&
+        lp_pg_local_step(c->properties, &claim, hit->mask, g.p, outbound) &&
+        (!claim.has_relation || !lp_pg_route_lateral(c->properties, &claim.rel));
     geo_free(&g);
     lp_id ends[] = { claim.subj, claim.obj };
     int other = lp_tuple_other(ends, lengthof(ends), &c->anchors[idx]);

@@ -395,6 +395,48 @@ static void run_claims_query(ClaimRead *read,const lp_id *ids,int count,const lp
                 lp_pg_lookup_paths(lp_idmap_keys(read->parents),nwin,false,claim_fill_path,read);
             read->defer_path=false;
             rank_claim_window(read,false);
+        }else if(can_defer && read->each && n>1 && n<=64){
+            /* Defer path detoast/copy per distinct input key: each key retains
+             * only its top-fan standing winners before fetching paths once for
+             * the union, preserving exact multi-key membership and row order. */
+            lp_idmap *union_winners=lp_idmap_sized(sizeof(ClaimStanding));
+            PG_TRY();{
+                for(size_t u=0;u<n;u++){
+                    CHECK_FOR_INTERRUPTS();
+                    const lp_id *ukey=lp_idmap_key(read->wanted,u);
+                    const ClaimKey *part=lp_idmap_at(read->wanted,u);
+                    lp_idmap *single=lp_idmap_new();
+                    lp_idmap_put(single,ukey,NULL);
+                    read->defer_path=true;
+                    read->single_floor=part->floor;
+                    lp_pg_gin_scan_container_rows(paths,column,single,7,read->required,true,
+                        0,NULL,read->bits,false,0,(int16)part->floor,-1,claim_nominate,read);
+                    lp_idmap_free(single);
+                    rank_claim_window(read,true);
+                    size_t nw=lp_idmap_count(read->parents);
+                    for(size_t w=0;w<nw;w++){
+                        const lp_id *cid=lp_idmap_key(read->parents,w);
+                        const ClaimStanding *cs=lp_idmap_at(read->parents,w);
+                        bool fresh=false;
+                        ClaimStanding *dst=lp_idmap_get(union_winners,cid,&fresh);
+                        if(fresh) *dst=*cs;
+                    }
+                    lp_idmap_free(read->parents);
+                    read->parents=lp_idmap_sized(sizeof(ClaimStanding));
+                }
+                table_close(paths,NoLock);
+                lp_idmap_free(read->parents);
+                read->parents=union_winners;
+                union_winners=NULL;
+                size_t nwin=lp_idmap_count(read->parents);
+                if(nwin>0)
+                    lp_pg_lookup_paths(lp_idmap_keys(read->parents),nwin,false,claim_fill_path,read);
+                read->defer_path=false;
+                rank_claim_window(read,false);
+            }PG_CATCH();{
+                if(union_winners) lp_idmap_free(union_winners);
+                PG_RE_THROW();
+            }PG_END_TRY();
         }else{
             /* Endpoints also occur on non-claim paths. Intersect the mask
              * before heap access and recheck the visible carrier below. */
@@ -854,7 +896,7 @@ static void probe_holders(const lp_id *ids,const int16 *tiers,size_t count,
         AttrNumber a_path = get_attnum(part_oid, "path");
         int index_col = 0;
         Oid operation = InvalidOid;
-        Relation index = lp_pg_gin_container_index(table, a_path, array_type, 7, NIL, &index_col, &operation, NULL, NULL);
+        Relation index = lp_pg_gin_container_index(table, a_path, array_type, 7, NIL, &index_col, &operation, NULL, NULL, NULL, NULL);
 
         bool has_pending = false;
         if (RelationGetNumberOfBlocks(index) > GIN_METAPAGE_BLKNO) {

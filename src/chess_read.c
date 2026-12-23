@@ -53,6 +53,7 @@ void wave2_pair_hit(const PgHolderHit *hit, void *context)
     if (fresh) {
         pi->seat[0] = ids[0];
         pi->seat[1] = ids[1];
+        pi->tier = hit->tier;
         pi->side_mask = mask;
         if (hit->tier >= 0) {
             if (c->min_tier < 0 || hit->tier < c->min_tier) c->min_tier = hit->tier;
@@ -62,6 +63,7 @@ void wave2_pair_hit(const PgHolderHit *hit, void *context)
         if (lp_idmap_find(c->all_seats, &ids[1]) < 0) lp_idmap_put(c->missing_seats, &ids[1], NULL);
     } else {
         pi->side_mask |= mask;
+        if (hit->tier >= 0 && (pi->tier < 0 || hit->tier < pi->tier)) pi->tier = hit->tier;
     }
 }
 
@@ -100,6 +102,7 @@ void wave3_meta_hit(const PgHolderHit *hit, void *context)
         mi->pair_idx = (int32_t)pair_idx;
         mi->res_cp = res_cp;
         mi->date_id = ids[2];
+        mi->tier = hit->tier;
         mi->has_date = !lp_id_eq(&ids[2], &c->cp->dash);
         mi->event_id = ids[3];
         mi->has_event = !lp_id_eq(&ids[3], &c->cp->dash);
@@ -109,6 +112,8 @@ void wave3_meta_hit(const PgHolderHit *hit, void *context)
             if (c->min_tier < 0 || hit->tier < c->min_tier) c->min_tier = hit->tier;
             if (hit->tier > c->max_tier) c->max_tier = hit->tier;
         }
+    } else if (hit->tier >= 0 && (mi->tier < 0 || hit->tier < mi->tier)) {
+        mi->tier = hit->tier;
     }
 }
 

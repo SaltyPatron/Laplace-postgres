@@ -451,6 +451,7 @@ Datum laplace_search_code(PG_FUNCTION_ARGS){
                 lp_idmap *uids = lp_idmap_new();
                 for (size_t i = (size_t)off; i < end; i++)
                     lp_idmap_put(uids, &cands.v[i].excerpt, NULL);
+                for (int k = 0; k < nt; k++) lp_idmap_put(uids, &terms[k], NULL);
 
                 lp_pg_realize_text_map(lp_idmap_keys(uids), lp_idmap_count(uids), 0, sctx, unit_texts);
                 lp_idmap_free(uids);
@@ -461,8 +462,26 @@ Datum laplace_search_code(PG_FUNCTION_ARGS){
                     const PgLabelEntry *snip = lp_idmap_lookup(unit_texts, &cs->excerpt);
                     const char *s_txt = (snip && !snip->is_hex && snip->len > 0) ? snip->text : cs->file_path;
                     int s_len = (snip && !snip->is_hex && snip->len > 0) ? snip->len : cs->file_path_len;
-                    /* The held operator already selected the matching structural unit.
-                     * Preserve all its bytes, including repeated and trailing terms. */
+                    /* A flat source path may have a very long prefix before
+                     * the matching token. Select a UTF-8-safe preview around
+                     * the earliest realized hit. Match evidence and ordering
+                     * come exclusively from the held keys above. */
+                    const int preview = 2048;
+                    if (snip && !snip->is_hex && s_len > preview) {
+                        const char *first = NULL;
+                        int width = 0;
+                        for (int k = 0; k < nt; k++) {
+                            if (!(cs->keys & (UINT64_C(1) << k))) continue;
+                            const PgLabelEntry *key = lp_idmap_lookup(unit_texts, terms + k);
+                            if (!key || key->is_hex || key->len <= 0) continue;
+                            const char *hit = strstr(s_txt, key->text);
+                            if (hit && (!first || hit < first)) { first = hit; width = key->len; }
+                        }
+                        int start = first ? Max(0, (int)(first - s_txt) - Max(0, preview - width) / 2) : 0;
+                        while (start < s_len && ((unsigned char)s_txt[start] & 0xc0) == 0x80) start++;
+                        s_txt += start;
+                        s_len = (int)lp_utf8_truncate(s_txt, (size_t)(s_len - start), (size_t)preview);
+                    }
                     text *t_fp = cstring_to_text_with_len(cs->file_path, cs->file_path_len);
                     text *t_sn = cstring_to_text_with_len(s_txt, s_len);
                     Datum v[6] = {

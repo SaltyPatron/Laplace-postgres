@@ -7,7 +7,7 @@
 /* GIN is the retained containment access contract, just as the primary index
  * is the retained identity access contract. Unknown SPI array sizes can
  * otherwise make the planner scan every physicality at each sparse DAG hop. */
-Relation lp_pg_gin_container_index(Relation table,AttrNumber path,Oid array_type,StrategyNumber strategy,List *predicate,int *column,Oid *operation,Oid *cached_id,int *cached_col){
+Relation lp_pg_gin_container_index(Relation table,AttrNumber path,Oid array_type,StrategyNumber strategy,List *predicate,int *column,Oid *operation,bool *predicate_matched,Oid *cached_id,int *cached_col,bool *cached_pred){
     if(cached_id && OidIsValid(*cached_id)){
         Relation index=try_relation_open(*cached_id,AccessShareLock);
         if(index && index->rd_rel->relam==GIN_AM_OID && index->rd_index && index->rd_index->indrelid==RelationGetRelid(table) &&
@@ -15,55 +15,84 @@ Relation lp_pg_gin_container_index(Relation table,AttrNumber path,Oid array_type
            (!index->rd_index->indcheckxmin || TransactionIdPrecedes(HeapTupleHeaderGetXmin(index->rd_indextuple->t_data),TransactionXmin)) &&
            *cached_col>=1 && *cached_col<=index->rd_index->indnkeyatts && index->rd_index->indkey.values[*cached_col-1]==path){
             Oid op=get_opfamily_member(index->rd_opfamily[*cached_col-1],get_atttype(RelationGetRelid(table),path),array_type,strategy);
-            if(OidIsValid(op)){*column=*cached_col;*operation=get_opcode(op);return index;}
+            if(OidIsValid(op)){
+                *column=*cached_col;*operation=get_opcode(op);
+                if(predicate_matched)*predicate_matched=cached_pred?*cached_pred:(predicate==NIL);
+                return index;
+            }
         }
         if(index)index_close(index,NoLock);*cached_id=InvalidOid;
     }
-    List *indexes=RelationGetIndexList(table);Relation found=NULL;ListCell *lc;
+    List *indexes=RelationGetIndexList(table);
+    Relation found=NULL, fallback=NULL;
+    int fb_col=0; Oid fb_op=InvalidOid;
+    ListCell *lc;
     foreach(lc,indexes){
         Oid index_id=lfirst_oid(lc);Relation index=index_open(index_id,AccessShareLock);
         if(index->rd_rel->relam==GIN_AM_OID && index->rd_index->indisvalid && index->rd_index->indisready && index->rd_index->indislive &&
-           (!index->rd_index->indcheckxmin || TransactionIdPrecedes(HeapTupleHeaderGetXmin(index->rd_indextuple->t_data),TransactionXmin)) &&
-           heap_attisnull(index->rd_indextuple,Anum_pg_index_indpred,NULL)==(predicate==NIL) &&
-           (predicate==NIL || equal(RelationGetIndexPredicate(index),predicate))){
-            for(int i=0;i<index->rd_index->indnkeyatts;i++)if(index->rd_index->indkey.values[i]==path){
-                Oid op=get_opfamily_member(index->rd_opfamily[i],get_atttype(RelationGetRelid(table),path),array_type,strategy);
-                if(OidIsValid(op)){*column=i+1;*operation=get_opcode(op);found=index;break;}
+           (!index->rd_index->indcheckxmin || TransactionIdPrecedes(HeapTupleHeaderGetXmin(index->rd_indextuple->t_data),TransactionXmin))){
+            bool no_pred=heap_attisnull(index->rd_indextuple,Anum_pg_index_indpred,NULL);
+            bool exact_pred=(predicate==NIL)?no_pred:(!no_pred && equal(RelationGetIndexPredicate(index),predicate));
+            if(exact_pred || (predicate!=NIL && no_pred && !fallback)){
+                for(int i=0;i<index->rd_index->indnkeyatts;i++)if(index->rd_index->indkey.values[i]==path){
+                    Oid op=get_opfamily_member(index->rd_opfamily[i],get_atttype(RelationGetRelid(table),path),array_type,strategy);
+                    if(OidIsValid(op)){
+                        if(exact_pred){*column=i+1;*operation=get_opcode(op);found=index;}
+                        else{fb_col=i+1;fb_op=get_opcode(op);fallback=index;}
+                        break;
+                    }
+                }
             }
         }
-        if(found)break;index_close(index,NoLock);
+        if(found)break;
+        if(index!=fallback)index_close(index,NoLock);
     }
     list_free(indexes);
-    if(!found)ereport(ERROR,(errcode(ERRCODE_UNDEFINED_OBJECT),
+    if(found){
+        if(fallback)index_close(fallback,NoLock);
+        if(predicate_matched)*predicate_matched=true;
+        if(cached_id){*cached_id=RelationGetRelid(found);*cached_col=*column;if(cached_pred)*cached_pred=true;}
+        return found;
+    }
+    if(fallback){
+        *column=fb_col;*operation=fb_op;
+        if(predicate_matched)*predicate_matched=false;
+        if(cached_id){*cached_id=RelationGetRelid(fallback);*cached_col=*column;if(cached_pred)*cached_pred=false;}
+        return fallback;
+    }
+    ereport(ERROR,(errcode(ERRCODE_UNDEFINED_OBJECT),
         errmsg("Native containment requires a complete %sGIN path index on %s",predicate?"assertion ":"",RelationGetRelationName(table))));
-    if (cached_id) { *cached_id = RelationGetRelid(found); *cached_col = *column; }
-    return found;
+    return NULL;
 }
 
 Relation lp_pg_gin_part_index(Oid parent_oid, Relation table, AttrNumber path, Oid array_type,
                               StrategyNumber strategy, List *predicate, bool assertions,
-                              int part_idx, int *column, Oid *operation)
+                              int part_idx, int *column, Oid *operation, bool *predicate_matched)
 {
     static Oid cached_parent[2] = { InvalidOid, InvalidOid };
     static Oid cached_idx[2][256];
     static int cached_col[2][256];
+    static bool cached_pred[2][256];
     static uint64 cached_gen = 0;
     int a_slot = assertions ? 1 : 0;
     uint64 gen = lp_pg_binding_generation();
     if (cached_gen != gen) {
         memset(cached_idx, 0, sizeof(cached_idx));
         memset(cached_col, 0, sizeof(cached_col));
+        memset(cached_pred, 0, sizeof(cached_pred));
         cached_parent[0] = cached_parent[1] = InvalidOid;
         cached_gen = gen;
     }
     if (cached_parent[a_slot] != parent_oid) {
         memset(cached_idx[a_slot], 0, sizeof(cached_idx[a_slot]));
         memset(cached_col[a_slot], 0, sizeof(cached_col[a_slot]));
+        memset(cached_pred[a_slot], 0, sizeof(cached_pred[a_slot]));
         cached_parent[a_slot] = parent_oid;
     }
     Oid *slot_id = (part_idx >= 0 && part_idx < 256) ? &cached_idx[a_slot][part_idx] : NULL;
     int *slot_col = (part_idx >= 0 && part_idx < 256) ? &cached_col[a_slot][part_idx] : NULL;
-    return lp_pg_gin_container_index(table, path, array_type, strategy, predicate, column, operation, slot_id, slot_col);
+    bool *slot_pred = (part_idx >= 0 && part_idx < 256) ? &cached_pred[a_slot][part_idx] : NULL;
+    return lp_pg_gin_container_index(table, path, array_type, strategy, predicate, column, operation, predicate_matched, slot_id, slot_col, slot_pred);
 }
 
 bool lp_pg_gin_container_matches(TupleTableSlot *slot,AttrNumber path,lp_idmap *wanted,bool all,uint64 *epoch)
@@ -208,7 +237,8 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
                     list_make2(makeVar(1,path,get_atttype(relation_id,path),-1,InvalidOid,0),roles),InvalidOid,InvalidOid,COERCE_EXPLICIT_CALL));
             }
         }
-        Relation index=lp_pg_gin_part_index(RelationGetRelid(parent),table,path,operand,nomination,predicate,assertions,(path==parent_path)?p_idx:-1,&index_column,&operation);
+        bool predicate_matched=true;
+        Relation index=lp_pg_gin_part_index(RelationGetRelid(parent),table,path,operand,nomination,predicate,assertions,(path==parent_path)?p_idx:-1,&index_column,&operation,&predicate_matched);
         size_t window=budget;
         if(chunked_or){
             /* PostgreSQL GIN keyGetItem() scans O(nentries) per TID; chunking sorted OR keys
@@ -232,6 +262,21 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
                     elog(DEBUG1,"Native GIN membership: %zu IDs; %u pending pages; %u entry pages; window %zu",
                          unique,stats.nPendingPages,entries,window);
                 }
+            }else if((endpoint==1 || endpoint==2) && !nom_cap && unique>=LP_PG_GIN_RANGE_IDS &&
+                     unique<=(MaxAllocSize-ARR_OVERHEAD_NONULLS(1))/sizeof(lp_id)){
+                /* PATH_FIRST (0x01) and PATH_LAST (0x02) each occupy a compact
+                 * contiguous slice of the GIN entry tree (~1/8 to 1/15 of total
+                 * entry pages). Stream that role slice once when key count makes
+                 * sequential leaf scan cheaper than repeated root descents. */
+                GinStatsData stats;ginGetStats(index,&stats);
+                BlockNumber entries=stats.nEntryPages>1?stats.nEntryPages:RelationGetNumberOfBlocks(index);
+                uint64 repeats=(unique-1)/window;
+                if((uint64)unique*8>=(uint64)entries ||
+                   (stats.nPendingPages && repeats*stats.nPendingPages>=entries)){
+                    window=unique;
+                }
+                elog(DEBUG1,"Native GIN endpoint(%d): %zu IDs; %u pending pages; %u entry pages; window %zu",
+                     endpoint,unique,stats.nPendingPages,entries,window);
             }
         }else if(!endpoint && strategy==3 && unique>=LP_PG_GIN_RANGE_IDS){
             GinStatsData stats;ginGetStats(index,&stats);
@@ -366,7 +411,7 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
                     CHECK_FOR_INTERRUPTS();
                     MemoryContext previous=MemoryContextSwitchTo(scratch);
                     bool selected=true;
-                    if(assertions && recheck){
+                    if(assertions && (recheck || !predicate_matched)){
                         bool missing;Datum stored=slot_getattr(slot,path,&missing);
                         if(missing)ereport(ERROR,(errmsg("Native assertion path is null")));
                         selected=lp_pg_path_has_roles(stored,(1u<<LP_SAID_CLAIM)|(1u<<LP_SAID_RECORD));
@@ -563,6 +608,7 @@ static bool holder_row(TupleTableSlot *slot,void *context)
     if(missing)ereport(ERROR,(errmsg("Native holder mask is null")));
     lp_mask native_mask=lp_pg_phys_mask_w0(mask);
     if(!lp_pg_gin_mask_matches(mask,&read->bits))return true;
+    if(!lp_pg_gin_mask_allowed(mask,&read->forbid_bits))return true;
     int kind=(native_mask&UINT64_C(1))?1:0;
     if(!(read->kinds&(kind?1:2)))return true;
     Datum id=slot_getattr(slot,read->id,&missing);
@@ -788,20 +834,32 @@ void lp_pg_preview_fallback(const lp_id *ids,int count,int64 cap,lp_pg_holder_vi
         .cap=cap,.kinds=3,.preview=true,.emit_hit=direct_holder_visit,.emit_ctx=&cb};
     lp_pg_gin_run_holders_query(&read,ids,count,NULL,0);
 }
-void lp_pg_holders_bounded_direct(const lp_id *ids,int count,const lp_id *required,int nrequired,
-                                  bool per_part,int16 floor,int16 ceil,int64 cap,int16 kinds,
-                                  lp_mask bits,int16 endpoint,lp_pg_holder_visit visit,void *context)
+void lp_pg_holders_masked_direct(const lp_id *ids,int count,const lp_id *required,int nrequired,
+                                 bool per_part,int16 floor,int16 ceil,int64 cap,int16 kinds,
+                                 const lp_mask256 *req_mask,const lp_mask256 *forbid_mask,
+                                 int16 endpoint,lp_pg_holder_visit visit,void *context)
 {
     if(count<=0||!visit)return;
     if(endpoint<0||endpoint>3)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("lp_pg_holders_direct: invalid endpoint %d",endpoint)));
-    if(kinds==1)bits|=UINT64_C(1);
+    lp_mask256 req; lp_mask256_zero(&req);
+    lp_mask256 forbid; lp_mask256_zero(&forbid);
+    if(req_mask) req=*req_mask;
+    if(forbid_mask) forbid=*forbid_mask;
+    if(kinds==1) req.w[0]|=UINT64_C(1);
     if(cap<-1||(!per_part&&cap>=0)||kinds<1||kinds>3)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("lp_pg_holders_direct: invalid cap or kinds")));
     struct { lp_pg_holder_visit visit; void *context; } cb={visit,context};
     HolderRead read={.owner=CurrentMemoryContext,.per_part=per_part,.floor=floor,.ceil=ceil,.cap=cap,
-        .kinds=kinds,.bits=lp_pg_gin_low_mask(bits),.endpoint=endpoint,.emit_hit=direct_holder_visit,.emit_ctx=&cb};
+        .kinds=kinds,.bits=req,.forbid_bits=forbid,.endpoint=endpoint,.emit_hit=direct_holder_visit,.emit_ctx=&cb};
     lp_pg_gin_run_holders_query(&read,ids,count,required,nrequired);
+}
+void lp_pg_holders_bounded_direct(const lp_id *ids,int count,const lp_id *required,int nrequired,
+                                  bool per_part,int16 floor,int16 ceil,int64 cap,int16 kinds,
+                                  lp_mask bits,int16 endpoint,lp_pg_holder_visit visit,void *context)
+{
+    lp_mask256 req=lp_pg_gin_low_mask(bits);
+    lp_pg_holders_masked_direct(ids,count,required,nrequired,per_part,floor,ceil,cap,kinds,&req,NULL,endpoint,visit,context);
 }
 void lp_pg_holders_direct(const lp_id *ids,int count,const lp_id *required,int nrequired,
                           bool per_part,int16 floor,int64 cap,int16 kinds,

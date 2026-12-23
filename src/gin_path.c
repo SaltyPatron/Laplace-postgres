@@ -49,6 +49,7 @@ static Datum path_key(const lp_id *id, uint8 role){
 typedef struct PathOverlapRegistry PathOverlapRegistry;
 typedef struct {
     lp_idmap *ids;lp_id first,last;ArrayType *operand;size_t readers;
+    uint8 role;
     PathOverlapRegistry *owner;
 } PathOverlapSet;
 struct PathOverlapRegistry { PathOverlapSet *last;MemoryContextCallback cleanup;uint64 builds; };
@@ -69,7 +70,7 @@ static void path_overlap_lease_release(void *context){
     Assert(set->readers>0);set->readers--;
     if(!set->readers && set->owner->last!=set)path_overlap_set_free(set);
 }
-static PathOverlapSet *path_overlap_acquire(ArrayType *array){
+static PathOverlapSet *path_overlap_acquire(ArrayType *array,uint8 role){
     PathOverlapRegistry *registry=path_overlap_registry;
     if(!registry){
         registry=MemoryContextAllocZero(TopTransactionContext,sizeof *registry);
@@ -79,12 +80,12 @@ static PathOverlapSet *path_overlap_acquire(ArrayType *array){
     }
     PathOverlapSet *set=registry->last;
     /* Reuse input operands only, never rows or snapshot-dependent answers.
-     * Exact owned bytes prove reuse across the partition scans. One idle set
-     * is retained; overlapping scans hold leases until their key context ends. */
-    if(!set || VARSIZE(set->operand)!=VARSIZE(array) || memcmp(set->operand,array,VARSIZE(array))){
+     * Exact owned bytes and role prove reuse across the partition scans. One idle
+     * set is retained; overlapping scans hold leases until their key context ends. */
+    if(!set || set->role!=role || VARSIZE(set->operand)!=VARSIZE(array) || memcmp(set->operand,array,VARSIZE(array))){
         int count;lp_id *ids=ids_of(array,&count);
         if(set && !set->readers)path_overlap_set_free(set);
-        set=MemoryContextAllocZero(TopTransactionContext,sizeof *set);set->owner=registry;
+        set=MemoryContextAllocZero(TopTransactionContext,sizeof *set);set->owner=registry;set->role=role;
         set->operand=MemoryContextAlloc(TopTransactionContext,VARSIZE(array));memcpy(set->operand,array,VARSIZE(array));
         set->ids=lp_idmap_new();if(count)set->first=set->last=ids[0];
         for(int i=0;i<count;i++){
@@ -93,7 +94,7 @@ static PathOverlapSet *path_overlap_acquire(ArrayType *array){
             if(lp_id_cmp(ids+i,&set->last)>0)set->last=ids[i];
         }
         pfree(ids);registry->last=set;registry->builds++;
-        elog(DEBUG1,"Native GIN operand set: %d IDs; build " UINT64_FORMAT,count,registry->builds);
+        elog(DEBUG1,"Native GIN operand set: %d IDs; role %u; build " UINT64_FORMAT,count,(unsigned)role,registry->builds);
     }
     PathOverlapLease *lease=palloc(sizeof *lease);lease->set=set;set->readers++;
     lease->cleanup=(MemoryContextCallback){.func=path_overlap_lease_release,.arg=lease};
@@ -104,13 +105,15 @@ static PathOverlapSet *path_overlap_acquire(ArrayType *array){
 PG_FUNCTION_INFO_V1(laplace_gin_compare_partial);
 Datum laplace_gin_compare_partial(PG_FUNCTION_ARGS){
     PathOverlapSet *set=(PathOverlapSet *)PG_GETARG_POINTER(3);
-    if(PG_GETARG_UINT16(2)!=LP_STRAT_OVERLAPS || !set)
+    StrategyNumber st=PG_GETARG_UINT16(2);
+    if((st!=LP_STRAT_OVERLAPS && st!=LP_PG_GIN_FIRST_ANY && st!=LP_PG_GIN_LAST_ANY) || !set)
         ereport(ERROR,(errmsg("laplace: invalid path GIN set match")));
     bytea *key=PG_GETARG_BYTEA_PP(1);
     if(VARSIZE_ANY_EXHDR(key)!=17)
         ereport(ERROR,(errcode(ERRCODE_INDEX_CORRUPTED),errmsg("laplace: invalid path GIN key")));
     const uint8 *bytes=(const uint8 *)VARDATA_ANY(key);
-    if(bytes[0]>PATH_MEMBER)PG_RETURN_INT32(1);
+    if(bytes[0]<set->role)PG_RETURN_INT32(-1);
+    if(bytes[0]>set->role)PG_RETURN_INT32(1);
     const lp_id *id=(const lp_id *)(bytes+1);
     if(lp_id_cmp(id,&set->last)>0)PG_RETURN_INT32(1);
     PG_RETURN_INT32(lp_idmap_find(set->ids,id)>=0?0:-1);
@@ -189,14 +192,17 @@ Datum laplace_gin_extract_query(PG_FUNCTION_ARGS){
     bool endpoint_set=st==LP_PG_GIN_FIRST_ANY || st==LP_PG_GIN_LAST_ANY || st==LP_PG_GIN_BOTH_ANY;
     if (st != LP_STRAT_CONTAINS && st != LP_STRAT_OVERLAPS && st != LP_PG_GIN_EXACT_OVERLAPS && st != LP_PG_GIN_JOINT && !endpoint_set) ereport(ERROR, (errmsg("laplace: unknown path GIN strategy %u", st)));
     ArrayType *array=PG_GETARG_ARRAYTYPE_P(0);
-    /* A page of identity operands selects a streamed key range. This changes
+    /* A page of identity operands selects a streamed key range over the
+     * exact role prefix (PATH_MEMBER, PATH_FIRST, or PATH_LAST). This changes
      * access mechanics only; all input IDs and exact endpoint roles remain. */
-    if(st==LP_STRAT_OVERLAPS && (size_t)ArrayGetNItems(ARR_NDIM(array),ARR_DIMS(array))>=LP_PG_GIN_RANGE_IDS){
-        PathOverlapSet *set=path_overlap_acquire(array);
+    if((st==LP_STRAT_OVERLAPS || st==LP_PG_GIN_FIRST_ANY || st==LP_PG_GIN_LAST_ANY) &&
+       (size_t)ArrayGetNItems(ARR_NDIM(array),ARR_DIMS(array))>=LP_PG_GIN_RANGE_IDS){
+        uint8 role=st==LP_PG_GIN_FIRST_ANY?PATH_FIRST:st==LP_PG_GIN_LAST_ANY?PATH_LAST:PATH_MEMBER;
+        PathOverlapSet *set=path_overlap_acquire(array,role);
         if(!lp_idmap_count(set->ids)){*n=0;PG_RETURN_POINTER(NULL);}
         bool **partial=(bool **)PG_GETARG_POINTER(3);*partial=palloc(sizeof(bool));(*partial)[0]=true;
         Pointer **extra=(Pointer **)PG_GETARG_POINTER(4);*extra=palloc(sizeof(Pointer));(*extra)[0]=(Pointer)set;
-        Datum *d=palloc(sizeof(Datum));d[0]=path_key(&set->first,PATH_MEMBER);*n=1;
+        Datum *d=palloc(sizeof(Datum));d[0]=path_key(&set->first,role);*n=1;
         PG_RETURN_POINTER(d);
     }
     int k;lp_id *ids=ids_of(array,&k);

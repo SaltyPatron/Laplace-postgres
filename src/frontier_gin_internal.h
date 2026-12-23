@@ -49,12 +49,12 @@ static inline Datum lp_pg_gin_path_member_key(const lp_id *id)
 
 Relation lp_pg_gin_container_index(Relation table, AttrNumber path, Oid array_type,
                                    StrategyNumber strategy, List *predicate,
-                                   int *column, Oid *operation,
-                                   Oid *cached_id, int *cached_col);
+                                   int *column, Oid *operation, bool *predicate_matched,
+                                   Oid *cached_id, int *cached_col, bool *cached_pred);
 /* Shared generation-invalidated per-partition GIN path index cache across all frontier_gin*.c probes. */
 Relation lp_pg_gin_part_index(Oid parent_oid, Relation table, AttrNumber path, Oid array_type,
                               StrategyNumber strategy, List *predicate, bool assertions,
-                              int part_idx, int *column, Oid *operation);
+                              int part_idx, int *column, Oid *operation, bool *predicate_matched);
 bool lp_pg_gin_container_matches(TupleTableSlot *slot, AttrNumber path,
                                  lp_idmap *wanted, bool all, uint64 *epoch);
 void lp_pg_gin_scan_container_rows(Relation parent, const char *column,
@@ -78,6 +78,13 @@ static inline bool lp_pg_gin_mask_matches(Datum datum, const lp_mask256 *require
         if((stored->w[w] & required->w[w])!=required->w[w])return false;
     return true;
 }
+static inline bool lp_pg_gin_mask_allowed(Datum datum, const lp_mask256 *forbidden)
+{
+    const lp_mask256 *stored=(const lp_mask256 *)DatumGetPointer(datum);
+    for(int w=0;w<LP_MASK256_WORDS;w++)
+        if((stored->w[w] & forbidden->w[w])!=0)return false;
+    return true;
+}
 typedef struct { int ua, ub; int64 co; bool stored; } SalPair;
 int64 lp_pg_member_counts(Oid phys_oid, const lp_id *ids,
                           int nu, int64 *df, const lp_id *variants, int nv, int64 *variant_df,
@@ -89,7 +96,7 @@ void lp_pg_preview_fallback(const lp_id *ids,int count,int64 cap,lp_pg_holder_vi
 
 typedef struct {
     PresenceOutput output;lp_idmap *wanted,*required,*seen;int *links;
-    AttrNumber id,path,tier,mask;int floor,ceil,kinds,endpoint;bool per_part,count_only;int64 cap;lp_mask256 bits;
+    AttrNumber id,path,tier,mask;int floor,ceil,kinds,endpoint;bool per_part,count_only;int64 cap;lp_mask256 bits,forbid_bits;
     uint64 epoch,required_epoch,saturated,retired;Tuplestorestate *pending;MemoryContext owner;
     void (*emit_hit)(const PgHolderHit *hit,Datum mask,void *ctx);
     void *emit_ctx;

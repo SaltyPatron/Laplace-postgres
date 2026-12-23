@@ -296,6 +296,73 @@ void lp_pg_present_tiers(const lp_id *ids, const int16 *tiers, size_t count, boo
     pfree(keys); table_close(parent, NoLock);
 }
 
+typedef struct {
+    Oid partition;
+    int16 tier;
+    lp_id id;
+    int64 ordinal;
+} PhysPresenceKey;
+
+static int phys_presence_order(const void *a, const void *b)
+{
+    const PhysPresenceKey *x = a, *y = b;
+    if (x->partition != y->partition) return x->partition < y->partition ? -1 : 1;
+    if (x->tier != y->tier) return x->tier < y->tier ? -1 : 1;
+    int compare = memcmp(x->id.b, y->id.b, sizeof(lp_id));
+    return compare ? compare : (x->ordinal > y->ordinal) - (x->ordinal < y->ordinal);
+}
+
+void lp_pg_present_physicality(const lp_id *ids, const int16 *tiers, size_t count, bool *present)
+{
+    if (!count || !tiers) return;
+    size_t wanted = 0;
+    for (size_t i = 0; i < count; i++) wanted += !present[i];
+    if (!wanted) return;
+    if (wanted > MaxAllocHugeSize / sizeof(PhysPresenceKey))
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("Native physicality presence frontier exceeds addressable memory")));
+    const char *pcol = NULL;
+    Oid phys_target = lp_pg_relation("physicality");
+    Relation phys_parent = lp_pg_presence_parent(phys_target, &pcol, 1);
+    const Oid *parts = NULL, *pks = NULL;
+    const int16 *min_t = NULL, *max_t = NULL;
+    int nparts = lp_pg_canonical_partitions("physicality", &parts, &pks, NULL, NULL);
+    (void)lp_pg_canonical_tier_bounds("physicality", &min_t, &max_t);
+    Oid native_id = get_atttype(phys_target, get_attnum(phys_target, pcol));
+    PhysPresenceKey *pkeys = palloc_extended(sizeof(*pkeys) * wanted, MCXT_ALLOC_HUGE);
+    size_t at = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (present[i]) continue;
+        int16 t = tiers[i];
+        Oid part_oid = InvalidOid;
+        for (int p = 0; p < nparts; p++) {
+            if (t >= min_t[p] && t <= max_t[p]) { part_oid = parts[p]; break; }
+        }
+        if (OidIsValid(part_oid))
+            pkeys[at++] = (PhysPresenceKey){.partition = part_oid, .tier = t, .id = ids[i], .ordinal = (int64)i + 1};
+    }
+    if (at > 0) {
+        lp_sort(pkeys, at, sizeof(*pkeys), phys_presence_order);
+        PresenceKey *gkeys = palloc_extended(sizeof(*gkeys) * at, MCXT_ALLOC_HUGE);
+        for (size_t begin = 0; begin < at;) {
+            size_t end = begin + 1;
+            while (end < at && pkeys[end].partition == pkeys[begin].partition &&
+                   pkeys[end].tier == pkeys[begin].tier) end++;
+            Oid part_oid = pkeys[begin].partition, pk_oid = InvalidOid;
+            for (int p = 0; p < nparts; p++) if (parts[p] == part_oid) { pk_oid = pks[p]; break; }
+            int16 cur_tier = pkeys[begin].tier;
+            size_t gn = end - begin;
+            for (size_t k = 0; k < gn; k++)
+                gkeys[k] = (PresenceKey){.partition = part_oid, .id = pkeys[begin + k].id, .ordinal = pkeys[begin + k].ordinal};
+            scan_one_partition_sorted_keys(phys_parent, pcol, part_oid, pk_oid, native_id,
+                                           gkeys, gn, false, &cur_tier, present_bitmap_row, present);
+            begin = end;
+        }
+        pfree(gkeys);
+    }
+    pfree(pkeys);
+    table_close(phys_parent, NoLock);
+}
+
 void lp_pg_indexed_keys_tiers(Relation parent, const char *column, PresenceKey *keys, size_t count,
                               int16 min_tier, int16 max_tier, NativeKeyVisit visit, void *context)
 {
@@ -513,13 +580,16 @@ size_t lp_pg_curve_points(lp_idmap *coords, const lp_id *ids, size_t count, doub
     return count;
 }
 
-static void collect_coord4(int64 ordinal, const lp_id *id, int16 tier, Datum coord, int64 hilbert, void *context)
+typedef struct { AttrNumber a_coord; lp_idmap *out; } FastCoord4Ctx;
+static void collect_coord4_fast(TupleTableSlot *slot, const PresenceKey *key, void *context)
 {
-    (void)ordinal; (void)tier; (void)hilbert;
-    if (!coord) return;
-    PgCoord4 *c = lp_idmap_lookup((lp_idmap *)context, id);
+    FastCoord4Ctx *ctx = context;
+    bool nc = true;
+    Datum dc = slot_getattr(slot, ctx->a_coord, &nc);
+    if (nc || !dc) return;
+    PgCoord4 *c = lp_idmap_lookup(ctx->out, &key->id);
     if (!c) return;
-    Geo g = geo_of(coord);
+    Geo g = geo_of(dc);
     if (g.p.n >= 1) { memcpy(c->x, xyzm(&g), sizeof c->x); c->has = true; }
 }
 
@@ -528,7 +598,7 @@ void lp_pg_coords_load(lp_idmap *at)
     size_t n = lp_idmap_count(at);
     if (!n) return;
     const lp_tier0_record *floor = lp_pg_tier0();
-    lp_id *rest = palloc(sizeof(lp_id) * n);
+    PresenceKey *keys = palloc_extended(sizeof(*keys) * n, MCXT_ALLOC_HUGE);
     size_t nr = 0;
     for (size_t i = 0; i < n; i++) {
         PgCoord4 *c = lp_idmap_at(at, i);
@@ -536,11 +606,20 @@ void lp_pg_coords_load(lp_idmap *at)
         if (lp_pg_atom_point(floor, lp_idmap_key(at, i), c->x)) {
             c->has = true;
         } else {
-            rest[nr++] = *lp_idmap_key(at, i);
+            keys[nr] = (PresenceKey){.id = *lp_idmap_key(at, i), .ordinal = (int64)nr + 1};
+            nr++;
         }
     }
-    if (nr) lp_pg_lookup_entity_coords_ex(rest, nr, false, collect_coord4, at);
-    pfree(rest);
+    if (nr) {
+        Oid target = lp_pg_relation("entity");
+        const char *selected[] = {"id", "coord"};
+        const char *column;
+        Relation parent = lp_pg_read_parent(target, &column, selected, 2);
+        FastCoord4Ctx ctx = {.a_coord = get_attnum(target, "coord"), .out = at};
+        lp_pg_standing_keys(parent, column, keys, nr, collect_coord4_fast, &ctx);
+        table_close(parent, NoLock);
+    }
+    pfree(keys);
 }
 
 void lp_pg_lookup_entity_coords_ex(const lp_id *ids, size_t count, bool want_tier, lp_pg_entity_coord_visit visit, void *context)

@@ -69,12 +69,15 @@ typedef struct {
     Relation idx;
     IndexScanDesc scan;
     TupleTableSlot *slot;
+    Buffer vmbuffer;
     AttrNumber a_tier;
     AttrNumber a_mask;
     Oid mask_type;
     Oid ent_type;
     RegProcedure eq_proc;
     Oid eq_coll;
+    int16 known_tier;
+    bool index_only;
 } TierPartProbe;
 
 void lp_pg_tier_probes_close(TierPartProbe *probes, int nprobes);

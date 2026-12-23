@@ -246,13 +246,65 @@ static double box4_angular_distance(const Box4 *b, const double q[4]){
         raw_ang = acos(c);
     } else {
         double t_lo = 0.0, t_hi = (2.0 * rmax) / unorm;
-        if (box4_ray_deriv(b, u, 0.0) >= 0.0) {
+        double d0 = box4_ray_deriv(b, u, 0.0);
+        if (d0 >= 0.0) {
             t_hi = 0.0;
         } else {
-            for (int it = 0; it < 52; it++) {
-                double mid = 0.5 * (t_lo + t_hi);
-                if (box4_ray_deriv(b, u, mid) <= 0.0) t_lo = mid;
-                else t_hi = mid;
+            /* box4_ray_deriv is piecewise-linear and non-decreasing with at most
+             * 8 positive breakpoints (lo[d]/u[d], hi[d]/u[d]). Solve the exact
+             * linear root in O(1) and self-certify the [t_lo, t_hi] bracket; fall
+             * back to 52-step bisection only on degenerate numerical cancellation. */
+            double bp[8];
+            int nb = 0;
+            for (int d = 0; d < 4; d++) {
+                if (fabs(u[d]) > 1e-18) {
+                    double t1 = (double)b->lo[d] / u[d];
+                    double t2 = (double)b->hi[d] / u[d];
+                    if (t1 > 0.0 && isfinite(t1)) bp[nb++] = t1;
+                    if (t2 > 0.0 && isfinite(t2)) bp[nb++] = t2;
+                }
+            }
+            for (int a = 1; a < nb; a++) {
+                double v = bp[a];
+                int j = a - 1;
+                while (j >= 0 && bp[j] > v) { bp[j + 1] = bp[j]; j--; }
+                bp[j + 1] = v;
+            }
+            double t_prev = 0.0, d_prev = d0, t_star = 0.0;
+            bool solved = false;
+            for (int j = 0; j < nb; j++) {
+                if (bp[j] <= t_prev) continue;
+                double d_cur = box4_ray_deriv(b, u, bp[j]);
+                if (d_cur >= 0.0) {
+                    double denom = d_cur - d_prev;
+                    t_star = (denom > 0.0) ? (t_prev + (bp[j] - t_prev) * (-d_prev / denom)) : bp[j];
+                    solved = true;
+                    break;
+                }
+                t_prev = bp[j];
+                d_prev = d_cur;
+            }
+            if (!solved) {
+                double u2 = unorm * unorm;
+                t_star = (u2 > 0.0) ? (t_prev - d_prev / u2) : t_hi;
+            }
+            bool certified = false;
+            if (isfinite(t_star) && t_star >= 0.0) {
+                double cand_lo = t_star * (1.0 - 1e-11) - 1e-14;
+                if (cand_lo < 0.0) cand_lo = 0.0;
+                double cand_hi = t_star * (1.0 + 1e-11) + 1e-14;
+                if (box4_ray_deriv(b, u, cand_lo) <= 0.0 && box4_ray_deriv(b, u, cand_hi) >= 0.0) {
+                    t_lo = cand_lo;
+                    t_hi = cand_hi;
+                    certified = true;
+                }
+            }
+            if (!certified) {
+                for (int it = 0; it < 52; it++) {
+                    double mid = 0.5 * (t_lo + t_hi);
+                    if (box4_ray_deriv(b, u, mid) <= 0.0) t_lo = mid;
+                    else t_hi = mid;
+                }
             }
         }
         double g2[4];

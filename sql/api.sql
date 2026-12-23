@@ -115,6 +115,11 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_clean_pending_list(index_id regcl
     LANGUAGE c VOLATILE STRICT
     AS 'MODULE_PATHNAME', 'laplace_clean_pending_list';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_pending_gin_indexes(partitions oid[], min_pages integer DEFAULT 0,
+    OUT indexrelid oid, OUT pending_pages bigint) RETURNS SETOF record
+    LANGUAGE c STABLE STRICT ROWS 16 PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_pending_gin_indexes';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_merge_stage(entities regclass, paths regclass, defer_index boolean,
     OUT entity_rows bigint, OUT physicality_rows bigint, OUT updated_rows bigint, OUT pending_partitions oid[]) RETURNS record
     LANGUAGE c VOLATILE
@@ -452,6 +457,18 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_couple(occ @extschema@.blake3[], 
 CREATE OR REPLACE FUNCTION @extschema@.laplace_couple(occ @extschema@.blake3[], fan bigint,
     refuse @extschema@.blake3[], shape smallint, shape_n double precision, keep integer,
     witnesses @extschema@.blake3[], k double precision, exclude_target @extschema@.blake3,
+    OUT entity @extschema@.blake3, OUT occ integer, OUT route smallint,
+    OUT rating double precision, OUT deviation double precision, OUT volatility double precision,
+    OUT via @extschema@.blake3, OUT rel @extschema@.blake3, OUT tier smallint,
+    OUT distance double precision, OUT vertices @extschema@.blake3[]) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 4096 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_couple';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_couple(occ @extschema@.blake3[], fan bigint,
+    refuse @extschema@.blake3[], shape smallint, shape_n double precision, keep integer,
+    witnesses @extschema@.blake3[], k double precision, exclude_target @extschema@.blake3,
+    min_tier smallint, max_tier smallint,
+    required_mask smallint[], forbidden_mask smallint[],
     OUT entity @extschema@.blake3, OUT occ integer, OUT route smallint,
     OUT rating double precision, OUT deviation double precision, OUT volatility double precision,
     OUT via @extschema@.blake3, OUT rel @extschema@.blake3, OUT tier smallint,

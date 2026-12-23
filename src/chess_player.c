@@ -134,16 +134,27 @@ Datum laplace_chess_player(PG_FUNCTION_ARGS)
             .min_tier = -1
         };
         if (lp_idmap_count(pair_map) > 0) {
-            int16 floor3 = (w2.min_tier >= 0 && w2.min_tier < 255) ? w2.min_tier : -1;
-            lp_pg_holders_bounded_direct(lp_idmap_keys(pair_map), (int)lp_idmap_count(pair_map),
-                                         NULL, 0, false, floor3, 6, -1, 2, tuple_bits, 1,
-                                         wave3_meta_hit, &w3);
+            size_t npairs = lp_idmap_count(pair_map);
+            lp_vec(lp_id) bucket = { 0 };
+            for (int16 tb = 0; tb <= 5; tb++) {
+                bucket.n = 0;
+                for (size_t i = 0; i < npairs; i++) {
+                    const ChessPair *pi = (const ChessPair *)lp_idmap_at(pair_map, i);
+                    int16 pt = pi->tier >= 0 ? pi->tier : (w2.min_tier >= 0 ? w2.min_tier : 0);
+                    if (pt == tb) lp_push(&bucket, *lp_idmap_key(pair_map, i));
+                }
+                if (bucket.n > 0) {
+                    lp_pg_holders_bounded_direct(bucket.v, (int)bucket.n,
+                                                 NULL, 0, false, tb, 6, -1, 2, tuple_bits, 1,
+                                                 wave3_meta_hit, &w3);
+                }
+            }
+            lp_vec_free(&bucket);
         }
         TimestampTz t3 = GetCurrentTimestamp();
 
         /* ---- Wave 4: Game records ([line, meta(, clocks, notes)] | [meta, raw], tiers 5..7) ---- */
         if (lp_idmap_count(meta_map) > 0) {
-            int16 floor4 = (w3.min_tier >= 0 && w3.min_tier < 255) ? w3.min_tier : -1;
             lp_idmap *seen_recs = lp_idmap_new();
             Wave4GameCtx w4 = {
                 .pair_map = pair_map,
@@ -151,9 +162,22 @@ Datum laplace_chess_player(PG_FUNCTION_ARGS)
                 .seen_recs = seen_recs,
                 .games = &games
             };
-            lp_pg_holders_bounded_direct(lp_idmap_keys(meta_map), (int)lp_idmap_count(meta_map),
-                                         NULL, 0, false, floor4, 7, -1, 2, 0, 0,
-                                         wave4_game_hit, &w4);
+            size_t nmetas = lp_idmap_count(meta_map);
+            lp_vec(lp_id) bucket = { 0 };
+            for (int16 tb = 0; tb <= 6; tb++) {
+                bucket.n = 0;
+                for (size_t i = 0; i < nmetas; i++) {
+                    const ChessMeta *mi = (const ChessMeta *)lp_idmap_at(meta_map, i);
+                    int16 mt = mi->tier >= 0 ? mi->tier : (w3.min_tier >= 0 ? w3.min_tier : 0);
+                    if (mt == tb) lp_push(&bucket, *lp_idmap_key(meta_map, i));
+                }
+                if (bucket.n > 0) {
+                    lp_pg_holders_bounded_direct(bucket.v, (int)bucket.n,
+                                                 NULL, 0, false, tb, 7, -1, 2, 0, 0,
+                                                 wave4_game_hit, &w4);
+                }
+            }
+            lp_vec_free(&bucket);
             lp_idmap_free(seen_recs);
         }
         TimestampTz t4 = GetCurrentTimestamp();

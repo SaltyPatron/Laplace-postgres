@@ -216,7 +216,7 @@ BEGIN
   parts:=ARRAY[CASE WHEN j=4 THEN pg_temp.leaf(-42) ELSE word_id END,lang,pg_temp.leaf(-20-j)];
   sense:=laplace_compose(parts);
   INSERT INTO entity(id,coord,hilbert) VALUES(sense,laplace_coord('xyz'),laplace_hilbert('xyz'));
-  INSERT INTO physicality(entity,tier,path,mask) VALUES(sense,2,laplace_path(parts),0::bigint);
+  INSERT INTO physicality(entity,tier,path,mask) VALUES(sense,2,laplace_path(parts),laplace_mask_slot('kind','tuple'));
   parts:=ARRAY[word_id,CASE WHEN j=1 THEN homograph ELSE predicate END,sense];
   cid:=laplace_compose(parts);
   INSERT INTO entity(id,coord,hilbert) VALUES(cid,laplace_coord('xyz'),laplace_hilbert('xyz'));

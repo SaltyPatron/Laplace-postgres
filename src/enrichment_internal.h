@@ -7,6 +7,8 @@
 #include "geo.h"
 #include "laplace/highway.h"
 #include "access/genam.h"
+#include "access/gin.h"
+#include "access/gin_private.h"
 #include "access/heapam.h"
 #include "access/htup_details.h"
 #include "access/nbtree.h"

@@ -850,3 +850,97 @@ Datum laplace_clean_stage(PG_FUNCTION_ARGS)
     pfree(ids);
     PG_RETURN_INT64(cleaned);
 }
+
+typedef struct {
+    Oid indexrelid;
+    int64 pending_pages;
+} PendingGinRow;
+
+static int pending_gin_cmp(const void *a, const void *b)
+{
+    const PendingGinRow *x = a, *y = b;
+    if (x->pending_pages != y->pending_pages)
+        return x->pending_pages > y->pending_pages ? -1 : 1;
+    return (x->indexrelid > y->indexrelid) - (x->indexrelid < y->indexrelid);
+}
+
+PG_FUNCTION_INFO_V1(laplace_pending_gin_indexes);
+Datum laplace_pending_gin_indexes(PG_FUNCTION_ARGS)
+{
+    TupleDesc descriptor;
+    Tuplestorestate *output = set_begin(fcinfo, "laplace_pending_gin_indexes", &descriptor);
+    ArrayType *ids = PG_GETARG_ARRAYTYPE_P(0);
+    int32 min_pages = PG_GETARG_INT32(1);
+    if (min_pages < 0) min_pages = 0;
+
+    const Oid *canon_parts = NULL;
+    int ncanon = lp_pg_canonical_partitions("physicality", &canon_parts, NULL, NULL, NULL);
+    HASHCTL control = {.keysize = sizeof(Oid), .entrysize = sizeof(Oid)};
+    HTAB *allowed = hash_create("Native pending GIN partitions", Max(ncanon, 1), &control, HASH_ELEM | HASH_BLOBS);
+    for (int i = 0; i < ncanon; i++) hash_search(allowed, &canon_parts[i], HASH_ENTER, NULL);
+
+    int cap = ArrayGetNItems(ARR_NDIM(ids), ARR_DIMS(ids));
+    Oid *part_oids = palloc((Size)Max(cap, 1) * sizeof(Oid));
+    int nparts = 0;
+    ArrayIterator it = array_create_iterator(ids, 0, NULL);
+    Datum item; bool missing;
+    while (array_iterate(it, &item, &missing)) {
+        if (missing)
+            ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                            errmsg("laplace_pending_gin_indexes requires Native physicality partitions")));
+        Oid poid = DatumGetObjectId(item);
+        if (!OidIsValid(poid) || !hash_search(allowed, &poid, HASH_FIND, NULL))
+            ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                            errmsg("laplace_pending_gin_indexes requires Native physicality partitions")));
+        part_oids[nparts++] = poid;
+    }
+    array_free_iterator(it);
+    hash_destroy(allowed);
+
+    if (nparts > 1) {
+        lp_sort(part_oids, (size_t)nparts, sizeof(Oid), lp_pg_enr_oid_cmp);
+        int uniq = 0;
+        for (int i = 0; i < nparts; i++)
+            if (!i || part_oids[i] != part_oids[i - 1]) part_oids[uniq++] = part_oids[i];
+        nparts = uniq;
+    }
+
+    size_t row_cap = (size_t)Max(nparts * 2, 8), nrows = 0;
+    PendingGinRow *rows = palloc(row_cap * sizeof(PendingGinRow));
+    for (int i = 0; i < nparts; i++) {
+        CHECK_FOR_INTERRUPTS();
+        Relation part = table_open(part_oids[i], AccessShareLock);
+        List *idxs = RelationGetIndexList(part);
+        table_close(part, NoLock);
+        ListCell *lc;
+        foreach(lc, idxs) {
+            Oid ioid = lfirst_oid(lc);
+            Relation idx = index_open(ioid, AccessShareLock);
+            if (idx->rd_rel->relam == GIN_AM_OID && idx->rd_index &&
+                idx->rd_index->indislive && idx->rd_index->indisready &&
+                RelationGetNumberOfBlocks(idx) > GIN_METAPAGE_BLKNO) {
+                GinStatsData stats = {0};
+                ginGetStats(idx, &stats);
+                if ((int64)stats.nPendingPages >= (int64)min_pages) {
+                    if (nrows == row_cap) {
+                        row_cap *= 2;
+                        rows = repalloc(rows, row_cap * sizeof(PendingGinRow));
+                    }
+                    rows[nrows++] = (PendingGinRow){.indexrelid = ioid, .pending_pages = (int64)stats.nPendingPages};
+                }
+            }
+            index_close(idx, NoLock);
+        }
+        list_free(idxs);
+    }
+    pfree(part_oids);
+
+    if (nrows > 1) lp_sort(rows, nrows, sizeof(PendingGinRow), pending_gin_cmp);
+    for (size_t i = 0; i < nrows; i++) {
+        Datum vals[2] = { ObjectIdGetDatum(rows[i].indexrelid), Int64GetDatum(rows[i].pending_pages) };
+        bool nulls[2] = { false, false };
+        tuplestore_putvalues(output, descriptor, vals, nulls);
+    }
+    pfree(rows);
+    PG_RETURN_NULL();
+}
