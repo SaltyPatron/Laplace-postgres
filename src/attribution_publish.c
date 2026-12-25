@@ -180,6 +180,48 @@ static void scan_pending_leaf(Oid scan_oid, Oid native_id, Oid att_oid, Partitio
     table_close(rel, NoLock);
 }
 
+typedef struct {
+    lp_vec(lp_id) ids;
+} PubWitVec;
+
+static void pub_collect_wit(const lp_id *id, const lp_id *lineage, double trust, void *context)
+{
+    (void)lineage; (void)trust;
+    PubWitVec *v = context;
+    lp_push(&v->ids, *id);
+}
+
+typedef struct {
+    lp_id trunk;
+    bool from_new;
+    bool ambiguous;
+} PubAliasEntry;
+
+typedef struct {
+    lp_idmap *new_wmap;
+    lp_idmap *by_first;
+} PubAliasCtx;
+
+static void pub_visit_wit_path(const lp_id *id, Datum path, Datum mask, void *context)
+{
+    (void)mask;
+    PubAliasCtx *c = context;
+    bytea *ewkb = lp_pg_path_ewkb(path);
+    lp_pg_path_ends ends = lp_pg_path_endpoints(ewkb);
+    pfree(ewkb);
+    if (!ends.found) return;
+    bool is_new = (c->new_wmap && lp_idmap_find(c->new_wmap, id) >= 0);
+    bool fresh = false;
+    PubAliasEntry *e = lp_idmap_get(c->by_first, &ends.first, &fresh);
+    if (fresh) {
+        *e = (PubAliasEntry){ .trunk = *id, .from_new = is_new, .ambiguous = false };
+    } else if (is_new && !e->from_new) {
+        *e = (PubAliasEntry){ .trunk = *id, .from_new = true, .ambiguous = false };
+    } else if (is_new == e->from_new && !lp_id_eq(&e->trunk, id)) {
+        e->ambiguous = true;
+    }
+}
+
 PG_FUNCTION_INFO_V1(laplace_stage_publish_attestations);
 Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
 {
@@ -299,6 +341,39 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
         for (size_t i = 0; i < items.n; i++) lp_idmap_put(item_wits, &items.v[i].witness, NULL);
         lp_idmap *reg_map = lp_idmap_sized(sizeof(PgSeriesWitness));
         lp_pg_lookup_witnesses(lp_idmap_keys(item_wits), lp_idmap_count(item_wits), true, lp_pg_witness_metadata, reg_map);
+
+        /* Multi-witness template sources (e.g. witness {dir}) stage provisional
+         * witness-name IDs while streaming before the final Merkle trunks exist.
+         * When no scalar witness_override is active and an unregistered pending
+         * witness matches the first metadata vertex of a registered witness trunk,
+         * resolve it cleanly to that registered trunk (preferring new_wmap). */
+        if (!has_wit_override && lp_idmap_count(reg_map) < lp_idmap_count(item_wits)) {
+            PubWitVec all_wits = {0};
+            lp_pg_scan_all_witnesses(pub_collect_wit, &all_wits);
+            if (all_wits.ids.n > 0) {
+                PubAliasCtx actx = {
+                    .new_wmap = new_wmap,
+                    .by_first = lp_idmap_sized(sizeof(PubAliasEntry))
+                };
+                lp_pg_lookup_paths(all_wits.ids.v, all_wits.ids.n, false, pub_visit_wit_path, &actx);
+                lp_idmap *resolved_wits = lp_idmap_new();
+                for (size_t i = 0; i < items.n; i++) {
+                    if (lp_idmap_find(reg_map, &items.v[i].witness) >= 0) continue;
+                    const PubAliasEntry *e = lp_idmap_lookup(actx.by_first, &items.v[i].witness);
+                    if (e && !e->ambiguous) {
+                        items.v[i].witness = e->trunk;
+                        lp_idmap_put(resolved_wits, &e->trunk, NULL);
+                    }
+                }
+                if (lp_idmap_count(resolved_wits) > 0) {
+                    lp_pg_lookup_witnesses(lp_idmap_keys(resolved_wits), lp_idmap_count(resolved_wits),
+                                           true, lp_pg_witness_metadata, reg_map);
+                }
+                lp_idmap_free(resolved_wits);
+                lp_idmap_free(actx.by_first);
+            }
+            lp_vec_free(&all_wits.ids);
+        }
 
         lp_vec(WitnessRegItem) to_reg = {0};
         lp_idmap *inferred = lp_idmap_sized(sizeof(WitnessRegItem));

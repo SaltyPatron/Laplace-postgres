@@ -235,7 +235,6 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
     };
     if (attested_wits.n > 0)
         lp_pg_lookup_paths(attested_wits.v, attested_wits.n, false, forget_wit_path_visit, &sctx);
-    lp_vec_free(&attested_wits);
 
     if (!invert && rec_vec.n > 0)
         lp_pg_holders_direct(rec_vec.v, (int)rec_vec.n, NULL, 0, false, -1, -1, 3, 0, 1, forget_rec_holder_visit, &sctx);
@@ -281,6 +280,25 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
         }
         lp_idmap_free(frontier);
         if (keep_frontier) lp_idmap_free(keep_frontier);
+
+        /* Include any registered sub-witness trunks structurally contained inside
+         * a forgotten parent source trunk (e.g. per-treebank witnesses under a
+         * multi-witness source) so forgetting the parent cleanly revokes all of
+         * its contained witnesses and their attestations in one transaction. */
+        if (attested_wits.n > 0) {
+            lp_idmap *root_seen = lp_idmap_new();
+            for (size_t i = 0; i < root_list.n; i++) lp_idmap_put(root_seen, &root_list.v[i], NULL);
+            for (size_t i = 0; i < attested_wits.n; i++) {
+                const lp_id *w = &attested_wits.v[i];
+                if (lp_idmap_find(seen, w) < 0 || lp_idmap_find(root_seen, w) >= 0) continue;
+                if (has_exclude && lp_id_eq(w, &exclude_trunk)) continue;
+                if (keep && lp_idmap_find(keep, w) >= 0) continue;
+                lp_push(&root_list, *w);
+                lp_idmap_put(root_seen, w, NULL);
+            }
+            lp_idmap_free(root_seen);
+            wit_removed = (int64)root_list.n;
+        }
 
         /* Keep only candidates present in entity (matching JOIN entity in forget.c). */
         size_t nseen = lp_idmap_count(seen);
@@ -529,6 +547,7 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
         lp_idmap_free(candidates);
     }
 
+    lp_vec_free(&attested_wits);
     lp_vec_free(&root_list);
 
     TupleDesc desc;
