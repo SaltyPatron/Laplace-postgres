@@ -225,7 +225,12 @@ static void flush_suffixes(SuffixScan *scan){
 
 static void suffix_observation(const PgHolderHit *hit,void *context){
     SuffixScan *scan=context;
-    if (!hit->path || hit->hub)
+    if (hit->hub) {
+        if (scan->observed)
+            ereport(ERROR,(errmsg("laplace_forward_suffix: incomplete observation scan")));
+        return;
+    }
+    if (!hit->path)
         ereport(ERROR,(errmsg("laplace_forward_suffix: incomplete observation scan")));
     if (!scan->nwitnesses) {
         CHECK_FOR_INTERRUPTS();
@@ -263,10 +268,53 @@ static void forward_suffixes(FunctionCallInfo fcinfo,Tuplestorestate *ts,TupleDe
     SuffixScan scan={.ids=ids,.tiers=tiers,.n=n,.start=start,.owner=CurrentMemoryContext,
         .witnesses=witnesses,.nwitnesses=nwitnesses,.wanted=lp_idmap_sized(sizeof(uint64)),
         .window=frontier_window_ids(),.suffix=palloc0(sizeof(SuffixCounts)*(size_t)(start+1))};
-    /* fan governs witness proof batches only. All observations contribute. */
     if (fan>0 && (uint64)fan<scan.window) scan.window=(size_t)fan;
     scan.batch=AllocSetContextCreate(scan.owner,"laplace suffix witnesses",ALLOCSET_DEFAULT_SIZES);
-    lp_pg_scan_suffixes(&scan,floor);
+    /* For multi-token suffixes under a finite fan, first intersect the final
+     * word with its preceding content word so a tier-0 / high-df terminal token
+     * (e.g. 'i' or 'a') never triggers an unbounded multi-million-row scan.
+     * Fall back to a fan-bounded single-token scan only when no multi-token
+     * continuation exists. */
+    int prev=start-1;
+    while (prev>=0 && w_at[prev]<0) prev--;
+    if (fan>0 && prev>=0) {
+        for (int i=0;i<=scan.start;i++) lp_idmap_put(scan.wanted,scan.ids+i,NULL);
+        int16 pair_floor=Max(floor,tiers[prev]);
+        int tail_n=n-start-1;
+        /* Anchor the pair intersection on the higher-tier constituent so a
+         * tier-0 scalar (e.g. 'i', 'a') never drives an unbounded GIN scan,
+         * and always enforce the finite fan cap (per_part = true). */
+        bool prev_primary=(tiers[prev]>tiers[start]);
+        const lp_id *primary=prev_primary ? (ids+prev) : (ids+start);
+        lp_id *req=palloc(sizeof(lp_id)*(size_t)(1+tail_n));
+        req[0]=prev_primary ? ids[start] : ids[prev];
+        for (int k=0;k<tail_n;k++) req[1+k]=ids[start+1+k];
+        lp_pg_holders_direct(primary,1,req,1+tail_n,true,pair_floor,fan,2,0,0,
+                             suffix_observation,&scan);
+        flush_suffixes(&scan);
+        pfree(req);
+        bool have_multi=false;
+        for (int i=0;i<=prev && !have_multi;i++)
+            if (scan.suffix[i].counts && lp_idmap_count(scan.suffix[i].counts)>0) have_multi=true;
+        /* Always discard the 1-token terminal bucket accumulated from the 2-word
+         * intersection (it only saw paths containing ids[prev]). */
+        if (scan.suffix[start].counts) { lp_idmap_free(scan.suffix[start].counts); scan.suffix[start].counts=NULL; }
+        scan.suffix[start].paths=scan.suffix[start].runs=0;
+        if (!have_multi) {
+            const lp_id *key=ids+start;
+            lp_pg_holders_direct(key,1,key+1,n-start-1,true,floor,fan,2,0,0,
+                                 suffix_observation,&scan);
+            flush_suffixes(&scan);
+        }
+    } else if (fan>0) {
+        for (int i=0;i<=scan.start;i++) lp_idmap_put(scan.wanted,scan.ids+i,NULL);
+        const lp_id *key=ids+start;
+        lp_pg_holders_direct(key,1,key+1,n-start-1,true,floor,fan,2,0,0,
+                             suffix_observation,&scan);
+        flush_suffixes(&scan);
+    } else {
+        lp_pg_scan_suffixes(&scan,floor);
+    }
     MemoryContextDelete(scan.batch);
     lp_vec_free(&scan.pending);
     lp_vec_free(&scan.out);

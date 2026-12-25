@@ -18,7 +18,8 @@ typedef struct {
     PgRoutes *emit_routes;
     const lp_id *exclude_target;
     double k, per_hop;
-    int floor,single_floor,endpoint;int64 arity;lp_mask256 bits;
+    int floor,single_floor,endpoint;int64 arity;lp_mask256 bits,forbid_bits;
+    bool has_forbid_mask,has_min_tier,has_max_tier;int16 min_tier,max_tier;
     AttrNumber id,path,tier,mask,standing[4];MemoryContext tuple_context;
     lp_pg_claim_visit visit;void *visit_context;
 } ClaimRead;
@@ -75,10 +76,12 @@ static bool claim_nominate(TupleTableSlot *slot,void *context)
     ClaimRead *read=context;bool missing;Datum value=slot_getattr(slot,read->mask,&missing);
     if(missing)ereport(ERROR,(errmsg("Native claim mask is null")));
     if(!lp_pg_gin_mask_matches(value,&read->bits))return true;
+    if(read->has_forbid_mask && !lp_pg_gin_mask_allowed(value,&read->forbid_bits))return true;
     lp_mask carrier_mask=lp_pg_phys_mask_w0(value);
     value=slot_getattr(slot,read->tier,&missing);
     if(missing)ereport(ERROR,(errmsg("Native claim tier is null")));
     int tier=DatumGetInt16(value);
+    if((read->has_min_tier && tier<read->min_tier) || (read->has_max_tier && tier>read->max_tier))return true;
     if(read->defer_path){
         if(tier<=read->single_floor)return true;
         value=slot_getattr(slot,read->id,&missing);
@@ -358,6 +361,11 @@ static void run_claims_query(ClaimRead *read,const lp_id *ids,int count,const lp
             gin_min_floor=Min(gin_min_floor,(int16)kf);
         }
         if(!read->each)gin_min_floor=(int16)read->floor;
+        if(read->has_min_tier && read->min_tier > 0){
+            int16 mt_floor=(int16)(read->min_tier - 1);
+            if(mt_floor > gin_min_floor) gin_min_floor=mt_floor;
+        }
+        int16 gin_max_ceil=read->has_max_tier ? read->max_tier : -1;
         read->tuple_context=AllocSetContextCreate(CurrentMemoryContext,"Native selected claim",ALLOCSET_DEFAULT_SIZES);
         const char *path_columns[]={"entity","path","tier","mask"};target=lp_pg_relation("physicality");
         Relation paths=lp_pg_read_parent(target,&column,path_columns,lengthof(path_columns));
@@ -379,7 +387,7 @@ static void run_claims_query(ClaimRead *read,const lp_id *ids,int count,const lp
         if (read->has_scope && read->each && read->endpoint && !read->opposite && !read->include &&
             lp_pg_scope_candidates(paths,lp_idmap_keys(read->wanted),(int)n,read->witnesses,
                                    read->nwitnesses,&authorized,&nauthorized)) {
-            lp_pg_indexed_keys_tiers(paths,column,authorized,nauthorized,gin_min_floor,-1,claim_from_scope,read);
+            lp_pg_indexed_keys_tiers(paths,column,authorized,nauthorized,gin_min_floor,gin_max_ceil,claim_from_scope,read);
             pfree(authorized);
             table_close(paths,NoLock);
             rank_claim_window(read,false);
@@ -387,7 +395,7 @@ static void run_claims_query(ClaimRead *read,const lp_id *ids,int count,const lp
             read->defer_path=true;
             read->single_floor=read->floor;
             lp_pg_gin_scan_container_rows(paths,column,read->wanted,7,read->required,true,
-                0,NULL,read->bits,false,0,gin_min_floor,-1,claim_nominate,read);
+                0,NULL,read->bits,false,0,gin_min_floor,gin_max_ceil,claim_nominate,read);
             table_close(paths,NoLock);
             rank_claim_window(read,true);
             size_t nwin=lp_idmap_count(read->parents);
@@ -409,8 +417,11 @@ static void run_claims_query(ClaimRead *read,const lp_id *ids,int count,const lp
                     lp_idmap_put(single,ukey,NULL);
                     read->defer_path=true;
                     read->single_floor=part->floor;
+                    int16 u_floor=(int16)part->floor;
+                    if(read->has_min_tier && read->min_tier > 0 && (int16)(read->min_tier - 1) > u_floor)
+                        u_floor=(int16)(read->min_tier - 1);
                     lp_pg_gin_scan_container_rows(paths,column,single,7,read->required,true,
-                        0,NULL,read->bits,false,0,(int16)part->floor,-1,claim_nominate,read);
+                        0,NULL,read->bits,false,0,u_floor,gin_max_ceil,claim_nominate,read);
                     lp_idmap_free(single);
                     rank_claim_window(read,true);
                     size_t nw=lp_idmap_count(read->parents);
@@ -441,7 +452,7 @@ static void run_claims_query(ClaimRead *read,const lp_id *ids,int count,const lp
             /* Endpoints also occur on non-claim paths. Intersect the mask
              * before heap access and recheck the visible carrier below. */
             lp_pg_gin_scan_container_rows(paths,column,read->wanted,read->each?3:7,read->required,true,
-                read->endpoint,read->opposite,read->bits,false,0,gin_min_floor,-1,claim_nominate,read);
+                read->endpoint,read->opposite,read->bits,false,0,gin_min_floor,gin_max_ceil,claim_nominate,read);
             table_close(paths,NoLock);
             rank_claim_window(read,false);
         }
@@ -454,10 +465,17 @@ void lp_pg_ranked_edges(const lp_id *ids, int count, int64 prefix, const PgEdgeQ
                         lp_pg_claim_visit visit, void *ctx)
 {
     if (!count || (q->scoped && !q->nwitnesses) || (q->middle && !q->nmiddle)) return;
+    lp_mask256 bits = lp_pg_gin_low_mask(lp_pg_kind_mask(LP_KIND_CLAIM));
+    if (q->has_req_mask) {
+        for (int w = 0; w < LP_MASK256_WORDS; w++) bits.w[w] |= q->req_mask.w[w];
+    }
     ClaimRead read={
         .each=true,.limit=(uint64)prefix,.endpoint=q->directed?1:3,.arity=q->strand?0:3,
         .strand=q->strand,.exclude_target=q->exclude_target,.emit_routes=q->emit_routes,
-        .bits=lp_pg_gin_low_mask(lp_pg_kind_mask(LP_KIND_CLAIM)),.rank_edges=true,.k=q->k,.per_hop=q->per_hop,
+        .bits=bits,.forbid_bits=q->forbid_mask,.has_forbid_mask=q->has_forbid_mask,
+        .has_min_tier=q->has_min_tier,.min_tier=q->min_tier,
+        .has_max_tier=q->has_max_tier,.max_tier=q->max_tier,
+        .rank_edges=true,.k=q->k,.per_hop=q->per_hop,
         .has_scope=q->scoped,.witnesses=q->witnesses,.nwitnesses=q->nwitnesses,.idarr=q->idarr,
         .refuse=(lp_id *)q->refuse,.nrefuse=q->nrefuse,.include=(lp_id *)q->middle,.ninclude=q->nmiddle,
         .visit=visit,.visit_context=ctx

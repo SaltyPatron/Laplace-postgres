@@ -166,6 +166,7 @@ typedef struct {
     int nocc;
     const bool *layout;
     lp_idmap *projected;
+    bool capped;
 } ContainCollect;
 
 static void admit_container(ContainCollect *c, const Held *h, int ord){
@@ -202,6 +203,7 @@ static void flush_containers(ContainCollect *c){
 static void couple_contain_hit(const PgHolderHit *hit, void *context){
     ContainCollect *c=context;
     int64 idx=hit->ordinal-1;
+    if (hit->hub && c->capped) return;
     if (hit->hub || !hit->path || idx<0 || idx>=c->group_n)
         elog(ERROR,"laplace_couple: incomplete observation scan");
     if (c->exclude && lp_id_eq(&hit->entity,c->exclude)) return;
@@ -289,6 +291,10 @@ Datum laplace_couple(PG_FUNCTION_ARGS){
     if (nocc>0) {
         StrandCollect sc={&f,occ,nocc};
         PgEdgeQuery q={.strand=true,.k=k,.exclude_target=exclude,.refuse=refuse,.nrefuse=nrefuse,
+            .has_req_mask=has_req_mask,.req_mask=req_mask,
+            .has_forbid_mask=has_forbid_mask,.forbid_mask=forbid_mask,
+            .has_min_tier=has_min_tier,.min_tier=req_min_tier,
+            .has_max_tier=has_max_tier,.max_tier=req_max_tier,
             .scoped=has_scope,.witnesses=witnesses,.nwitnesses=nwitnesses,.idarr=idarr};
         lp_pg_ranked_edges(occ,nocc,fan,&q,couple_strand_hit,&sc);
     }
@@ -364,8 +370,10 @@ Datum laplace_couple(PG_FUNCTION_ARGS){
                 .owner=CurrentMemoryContext,.batch=cctx,.occ=occ,.nocc=nocc,.layout=layout,.projected=projected};
             int16 c_floor = has_min_tier ? Max(t, (int16)(req_min_tier - 1)) : t;
             int16 c_ceil = has_max_tier ? req_max_tier : -1;
+            int64 contain_cap = (has_mask_filter || has_min_tier || has_max_tier) ? (fan > 0 ? fan : -1) : -1;
+            cc.capped = (contain_cap >= 0);
             if (!has_max_tier || c_floor < c_ceil) {
-                lp_pg_holders_masked_direct(g_ids,gn,NULL,0,true,c_floor,c_ceil,-1,2,
+                lp_pg_holders_masked_direct(g_ids,gn,NULL,0,true,c_floor,c_ceil,contain_cap,2,
                                             has_req_mask ? &req_mask : NULL,
                                             has_forbid_mask ? &forbid_mask : NULL,
                                             0,couple_contain_hit,&cc);

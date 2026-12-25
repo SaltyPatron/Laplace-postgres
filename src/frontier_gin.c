@@ -190,7 +190,8 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
     /* Intersect the required posting set once per tier. Giving GIN a
      * large OR and a required key in one scan made it walk the full
      * array for every match. Both bitmaps recheck against the full sets. */
-    bool anchors_first=required_any && strategy==3 && !indexed_opposite && !nom_cap && nrequired>merge_width && nrequired>unique;
+    bool anchors_first=required_any && strategy==3 && !indexed_opposite && !nom_cap &&
+                       ((nrequired>merge_width && nrequired>unique) || (endpoint==2 && unique>merge_width));
     bool intersect=anchors_first || (required_keys && strategy==3 && !indexed_opposite && !nom_cap &&
                    unique>merge_width && (visit==holder_row || required_any));
     bool chunked_or=(!indexed_opposite && (!required_keys || intersect) &&
@@ -386,7 +387,7 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
              * When there are fewer anchor hits, test their packed middle
              * directly against the full predicate set in claim_nominate.
              * Empty partitions incur no predicate probes at all. */
-            if(anchors_first && nominated>nrequired && !tbm_is_empty(bitmap)){
+            if(anchors_first && nominated>Max(nrequired,(size_t)256) && !tbm_is_empty(bitmap)){
                 qualifier=tbm_create(bm_mem,NULL);
                 IndexScanDesc gate=index_beginscan_bitmap(index,snapshot,NULL,1);
                 index_rescan(gate,key+scan_keys,1,NULL,0);

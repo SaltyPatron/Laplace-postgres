@@ -373,6 +373,28 @@ BEGIN
     CREATE INDEX attestation_testimony_by_witness
       ON @extschema@.attestation (witness) WHERE games > 0;
   END IF;
+  -- Cover all five fixed-width consensus columns on the primary key so
+  -- standing lookups stream index-only in ascending claim order on all-visible
+  -- pages instead of fetching random heap blocks.
+  IF EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_index ix
+    WHERE ix.indrelid = '@extschema@.consensus'::regclass
+      AND ix.indisprimary
+      AND ix.indnatts < 5
+  ) THEN
+    DECLARE pk_name text;
+    BEGIN
+      SELECT conname INTO pk_name
+      FROM pg_catalog.pg_constraint
+      WHERE conrelid = '@extschema@.consensus'::regclass AND contype = 'p';
+      IF pk_name IS NOT NULL THEN
+        EXECUTE pg_catalog.format('ALTER TABLE @extschema@.consensus DROP CONSTRAINT %I', pk_name);
+      END IF;
+    END;
+    ALTER TABLE @extschema@.consensus
+      ADD CONSTRAINT consensus_pkey PRIMARY KEY (claim) INCLUDE (rating, deviation, volatility, matches);
+  END IF;
   IF NOT EXISTS (
     SELECT 1 FROM pg_catalog.pg_index
     WHERE indexrelid = pg_catalog.to_regclass('@extschema@.consensus_standing')

@@ -530,10 +530,40 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
         if (!OidIsValid(primary)) ereport(ERROR, (errmsg("Native ID reader: relation has no primary index")));
         Relation index = index_open(primary, AccessShareLock);
         Oid equality = get_opfamily_member(index->rd_opfamily[0], native_id, native_id, BTEqualStrategyNumber);
+        TupleDesc tdesc = RelationGetDescr(table);
         bool index_only = presence_only && index_can_return(index, 1);
+        /* Generic covering index-only scan: when every live column of `table` is
+         * fixed-width plain and returnable directly from `index` (e.g. consensus
+         * PRIMARY KEY (claim) INCLUDE (rating, deviation, volatility, matches)),
+         * stream sorted index tuples on VM_ALL_VISIBLE pages without heap I/O or
+         * TIDBitmap overhead, falling back to index_fetch_heap on non-all-visible
+         * pages for exact MVCC visibility. */
+        bool covering_index = false;
+        AttrNumber *cover_att = NULL;
+        if (!presence_only && index->rd_index && tdesc->natts > 0 && tdesc->natts <= 32) {
+            cover_att = palloc0(sizeof(AttrNumber) * (size_t)tdesc->natts);
+            covering_index = true;
+            for (int a = 0; a < tdesc->natts; a++) {
+                Form_pg_attribute attr = TupleDescAttr(tdesc, a);
+                if (attr->attisdropped) continue;
+                if (attr->attlen <= 0) { covering_index = false; break; }
+                AttrNumber found_k = InvalidAttrNumber;
+                for (int k = 0; k < index->rd_index->indnatts; k++) {
+                    if (index->rd_index->indkey.values[k] == (AttrNumber)(a + 1) &&
+                        index_can_return(index, k + 1)) {
+                        found_k = (AttrNumber)(k + 1);
+                        break;
+                    }
+                }
+                if (found_k == InvalidAttrNumber) { covering_index = false; break; }
+                cover_att[a] = found_k;
+            }
+            if (!covering_index) { pfree(cover_att); cover_att = NULL; }
+        }
         IndexScanDesc scan = index_beginscan(table, index, snap, NULL, 1, 0);
-        if (index_only) scan->xs_want_itup = true;
+        if (index_only || covering_index) scan->xs_want_itup = true;
         TupleTableSlot *slot = table_slot_create(table, NULL);
+        TupleTableSlot *vslot = covering_index ? MakeSingleTupleTableSlot(tdesc, &TTSOpsVirtual) : NULL;
         Buffer vmbuffer = InvalidBuffer;
         /* The PostgreSQL array representation bounds one index search, not
          * the admitted frontier. Rescan the open partition handle in chunks. */
@@ -551,7 +581,7 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
             ScanKeyData scan_key;
             ScanKeyEntryInitialize(&scan_key, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
                 index->rd_indcollation[0], get_opcode(equality), PointerGetDatum(wanted));
-            if(unordered_standings && nvals>1){
+            if(unordered_standings && !covering_index && nvals>1){
                 standing_bitmap(table,index,snap,&scan_key,stored_attribute,keys,begin,end,
                                 conversion,projected,slot,visit,context);
                 pfree(wanted);
@@ -577,6 +607,49 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
                         visit(NULL, &keys[at++], context);
                     }
                 }
+            } else if (covering_index) {
+                ItemPointer tid;
+                uint64 vm_hits = 0, heap_fetches = 0;
+                Oid part_relid = RelationGetRelid(table);
+                while ((!done || !*done) && (tid = index_getnext_tid(scan, ForwardScanDirection)) != NULL) {
+                    CHECK_FOR_INTERRUPTS();
+                    TupleTableSlot *use_slot;
+                    if (VM_ALL_VISIBLE(table, ItemPointerGetBlockNumber(tid), &vmbuffer)) {
+                        vm_hits++;
+                        ExecClearTuple(vslot);
+                        for (int a = 0; a < tdesc->natts; a++) {
+                            if (TupleDescAttr(tdesc, a)->attisdropped) {
+                                vslot->tts_isnull[a] = true;
+                                vslot->tts_values[a] = (Datum)0;
+                            } else {
+                                vslot->tts_values[a] = index_getattr(scan->xs_itup, cover_att[a],
+                                                                     scan->xs_itupdesc, &vslot->tts_isnull[a]);
+                            }
+                        }
+                        vslot->tts_tid = *tid;
+                        vslot->tts_tableOid = part_relid;
+                        ExecStoreVirtualTuple(vslot);
+                        use_slot = vslot;
+                    } else {
+                        heap_fetches++;
+                        if (!index_fetch_heap(scan, slot)) continue;
+                        use_slot = slot;
+                    }
+                    bool missing = false;
+                    Datum found = slot_getattr(use_slot, stored_attribute, &missing);
+                    if (missing) ereport(ERROR, (errmsg("Native ID reader: null primary ID")));
+                    const lp_id *id = (const lp_id *)DatumGetPointer(found);
+                    TupleTableSlot *row = conversion ? execute_attr_map_slot(conversion->attrMap, use_slot, projected) : use_slot;
+                    while (at < end && memcmp(keys[at].id.b, id->b, sizeof(lp_id)) < 0) at++;
+                    while (at < end && lp_id_eq(&keys[at].id, id)) {
+                        visit(row, &keys[at++], context);
+                    }
+                    if (projected) ExecClearTuple(projected);
+                    if (use_slot == slot) ExecClearTuple(slot);
+                }
+                if (vslot) ExecClearTuple(vslot);
+                elog(DEBUG1, "Laplace covering index-only %s keys=%zu vm_hits=" UINT64_FORMAT " heap_fetches=" UINT64_FORMAT,
+                     RelationGetRelationName(table), end - begin, vm_hits, heap_fetches);
             } else {
                 while ((!done || !*done) && index_getnext_slot(scan, ForwardScanDirection, slot)) {
                     CHECK_FOR_INTERRUPTS(); bool missing;
@@ -596,6 +669,8 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
             begin = end;
         }
         if (vmbuffer != InvalidBuffer) ReleaseBuffer(vmbuffer);
+        if (vslot) ExecDropSingleTupleTableSlot(vslot);
+        if (cover_att) pfree(cover_att);
         ExecDropSingleTupleTableSlot(slot); index_endscan(scan);
         if (projected) { ExecDropSingleTupleTableSlot(projected); free_conversion_map(conversion); }
         index_close(index, NoLock); table_close(table, NoLock); p_begin = p_end;

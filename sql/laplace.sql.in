@@ -1160,7 +1160,7 @@ ALTER TABLE @extschema@.attestation
     ADD CONSTRAINT attestation_pkey UNIQUE NULLS NOT DISTINCT (claim, witness, lineage);
 
 ALTER TABLE @extschema@.consensus
-    ADD CONSTRAINT consensus_pkey PRIMARY KEY (claim);
+    ADD CONSTRAINT consensus_pkey PRIMARY KEY (claim) INCLUDE (rating, deviation, volatility, matches);
 
 DO $partitions$
 DECLARE i integer; lo text; hi text; suffix text;

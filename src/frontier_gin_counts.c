@@ -298,6 +298,231 @@ static int64 count_postings(GinState *gin, int col, PostingVis *vis,
     return count_postings_capped(gin, col, vis, id, pending, 0);
 }
 
+/* Lock-free (between leaf loads) sorted TID stream over one GIN key's
+ * pending list + inline/posting-tree entries. Skips whole compressed leaf
+ * pages whose right bound precedes the seek target without unpacking them,
+ * and proves leaf-wide visibility via vm_range_all_visible outside any
+ * GIN buffer lock. */
+typedef struct {
+    Relation        index;
+    Pending        *pending;
+    size_t          pnext;
+    Buffer          buf;
+    ItemPointer     items;
+    int             nitems;
+    int             idx;
+    ItemPointerData last_leaf;
+    bool            rightmost;
+    bool            tree_done;
+    bool            leaf_all_vis;
+    bool            done;
+    bool            has_prev;
+    ItemPointerData prev;
+    ItemPointerData cur;
+    bool            cur_all_vis;
+} PostingStream;
+
+static void posting_stream_end(PostingStream *s)
+{
+    if (s->items) { pfree(s->items); s->items = NULL; }
+    if (BufferIsValid(s->buf)) { ReleaseBuffer(s->buf); s->buf = InvalidBuffer; }
+    s->done = true;
+}
+
+static void posting_stream_check_vm(PostingStream *s, PostingVis *vis)
+{
+    if (s->nitems <= 0) { s->leaf_all_vis = false; return; }
+    BlockNumber lo = ItemPointerGetBlockNumber(&s->items[0]);
+    BlockNumber hi = ItemPointerGetBlockNumber(&s->items[s->nitems - 1]);
+    s->leaf_all_vis = (hi != InvalidBlockNumber && vm_range_all_visible(vis, lo, hi));
+}
+
+static void posting_stream_load_tree(PostingStream *s, PostingVis *vis,
+                                     const ItemPointerData *seek_target, bool already_locked)
+{
+    if (s->tree_done) return;
+    if (s->items) { pfree(s->items); s->items = NULL; s->nitems = 0; s->idx = 0; }
+    if (!BufferIsValid(s->buf)) { s->tree_done = true; return; }
+    if (!already_locked) {
+        if (s->rightmost) {
+            ReleaseBuffer(s->buf);
+            s->buf = InvalidBuffer;
+            s->tree_done = true;
+            return;
+        }
+        LockBuffer(s->buf, GIN_SHARE);
+        s->buf = ginStepRight(s->buf, s->index, GIN_SHARE);
+    }
+    for (;;) {
+        CHECK_FOR_INTERRUPTS();
+        Page page = BufferGetPage(s->buf);
+        bool rm = GinPageRightMost(page);
+        if (!GinPageIsDeleted(page) && seek_target && !rm) {
+            ItemPointer rb = GinDataPageGetRightBound(page);
+            if (ginCompareItemPointers(rb, (ItemPointer)seek_target) < 0) {
+                s->last_leaf = *rb;
+                s->buf = ginStepRight(s->buf, s->index, GIN_SHARE);
+                continue;
+            }
+        }
+        int n = 0;
+        ItemPointer items = GinPageIsDeleted(page) ? NULL : GinDataLeafPageGetItems(page, &n, s->last_leaf);
+        LockBuffer(s->buf, GIN_UNLOCK);
+        if (items && n > 0) {
+            s->items = items;
+            s->nitems = n;
+            s->idx = 0;
+            s->last_leaf = items[n - 1];
+            s->rightmost = rm;
+            if (rm) { ReleaseBuffer(s->buf); s->buf = InvalidBuffer; }
+            posting_stream_check_vm(s, vis);
+            return;
+        }
+        if (items) pfree(items);
+        if (rm) {
+            ReleaseBuffer(s->buf);
+            s->buf = InvalidBuffer;
+            s->rightmost = true;
+            s->tree_done = true;
+            return;
+        }
+        LockBuffer(s->buf, GIN_SHARE);
+        s->buf = ginStepRight(s->buf, s->index, GIN_SHARE);
+    }
+}
+
+static void posting_stream_advance(PostingStream *s, PostingVis *vis, const ItemPointerData *seek_target)
+{
+    for (;;) {
+        if (seek_target) {
+            while (s->pnext < s->pending->n &&
+                   ginCompareItemPointers(s->pending->v + s->pnext, (ItemPointer)seek_target) < 0)
+                s->pnext++;
+        }
+        while (!s->tree_done) {
+            if (!s->items || s->idx >= s->nitems) {
+                posting_stream_load_tree(s, vis, seek_target, false);
+                continue;
+            }
+            if (seek_target && ginCompareItemPointers(s->items + s->idx, (ItemPointer)seek_target) < 0) {
+                if (ginCompareItemPointers(s->items + (s->nitems - 1), (ItemPointer)seek_target) < 0) {
+                    s->idx = s->nitems;
+                    continue;
+                }
+                int lo = s->idx, hi = s->nitems - 1;
+                while (lo < hi) {
+                    int mid = lo + ((hi - lo) >> 1);
+                    if (ginCompareItemPointers(s->items + mid, (ItemPointer)seek_target) < 0) lo = mid + 1;
+                    else hi = mid;
+                }
+                s->idx = lo;
+            }
+            break;
+        }
+        bool has_p = s->pnext < s->pending->n;
+        bool has_t = (!s->tree_done && s->items && s->idx < s->nitems);
+        if (!has_p && !has_t) {
+            s->done = true;
+            return;
+        }
+        ItemPointerData cand;
+        bool cand_vis = false;
+        if (has_p && has_t) {
+            int c = ginCompareItemPointers(s->pending->v + s->pnext, s->items + s->idx);
+            if (c < 0) {
+                cand = s->pending->v[s->pnext++];
+                cand_vis = false;
+            } else if (c > 0) {
+                cand = s->items[s->idx++];
+                cand_vis = s->leaf_all_vis;
+            } else {
+                cand = s->items[s->idx++];
+                s->pnext++;
+                cand_vis = s->leaf_all_vis;
+            }
+        } else if (has_p) {
+            cand = s->pending->v[s->pnext++];
+            cand_vis = false;
+        } else {
+            cand = s->items[s->idx++];
+            cand_vis = s->leaf_all_vis;
+        }
+        if (s->has_prev && ItemPointerEquals(&cand, &s->prev)) continue;
+        s->prev = cand;
+        s->has_prev = true;
+        s->cur = cand;
+        s->cur_all_vis = cand_vis;
+        return;
+    }
+}
+
+static void posting_stream_begin(PostingStream *s, GinState *gin, int col, PostingVis *vis,
+                                 const lp_id *id, Pending *pending)
+{
+    memset(s, 0, sizeof(*s));
+    s->index = gin->index;
+    s->pending = pending;
+    s->buf = InvalidBuffer;
+    ItemPointerSetMin(&s->last_leaf);
+
+    Datum key = lp_pg_gin_path_member_key(id);
+    GinBtreeData entry;
+    ginPrepareEntryScan(&entry, (OffsetNumber)col, key, GIN_CAT_NORM_KEY, gin);
+    GinBtreeStack *es = ginFindLeafPage(&entry, true, false);
+    BlockNumber root = InvalidBlockNumber;
+    if (entry.findItem(&entry, es)) {
+        Page page = BufferGetPage(es->buffer);
+        IndexTuple tuple = (IndexTuple)PageGetItem(page, PageGetItemId(page, es->off));
+        if (GinIsPostingTree(tuple)) root = GinGetPostingTree(tuple);
+        else if (GinGetNPosting(tuple)) s->items = ginReadTuple(gin, (OffsetNumber)col, tuple, &s->nitems);
+    }
+    LockBuffer(es->buffer, GIN_UNLOCK);
+    freeGinBtreeStack(es);
+    pfree(DatumGetPointer(key));
+
+    if (s->items && s->nitems > 0) {
+        s->rightmost = true;
+        posting_stream_check_vm(s, vis);
+    } else if (BlockNumberIsValid(root)) {
+        GinBtreeData tree;
+        GinBtreeStack *stack = ginScanBeginPostingTree(&tree, gin->index, root);
+        s->buf = stack->buffer;
+        IncrBufferRefCount(s->buf);
+        freeGinBtreeStack(stack);
+        posting_stream_load_tree(s, vis, NULL, true);
+    } else {
+        s->tree_done = true;
+    }
+    posting_stream_advance(s, vis, NULL);
+}
+
+static int64 count_pair_postings(GinState *gin, int col, PostingVis *vis,
+                                 const lp_id *id_a, Pending *pend_a,
+                                 const lp_id *id_b, Pending *pend_b)
+{
+    PostingStream sa, sb;
+    posting_stream_begin(&sa, gin, col, vis, id_a, pend_a);
+    if (sa.done) { posting_stream_end(&sa); return 0; }
+    posting_stream_begin(&sb, gin, col, vis, id_b, pend_b);
+    int64 matches = 0;
+    while (!sa.done && !sb.done) {
+        int cmp = ginCompareItemPointers(&sa.cur, &sb.cur);
+        if (cmp == 0) {
+            if (sa.cur_all_vis || sb.cur_all_vis || posting_visible(vis, &sa.cur))
+                matches++;
+            posting_stream_advance(&sa, vis, NULL);
+            if (!sa.done) posting_stream_advance(&sb, vis, &sa.cur);
+        } else if (cmp < 0) {
+            posting_stream_advance(&sa, vis, &sb.cur);
+        } else {
+            posting_stream_advance(&sb, vis, &sa.cur);
+        }
+    }
+    posting_stream_end(&sb);
+    posting_stream_end(&sa);
+    return matches;
+}
+
 static int64 recheck_bitmap(Relation table, AttrNumber path, TIDBitmap *bitmap,
                             const lp_id *ids, int n, Snapshot snap)
 {
@@ -447,19 +672,27 @@ int64 lp_pg_member_counts(Oid phys_oid, const lp_id *ids,
             for (int i=0;i<nv;i++)
                 variant_df[i]+=direct ? count_postings(&gin,col,&vis,variants+i,entries+lp_idmap_find(wanted,variants+i))
                                       : count_members(table,path,scan,&key,element,variants+i,1);
-            posting_vis_end(&vis);
-            for (size_t i=0;i<nkeys;i++) lp_vec_free(entries+i);
-            pfree(entries);
             for (int i=0;i<npairs;i++) {
                 int a=pairs[i].ua,b=pairs[i].ub;
                 if (!here[a] || !here[b]) continue;
-                if (!scan) {
-                    scan=index_beginscan_bitmap(index,snap,NULL,1);
-                    ScanKeyEntryInitialize(&key,0,col,7,array_type,index->rd_indcollation[col-1],operation,(Datum)0);
+                if (direct) {
+                    int pa=(here[a]<=here[b]) ? a : b;
+                    int pb=(here[a]<=here[b]) ? b : a;
+                    pairs[i].co+=count_pair_postings(&gin,col,&vis,
+                                                     ids+pa,entries+lp_idmap_find(wanted,ids+pa),
+                                                     ids+pb,entries+lp_idmap_find(wanted,ids+pb));
+                } else {
+                    if (!scan) {
+                        scan=index_beginscan_bitmap(index,snap,NULL,1);
+                        ScanKeyEntryInitialize(&key,0,col,7,array_type,index->rd_indcollation[col-1],operation,(Datum)0);
+                    }
+                    lp_id both[]={ids[a],ids[b]};
+                    pairs[i].co+=count_members(table,path,scan,&key,element,both,2);
                 }
-                lp_id both[]={ids[a],ids[b]};
-                pairs[i].co+=count_members(table,path,scan,&key,element,both,2);
             }
+            posting_vis_end(&vis);
+            for (size_t i=0;i<nkeys;i++) lp_vec_free(entries+i);
+            pfree(entries);
             pfree(here);
             if (scan) index_endscan(scan);
         }
