@@ -249,6 +249,12 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_witnesses_named(
     LANGUAGE c STABLE ROWS 64 PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_witnesses_named';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_witness_inventory(p_source text DEFAULT NULL,
+    OUT witness @extschema@.blake3, OUT trust double precision, OUT lineage @extschema@.blake3, OUT record_id @extschema@.blake3,
+    OUT parent_witness @extschema@.blake3, OUT name text, OUT content_parts bigint, OUT readings bigint, OUT testimony_approx bigint) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 64 PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_witness_inventory';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_code_symbols(files @extschema@.blake3[], include_text boolean DEFAULT true,
     OUT file @extschema@.blake3, OUT file_path text, OUT source_text text, OUT decl_ord integer, OUT decl_kind text, OUT decl_name text, OUT decl_source text) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE

@@ -653,7 +653,7 @@ Datum laplace_witnesses_named(PG_FUNCTION_ARGS){
     PG_TRY(); {
         lp_pg_scan_all_witnesses(witness_named_visit, &c);
         if (c.wids.n > 0) {
-            lp_pg_lookup_paths(c.wids.v, c.wids.n, false, witness_trunk_path, &c);
+            lp_pg_lookup_paths_tiers(c.wids.v, c.wids.n, false, 1, -1, witness_trunk_path, &c);
             for (size_t i = 0; i < c.rows.n; i++)
                 if (c.rows.v[i].has_path) tnode(t, &c.rows.v[i].record_id);
             read_levels(t, CurrentMemoryContext, true, NULL);

@@ -235,6 +235,7 @@ laplace_type_key	false
 laplace_vertex_ids	false
 laplace_within4d	false
 laplace_witness_trust	false
+laplace_witness_inventory	false
 laplace_witnesses_named	false
 laplace_completions	false
 laplace_gram_schmidt_novelty	false
