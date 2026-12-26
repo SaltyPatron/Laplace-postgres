@@ -59,7 +59,7 @@ Datum laplace_apply_series(PG_FUNCTION_ARGS)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_apply_series requires distinct UNLOGGED stage tables")));
     lp_pg_attr_require_stage_kind(pending_oid, false, "laplace_apply_series requires distinct UNLOGGED stage tables");
-    lp_pg_attr_require_stage_kind(delta_oid, false, "laplace_apply_series requires distinct UNLOGGED stage tables");
+    lp_pg_attr_require_stage_kind_lock(delta_oid, false, false, AccessExclusiveLock, "laplace_apply_series requires distinct UNLOGGED stage tables");
     lp_pg_attr_require_rel_priv(pending_oid, ACL_SELECT | ACL_INSERT | ACL_UPDATE);
     lp_pg_attr_require_rel_priv(delta_oid, ACL_SELECT | ACL_TRUNCATE);
 

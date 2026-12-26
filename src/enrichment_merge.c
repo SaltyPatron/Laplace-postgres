@@ -572,10 +572,27 @@ Datum laplace_merge_stage(PG_FUNCTION_ARGS)
     bool defer_index = has_defer ? PG_GETARG_BOOL(2) : false;
 
     Oid e_oid = PG_GETARG_OID(0), p_oid = PG_GETARG_OID(1);
-    Relation stage_e = try_relation_open(e_oid, ShareLock);
-    Relation stage_p = try_relation_open(p_oid, ShareLock);
     Oid stage_ns = get_namespace_oid("stage", false);
-    if (!stage_e || !stage_p || e_oid == p_oid ||
+    if (!OidIsValid(e_oid) || !OidIsValid(p_oid) || e_oid == p_oid ||
+        get_rel_namespace(e_oid) != stage_ns || get_rel_namespace(p_oid) != stage_ns ||
+        get_rel_persistence(e_oid) != RELPERSISTENCE_UNLOGGED || get_rel_persistence(p_oid) != RELPERSISTENCE_UNLOGGED ||
+        get_rel_relkind(e_oid) != RELKIND_RELATION || get_rel_relkind(p_oid) != RELKIND_RELATION)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("laplace_merge_stage requires distinct UNLOGGED stage input tables")));
+
+    /* Acquire AccessExclusiveLock upfront in deterministic OID order (including
+     * TOAST relations) because lp_pg_truncate_rel truncates both stage tables at
+     * the end of the call. Locking upfront avoids ShareLock->AccessExclusiveLock
+     * upgrades and concurrent autovacuum updates on the stage TOAST tables. */
+    Relation stage_e, stage_p;
+    if (e_oid < p_oid) {
+        stage_e = try_relation_open(e_oid, AccessExclusiveLock);
+        stage_p = try_relation_open(p_oid, AccessExclusiveLock);
+    } else {
+        stage_p = try_relation_open(p_oid, AccessExclusiveLock);
+        stage_e = try_relation_open(e_oid, AccessExclusiveLock);
+    }
+    if (!stage_e || !stage_p ||
         RelationGetNamespace(stage_e) != stage_ns || stage_e->rd_rel->relpersistence != RELPERSISTENCE_UNLOGGED || stage_e->rd_rel->relkind != RELKIND_RELATION ||
         RelationGetNamespace(stage_p) != stage_ns || stage_p->rd_rel->relpersistence != RELPERSISTENCE_UNLOGGED || stage_p->rd_rel->relkind != RELKIND_RELATION) {
         if (stage_e) table_close(stage_e, NoLock);
@@ -583,6 +600,10 @@ Datum laplace_merge_stage(PG_FUNCTION_ARGS)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_merge_stage requires distinct UNLOGGED stage input tables")));
     }
+    if (OidIsValid(stage_e->rd_rel->reltoastrelid))
+        LockRelationOid(stage_e->rd_rel->reltoastrelid, AccessExclusiveLock);
+    if (OidIsValid(stage_p->rd_rel->reltoastrelid))
+        LockRelationOid(stage_p->rd_rel->reltoastrelid, AccessExclusiveLock);
 
     Oid ent_oid = lp_pg_relation("entity"), path_oid = lp_pg_relation("physicality");
     Relation ent_parent = table_open(ent_oid, AccessShareLock);
@@ -607,7 +628,7 @@ Datum laplace_merge_stage(PG_FUNCTION_ARGS)
     bool use_pres = stage_load_and_validate(stage_e, stage_p, ent_oid, path_oid, merge_ctx, &erows, &prows);
     INSTR_TIME_SET_CURRENT(t1);
 
-    /* Close stage relations before truncate while keeping ShareLock to EOT. */
+    /* Close stage relations before truncate while keeping AccessExclusiveLock to EOT. */
     table_close(stage_e, NoLock);
     table_close(stage_p, NoLock);
 

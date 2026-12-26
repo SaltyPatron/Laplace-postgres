@@ -112,6 +112,7 @@ typedef struct {
 /* Shared helpers defined in attribution.c */
 void lp_pg_attr_series_batch_free(void *arg);
 Oid lp_pg_attr_series_stage(Oid id, const char *column, Oid native_id, bool local_selection);
+void lp_pg_attr_require_stage_kind_lock(Oid id, bool allow_temp, bool allow_partitioned, LOCKMODE lockmode, const char *err_msg);
 void lp_pg_attr_require_stage_kind_ex(Oid id, bool allow_temp, bool allow_partitioned, const char *err_msg);
 void lp_pg_attr_require_stage_kind(Oid id, bool allow_temp, const char *err_msg);
 void lp_pg_attr_require_rel_priv(Oid relid, AclMode mode);

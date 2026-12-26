@@ -124,8 +124,9 @@ int64 lp_pg_attr_accumulate_series_core(Oid pending_oid, Oid delta_oid, Oid affe
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("%s requires distinct UNLOGGED stage tables", caller_name)));
 
+    LOCKMODE delta_lock = OidIsValid(affected_oid) ? AccessExclusiveLock : AccessShareLock;
     lp_pg_attr_require_stage_kind(pending_oid, false, "laplace_accumulate_series requires distinct UNLOGGED stage tables");
-    lp_pg_attr_require_stage_kind(delta_oid, false, "laplace_accumulate_series requires distinct UNLOGGED stage tables");
+    lp_pg_attr_require_stage_kind_lock(delta_oid, false, false, delta_lock, "laplace_accumulate_series requires distinct UNLOGGED stage tables");
     lp_pg_attr_require_rel_priv(pending_oid, ACL_SELECT | ACL_INSERT | ACL_UPDATE);
     lp_pg_attr_require_rel_priv(delta_oid, OidIsValid(affected_oid) ? (ACL_SELECT | ACL_TRUNCATE) : ACL_SELECT);
     if (OidIsValid(affected_oid)) {
@@ -136,7 +137,7 @@ int64 lp_pg_attr_accumulate_series_core(Oid pending_oid, Oid delta_oid, Oid affe
     Oid physicality = lp_pg_relation("physicality");
     Oid native_id = get_atttype(physicality, get_attnum(physicality, "entity"));
 
-    Relation delta = table_open(delta_oid, AccessShareLock);
+    Relation delta = table_open(delta_oid, delta_lock);
     AttrNumber dc = lp_pg_attr_require_attnum(delta_oid, "claim", native_id, NULL);
     AttrNumber dw = lp_pg_attr_require_attnum(delta_oid, "witness", native_id, NULL);
     AttrNumber dl = lp_pg_attr_require_attnum(delta_oid, "lineage", native_id, NULL);

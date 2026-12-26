@@ -65,20 +65,38 @@ Oid lp_pg_attr_series_stage(Oid id, const char *column, Oid native_id, bool loca
     return id;
 }
 
-void lp_pg_attr_require_stage_kind_ex(Oid id, bool allow_temp, bool allow_partitioned, const char *err_msg)
+void lp_pg_attr_require_stage_kind_lock(Oid id, bool allow_temp, bool allow_partitioned, LOCKMODE lockmode, const char *err_msg)
 {
-    Relation rel = table_open(id, AccessShareLock);
-    Oid ns = RelationGetNamespace(rel);
     Oid stage_ns = get_namespace_oid("stage", true);
+    if (lockmode >= ShareUpdateExclusiveLock) {
+        /* Reject non-stage/non-temp targets before taking an exclusive lock. */
+        Oid pre_ns = get_rel_namespace(id);
+        char pre_kind = get_rel_relkind(id);
+        char pre_pers = get_rel_persistence(id);
+        bool pre_ok = (pre_kind == RELKIND_RELATION && pre_ns == stage_ns && pre_pers == RELPERSISTENCE_UNLOGGED) ||
+                      (allow_temp && pre_kind == RELKIND_RELATION && isTempNamespace(pre_ns) && pre_pers == RELPERSISTENCE_TEMP) ||
+                      (allow_partitioned && pre_kind == RELKIND_PARTITIONED_TABLE && pre_ns == stage_ns);
+        if (!pre_ok)
+            ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("%s", err_msg)));
+    }
+    Relation rel = table_open(id, lockmode);
+    Oid ns = RelationGetNamespace(rel);
     bool rel_stage_ok = (rel->rd_rel->relkind == RELKIND_RELATION && ns == stage_ns &&
                          rel->rd_rel->relpersistence == RELPERSISTENCE_UNLOGGED);
     bool rel_temp_ok = (allow_temp && rel->rd_rel->relkind == RELKIND_RELATION && isTempNamespace(ns) &&
                         rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP);
     bool part_stage_ok = (allow_partitioned && rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE && ns == stage_ns);
     bool ok = rel_stage_ok || rel_temp_ok || part_stage_ok;
+    if (ok && lockmode == AccessExclusiveLock && OidIsValid(rel->rd_rel->reltoastrelid))
+        LockRelationOid(rel->rd_rel->reltoastrelid, AccessExclusiveLock);
     table_close(rel, NoLock);
     if (!ok)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("%s", err_msg)));
+}
+
+void lp_pg_attr_require_stage_kind_ex(Oid id, bool allow_temp, bool allow_partitioned, const char *err_msg)
+{
+    lp_pg_attr_require_stage_kind_lock(id, allow_temp, allow_partitioned, AccessShareLock, err_msg);
 }
 
 void lp_pg_attr_require_stage_kind(Oid id, bool allow_temp, const char *err_msg)
