@@ -585,41 +585,18 @@ Datum laplace_sweep_orphans(PG_FUNCTION_ARGS)
     LockRelationOid(att_oid, ShareRowExclusiveLock);
 
     Oid native_id = get_atttype(ent_oid, get_attnum(ent_oid, "id"));
-    lp_idmap *cand = lp_idmap_new();
     if (PG_NARGS() > 0 && !PG_ARGISNULL(0)) {
+        lp_idmap *cand = lp_idmap_new();
         int nc = 0;
         lp_id *ids = ids_of(PG_GETARG_ARRAYTYPE_P(0), &nc);
         for (int i = 0; i < nc; i++) lp_idmap_put(cand, &ids[i], NULL);
         pfree(ids);
-    } else {
-        const Oid *ent_parts = NULL;
-        int n_ent = lp_pg_canonical_partitions("entity", &ent_parts, NULL, NULL, NULL);
-        Snapshot snap = GetActiveSnapshot();
-        for (int p = 0; p < n_ent; p++) {
-            CHECK_FOR_INTERRUPTS();
-            Relation part = table_open(ent_parts[p], AccessShareLock);
-            AttrNumber aid = get_attnum(ent_parts[p], "id");
-            TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
-            TupleTableSlot *slot = table_slot_create(part, NULL);
-            while (table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
-                CHECK_FOR_INTERRUPTS();
-                bool nul = false;
-                Datum dv = slot_getattr(slot, aid, &nul);
-                if (!nul) {
-                    lp_id id;
-                    memcpy(id.b, DatumGetPointer(dv), sizeof(lp_id));
-                    lp_idmap_put(cand, &id, NULL);
-                }
-                ExecClearTuple(slot);
-            }
-            ExecDropSingleTupleTableSlot(slot);
-            table_endscan(scan);
-            table_close(part, NoLock);
-        }
+        int64 deleted = lp_idmap_count(cand) ? lp_pg_attr_sweep_orphan_map(cand, native_id) : 0;
+        lp_idmap_free(cand);
+        PG_RETURN_INT64(deleted);
     }
 
-    int64 deleted = lp_idmap_count(cand) ? lp_pg_attr_sweep_orphan_map(cand, native_id) : 0;
-    lp_idmap_free(cand);
+    int64 deleted = lp_pg_attr_sweep_full_descending(native_id);
     PG_RETURN_INT64(deleted);
 }
 

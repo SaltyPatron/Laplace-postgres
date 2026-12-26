@@ -161,8 +161,9 @@ int64 lp_pg_attr_accumulate_series_core(Oid pending_oid, Oid delta_oid, Oid affe
 void lp_pg_attr_fill_attestation_slot(TupleTableSlot *old_s, TupleTableSlot *new_s, void *context);
 int64 lp_pg_attr_upsert_witness_registrations(WitnessRegItem *regs, size_t n, Oid native_id);
 
-/* Partitioned ID deletion helper defined in attribution_sweep.c */
+/* Partitioned ID deletion and full descending-tier sweep helpers */
 int64 lp_pg_attr_delete_ids_from_partitioned(const char *relname, const char *col, Oid native_id,
                                              const lp_id *ids, size_t n);
+int64 lp_pg_attr_sweep_full_descending(Oid native_id);
 
 #endif

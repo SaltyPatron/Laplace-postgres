@@ -76,7 +76,9 @@ add_library(laplace_pg MODULE
   src/attribution_series.c
   src/attribution_accumulate.c
   src/attribution_sweep.c
+  src/attribution_sweep_full.c
   src/attribution_forget.c
+  src/pg_threads.c
   src/frontier_index.c
   src/frontier_index_lookup.c
   src/frontier_index_catalog.c
@@ -148,7 +150,7 @@ if(WIN32)
 else()
   target_include_directories(laplace_pg SYSTEM PRIVATE ${PG_includedir_server})
   target_compile_options(laplace_pg PRIVATE ${LP_C_FLAGS} -Wno-unused-function -fwrapv -fno-strict-aliasing)   # PostgreSQL requires wrapping arithmetic
-  target_link_libraries(laplace_pg PRIVATE m)
+  target_link_libraries(laplace_pg PRIVATE m pthread)
   target_link_options(laplace_pg PRIVATE -Wl,--exclude-libs,ALL)
 endif()
 
