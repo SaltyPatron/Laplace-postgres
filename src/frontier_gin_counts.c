@@ -496,6 +496,12 @@ static void posting_stream_begin(PostingStream *s, GinState *gin, int col, Posti
     posting_stream_advance(s, vis, NULL);
 }
 
+static inline uint64 tid_u64(const ItemPointerData *t)
+{
+    return ((uint64)GinItemPointerGetBlockNumber(t) << 16) |
+           (uint64)GinItemPointerGetOffsetNumber(t);
+}
+
 static int64 count_pair_postings(GinState *gin, int col, PostingVis *vis,
                                  const lp_id *id_a, Pending *pend_a,
                                  const lp_id *id_b, Pending *pend_b)
@@ -506,6 +512,110 @@ static int64 count_pair_postings(GinState *gin, int col, PostingVis *vis,
     posting_stream_begin(&sb, gin, col, vis, id_b, pend_b);
     int64 matches = 0;
     while (!sa.done && !sb.done) {
+        /* Fast bit-identical leaf-vs-leaf 64-bit integer merge when no pending
+         * entries remain on either stream. Eliminates per-TID stream dispatch
+         * and external ginCompareItemPointers calls on multi-million posting trees. */
+        if (sa.pnext >= sa.pending->n && sb.pnext >= sb.pending->n &&
+            !sa.tree_done && !sb.tree_done && sa.items && sb.items &&
+            sa.idx >= 1 && sa.idx <= sa.nitems &&
+            sb.idx >= 1 && sb.idx <= sb.nitems &&
+            ItemPointerEquals(&sa.items[sa.idx - 1], &sa.cur) &&
+            ItemPointerEquals(&sb.items[sb.idx - 1], &sb.cur)) {
+            int ia = sa.idx - 1, na = sa.nitems;
+            int ib = sb.idx - 1, nb = sb.nitems;
+            const ItemPointerData *pa = sa.items;
+            const ItemPointerData *pb = sb.items;
+            bool both_vis = sa.leaf_all_vis || sb.leaf_all_vis;
+            uint64 a_val = tid_u64(&pa[ia]);
+            uint64 b_val = tid_u64(&pb[ib]);
+            uint64 a_hi = tid_u64(&pa[na - 1]);
+            uint64 b_hi = tid_u64(&pb[nb - 1]);
+
+            if (a_hi < b_val) {
+                ia = na;
+            } else if (b_hi < a_val) {
+                ib = nb;
+            } else {
+                while (ia < na && ib < nb) {
+                    if (a_val == b_val) {
+                        if (both_vis || posting_visible(vis, (ItemPointer)&pa[ia]))
+                            matches++;
+                        uint64 pv = a_val;
+                        do { ia++; } while (ia < na && (a_val = tid_u64(&pa[ia])) == pv);
+                        do { ib++; } while (ib < nb && (b_val = tid_u64(&pb[ib])) == pv);
+                    } else if (a_val < b_val) {
+                        ia++;
+                        if (ia < na && (a_val = tid_u64(&pa[ia])) < b_val) {
+                            ia++;
+                            if (ia < na && (a_val = tid_u64(&pa[ia])) < b_val) {
+                                int step = 2;
+                                while (ia + step < na && tid_u64(&pa[ia + step]) < b_val) {
+                                    ia += step;
+                                    step <<= 1;
+                                }
+                                int lo = ia + 1;
+                                int hi = (ia + step < na) ? (ia + step) : (na - 1);
+                                while (lo < hi) {
+                                    int mid = lo + ((hi - lo) >> 1);
+                                    if (tid_u64(&pa[mid]) < b_val) lo = mid + 1;
+                                    else hi = mid;
+                                }
+                                ia = (lo < na && tid_u64(&pa[lo]) >= b_val) ? lo : na;
+                                if (ia < na) a_val = tid_u64(&pa[ia]);
+                            }
+                        }
+                    } else {
+                        ib++;
+                        if (ib < nb && (b_val = tid_u64(&pb[ib])) < a_val) {
+                            ib++;
+                            if (ib < nb && (b_val = tid_u64(&pb[ib])) < a_val) {
+                                int step = 2;
+                                while (ib + step < nb && tid_u64(&pb[ib + step]) < a_val) {
+                                    ib += step;
+                                    step <<= 1;
+                                }
+                                int lo = ib + 1;
+                                int hi = (ib + step < nb) ? (ib + step) : (nb - 1);
+                                while (lo < hi) {
+                                    int mid = lo + ((hi - lo) >> 1);
+                                    if (tid_u64(&pb[mid]) < a_val) lo = mid + 1;
+                                    else hi = mid;
+                                }
+                                ib = (lo < nb && tid_u64(&pb[lo]) >= a_val) ? lo : nb;
+                                if (ib < nb) b_val = tid_u64(&pb[ib]);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (ia < na) {
+                sa.cur = pa[ia];
+                sa.prev = pa[ia];
+                sa.has_prev = true;
+                sa.cur_all_vis = sa.leaf_all_vis;
+                sa.idx = ia + 1;
+            } else {
+                sa.prev = pa[na - 1];
+                sa.has_prev = true;
+                sa.idx = na;
+            }
+            if (ib < nb) {
+                sb.cur = pb[ib];
+                sb.prev = pb[ib];
+                sb.has_prev = true;
+                sb.cur_all_vis = sb.leaf_all_vis;
+                sb.idx = ib + 1;
+            } else {
+                sb.prev = pb[nb - 1];
+                sb.has_prev = true;
+                sb.idx = nb;
+            }
+            if (ia >= na) posting_stream_advance(&sa, vis, ib < nb ? &sb.cur : NULL);
+            if (!sa.done && ib >= nb) posting_stream_advance(&sb, vis, &sa.cur);
+            continue;
+        }
+
         int cmp = ginCompareItemPointers(&sa.cur, &sb.cur);
         if (cmp == 0) {
             if (sa.cur_all_vis || sb.cur_all_vis || posting_visible(vis, &sa.cur))
