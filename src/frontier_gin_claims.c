@@ -8,7 +8,7 @@
  * frontier. Qualification precedes the caller's fan: masks, middle refusals,
  * tier and a real standing must all survive. ID order makes bounded results
  * independent of heap order; per-input duplicates retain their ordinals. */
-typedef struct {CarrierLocation carrier;Datum path;lp_mask mask;int16 tier;bool known,selected,inbound_only;double rating,deviation,volatility;int64 matches;} ClaimStanding;
+typedef struct {CarrierLocation carrier;Datum path;lp_mask256 mask;int16 tier;bool known,selected,inbound_only;double rating,deviation,volatility;int64 matches;} ClaimStanding;
 typedef struct {
     PresenceOutput output;lp_idmap *wanted,*parents,*required,*opposite,*refused;lp_id *refuse,*include;int nrefuse,ninclude,*links;
     bool each,done,has_scope;const lp_id *witnesses;int nwitnesses;Oid idarr;
@@ -90,7 +90,7 @@ static bool claim_nominate(TupleTableSlot *slot,void *context)
         ClaimStanding *standing=lp_idmap_at(read->parents,at);
         if(fresh){
             memset(standing,0,sizeof(*standing));
-            standing->tier=(int16)tier;standing->mask=carrier_mask;
+            standing->tier=(int16)tier;standing->mask=lp_pg_phys_mask256(slot_getattr(slot,read->mask,&missing));
         }
         standing->carrier=(CarrierLocation){slot->tts_tableOid,slot->tts_tid};
         if(fresh && read->limit<UINT64_MAX){
@@ -150,7 +150,7 @@ static bool claim_nominate(TupleTableSlot *slot,void *context)
     if(fresh){
         memset(standing,0,sizeof(*standing));Size sz=VARSIZE_ANY(detoasted);
         bytea *copied=MemoryContextAlloc(read->tuple_context,sz);memcpy(copied,detoasted,sz);
-        standing->path=PointerGetDatum(copied);standing->tier=(int16)tier;standing->mask=carrier_mask;
+        standing->path=PointerGetDatum(copied);standing->tier=(int16)tier;standing->mask=lp_pg_phys_mask256(slot_getattr(slot,read->mask,&missing));
         standing->inbound_only=inbound_only;
     }
     standing->carrier=(CarrierLocation){slot->tts_tableOid,slot->tts_tid};
@@ -179,13 +179,14 @@ static void claim_emit_cached(ClaimRead *read,const PresenceKey *key)
 {
     ClaimStanding *standing=lp_idmap_at(read->parents,(size_t)key->ordinal-1);
     Datum path=standing->path;
-    Datum values[]={0,PointerGetDatum(&key->id),path,Float8GetDatum(standing->rating),Float8GetDatum(standing->deviation),Float8GetDatum(standing->volatility),Int64GetDatum(standing->matches)};
+    Datum values[]={0,PointerGetDatum(&key->id),path,Float8GetDatum(standing->rating),Float8GetDatum(standing->deviation),Float8GetDatum(standing->volatility),Int64GetDatum(standing->matches),
+        Int16GetDatum(standing->tier),PointerGetDatum(&standing->mask)};
     bool nulls[lengthof(values)]={false};
     if(!read->each || read->defer_path){
         if(read->selecting)standing->selected=true;
         else if(!read->each){
             if(read->visit){
-                PgClaimHit hit={.i=0,.entity=key->id,.path=path,.mask=standing->mask,.rating=standing->rating,
+                PgClaimHit hit={.i=0,.entity=key->id,.path=path,.mask=standing->mask.w[0],.form=standing->mask,.rating=standing->rating,
                     .deviation=standing->deviation,.volatility=standing->volatility,.matches=standing->matches};
                 read->visit(&hit,read->visit_context);
             }else{
@@ -201,6 +202,10 @@ static void claim_emit_cached(ClaimRead *read,const PresenceKey *key)
             i=claim_next_position(read->endpoint,i,geometry.p.n)){
             if(standing->inbound_only && !i)continue;
             lp_id id=lp_path_id(geometry.p,i);int64 at=lp_idmap_find(read->wanted,&id);if(at<0)continue;
+            if (read->opposite) {
+                lp_id other=lp_path_id(geometry.p,i==0?geometry.p.n-1:0);
+                if(lp_idmap_find(read->opposite,&other)<0)continue;
+            }
             if(read->exclude_target){
                 lp_id target=lp_path_id(geometry.p,i==0?geometry.p.n-1:0);
                 if(lp_id_eq(&target,read->exclude_target))continue;
@@ -212,7 +217,7 @@ static void claim_emit_cached(ClaimRead *read,const PresenceKey *key)
             else if(part->epoch[1-dir]!=read->epoch){
                 for(int input=part->head;input>=0;input=read->links[input]){
                     if(read->visit){
-                        PgClaimHit hit={.i=(int64)input+1,.entity=key->id,.path=path,.mask=standing->mask,.rating=standing->rating,
+                        PgClaimHit hit={.i=(int64)input+1,.entity=key->id,.path=path,.mask=standing->mask.w[0],.form=standing->mask,.rating=standing->rating,
                             .deviation=standing->deviation,.volatility=standing->volatility,.matches=standing->matches};
                         read->visit(&hit,read->visit_context);
                     }else{
@@ -592,6 +597,16 @@ static Datum read_claims(FunctionCallInfo fcinfo,bool each)
         read.limit=(uint64)limit;if(!limit){if(scope_ids)pfree(scope_ids);return (Datum)0;}
     }
     lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(2),&read.bits);
+    if (PG_NARGS()==12) {
+        read.has_min_tier=!PG_ARGISNULL(9);
+        read.has_max_tier=!PG_ARGISNULL(10);
+        read.min_tier=read.has_min_tier?PG_GETARG_INT16(9):0;
+        read.max_tier=read.has_max_tier?PG_GETARG_INT16(10):PG_INT16_MAX;
+        if(read.min_tier<0 || read.max_tier<read.min_tier)
+            ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_claims_each: invalid tier range")));
+        read.has_forbid_mask=!PG_ARGISNULL(11);
+        if(read.has_forbid_mask)lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(11),&read.forbid_bits);
+    }
     int count;lp_id *ids=ids_of(PG_GETARG_ARRAYTYPE_P(0),&count);
     read.refuse=ids_of(PG_GETARG_ARRAYTYPE_P(3),&read.nrefuse);
     if(!count){pfree(ids);pfree(read.refuse);if(scope_ids)pfree(scope_ids);return (Datum)0;}
@@ -601,7 +616,7 @@ static Datum read_claims(FunctionCallInfo fcinfo,bool each)
     }
     lp_id *opposite=NULL;int nopposite=0;
     if(PG_NARGS()>7 && !PG_ARGISNULL(7)){
-        if(read.endpoint!=1 && read.endpoint!=2)
+        if(read.endpoint!=1 && read.endpoint!=2 && !(PG_NARGS()==12 && read.endpoint==3))
             ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("Native opposite endpoint requires first or last endpoint selection")));
         opposite=ids_of(PG_GETARG_ARRAYTYPE_P(7),&nopposite);
         if(!nopposite){pfree(ids);if(read.refuse)pfree(read.refuse);if(read.include)pfree(read.include);pfree(opposite);if(scope_ids)pfree(scope_ids);return (Datum)0;}
@@ -1039,7 +1054,7 @@ static void probe_holders(const lp_id *ids,const int16 *tiers,size_t count,
                                 if (missing) elog(ERROR,"Missing holder mask");
                                 int16 tier = DatumGetInt16(slot_getattr(slot,get_attnum(part_oid,"tier"),&missing));
                                 PgHolderHit hit={.ordinal=(int64)i+1,.entity=*(const lp_id *)DatumGetPointer(de),
-                                    .path=path,.tier=tier,.kind=(int16)(lp_pg_phys_mask_w0(mask)&1)};
+                                    .path=path,.tier=tier,.kind=(int16)(lp_pg_phys_mask_w0(mask)&1),.form=lp_pg_phys_mask256(mask)};
                                 preview->visit(&hit,preview->ctx);
                                 if (++preview->found[i]<preview->cap) { ExecClearTuple(slot); continue; }
                             }

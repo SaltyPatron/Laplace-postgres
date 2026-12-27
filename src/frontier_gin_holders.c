@@ -58,7 +58,6 @@ Datum laplace_holder_counts(PG_FUNCTION_ARGS)
 
 typedef struct {
     PgHolderHit hit;
-    Datum mask;
     bytea *path_copy;
     bool known;
     double rating,deviation,volatility;
@@ -81,7 +80,7 @@ static void collect_holder_row(const PgHolderHit *hit,Datum mask,void *ctx)
         Size ps=VARSIZE_ANY(p);
         r.path_copy=palloc(ps);memcpy(r.path_copy,p,ps);
         r.hit.path=PointerGetDatum(r.path_copy);
-        r.mask=mask;
+        (void)mask;
     }
     lp_push(&c->rows,r);
     MemoryContextSwitchTo(old);
@@ -190,7 +189,8 @@ static Datum run_holders_with_standings(FunctionCallInfo fcinfo, TupleDesc td, T
                     r->hit.hub?(Datum)0:id_datum(&r->hit.entity),
                     r->hit.path,
                     Int16GetDatum(r->hit.tier),
-                    r->mask,
+                    TupleDescAttr(td,4)->atttypid==INT8OID
+                        ? lp_pg_entity_mask_sql(r->hit.form.w[0]) : PointerGetDatum(&r->hit.form),
                     Int16GetDatum(r->hit.kind),
                     BoolGetDatum(r->hit.hub),
                     Float8GetDatum(r->rating),
@@ -268,6 +268,20 @@ Datum laplace_forward_holders(PG_FUNCTION_ARGS)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_forward_holders: invalid observation fan")));
     HolderRead read={.owner=CurrentMemoryContext,.per_part=true,.floor=-1,.cap=obs_fan,
         .kinds=3,.claims_unbounded=true};
+    if (PG_NARGS()==8) {
+        if (PG_ARGISNULL(7) || (read.kinds=PG_GETARG_INT16(7))<1 || read.kinds>3)
+            ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_forward_holders: invalid holder kinds")));
+        int16 lo=PG_ARGISNULL(3)?0:PG_GETARG_INT16(3);
+        int16 hi=PG_ARGISNULL(4)?PG_INT16_MAX:PG_GETARG_INT16(4);
+        if(lo<0 || hi<lo)
+            ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_forward_holders: invalid tier range")));
+        if(!hi) {if(witnesses)pfree(witnesses);return (Datum)0;}
+        read.floor=lo-1;
+        if(!PG_ARGISNULL(4))read.ceil=hi;
+        if(!PG_ARGISNULL(5))lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(5),&read.bits);
+        if(!PG_ARGISNULL(6))lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(6),&read.forbid_bits);
+        if(read.kinds==1)read.bits.w[0]|=lp_pg_kind_mask(LP_KIND_CLAIM);
+    }
     int count;lp_id *ids=ids_of(PG_GETARG_ARRAYTYPE_P(0),&count);
     Datum res=run_holders_with_standings(fcinfo,td,out,&read,ids,count,NULL,0,has_scope,witnesses,nwitnesses);
     if(witnesses)pfree(witnesses);

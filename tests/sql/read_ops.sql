@@ -13,6 +13,9 @@ DECLARE
   altitude smallint;
   hilbert bigint;
 BEGIN
+  -- A singleton is its child, including a codepoint. Inserting a
+  -- physicality row here would promote every later use of that child.
+  IF cardinality(parts) = 1 THEN RETURN parts[1]; END IF;
   SELECT ST_GeomFromEWKB(laplace_centroid4d_ewkb(
            coalesce(e.coord, ST_GeomFromEWKB(laplace_cp_coord_ewkb(laplace_codepoint(p)))))),
          (max(coalesce(ph.tier, 0)) + 1)::smallint
@@ -123,6 +126,45 @@ BEGIN
   cl_def := pg_temp.put_node(ARRAY[w_b, w_def, w_bridge], c_mask);
   INSERT INTO consensus(claim, rating, deviation, volatility, matches)
     VALUES (cl_def, 2050.0, 45.0, 0.06, 4) ON CONFLICT DO NOTHING;
+
+  -- The less highly rated bridge claim is the only eligible one. Require
+  -- more than 32 bits, including bit 143 and a bit in the last word.
+  DECLARE
+    wanted smallint[] := ARRAY[0,143,192]::smallint[] || ARRAY(SELECT generate_series(80,111)::smallint);
+    previous mask256;
+    altitude smallint;
+    anchor geometry;
+  BEGIN
+    SELECT mask, tier INTO STRICT previous, altitude FROM physicality WHERE entity=cl_def;
+    UPDATE physicality SET mask=laplace_mask256_or(previous,
+        '100000000000080000000ffffffff00000000000000000000'::mask256) WHERE entity=cl_def;
+    IF (SELECT count(DISTINCT i) FROM laplace_claims_each(
+          ARRAY[w_bridge,w_bridge],1,wanted,'{}',3::smallint,NULL,3,ARRAY[w_a,w_b],NULL,altitude,altitude,NULL)
+          WHERE entity=cl_def AND tier=altitude AND laplace_mask256_has_all(mask,wanted)) <> 2
+       OR EXISTS (SELECT FROM laplace_claims_each(
+          ARRAY[w_bridge],1,wanted,'{}',2::smallint,NULL,3,NULL,NULL,altitude,altitude,ARRAY[143]::smallint[]))
+       OR EXISTS (SELECT FROM laplace_claims_each(
+          ARRAY[w_bridge],1,wanted,'{}',2::smallint,NULL,3,NULL,NULL,(altitude+1)::smallint,NULL,NULL)) THEN
+      RAISE EXCEPTION 'typed claim selection lost scope, ordinals, tier or mask before fan';
+    END IF;
+    IF (SELECT count(*) FROM laplace_forward_holders(
+          ARRAY[w_bridge],1,NULL,altitude,altitude,wanted,NULL,3::smallint)
+          WHERE entity=cl_def AND tier=altitude AND laplace_mask256_has_all(mask,wanted)) <> 1
+       OR EXISTS (SELECT FROM laplace_forward_holders(
+          ARRAY[w_bridge],1,NULL,altitude,altitude,wanted,ARRAY[192]::smallint[],3::smallint)) THEN
+      RAISE EXCEPTION 'typed forward holder did not preserve the full physicality mask';
+    END IF;
+    IF NOT EXISTS (SELECT FROM laplace_couple(ARRAY[w_bridge],1,'{}',-1::smallint,0.0,0,NULL,
+                    2.0,NULL,altitude,altitude,wanted,NULL) WHERE route=0 AND via=w_bridge AND rel=w_def AND entity=w_b) THEN
+      RAISE EXCEPTION 'typed couple lost the eligible lower-ranked strand';
+    END IF;
+    SELECT coord INTO STRICT anchor FROM entity WHERE id=cl_def;
+    IF NOT EXISTS (SELECT FROM laplace_hilbert_neighbors(anchor,NULL,1,altitude,wanted,NULL) WHERE id=cl_def)
+       OR EXISTS (SELECT FROM laplace_hilbert_neighbors(anchor,NULL,1,altitude,wanted,ARRAY[143]::smallint[])) THEN
+      RAISE EXCEPTION 'Hilbert nomination violated its physicality scope';
+    END IF;
+    UPDATE physicality SET mask=previous WHERE entity=cl_def;
+  END;
 
   -- The same claim has two different witnesses. A page must pick the
   -- requested testimony, never its registration or the other series.
@@ -280,19 +322,50 @@ BEGIN
       RAISE EXCEPTION 'laplace_response_field preferred_lang=English failed (en_s=%, fr_s=%)', n_en_senses, n_fr_senses;
     END IF;
 
+    -- The earlier shared handle has a different population: two incoming
+    -- strands and a continuation. Enumerate all three before testing a
+    -- single continuation on a distinct handle.
+    IF (SELECT count(DISTINCT claim) FROM laplace_response_field(
+        ARRAY[blake3_send(w_bridge)],NULL,1,0,160)
+        WHERE route=0 AND claim IN (blake3_send(cl_hyp),blake3_send(cl_def),
+          blake3_send(laplace_compose(ARRAY[w_bridge,w_hyp,w_r2_a])))) <> 3 THEN
+      RAISE EXCEPTION 'shared bridge lost a competing strand';
+    END IF;
+    IF (SELECT count(DISTINCT entity) FROM laplace_couple(ARRAY[w_bridge],-1,'{}',-1::smallint,0,0,
+            NULL,2,NULL,NULL,NULL,NULL,NULL) WHERE route=0 AND entity IN (w_a,w_b,w_r2_a)) <> 3 THEN
+      RAISE EXCEPTION 'unrestricted typed peer read lost a competing strand';
+    END IF;
+
     -- A common holder with many unrelated paths has one rated outgoing
     -- edge. The path count cannot prove absence of that edge. Unrated
     -- containers and the edge back to the input must not become replies.
     DECLARE
-      shared_id blake3 := pg_temp.put_text(tag || 'shared');
+      shared_id blake3 := pg_temp.put_text(tag || 'frequent');
       root_id blake3 := pg_temp.put_text(tag || 'origin');
       answer_id blake3 := pg_temp.put_text(tag || 'target');
       wanted blake3;
       reached integer;
+      holder_a blake3;
+      holder_b blake3;
     BEGIN
       cl_tmp := pg_temp.put_node(ARRAY[root_id,w_hyp,shared_id],c_mask);
       wanted := pg_temp.put_node(ARRAY[shared_id,w_hyp,answer_id],c_mask);
       INSERT INTO consensus VALUES (cl_tmp,2200,20,0.06,5),(wanted,2000,20,0.06,4);
+      -- An equivalent tier restriction must not introduce a cap on
+      -- observation holders or discard them because of a hub marker.
+      holder_a := pg_temp.put_node(ARRAY[shared_id,w_a],laplace_mask_slot('kind','tuple'));
+      holder_b := pg_temp.put_node(ARRAY[shared_id,w_b],laplace_mask_slot('kind','tuple'));
+      IF (SELECT count(DISTINCT entity) FROM laplace_couple(ARRAY[shared_id],1,'{}',-1::smallint,0,0,
+          NULL,2,NULL,2::smallint,2::smallint,NULL,NULL) WHERE route=1 AND entity IN (holder_a,holder_b)) <> 2
+        OR EXISTS (WITH eligible AS (
+            SELECT entity,occ,route,tier FROM laplace_couple(ARRAY[shared_id],1,'{}',-1::smallint,0,0,
+              NULL,2,NULL,NULL,NULL,NULL,NULL) WHERE route=1 AND tier=2
+          ), scoped AS (
+            SELECT entity,occ,route,tier FROM laplace_couple(ARRAY[shared_id],1,'{}',-1::smallint,0,0,
+              NULL,2,NULL,2::smallint,2::smallint,NULL,NULL) WHERE route=1
+          ) (TABLE eligible EXCEPT ALL TABLE scoped) UNION ALL (TABLE scoped EXCEPT ALL TABLE eligible)) THEN
+        RAISE EXCEPTION 'equivalent tier qualification changed the returned trajectories';
+      END IF;
       PERFORM pg_temp.put_node(ARRAY[shared_id,laplace_cp_id(i)])
         FROM generate_series(1000,9193) i;
       SELECT count(*), count(*) FILTER (WHERE target=blake3_send(answer_id) AND claim=blake3_send(wanted))

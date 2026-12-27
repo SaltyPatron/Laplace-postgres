@@ -1,4 +1,5 @@
 #include "couple_internal.h"
+#include "frontier_gin_internal.h"
 
 /* ---------------------------------------------------------------- COUPLE, one coarse native operator
  * laplace_couple(occ, fan, refuse, shape, shape_n, keep): the coupling field of an admitted observation
@@ -166,7 +167,6 @@ typedef struct {
     int nocc;
     const bool *layout;
     lp_idmap *projected;
-    bool capped;
 } ContainCollect;
 
 static void admit_container(ContainCollect *c, const Held *h, int ord){
@@ -203,7 +203,6 @@ static void flush_containers(ContainCollect *c){
 static void couple_contain_hit(const PgHolderHit *hit, void *context){
     ContainCollect *c=context;
     int64 idx=hit->ordinal-1;
-    if (hit->hub && c->capped) return;
     if (hit->hub || !hit->path || idx<0 || idx>=c->group_n)
         elog(ERROR,"laplace_couple: incomplete observation scan");
     if (c->exclude && lp_id_eq(&hit->entity,c->exclude)) return;
@@ -232,23 +231,6 @@ static void couple_knn_path(const lp_id *id, Datum path, Datum mask, void *conte
     (void)mask;
     if (path) consider_shape(context,id,path);
 }
-static bool couple_bits_to_mask256(ArrayType *a, lp_mask256 *out){
-    lp_mask256_zero(out);
-    if (!a) return false;
-    Datum *v; bool *nulls; int c;
-    deconstruct_array(a, INT2OID, 2, true, TYPALIGN_SHORT, &v, &nulls, &c);
-    bool any = false;
-    for (int i = 0; i < c; i++) {
-        if (nulls[i])
-            ereport(ERROR,(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),errmsg("laplace_couple: mask bit array cannot contain nulls")));
-        int16 b = DatumGetInt16(v[i]);
-        if (b < 0 || b >= LP_MASK256_BITS)
-            ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_couple: mask bit %d out of range 0..255",(int)b)));
-        lp_mask256_set_bit(out, (uint32)b);
-        any = true;
-    }
-    return any;
-}
 PG_FUNCTION_INFO_V1(laplace_couple);
 Datum laplace_couple(PG_FUNCTION_ARGS){
     Field f = { fcinfo, NULL, NULL, InvalidOid }; f.ts = set_begin(fcinfo, "laplace_couple", &f.td);
@@ -264,7 +246,10 @@ Datum laplace_couple(PG_FUNCTION_ARGS){
     int64 fan = PG_GETARG_INT64(1);
     int nrefuse; lp_id *refuse = ids_of(PG_GETARG_ARRAYTYPE_P(2), &nrefuse);
     int16 shape = PG_GETARG_INT16(3); double shape_n = PG_GETARG_FLOAT8(4); int32 keep = PG_GETARG_INT32(5);
-    if (fan<0 || keep<0 || shape < -1 || shape > 4)
+    /* -1 is the explicit unrestricted peer read. Shape nomination needs
+     * an actual width and must never allocate using the sentinel. */
+    bool all_peers = PG_NARGS()==13 && fan==-1 && keep==0;
+    if ((fan<0 && !all_peers) || keep<0 || shape < -1 || shape > 4)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_couple: invalid fan, keep or shape")));
     if (PG_NARGS()>7 && PG_ARGISNULL(7))
         ereport(ERROR,(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),errmsg("laplace_couple: k is required")));
@@ -281,8 +266,8 @@ Datum laplace_couple(PG_FUNCTION_ARGS){
     lp_mask256 req_mask, forbid_mask;
     lp_mask256_zero(&req_mask);
     lp_mask256_zero(&forbid_mask);
-    bool has_req_mask = (PG_NARGS() > 11 && !PG_ARGISNULL(11)) ? couple_bits_to_mask256(PG_GETARG_ARRAYTYPE_P(11), &req_mask) : false;
-    bool has_forbid_mask = (PG_NARGS() > 12 && !PG_ARGISNULL(12)) ? couple_bits_to_mask256(PG_GETARG_ARRAYTYPE_P(12), &forbid_mask) : false;
+    bool has_req_mask = (PG_NARGS() > 11 && !PG_ARGISNULL(11)) ? lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(11), &req_mask) : false;
+    bool has_forbid_mask = (PG_NARGS() > 12 && !PG_ARGISNULL(12)) ? lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(12), &forbid_mask) : false;
     bool has_mask_filter = has_req_mask || has_forbid_mask;
     if (!fan) PG_RETURN_NULL();
     /* Web 15.5: shared endpoint rank across directions. A higher degree
@@ -370,10 +355,10 @@ Datum laplace_couple(PG_FUNCTION_ARGS){
                 .owner=CurrentMemoryContext,.batch=cctx,.occ=occ,.nocc=nocc,.layout=layout,.projected=projected};
             int16 c_floor = has_min_tier ? Max(t, (int16)(req_min_tier - 1)) : t;
             int16 c_ceil = has_max_tier ? req_max_tier : -1;
-            int64 contain_cap = (has_mask_filter || has_min_tier || has_max_tier) ? (fan > 0 ? fan : -1) : -1;
-            cc.capped = (contain_cap >= 0);
+            /* A physicality predicate only changes eligibility. fan ranks
+             * strands, never the order that GIN happened to visit holders. */
             if (!has_max_tier || c_floor < c_ceil) {
-                lp_pg_holders_masked_direct(g_ids,gn,NULL,0,true,c_floor,c_ceil,contain_cap,2,
+                lp_pg_holders_masked_direct(g_ids,gn,NULL,0,true,c_floor,c_ceil,-1,2,
                                             has_req_mask ? &req_mask : NULL,
                                             has_forbid_mask ? &forbid_mask : NULL,
                                             0,couple_contain_hit,&cc);

@@ -1,4 +1,5 @@
 #include "gist4d_internal.h"
+#include "frontier_gin_internal.h"
 #define tier_probes_close lp_pg_tier_probes_close
 #define tier_probes_open lp_pg_tier_probes_open
 #define tier_probes_match lp_pg_tier_probes_match
@@ -116,10 +117,12 @@ static Relation hilbert_index(Relation part, Oid parent_index, AttrNumber key, A
 /* Both seeks and the boundary-tie pass use the same ordered candidate set. */
 PG_FUNCTION_INFO_V1(laplace_hilbert_neighbors);
 static bool hilb_cand_matches_tier(const lp_id *id, int16 target_tier,
-                                   TierPartProbe *tprobes, int ntprobes, bool use_tprobes)
+                                   TierPartProbe *tprobes, int ntprobes, bool use_tprobes,
+                                   bool masked, const lp_mask256 *required, const lp_mask256 *forbidden)
 {
     if (use_tprobes)
-        return tier_probes_match(tprobes, ntprobes, id, target_tier, true, target_tier, NULL);
+        return lp_pg_tier_probes_match_masked(tprobes, ntprobes, id, target_tier, true, target_tier,
+                                              masked, required, forbidden, NULL);
     if (lp_tier0_codepoint(lp_pg_tier0(), id) >= 0)
         return target_tier == 0;
     if (target_tier == 0)
@@ -175,6 +178,13 @@ Datum laplace_hilbert_neighbors(PG_FUNCTION_ARGS)
     TierPartProbe *tprobes = NULL;
     int ntprobes = 0;
     bool use_tprobes = (tier > 0) ? tier_probes_open(tier, true, tier, snap, &tprobes, &ntprobes) : false;
+    lp_mask256 required = {0}, forbidden = {0};
+    bool req = PG_NARGS()>4 && !PG_ARGISNULL(4) && lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(4), &required);
+    bool forbid = PG_NARGS()>5 && !PG_ARGISNULL(5) && lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(5), &forbidden);
+    bool masked = req || forbid;
+    if (masked && !use_tprobes)
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                       errmsg("laplace_hilbert_neighbors: mask selection requires an indexed physicality tier")));
 
     PG_TRY(); {
     for (int p = 0; p < nparts; p++) {
@@ -212,7 +222,7 @@ Datum laplace_hilbert_neighbors(PG_FUNCTION_ARGS)
                     memcpy(cand.id.b, DatumGetPointer(di), sizeof(lp_id));
                     if (has_excl && lp_id_eq(&cand.id, &excl)) continue;
                     if (n_upper >= k && cmp_hilb_asc(&cand, &upper[k - 1]) >= 0) break;
-                    if (!hilb_cand_matches_tier(&cand.id, tier, tprobes, ntprobes, use_tprobes)) continue;
+                    if (!hilb_cand_matches_tier(&cand.id, tier, tprobes, ntprobes, use_tprobes, masked, &required, &forbidden)) continue;
                     insert_hilb_topk(upper, &n_upper, k, &cand, false);
                 }
             }
@@ -227,7 +237,7 @@ Datum laplace_hilbert_neighbors(PG_FUNCTION_ARGS)
                     memcpy(cand.id.b, DatumGetPointer(di), sizeof(lp_id));
                     if (has_excl && lp_id_eq(&cand.id, &excl)) { ExecClearTuple(slot); continue; }
                     if (n_upper >= k && cmp_hilb_asc(&cand, &upper[k - 1]) >= 0) { ExecClearTuple(slot); break; }
-                    if (!hilb_cand_matches_tier(&cand.id, tier, tprobes, ntprobes, use_tprobes)) { ExecClearTuple(slot); continue; }
+                    if (!hilb_cand_matches_tier(&cand.id, tier, tprobes, ntprobes, use_tprobes, masked, &required, &forbidden)) { ExecClearTuple(slot); continue; }
                     insert_hilb_topk(upper, &n_upper, k, &cand, false);
                 }
                 ExecClearTuple(slot);
@@ -253,7 +263,7 @@ Datum laplace_hilbert_neighbors(PG_FUNCTION_ARGS)
                     memcpy(cand.id.b, DatumGetPointer(di), sizeof(lp_id));
                     if (has_excl && lp_id_eq(&cand.id, &excl)) continue;
                     if (n_lower >= k + 1 && cmp_hilb_desc(&cand, &lower[k]) >= 0) break;
-                    if (!hilb_cand_matches_tier(&cand.id, tier, tprobes, ntprobes, use_tprobes)) continue;
+                    if (!hilb_cand_matches_tier(&cand.id, tier, tprobes, ntprobes, use_tprobes, masked, &required, &forbidden)) continue;
                     insert_hilb_topk(lower, &n_lower, k + 1, &cand, true);
                 }
             }
@@ -268,7 +278,7 @@ Datum laplace_hilbert_neighbors(PG_FUNCTION_ARGS)
                     memcpy(cand.id.b, DatumGetPointer(di), sizeof(lp_id));
                     if (has_excl && lp_id_eq(&cand.id, &excl)) { ExecClearTuple(slot); continue; }
                     if (n_lower >= k + 1 && cmp_hilb_desc(&cand, &lower[k]) >= 0) { ExecClearTuple(slot); break; }
-                    if (!hilb_cand_matches_tier(&cand.id, tier, tprobes, ntprobes, use_tprobes)) { ExecClearTuple(slot); continue; }
+                    if (!hilb_cand_matches_tier(&cand.id, tier, tprobes, ntprobes, use_tprobes, masked, &required, &forbidden)) { ExecClearTuple(slot); continue; }
                     insert_hilb_topk(lower, &n_lower, k + 1, &cand, true);
                 }
                 ExecClearTuple(slot);
@@ -323,7 +333,7 @@ Datum laplace_hilbert_neighbors(PG_FUNCTION_ARGS)
                         memcpy(cand.id.b, DatumGetPointer(di), sizeof(lp_id));
                         if (has_excl && lp_id_eq(&cand.id, &excl)) continue;
                         if (n_tie >= k && cmp_hilb_asc(&cand, &tie_rows[k - 1]) >= 0) break;
-                        if (!hilb_cand_matches_tier(&cand.id, tier, tprobes, ntprobes, use_tprobes)) continue;
+                        if (!hilb_cand_matches_tier(&cand.id, tier, tprobes, ntprobes, use_tprobes, masked, &required, &forbidden)) continue;
                         insert_hilb_topk(tie_rows, &n_tie, k, &cand, false);
                     }
                 }
@@ -338,7 +348,7 @@ Datum laplace_hilbert_neighbors(PG_FUNCTION_ARGS)
                         memcpy(cand.id.b, DatumGetPointer(di), sizeof(lp_id));
                         if (has_excl && lp_id_eq(&cand.id, &excl)) { ExecClearTuple(slot); continue; }
                         if (n_tie >= k && cmp_hilb_asc(&cand, &tie_rows[k - 1]) >= 0) { ExecClearTuple(slot); break; }
-                        if (!hilb_cand_matches_tier(&cand.id, tier, tprobes, ntprobes, use_tprobes)) { ExecClearTuple(slot); continue; }
+                        if (!hilb_cand_matches_tier(&cand.id, tier, tprobes, ntprobes, use_tprobes, masked, &required, &forbidden)) { ExecClearTuple(slot); continue; }
                         insert_hilb_topk(tie_rows, &n_tie, k, &cand, false);
                     }
                     ExecClearTuple(slot);

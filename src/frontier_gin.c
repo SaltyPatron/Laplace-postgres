@@ -514,7 +514,7 @@ static int frontier_tier(const lp_id *ids,int count)
     pfree(tiers);return maximum;
 }
 typedef struct {PresenceOutput output;AttrNumber path,tier,mask;int floor;lp_mask256 bits;MemoryContext tuple_context;} ContainerOutput;
-void lp_pg_gin_read_mask_bits(ArrayType *array,lp_mask256 *mask)
+bool lp_pg_gin_read_mask_bits(ArrayType *array,lp_mask256 *mask)
 {
     Datum *bits;bool *missing;int count;*mask=(lp_mask256){0};
     deconstruct_array(array,INT2OID,2,true,TYPALIGN_SHORT,&bits,&missing,&count);
@@ -527,6 +527,7 @@ void lp_pg_gin_read_mask_bits(ArrayType *array,lp_mask256 *mask)
         mask->w[bit/LP_MASK_BITS]|=UINT64_C(1)<<(bit%LP_MASK_BITS);
     }
     if(bits)pfree(bits);if(missing)pfree(missing);
+    return count>0;
 }
 static void container_row(TupleTableSlot *slot,const PresenceKey *key,void *context)
 {
@@ -582,6 +583,7 @@ static void holder_emit(HolderRead *read,size_t key,Datum *values,bool *nulls)
             .hub=DatumGetBool(values[6])
         };
         Datum mask=nulls[4]?(Datum)0:values[4];
+        if (!nulls[4]) hit.form=lp_pg_phys_mask256(mask);
         if(!read->per_part){read->emit_hit(&hit,mask,read->emit_ctx);return;}
         const HolderKey *part=lp_idmap_at(read->wanted,key);
         for(int at=part->head;at>=0;at=read->links[at]){
@@ -619,7 +621,10 @@ static bool holder_row(TupleTableSlot *slot,void *context)
     if(lp_idmap_count(read->required) && !lp_pg_gin_container_matches(slot,read->path,read->required,true,&read->required_epoch))return true;
     Datum path=slot_getattr(slot,read->path,&missing);
     if(missing)ereport(ERROR,(errmsg("Native holder path is null")));
-    Datum values[]={Int64GetDatum(0),id,path,tier,lp_pg_entity_mask_sql(native_mask),Int16GetDatum((int16)kind),BoolGetDatum(false)};
+    /* Keep physicality's whole carrier for callbacks, including pending
+     * rows replayed after per-origin admission. Project at legacy SQL only. */
+    Datum out_mask=read->emit_hit ? mask : lp_pg_entity_mask_sql(native_mask);
+    Datum values[]={Int64GetDatum(0),id,path,tier,out_mask,Int16GetDatum((int16)kind),BoolGetDatum(false)};
     bool nulls[lengthof(values)]={false};
     if(!read->per_part && !read->count_only && read->min_distinct<=1){holder_emit(read,0,values,nulls);return true;}
     Geo geometry=geo_of(path);
@@ -716,7 +721,7 @@ void lp_pg_gin_run_holders_query(HolderRead *read,const lp_id *ids,int count,con
             TupleDescInitEntry(owned_desc,2,"entity",get_atttype(target,read->id),-1,0);
             TupleDescInitEntry(owned_desc,3,"path",get_atttype(target,read->path),-1,0);
             TupleDescInitEntry(owned_desc,4,"tier",INT2OID,-1,0);
-            TupleDescInitEntry(owned_desc,5,"mask",INT8OID,-1,0);
+            TupleDescInitEntry(owned_desc,5,"mask",get_atttype(target,read->mask),-1,0);
             TupleDescInitEntry(owned_desc,6,"kind",INT2OID,-1,0);
             TupleDescInitEntry(owned_desc,7,"hub",BOOLOID,-1,0);
             read->output.descriptor=owned_desc;
@@ -758,7 +763,7 @@ void lp_pg_gin_run_holders_query(HolderRead *read,const lp_id *ids,int count,con
             read->kinds=2;
             read->claims_unbounded=false;
             bool plain_bits=true;
-            for(int w=0;w<LP_MASK256_WORDS;w++)if(bits.w[w])plain_bits=false;
+            for(int w=0;w<LP_MASK256_WORDS;w++)if(bits.w[w] || read->forbid_bits.w[w])plain_bits=false;
             if(!nrequired && !read->endpoint && plain_bits && read->floor<0 && read->ceil<=0 && !read->scope)
                 lp_pg_pre_retire_obs_hubs(target,read->wanted,read->cap,&read->saturated,&read->retired);
             if(read->retired<lp_idmap_count(read->wanted)){

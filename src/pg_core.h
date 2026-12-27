@@ -321,7 +321,7 @@ int lp_pg_knn4d_scoped(const double query[4], int k, int16 min_tier, bool has_ma
                        const lp_id *exclude_id, const lp_id *witnesses, int nwitnesses, PgKnnHit *out);
 int lp_pg_knn4d(const double query[4], int k, bool angular, int16 min_tier, bool has_max_tier, int16 max_tier, const lp_id *exclude_id, PgKnnHit *out, MemoryContext result_ctx);
 
-typedef struct { int64 ordinal; lp_id entity; Datum path; int16 tier; int16 kind; bool hub; } PgHolderHit;
+typedef struct { int64 ordinal; lp_id entity; Datum path; int16 tier; int16 kind; bool hub; lp_mask256 form; } PgHolderHit;
 typedef void (*lp_pg_holder_visit)(const PgHolderHit *hit, void *context);
 typedef bool (*lp_pg_holder_complete)(int64 ordinal, void *context);
 void lp_pg_holders_until(const lp_id *ids,int count,lp_pg_holder_visit visit,
@@ -345,6 +345,7 @@ typedef struct {
     int64 i; lp_id entity; Datum path;
     double rating, deviation, volatility; int64 matches;
     lp_mask mask;
+    lp_mask256 form;
 } PgClaimHit;
 typedef void (*lp_pg_claim_visit)(const PgClaimHit *hit, void *context);
 typedef struct {

@@ -2,6 +2,7 @@
 #define tier_probes_open lp_pg_tier_probes_open
 #define tier_probes_match lp_pg_tier_probes_match
 #include "gist4d_internal.h"
+#include "frontier_gin_internal.h"
 
 static bytea *make_point4d_geom(const double p[4]){
     bytea *g = palloc0(48);
@@ -126,7 +127,7 @@ bool lp_pg_tier_probes_open(int16 min_tier, bool has_max_tier, int16 max_tier, S
     return true;
 }
 
-static bool tier_probes_match_masked(TierPartProbe *probes, int nprobes, const lp_id *cid,
+bool lp_pg_tier_probes_match_masked(TierPartProbe *probes, int nprobes, const lp_id *cid,
                                      int16 min_tier, bool has_max_tier, int16 max_tier,
                                      bool has_mask_filter, const lp_mask256 *req_mask, const lp_mask256 *forbid_mask,
                                      int16 *out_tier){
@@ -162,7 +163,9 @@ static bool tier_probes_match_masked(TierPartProbe *probes, int nprobes, const l
             Datum dt = slot_getattr(pr->slot, pr->a_tier, &isnull);
             int16 t = isnull ? -1 : DatumGetInt16(dt);
             bool mask_ok = true;
-            if (has_mask_filter && pr->a_mask != InvalidAttrNumber) {
+            if (has_mask_filter) {
+                if (pr->a_mask == InvalidAttrNumber)
+                    ereport(ERROR,(errcode(ERRCODE_UNDEFINED_COLUMN),errmsg("missing physicality mask for tier probe")));
                 bool mnull = true;
                 Datum dm = slot_getattr(pr->slot, pr->a_mask, &mnull);
                 lp_mask256 row_m; lp_mask256_zero(&row_m);
@@ -190,7 +193,7 @@ static bool tier_probes_match_masked(TierPartProbe *probes, int nprobes, const l
 
 bool lp_pg_tier_probes_match(TierPartProbe *probes, int nprobes, const lp_id *cid,
                               int16 min_tier, bool has_max_tier, int16 max_tier, int16 *out_tier){
-    return tier_probes_match_masked(probes, nprobes, cid, min_tier, has_max_tier, max_tier,
+    return lp_pg_tier_probes_match_masked(probes, nprobes, cid, min_tier, has_max_tier, max_tier,
                                     false, NULL, NULL, out_tier);
 }
 
@@ -245,7 +248,7 @@ static void knn_advance_partition(KnnPartScan *sc, const double query[4], const 
             lp_id cid;
             memcpy(cid.b, id_bytes, sizeof(lp_id));
             if (use_tprobes) {
-                tier_ok = tier_probes_match_masked(tprobes, ntprobes, &cid, min_tier, has_max_tier, max_tier,
+                tier_ok = lp_pg_tier_probes_match_masked(tprobes, ntprobes, &cid, min_tier, has_max_tier, max_tier,
                                                    has_mask_filter, req_mask, forbid_mask, &tier);
             } else if (lp_tier0_codepoint(lp_pg_tier0(), &cid) >= 0) {
                 tier = 0;
@@ -330,7 +333,7 @@ static bool knn_cand_tier_ok(const lp_id *cid, int16 min_tier, bool has_max_tier
         return true;
     }
     if (use_tprobes)
-        return tier_probes_match_masked(tprobes, ntprobes, cid, min_tier, has_max_tier, max_tier,
+        return lp_pg_tier_probes_match_masked(tprobes, ntprobes, cid, min_tier, has_max_tier, max_tier,
                                         has_mask_filter, req_mask, forbid_mask, out_tier);
     if (lp_tier0_codepoint(lp_pg_tier0(), cid) >= 0) {
         if (out_tier) *out_tier = 0;
@@ -754,22 +757,6 @@ int lp_pg_knn4d_scoped(const double query[4], int k, int16 min_tier, bool has_ma
                                      exclude_id, witnesses, nwitnesses, out);
 }
 
-static bool bits_array_to_mask256(ArrayType *a, lp_mask256 *out){
-    lp_mask256_zero(out);
-    if (!a) return false;
-    Datum *v; bool *nulls; int c;
-    deconstruct_array(a, INT2OID, 2, true, TYPALIGN_SHORT, &v, &nulls, &c);
-    bool any = false;
-    for (int i = 0; i < c; i++) {
-        if (nulls[i]) ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED), errmsg("laplace_knn4d_masked: bit array cannot contain nulls")));
-        int16 b = DatumGetInt16(v[i]);
-        if (b < 0 || b >= LP_MASK256_BITS)
-            ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("laplace_knn4d_masked: bit %d out of range 0..255", (int)b)));
-        lp_mask256_set_bit(out, (uint32)b);
-        any = true;
-    }
-    return any;
-}
 
 PG_FUNCTION_INFO_V1(laplace_knn4d_masked);
 Datum laplace_knn4d_masked(PG_FUNCTION_ARGS){
@@ -783,8 +770,8 @@ Datum laplace_knn4d_masked(PG_FUNCTION_ARGS){
     bool has_max_tier = (PG_NARGS() > 4 && !PG_ARGISNULL(4));
     int16 max_tier = has_max_tier ? PG_GETARG_INT16(4) : 0;
     lp_mask256 req_m, forbid_m;
-    bool has_req = (PG_NARGS() > 5 && !PG_ARGISNULL(5)) ? bits_array_to_mask256(PG_GETARG_ARRAYTYPE_P(5), &req_m) : (lp_mask256_zero(&req_m), false);
-    bool has_forbid = (PG_NARGS() > 6 && !PG_ARGISNULL(6)) ? bits_array_to_mask256(PG_GETARG_ARRAYTYPE_P(6), &forbid_m) : (lp_mask256_zero(&forbid_m), false);
+    bool has_req = (PG_NARGS() > 5 && !PG_ARGISNULL(5)) ? lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(5), &req_m) : (lp_mask256_zero(&req_m), false);
+    bool has_forbid = (PG_NARGS() > 6 && !PG_ARGISNULL(6)) ? lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(6), &forbid_m) : (lp_mask256_zero(&forbid_m), false);
     if (k < 0) ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("laplace_knn4d_masked: k must be non-negative")));
     if (k == 0 || (has_max_tier && min_tier > max_tier)) return (Datum)0;
     PgKnnHit *hits = palloc((Size)k * sizeof(*hits));

@@ -402,6 +402,13 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_hilbert_neighbors(anchor @extsche
     LANGUAGE c STABLE ROWS 32 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_hilbert_neighbors';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_hilbert_neighbors(anchor @extschema:postgis@.geometry,
+    exclude_id @extschema@.blake3, k integer, target_tier smallint,
+    required_mask smallint[], forbidden_mask smallint[],
+    OUT id @extschema@.blake3, OUT hilbert bigint, OUT anchor_hilbert bigint) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 32 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_hilbert_neighbors';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_constellation_sample(buckets integer DEFAULT 64,
     OUT ord integer, OUT id @extschema@.blake3,
     OUT x double precision, OUT y double precision, OUT z double precision, OUT m double precision,
@@ -444,6 +451,16 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_forward_holders(parts @extschema@
     obs_fan bigint, witnesses @extschema@.blake3[] DEFAULT NULL,
     OUT ordinal bigint, OUT entity @extschema@.blake3, OUT path @extschema:postgis@.geometry,
     OUT tier smallint, OUT mask bigint, OUT kind smallint, OUT hub boolean,
+    OUT rating double precision, OUT deviation double precision, OUT volatility double precision,
+    OUT matches bigint) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_forward_holders';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_forward_holders(parts @extschema@.blake3[],
+    obs_fan bigint, witnesses @extschema@.blake3[],
+    min_tier smallint, max_tier smallint, required_mask smallint[], forbidden_mask smallint[], kinds smallint,
+    OUT ordinal bigint, OUT entity @extschema@.blake3, OUT path @extschema:postgis@.geometry,
+    OUT tier smallint, OUT mask @extschema@.mask256, OUT kind smallint, OUT hub boolean,
     OUT rating double precision, OUT deviation double precision, OUT volatility double precision,
     OUT matches bigint) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE

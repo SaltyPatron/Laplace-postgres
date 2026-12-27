@@ -64,7 +64,7 @@ void lp_pg_gin_scan_container_rows(Relation parent, const char *column,
                                    lp_mask256 bits, bool assertions, uint64 nom_cap,
                                    int16 min_floor, int16 max_ceil,
                                    ContainerVisit visit, void *context);
-void lp_pg_gin_read_mask_bits(ArrayType *array, lp_mask256 *mask);
+bool lp_pg_gin_read_mask_bits(ArrayType *array, lp_mask256 *mask);
 static inline lp_mask256 lp_pg_gin_low_mask(lp_mask bits)
 {
     return (lp_mask256){.w={bits}};
