@@ -4,6 +4,7 @@
 #include "frontier_gin_internal.h"
 #include "access/visibilitymap.h"
 #include "catalog/partition.h"
+#include "port/pg_bitutils.h"
 #include "storage/bufmgr.h"
 #include "storage/predicate.h"
 #include "utils/lsyscache.h"
@@ -103,6 +104,7 @@ typedef struct {
     lp_idmap *predicates, *claims;
     int tier;
     uint32 populated;
+    size_t members[lengthof(governed_bands)];
 } LbQualified;
 
 /* Probe exactly the requested predicate keys. The partial index restricts
@@ -151,7 +153,12 @@ static void lb_collect_partition(LbQualified *q,Relation table,Oid parent_index)
             }
             Datum id=index_getattr(scan->xs_itup,2,scan->xs_itupdesc,&missing);
             if (missing) ereport(ERROR,(errmsg("null predicate index entity")));
-            *(uint32 *)lp_idmap_get(q->claims,(const lp_id *)DatumGetPointer(id),NULL) = bits;
+            bool fresh;
+            uint32 *member=lp_idmap_get(q->claims,(const lp_id *)DatumGetPointer(id),&fresh);
+            uint32 added=fresh ? bits : bits & ~*member;
+            *member=fresh ? bits : *member | bits;
+            for (uint32 pending=added; pending; pending&=pending-1)
+                q->members[pg_rightmost_one_pos32(pending)]++;
             q->populated |= bits;
         }
     }
@@ -583,8 +590,15 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
              * each band is final. A small set, a different sort order or
              * nonpositive matches still uses the complete PK intersection. */
             if (q.populated && !sort_by_matches && min_matches>=1 && total>window && need<total) {
-                uint32 remaining=q.populated;
-                lp_pg_ro_band_merge_open(&merge,min_matches,q.claims,&remaining);
+                /* A sparse band must never hold the ranked cursor open
+                 * after every other page is full. Intersect all its IDs
+                 * with the primary key, including absent/low-match rows. */
+                uint32 direct=0;
+                for (int bi=0;bi<n_bands;bi++)
+                    if (q.members[bi]<=Max(need,BLCKSZ/sizeof(StandingRow)))
+                        direct |= q.populated & (1u<<bi);
+                uint32 remaining=q.populated & ~direct;
+                if (remaining) lp_pg_ro_band_merge_open(&merge,min_matches,q.claims,&remaining);
                 StandingRow sr;
                 while (remaining && lp_pg_ro_standing_merge_next(&merge,&sr)) {
                     const uint32 *mask=lp_idmap_lookup(q.claims,&sr.claim);
@@ -596,7 +610,18 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
                     }
                 }
                 lp_pg_ro_standing_merge_close(&merge);
-                total=0;
+                if (!direct) total=0;
+                else if (direct!=q.populated) {
+                    lp_idmap *subset=lp_idmap_sized(sizeof(uint32));
+                    for (size_t j=0;j<total;j++) {
+                        CHECK_FOR_INTERRUPTS();
+                        uint32 mask=direct & *(const uint32 *)lp_idmap_at(q.claims,j);
+                        if (mask) *(uint32 *)lp_idmap_get(subset,lp_idmap_key(q.claims,j),NULL)=mask;
+                    }
+                    lp_idmap_free(q.claims);
+                    q.claims=subset;
+                    total=lp_idmap_count(subset);
+                }
             }
             for (size_t begin = 0; begin < total; begin += window) {
                 size_t count = Min(total - begin, window);

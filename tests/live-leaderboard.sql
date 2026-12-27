@@ -13,17 +13,37 @@ SET LOCAL client_min_messages='debug1';
 DO $$
 DECLARE
  full_page jsonb; repeated jsonb; tail_page jsonb; checked jsonb;
+ sparse_count integer;
 BEGIN
+ -- The part/whole band may be shorter than a page. Count its visible
+ -- eligible claims independently, with the same positional requirement.
+ SELECT count(*) INTO sparse_count FROM (
+    SELECT p.entity
+    FROM unnest(ARRAY['meronym','holonym','mero_part','holo_part','mero_member',
+                      'holo_member','mero_substance','holo_substance','PART_OF','HAS_A']) k(name)
+    CROSS JOIN LATERAL (
+      SELECT p.entity FROM physicality p
+      WHERE laplace_mask256_has(p.mask,0::smallint) AND laplace_path_length(p.path)>=3
+        AND laplace_claim_predicate(p.path)=laplace_text_id(k.name)
+        AND EXISTS (SELECT FROM consensus c WHERE c.claim=p.entity AND c.matches>=1)
+      LIMIT 20
+    ) p LIMIT 20
+ ) eligible;
  SELECT jsonb_agg(t ORDER BY ordinality) INTO full_page FROM
    pg_temp.laplace_leaderboard(ARRAY[1,2,3,4],20,0,1,160,NULL,NULL,false) WITH ORDINALITY t;
  SELECT jsonb_agg(t ORDER BY ordinality) INTO repeated FROM
    pg_temp.laplace_leaderboard(ARRAY[4,2,3,1,1],20,0,1,160,NULL,NULL,false) WITH ORDINALITY t;
- IF jsonb_array_length(full_page) IS DISTINCT FROM 80 OR repeated IS DISTINCT FROM full_page
+ IF jsonb_array_length(full_page) IS DISTINCT FROM 60+sparse_count OR repeated IS DISTINCT FROM full_page
+    OR EXISTS (SELECT FROM generate_series(1,4) b
+               WHERE (SELECT count(*) FROM jsonb_array_elements(full_page) r
+                       WHERE (r->>'band')::int=b)
+                  <> CASE WHEN b=4 THEN sparse_count ELSE 20 END)
  THEN RAISE EXCEPTION 'incomplete or changed ranked page'; END IF;
  SELECT jsonb_agg(to_jsonb(t)-'ordinality' ORDER BY ordinality) INTO tail_page FROM
    pg_temp.laplace_leaderboard(ARRAY[1,2,3,4],7,13,1,160,NULL,NULL,false) WITH ORDINALITY t;
  IF tail_page IS DISTINCT FROM (SELECT jsonb_agg(row_value-'ordinality' ORDER BY ord)
-     FROM jsonb_array_elements(full_page) WITH ORDINALITY x(row_value,ord) WHERE (ord-1)%20>=13)
+     FROM (SELECT row_value,ord,row_number() OVER (PARTITION BY row_value->>'band' ORDER BY ord) pos
+           FROM jsonb_array_elements(full_page) WITH ORDINALITY x(row_value,ord)) ranked WHERE pos>13)
  THEN RAISE EXCEPTION 'page offset changed band order'; END IF;
  PERFORM pg_current_xact_id();
  SELECT jsonb_agg(t ORDER BY ordinality) INTO checked FROM
