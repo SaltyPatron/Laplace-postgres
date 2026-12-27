@@ -220,14 +220,12 @@ typedef struct {
     ContItemVec *items;
     ExpIdVec *next;
     int32 cur_hop;
-    int64 cap;
 } ContWalkCtx;
 
 static void cont_walk_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
 {
     (void)path;
     ContWalkCtx *c = (ContWalkCtx *)ctx;
-    if ((int64)c->items->n >= c->cap) return;
     bool fresh = false;
     lp_idmap_put(c->seen, id, &fresh);
     if (!fresh) return;
@@ -284,41 +282,45 @@ Datum laplace_entity_containers(PG_FUNCTION_ARGS)
 
     PG_TRY();
     {
-        int64 fetch_cap = (int64)off + (int64)lim + 64;
-        if (fetch_cap < 128) fetch_cap = 128;
-
+        /* The posting order is not the presentation order. Complete each
+         * requested level before slicing the unique (hop, tier, id) sequence.
+         * A seed's posting frequency cannot count its transitive parents. */
+        bool complete = true;
+        const size_t page_end = (size_t)off + (size_t)lim;
         lp_idmap_put(seen, &seed, NULL);
         ExpIdVec frontier = { 0 };
         lp_push(&frontier, seed);
 
-        for (int32 h = 1; h <= hops && frontier.n > 0 && (int64)items.n < fetch_cap; h++) {
+        for (int32 h = 1; frontier.n > 0; h++) {
             CHECK_FOR_INTERRUPTS();
             ExpIdVec next = { 0 };
-            ContWalkCtx wctx = { seen, &items, (h < hops) ? &next : NULL, h, fetch_cap };
+            ContWalkCtx wctx = { seen, &items, (h < hops) ? &next : NULL, h };
             lp_pg_lookup_containers(frontier.v, frontier.n, true, false, cont_walk_visit, &wctx);
             lp_vec_free(&frontier);
             frontier = next;
+            if (h == hops) break;
+            /* One additional parent proves a continuation. Every subsequent
+             * frontier has a strictly greater hop count than this page.
+             * No total is known until the requested walk is exhausted. */
+            if (items.n > page_end && frontier.n > 0) {
+                complete = false;
+                break;
+            }
         }
         lp_vec_free(&frontier);
 
         if (items.n > 0) {
-            lp_id *iids = (lp_id *)palloc(sizeof(lp_id) * items.n);
+            /* Sort on structural tiers. Only rows on this page need entity
+             * masks, classification, witness attribution and display labels. */
+            lp_id *iids = palloc_array(lp_id, items.n);
+            int16 *tiers = palloc_array(int16, items.n);
             for (size_t i = 0; i < items.n; i++) iids[i] = items.v[i].entity;
-            lp_pg_lookup_entity_meta(iids, items.n, meta_map);
+            lp_pg_lookup_entity_tiers(iids, items.n, tiers);
+            for (size_t i = 0; i < items.n; i++) items.v[i].tier = tiers[i];
+            pfree(tiers);
             pfree(iids);
-
-            for (size_t i = 0; i < items.n; i++) {
-                const PgEntityMeta *em = (const PgEntityMeta *)lp_idmap_lookup(meta_map, &items.v[i].entity);
-                if (em && em->present) items.v[i].tier = em->tier;
-            }
             if (items.n > 1)
                 lp_sort(items.v, items.n, sizeof(ContItem), cmp_cont_item);
-
-            PgSalience sal = { 0 };
-            lp_pg_salience_df(&seed, 1, &sal);
-            int64 total_est = ((int64)items.n < fetch_cap && off == 0)
-                            ? (int64)items.n
-                            : (sal.df > (int64)items.n ? sal.df : (int64)items.n);
 
             size_t from = (size_t)off < items.n ? (size_t)off : items.n;
             size_t to = from + (size_t)lim < items.n ? from + (size_t)lim : items.n;
@@ -326,6 +328,7 @@ Datum laplace_entity_containers(PG_FUNCTION_ARGS)
                 size_t npage = to - from;
                 lp_id *pids = (lp_id *)palloc(sizeof(lp_id) * npage);
                 for (size_t i = 0; i < npage; i++) pids[i] = items.v[from + i].entity;
+                lp_pg_lookup_entity_masks(pids, npage, meta_map);
                 lp_pg_realize_labels_map(pids, npage, max_text, false, cctx, lmap);
                 lp_pg_load_witness_names(cctx, w_by_wit, w_by_rec);
                 pfree(pids);
@@ -416,11 +419,11 @@ Datum laplace_entity_containers(PG_FUNCTION_ARGS)
                         t_cat ? PointerGetDatum(t_cat) : (Datum)0,
                         Int32GetDatum(ci->hops),
                         PointerGetDatum(t_lbl),
-                        Int64GetDatum(total_est),
+                        Int64GetDatum((int64)items.n),
                         b_sid ? PointerGetDatum(b_sid) : (Datum)0,
                         t_slbl ? PointerGetDatum(t_slbl) : (Datum)0
                     };
-                    bool nl[8] = { false, false, (t_cat == NULL), false, false, false, (b_sid == NULL), (t_slbl == NULL) };
+                    bool nl[8] = { false, false, (t_cat == NULL), false, false, !complete, (b_sid == NULL), (t_slbl == NULL) };
                     set_put(fcinfo, ts, td, v, nl);
                     pfree(b_id); pfree(t_lbl);
                     if (t_cat) pfree(t_cat);
