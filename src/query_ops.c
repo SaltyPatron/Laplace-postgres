@@ -1,5 +1,4 @@
-/* Shared zero-SPI Native C query kernels, witness trunk contained claim roster
- * (laplace_source_roster), and UAX #29 prompt language tally (laplace_prompt_languages). */
+/* Shared zero-SPI Native C query kernels and UAX #29 prompt language tally. */
 #include "query_ops_internal.h"
 
 static const char *const Q_SENSE_RELS[] = {
@@ -518,101 +517,6 @@ char *lp_pg_q_format_chain_string(const lp_id *chain, int n_nodes, lp_idmap *lma
     MemoryContextSwitchTo(old);
     *out_len = buf.len;
     return buf.data;
-}
-
-/* ---------------------------------------------------------------- laplace_source_roster */
-
-PG_FUNCTION_INFO_V1(laplace_source_roster);
-Datum laplace_source_roster(PG_FUNCTION_ARGS)
-{
-    TupleDesc td;
-    Tuplestorestate *ts = set_begin(fcinfo, "laplace_source_roster", &td);
-    if (PG_ARGISNULL(0)) PG_RETURN_NULL();
-
-    bytea *sb = PG_GETARG_BYTEA_PP(0);
-    if (VARSIZE_ANY_EXHDR(sb) != sizeof(lp_id))
-        ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                        errmsg("laplace_source_roster: source_id must be 16 bytes")));
-    lp_id src_id;
-    memcpy(src_id.b, VARDATA_ANY(sb), sizeof(lp_id));
-    int32 lim = (PG_NARGS() > 1 && !PG_ARGISNULL(1)) ? PG_GETARG_INT32(1) : 25;
-    if (lim <= 0) PG_RETURN_NULL();
-
-    MemoryContext rctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_source_roster", ALLOCSET_DEFAULT_SIZES);
-    PgContainedSeriesRows series = { 0 };
-    lp_idmap *pmap = lp_idmap_sized(sizeof(QPath3));
-    lp_idmap *lmap = lp_idmap_sized(sizeof(PgLabelEntry));
-
-    PG_TRY();
-    {
-        lp_pg_contained_series(&src_id, 1, &series);
-        QIdVec cids = { 0 };
-        /* A series may lack a renderable claim. Qualify before counting output rows. */
-        for (size_t i = 0; i < series.n; i++) {
-            if (series.v[i].games > 0.0)
-                lp_push(&cids, series.v[i].claim);
-        }
-        if (cids.n > 0) {
-            lp_pg_lookup_paths(cids.v, cids.n, false, lp_pg_q_path3_visit, pmap);
-            lp_idmap *req = lp_idmap_new();
-            lp_id id_member = { { 0 } };
-            lp_text_id(lp_pg_text_context(), "member", 6, &id_member);
-            for (size_t i = 0; i < lp_idmap_count(pmap); i++) {
-                const QPath3 *qp = (const QPath3 *)lp_idmap_at(pmap, i);
-                if (qp->nparts >= 2) {
-                    lp_idmap_put(req, &qp->p0, NULL);
-                    lp_idmap_put(req, qp->nparts >= 3 ? &qp->p1 : &id_member, NULL);
-                    lp_idmap_put(req, &qp->p2, NULL);
-                }
-            }
-            if (lp_idmap_count(req) > 0)
-                lp_pg_realize_labels_map(lp_idmap_keys(req), lp_idmap_count(req), 256, false, rctx, lmap);
-            lp_idmap_free(req);
-
-            int32 emitted = 0;
-            for (size_t i = 0; i < series.n && emitted < lim; i++) {
-                if (series.v[i].games <= 0.0) continue;
-                const QPath3 *qp = (const QPath3 *)lp_idmap_lookup(pmap, &series.v[i].claim);
-                if (!qp || qp->nparts < 2) continue;
-                lp_id rel = qp->nparts >= 3 ? qp->p1 : id_member;
-
-                const PgLabelEntry *sl = (const PgLabelEntry *)lp_idmap_lookup(lmap, &qp->p0);
-                const PgLabelEntry *rl = (const PgLabelEntry *)lp_idmap_lookup(lmap, &rel);
-                const PgLabelEntry *ol = (const PgLabelEntry *)lp_idmap_lookup(lmap, &qp->p2);
-                char rhx[33]; lp_id_hex(&rel, rhx);
-
-                bytea *b_sb = bytes_datum(qp->p0.b, sizeof(lp_id));
-                bytea *b_ob = bytes_datum(qp->p2.b, sizeof(lp_id));
-                text *t_sl = (sl && !sl->is_hex && sl->text) ? cstring_to_text_with_len(sl->text, sl->len) : cstring_to_text("");
-                text *t_rl = (rl && rl->text && rl->len > 0) ? cstring_to_text_with_len(rl->text, rl->len) : cstring_to_text_with_len(rhx, 32);
-                text *t_ol = (ol && !ol->is_hex && ol->text) ? cstring_to_text_with_len(ol->text, ol->len) : cstring_to_text("");
-                int64 obs = Max(INT64_C(1), (int64)llround(series.v[i].games));
-
-                Datum v[6] = {
-                    PointerGetDatum(b_sb),
-                    PointerGetDatum(t_sl),
-                    PointerGetDatum(t_rl),
-                    PointerGetDatum(b_ob),
-                    PointerGetDatum(t_ol),
-                    Int64GetDatum(obs)
-                };
-                bool nl[6] = { false };
-                set_put(fcinfo, ts, td, v, nl);
-                pfree(b_sb); pfree(b_ob); pfree(t_sl); pfree(t_rl); pfree(t_ol);
-                emitted++;
-            }
-        }
-        lp_vec_free(&cids);
-    }
-    PG_FINALLY();
-    {
-        lp_idmap_free(lmap);
-        lp_idmap_free(pmap);
-        lp_vec_free(&series);
-        MemoryContextDelete(rctx);
-    }
-    PG_END_TRY();
-    PG_RETURN_NULL();
 }
 
 /* ---------------------------------------------------------------- laplace_prompt_languages */

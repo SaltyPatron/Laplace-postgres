@@ -12,6 +12,7 @@ static size_t g_roster_trunk_count = 0;
 static CachedRosterItem *g_roster_items = NULL;
 static size_t g_roster_nitems = 0;
 static bool g_roster_valid = false;
+static bool g_roster_labels_valid = false;
 
 static lp_id compute_trunks_sig(const lp_id *trunks, size_t n)
 {
@@ -38,7 +39,7 @@ static bool roster_ci_contains(const char *hay, int hlen, const char *ndl, int n
     return false;
 }
 
-static void ensure_trunk_roster_cached(const RosterConsts *rc, const RosterIdVec *trunks, MemoryContext work_ctx)
+static void ensure_trunk_roster_cached(const RosterConsts *rc, const RosterIdVec *trunks)
 {
     lp_id sig = compute_trunks_sig(trunks->v, trunks->n);
     if (g_roster_valid && g_roster_trunk_count == trunks->n && lp_id_eq(&g_roster_trunk_sig, &sig))
@@ -51,6 +52,7 @@ static void ensure_trunk_roster_cached(const RosterConsts *rc, const RosterIdVec
     g_roster_items = NULL;
     g_roster_nitems = 0;
     g_roster_valid = false;
+    g_roster_labels_valid = false;
 
     RosterPlayerVec tmp_roster = { 0 };
     lp_idmap *tmp_by_name = lp_idmap_sized(sizeof(int));
@@ -75,13 +77,17 @@ static void ensure_trunk_roster_cached(const RosterConsts *rc, const RosterIdVec
         lp_vec_free(&level);
         lp_idmap_free(seen);
 
+        elog(DEBUG1, "Laplace roster: %zu trunks, %zu distinct records", trunks->n, held_recs.n);
         if (held_recs.n > 0) {
             lp_idmap *rec_once = lp_idmap_new();
             RosterIdVec direct_meta_cands = { 0 };
             RosterIdVec wrapped_games = { 0 };
             UnwrapRecCtx urc = { rec_once, &direct_meta_cands, &wrapped_games };
             lp_pg_lookup_paths(held_recs.v, held_recs.n, false, unwrap_rec_visit, &urc);
+            elog(DEBUG1, "Laplace roster: %zu direct metadata candidates, %zu wrapped games",
+                 direct_meta_cands.n, wrapped_games.n);
             lp_idmap_free(rec_once);
+            lp_vec_free(&held_recs);
 
             lp_idmap *meta_counts = lp_idmap_sized(sizeof(int64));
             for (size_t i = 0; i < direct_meta_cands.n; i++)
@@ -94,17 +100,20 @@ static void ensure_trunk_roster_cached(const RosterConsts *rc, const RosterIdVec
             }
             lp_vec_free(&wrapped_games);
 
+            elog(DEBUG1, "Laplace roster: %zu distinct metadata handles", lp_idmap_count(meta_counts));
             if (lp_idmap_count(meta_counts) > 0) {
                 lp_idmap *pair_counts = lp_idmap_sized(sizeof(int64));
                 MetaToPairCtx mpc = { rc, meta_counts, pair_counts };
                 lp_pg_lookup_paths(lp_idmap_keys(meta_counts), lp_idmap_count(meta_counts), false, meta_to_pair_visit, &mpc);
 
+                elog(DEBUG1, "Laplace roster: %zu distinct pairs", lp_idmap_count(pair_counts));
                 if (lp_idmap_count(pair_counts) > 0) {
                     RosterPairEntryVec pairs = { 0 };
                     lp_idmap *seat_set = lp_idmap_new();
                     PairToSeatCtx psc = { pair_counts, &pairs, seat_set };
                     lp_pg_lookup_paths(lp_idmap_keys(pair_counts), lp_idmap_count(pair_counts), false, pair_to_seat_visit, &psc);
 
+                    elog(DEBUG1, "Laplace roster: %zu distinct seats", lp_idmap_count(seat_set));
                     lp_idmap *seat_names = lp_idmap_sized(sizeof(RosterSeatName));
                     if (lp_idmap_count(seat_set) > 0) {
                         SeatDecodeCtx sdc = { rc, seat_names };
@@ -149,42 +158,49 @@ static void ensure_trunk_roster_cached(const RosterConsts *rc, const RosterIdVec
             }
             lp_idmap_free(meta_counts);
         }
-        lp_vec_free(&held_recs);
     }
 
     if (tmp_roster.n > 1)
         lp_sort(tmp_roster.v, tmp_roster.n, sizeof(RosterPlayer), cmp_roster_player);
 
-    lp_idmap *lbls = lp_idmap_sized(sizeof(PgLabelEntry));
-    if (tmp_roster.n > 0) {
-        lp_id *nids = (lp_id *)palloc(sizeof(lp_id) * tmp_roster.n);
-        for (size_t i = 0; i < tmp_roster.n; i++) nids[i] = tmp_roster.v[i].name;
-        lp_pg_realize_text_map(nids, tmp_roster.n, PG_INT32_MAX, work_ctx, lbls);
-        pfree(nids);
-    }
-
     g_roster_cache_ctx = AllocSetContextCreate(TopMemoryContext, "laplace_chess_roster_cache", ALLOCSET_DEFAULT_SIZES);
     if (tmp_roster.n > 0) {
         g_roster_items = (CachedRosterItem *)MemoryContextAllocZero(g_roster_cache_ctx, sizeof(CachedRosterItem) * tmp_roster.n);
-        for (size_t i = 0; i < tmp_roster.n; i++) {
+        for (size_t i = 0; i < tmp_roster.n; i++)
             g_roster_items[i].player = tmp_roster.v[i];
-            const PgLabelEntry *le = (const PgLabelEntry *)lp_idmap_lookup(lbls, &tmp_roster.v[i].name);
-            if (le && le->text && le->len > 0) {
-                g_roster_items[i].label = (char *)MemoryContextAlloc(g_roster_cache_ctx, (Size)(le->len + 1));
-                memcpy(g_roster_items[i].label, le->text, (Size)le->len);
-                g_roster_items[i].label[le->len] = '\0';
-                g_roster_items[i].label_len = le->len;
-            }
-        }
     }
     g_roster_nitems = tmp_roster.n;
+    elog(DEBUG1, "Laplace roster: %zu ranked players", g_roster_nitems);
     g_roster_trunk_sig = sig;
     g_roster_trunk_count = trunks->n;
     g_roster_valid = true;
 
-    lp_idmap_free(lbls);
     lp_idmap_free(tmp_by_name);
     lp_vec_free(&tmp_roster);
+}
+
+/* Ordinary pages realize only their displayed handles. Substring search
+ * needs the full names, so populate that additional cache on first use. */
+static void ensure_roster_labels(MemoryContext work_ctx)
+{
+    if (!g_roster_nitems || g_roster_labels_valid) return;
+    lp_idmap *lbls = lp_idmap_sized(sizeof(PgLabelEntry));
+    lp_id *nids = palloc_array(lp_id, g_roster_nitems);
+    for (size_t i = 0; i < g_roster_nitems; i++) nids[i] = g_roster_items[i].player.name;
+    lp_pg_realize_text_map(nids, g_roster_nitems, PG_INT32_MAX, work_ctx, lbls);
+    for (size_t i = 0; i < g_roster_nitems; i++) {
+        const PgLabelEntry *le = lp_idmap_lookup(lbls, nids+i);
+        if (le && le->text && le->len > 0 && !g_roster_items[i].label) {
+            char *label = MemoryContextAlloc(g_roster_cache_ctx, (Size)le->len+1);
+            memcpy(label, le->text, (Size)le->len);
+            label[le->len] = '\0';
+            g_roster_items[i].label = label;
+            g_roster_items[i].label_len = le->len;
+        }
+    }
+    pfree(nids);
+    lp_idmap_free(lbls);
+    g_roster_labels_valid = true;
 }
 
 PG_FUNCTION_INFO_V1(laplace_chess_players);
@@ -216,6 +232,7 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
     MemoryContext old_ctx = MemoryContextSwitchTo(work_ctx);
 
     RosterPlayerVec roster = { 0 };
+    bool cached_page = false;
     lp_idmap *by_name = lp_idmap_sized(sizeof(int));
     text *result_text = NULL;
 
@@ -314,7 +331,8 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
                 discover_chess_trunks_direct(&rc, work_ctx, &trunks);
                 if (trunks.n > 0) {
                     /* Match both FIDE-expanded handles (val_once) and case-insensitive substrings directly against cached trunk roster */
-                    ensure_trunk_roster_cached(&rc, &trunks, work_ctx);
+                    ensure_trunk_roster_cached(&rc, &trunks);
+                    ensure_roster_labels(work_ctx);
                     for (size_t i = 0; i < g_roster_nitems; i++) {
                         const CachedRosterItem *ci = &g_roster_items[i];
                         bool matched = (lp_idmap_find(val_once, &ci->player.name) >= 0) ||
@@ -442,14 +460,14 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
             RosterIdVec trunks = { 0 };
             discover_chess_trunks_direct(&rc, work_ctx, &trunks);
             if (trunks.n > 0) {
-                ensure_trunk_roster_cached(&rc, &trunks, work_ctx);
-                for (size_t i = 0; i < g_roster_nitems; i++)
-                    lp_push(&roster, g_roster_items[i].player);
+                ensure_trunk_roster_cached(&rc, &trunks);
+                cached_page = g_roster_nitems != 0;
             }
             lp_vec_free(&trunks);
 
             /* Also include FIDE registered players when no played PGN trunks exist yet */
-            if (roster.n == 0 && rc.has_fide_lex) {
+            if (!cached_page && roster.n == 0 && rc.has_fide_lex) {
+                elog(DEBUG1, "Laplace roster: no played records, resolving registered names");
                 UnfilteredFideCtx ufc = { &rc, by_name, &roster };
                 lp_pg_claims_each_direct(&rc.fide_name, 1, -1, claim_bits,
                                          NULL, 0, 0, NULL, 0, 3, NULL, 0,
@@ -461,12 +479,13 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
             if (roster.n > 1)
                 lp_sort(roster.v, roster.n, sizeof(RosterPlayer), cmp_roster_player);
 
-            size_t from = (size_t)off < roster.n ? (size_t)off : roster.n;
-            size_t to = from + (size_t)lim < roster.n ? from + (size_t)lim : roster.n;
+            size_t total = cached_page ? g_roster_nitems : roster.n;
+            size_t from = Min((size_t)off, total);
+            size_t to = Min(from + (size_t)lim, total);
             size_t nshown = to - from;
 
             lp_vec(lp_id) shown = { 0 };
-            for (size_t i = from; i < to; i++) lp_push(&shown, roster.v[i].name);
+            for (size_t i = from; i < to; i++) lp_push(&shown, cached_page ? g_roster_items[i].player.name : roster.v[i].name);
 
             lp_idmap *name_labels = lp_idmap_sized(sizeof(PgLabelEntry));
             if (nshown > 0)
@@ -581,9 +600,9 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
             initStringInfo(&out);
             appendStringInfoString(&out, "{\"search\":");
             roster_json_cstr(&out, search, search_len);
-            appendStringInfo(&out, ",\"offset\":%d,\"total\":%zu,\"players\":[", off, roster.n);
+            appendStringInfo(&out, ",\"offset\":%d,\"total\":%zu,\"players\":[", off, total);
             for (size_t i = 0; i < nshown; i++) {
-                const RosterPlayer *pe = &roster.v[from + i];
+                const RosterPlayer *pe = cached_page ? &g_roster_items[from + i].player : &roster.v[from + i];
                 const PageFideLink *fl = &page_fide[i];
                 const PgLabelEntry *nl = (const PgLabelEntry *)lp_idmap_lookup(name_labels, &pe->name);
                 appendStringInfo(&out, "%s{\"name\":", i > 0 ? "," : "");

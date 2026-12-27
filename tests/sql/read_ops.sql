@@ -124,6 +124,28 @@ BEGIN
   INSERT INTO consensus(claim, rating, deviation, volatility, matches)
     VALUES (cl_def, 2050.0, 45.0, 0.06, 4) ON CONFLICT DO NOTHING;
 
+  -- The same claim has two different witnesses. A page must pick the
+  -- requested testimony, never its registration or the other series.
+  IF (SELECT count(*) FROM laplace_source_roster(blake3_send(w_w1),5)) <> 1
+     OR NOT EXISTS (SELECT FROM laplace_source_roster(blake3_send(w_w1),1)
+                    WHERE subject_id=blake3_send(w_a) AND object_id=blake3_send(w_bridge)
+                      AND observations=2)
+     OR NOT EXISTS (SELECT FROM laplace_source_roster(blake3_send(w_w2),1) WHERE observations=3)
+     OR EXISTS (SELECT FROM laplace_source_roster(blake3_send(w_w1),0)) THEN
+    RAISE EXCEPTION 'source roster lost witness isolation, qualification or exact games';
+  END IF;
+
+  -- Sparse and dense middles must agree with packed endpoints. The
+  -- restricted predicate is not a substitute for the opposite endpoint.
+  IF (SELECT count(*) FROM laplace_claims_each(ARRAY[w_a,w_b],NULL,'{0}','{}',
+        1::smallint,ARRAY[w_def],3,ARRAY[w_bridge]) WHERE entity=cl_def AND i=2) <> 1
+     OR EXISTS (SELECT FROM laplace_claims_each(ARRAY[w_a,w_b],NULL,'{0}','{}',
+        1::smallint,ARRAY[w_def],3,ARRAY[w_a]))
+     OR NOT EXISTS (SELECT FROM laplace_claims_each(ARRAY[w_a],NULL,'{0}','{}',
+        1::smallint,ARRAY[w_hyp],3,ARRAY[w_bridge]) WHERE entity=cl_hyp) THEN
+    RAISE EXCEPTION 'predicate index and directed claim selection disagree';
+  END IF;
+
   cl := pg_temp.put_node(ARRAY[w_bridge, w_hyp, w_r2_a], c_mask);
   INSERT INTO consensus(claim, rating, deviation, volatility, matches)
     VALUES (cl, 1950.0, 50.0, 0.06, 3) ON CONFLICT DO NOTHING;

@@ -88,6 +88,7 @@ add_library(laplace_pg MODULE
   src/frontier_gin_held.c
   src/frontier_gin_claims.c
   src/frontier_scope.c
+  src/frontier_predicates.c
   src/frontier_gin_counts.c
   src/frontier_gin_salience.c
   src/frontier_gin_loss.c
@@ -123,6 +124,7 @@ add_library(laplace_pg MODULE
   src/explore_graph.c
   src/walk_overlap.c
   src/query_ops.c
+  src/query_ops_roster.c
   src/query_ops_converse.c
   src/query_ops_trace.c
   src/inspect_ops.c

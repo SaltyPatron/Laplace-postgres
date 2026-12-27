@@ -341,6 +341,37 @@ static void rank_claim_window(ClaimRead *read,bool selecting)
     }
 }
 
+/* For a ternary claim the sole logical middle is exactly the indexed
+ * predicate. Try it before probing a wider set of endpoints. If a dense
+ * predicate costs more than the endpoint probes, discard the entire trial
+ * and run GIN. The same packed path visitor qualifies either result. */
+typedef struct { PresenceKey *keys; size_t size, capacity; } PredicateCandidates;
+
+static bool predicate_candidate(size_t ordinal, const lp_id *id, void *context)
+{
+    PredicateCandidates *p = context;
+    (void)ordinal;
+    if (p->size == p->capacity) return false;
+    p->keys[p->size] = (PresenceKey){.id=*id, .ordinal=(int64)p->size+1};
+    p->size++;
+    return true;
+}
+
+static bool predicate_candidates(ClaimRead *read, size_t n, PredicateCandidates *p)
+{
+    if (!read->each || read->arity!=3 || !read->endpoint || !read->ninclude ||
+        !(read->bits.w[0] & lp_pg_kind_mask(LP_KIND_CLAIM))) return false;
+    size_t endpoints = n + (read->opposite ? lp_idmap_count(read->opposite) : 0);
+    if (lp_idmap_count(read->required) >= endpoints) return false;
+    p->capacity = Min(endpoints, Min((size_t)work_mem*1024,MaxAllocSize)/sizeof(PresenceKey));
+    p->keys = palloc_array(PresenceKey, p->capacity);
+    bool complete = lp_pg_scan_predicates(read->required, -1, predicate_candidate, p);
+    elog(DEBUG1, "Native predicate projection: %zu endpoints, %zu claims, complete=%d",
+         endpoints,p->size,(int)complete);
+    if (!complete) pfree(p->keys);
+    return complete;
+}
+
 static void run_claims_query(ClaimRead *read,const lp_id *ids,int count,const lp_id *opposite,int nopposite)
 {
     read->wanted=lp_idmap_sized(sizeof(ClaimKey));read->parents=lp_idmap_sized(sizeof(ClaimStanding));read->required=lp_idmap_new();
@@ -355,7 +386,9 @@ static void run_claims_query(ClaimRead *read,const lp_id *ids,int count,const lp
             if(fresh){memset(part,0,sizeof(*part));part->head=-1;}read->links[i]=part->head;part->head=i;}
         const char *column;Oid target;
         size_t n=lp_idmap_count(read->wanted);
-        if(n>0){
+        PredicateCandidates projection={0};
+        bool predicate_first=predicate_candidates(read,n,&projection);
+        if(n>0 && (!predicate_first || projection.size)){
             int16 *wtiers=palloc_extended(n*sizeof(int16),MCXT_ALLOC_HUGE);
             lp_pg_lookup_entity_tiers(lp_idmap_keys(read->wanted),n,wtiers);
             for(size_t i=0;i<n;i++){
@@ -393,7 +426,13 @@ static void run_claims_query(ClaimRead *read,const lp_id *ids,int count,const lp
         /* Endpoint scans with a known opposite or middle already have a
          * second selective condition. Otherwise the scoped set may be the
          * smaller side. The same visitor rechecks all packed predicates. */
-        if (read->has_scope && read->each && read->endpoint && !read->opposite && !read->include &&
+        if (predicate_first) {
+            if (projection.size)
+                lp_pg_indexed_keys_tiers(paths,column,projection.keys,projection.size,gin_min_floor,gin_max_ceil,claim_from_scope,read);
+            pfree(projection.keys);
+            table_close(paths,NoLock);
+            rank_claim_window(read,false);
+        }else if (read->has_scope && read->each && read->endpoint && !read->opposite && !read->include &&
             lp_pg_scope_candidates(paths,lp_idmap_keys(read->wanted),(int)n,read->witnesses,
                                    read->nwitnesses,&authorized,&nauthorized)) {
             lp_pg_indexed_keys_tiers(paths,column,authorized,nauthorized,gin_min_floor,gin_max_ceil,claim_from_scope,read);
