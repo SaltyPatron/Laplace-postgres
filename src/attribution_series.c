@@ -451,8 +451,10 @@ void lp_pg_attr_solve_rivalry_groups(const lp_id *ordered_claims, size_t nclaims
                 size_t *roffs = want_info ? palloc0((m + 1) * sizeof(*roffs)) : NULL;
                 lp_series_information *rinfo = (want_info && total_slot_entries)
                     ? palloc(total_slot_entries * sizeof(*rinfo)) : NULL;
+                /* Publication and forget request standings only. A nonzero
+                 * information capacity advertises a writable output buffer. */
                 if (!lp_series_rivalry(&prior, slotted.v[s].mode, rc, m, all_entries, nentries,
-                                       rst, rinfo, total_slot_entries, roffs)) {
+                                       rst, rinfo, rinfo ? total_slot_entries : 0, roffs)) {
                     int saved_errno = errno;
                     ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
                                     errmsg("laplace_series: invalid or non-convergent slot rivalry"),
