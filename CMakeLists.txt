@@ -113,6 +113,7 @@ add_library(laplace_pg MODULE
   src/chess_player.c
   src/chess_roster.c
   src/chess_roster_waves.c
+  src/chess_roster_cache.c
   src/chess_continuations.c
   src/facet_ops.c
   src/facet_records.c

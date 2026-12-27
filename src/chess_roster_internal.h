@@ -119,7 +119,6 @@ static inline void roster_json_cstr(StringInfo out, const char *s, int len)
 typedef struct {
     lp_id name;
     int64 games;
-    uint8_t capped;
     uint8_t has_fide;
 } RosterPlayer;
 
@@ -136,42 +135,20 @@ typedef lp_vec(lp_id) RosterIdVec;
 typedef lp_vec(int) RosterIntVec;
 
 typedef lp_vec(RosterPlayer) RosterPlayerVec;
-
-typedef struct { RosterIdVec ids; } RosterIds;
-
 typedef struct {
-    lp_id *v;
-    uint32 *said;
-    int n;
-} RosterSmallPath;
-
-typedef struct {
-    lp_idmap *map;
-    MemoryContext ctx;
-} RosterPathCollect;
-
-typedef struct {
-    int depth;
-    lp_idmap *seen;
-    RosterIdVec *next;
-    RosterIdVec *held_recs;
-} WalkContainerCtx;
-
-typedef struct {
-    lp_idmap *rec_once;
-    RosterIdVec *direct_games;
-    RosterIdVec *wrapped_games;
-} UnwrapRecCtx;
-
-typedef struct {
-    lp_idmap *meta_counts; /* meta_cand_id -> int64 count */
-} GameToMetaCtx;
-
-typedef struct {
-    const RosterConsts *rc;
-    lp_idmap *meta_counts;
-    lp_idmap *pair_counts; /* pair_id -> int64 count */
-} MetaToPairCtx;
+    lp_id signature;
+    size_t count;
+    Oid database, role, function, paths, testimony;
+} RosterKey;
+static inline bool roster_same_key(const RosterKey *a, const RosterKey *b)
+{
+    return a->count==b->count && a->database==b->database && a->role==b->role &&
+           a->function==b->function && a->paths==b->paths && a->testimony==b->testimony &&
+           lp_id_eq(&a->signature,&b->signature);
+}
+bool roster_can_share(void);
+bool roster_acquire(const RosterKey *key,RosterPlayerVec *players);
+void roster_publish(const RosterKey *key,const RosterPlayerVec *players);
 
 typedef struct { lp_id s0, s1; int64 count; } RosterPairEntry;
 
@@ -219,46 +196,6 @@ typedef struct {
 } FnodeExpandCtx;
 
 typedef struct {
-    const RosterConsts *rc;
-    const lp_id *values;
-    int n_values;
-    lp_idmap *valid_fn;
-    lp_idmap *by_name;
-    RosterPlayerVec *roster;
-    lp_idmap *seat_owners; /* seat_id -> bitmask or linked list index */
-    RosterIdVec *seat_ids;
-    RosterIntVec *seat_owner;
-} SearchSeatCtx;
-
-typedef struct { lp_id pair; int owner; } PairOwner;
-
-typedef lp_vec(PairOwner) PairOwnerVec;
-
-typedef struct {
-    lp_idmap *seat_owners;
-    PairOwnerVec *pairs;
-} SearchPairCtx;
-
-typedef struct { lp_id meta; int u_pair; } MetaUPair;
-
-typedef lp_vec(MetaUPair) MetaUPairVec;
-
-typedef struct {
-    const RosterConsts *rc;
-    lp_idmap *pair_idx;
-    MetaUPairVec *metas;
-} SearchMetaCtx;
-
-typedef struct { lp_id rec; int u_meta; } GameUMeta;
-
-typedef lp_vec(GameUMeta) GameUMetaVec;
-
-typedef struct {
-    lp_idmap *meta_idx;
-    GameUMetaVec *games;
-} SearchGameCtx;
-
-typedef struct {
     uint8_t has_fide;
     lp_id fnode;
     char digits[32];
@@ -298,21 +235,13 @@ typedef struct {
     RosterPlayerVec *roster;
 } UnfilteredFideCtx;
 
-void discover_chess_trunks_direct(const RosterConsts *rc, MemoryContext work_ctx, RosterIdVec *out_trunks);
-void walk_container_visit(const lp_id *id, Datum path, Datum mask, void *ctx);
-void unwrap_rec_visit(const lp_id *id, Datum path, Datum mask, void *ctx);
-void game_to_meta_visit(const lp_id *id, Datum path, Datum mask, void *ctx);
-void meta_to_pair_visit(const lp_id *id, Datum path, Datum mask, void *ctx);
+void roster_played_pairs(const RosterConsts *rc, const lp_idmap *witnesses, lp_idmap *pair_counts);
 void pair_to_seat_visit(const lp_id *id, Datum path, Datum mask, void *ctx);
 void seat_decode_visit(const lp_id *id, Datum path, Datum mask, void *ctx);
 void superstring_holder_hit(const PgHolderHit *hit, void *ctx);
 void fide_reverse_hit(const PgClaimHit *hit, void *ctx);
 void verify_fnode_visit(const lp_id *id, Datum path, Datum mask, void *ctx);
 void fnode_expand_hit(const PgClaimHit *hit, void *ctx);
-void search_seat_hit(const PgHolderHit *hit, void *ctx);
-void search_pair_hit(const PgHolderHit *hit, void *ctx);
-void search_meta_hit(const PgHolderHit *hit, void *ctx);
-void search_game_hit(const PgHolderHit *hit, void *ctx);
 void page_fide_cand_hit(const PgClaimHit *hit, void *ctx);
 void page_title_hit(const PgClaimHit *hit, void *ctx);
 void unfiltered_fide_hit(const PgClaimHit *hit, void *ctx);

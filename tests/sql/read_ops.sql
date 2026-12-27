@@ -681,6 +681,51 @@ BEGIN
       SELECT w_rec2, coord, hilbert, 0 FROM entity WHERE id = w_seat_a ON CONFLICT DO NOTHING;
     INSERT INTO physicality (entity, tier, path, mask) VALUES (w_rec2, 6, p_geom, 0::bigint) ON CONFLICT DO NOTHING;
 
+    -- No first-page or depth sample establishes that a witness has no games.
+    -- Only the ninth record is a game, behind more than twelve carrier levels.
+    -- w_rec1 is stored too, but has no active witness in this check.
+    DECLARE
+      children blake3[];
+      node_id blake3;
+      vertex geometry;
+      roster jsonb;
+    BEGIN
+      SELECT array_agg(pg_temp.put_text(tag || 'irrelevant' || i) ORDER BY i)
+        INTO children FROM generate_series(1,8) i;
+      node_id := pg_temp.put_node(children || ARRAY[w_rec2]);
+      SELECT path INTO STRICT p_geom FROM physicality WHERE entity=node_id;
+      FOR k IN 0..8 LOOP
+        vertex := ST_PointN(p_geom,k+1);
+        p_geom := ST_SetPoint(p_geom,k,ST_MakePoint(ST_X(vertex),ST_Y(vertex),ST_Z(vertex),2147483649.0));
+      END LOOP;
+      UPDATE physicality SET path=p_geom WHERE entity=node_id;
+      FOR k IN 1..14 LOOP
+        node_id := pg_temp.put_node(ARRAY[node_id,pg_temp.put_text(tag || 'group' || k)]);
+        SELECT path INTO STRICT p_geom FROM physicality WHERE entity=node_id;
+        vertex := ST_PointN(p_geom,1);
+        UPDATE physicality SET path=ST_SetPoint(p_geom,0,ST_MakePoint(ST_X(vertex),ST_Y(vertex),ST_Z(vertex),5368709121.0))
+          WHERE entity=node_id;
+      END LOOP;
+      INSERT INTO attestation(claim,witness,lineage,games,tokens,score,"position",trust)
+        VALUES (node_id,node_id,NULL,0,0,0,NULL,0.90);
+      roster := public.laplace_chess_players(NULL,25,0)::jsonb;
+      IF NOT EXISTS (SELECT FROM jsonb_array_elements(roster->'players') p
+                     WHERE p->>'name'=tag || 'bob' AND (p->>'games')::int=1) THEN
+        RAISE EXCEPTION 'missed late raw record or counted unwitnessed replay: %',roster;
+      END IF;
+      DELETE FROM attestation WHERE claim=node_id AND witness=node_id;
+      roster := public.laplace_chess_players(NULL,25,0)::jsonb;
+      IF EXISTS (SELECT FROM jsonb_array_elements(roster->'players') p
+                 WHERE p->>'name'=tag || 'bob' AND (p->>'games')::int>0) THEN
+        RAISE EXCEPTION 'withdrawn witness retained in roster';
+      END IF;
+      roster := public.laplace_chess_players(tag || 'bob',25,0)::jsonb;
+      IF EXISTS (SELECT FROM jsonb_array_elements(roster->'players') p
+                 WHERE p->>'name'=tag || 'bob' AND (p->>'games')::int>0) THEN
+        RAISE EXCEPTION 'search resurrected an unwitnessed game from a stale seat';
+      END IF;
+    END;
+
     res_j := public.laplace_chess_player(
       ARRAY[blake3_send(w_alice), blake3_send(w_alice_alias)],
       blake3_send(w_fide_node), 25, 0, 25)::jsonb;

@@ -1,4 +1,6 @@
 #include "chess_roster_internal.h"
+#include "access/table.h"
+#include "access/gin.h"
 
 typedef struct {
     RosterPlayer player;
@@ -7,8 +9,7 @@ typedef struct {
 } CachedRosterItem;
 
 static MemoryContext g_roster_cache_ctx = NULL;
-static lp_id g_roster_trunk_sig = { { 0 } };
-static size_t g_roster_trunk_count = 0;
+static RosterKey g_roster_key;
 static CachedRosterItem *g_roster_items = NULL;
 static size_t g_roster_nitems = 0;
 static bool g_roster_valid = false;
@@ -39,11 +40,28 @@ static bool roster_ci_contains(const char *hay, int hlen, const char *ndl, int n
     return false;
 }
 
-static void ensure_trunk_roster_cached(const RosterConsts *rc, const RosterIdVec *trunks)
+static void collect_witness_root(const lp_id *id, const lp_id *lineage, double trust, void *ctx)
 {
-    lp_id sig = compute_trunks_sig(trunks->v, trunks->n);
-    if (g_roster_valid && g_roster_trunk_count == trunks->n && lp_id_eq(&g_roster_trunk_sig, &sig))
+    lp_idmap_put(ctx,id,NULL);
+}
+
+static void ensure_trunk_roster_cached(const RosterConsts *rc, Oid function)
+{
+    lp_idmap *witnesses = lp_idmap_new();
+    lp_pg_scan_all_witnesses(collect_witness_root,witnesses);
+    size_t nw = lp_idmap_count(witnesses);
+    const char *fields[] = {"entity","tier","path","mask"};
+    const char *column;
+    Oid paths = lp_pg_relation("physicality");
+    Relation parent = lp_pg_read_parent(paths,&column,fields,lengthof(fields));
+    table_close(parent, NoLock);
+    RosterKey key = {compute_trunks_sig(lp_idmap_keys(witnesses),nw),nw,
+                     MyDatabaseId,GetUserId(),function,paths,lp_pg_relation("attestation")};
+    bool share = roster_can_share();
+    if (share && g_roster_valid && roster_same_key(&g_roster_key,&key)) {
+        lp_idmap_free(witnesses);
         return;
+    }
 
     if (g_roster_cache_ctx) {
         MemoryContextDelete(g_roster_cache_ctx);
@@ -57,112 +75,66 @@ static void ensure_trunk_roster_cached(const RosterConsts *rc, const RosterIdVec
     RosterPlayerVec tmp_roster = { 0 };
     lp_idmap *tmp_by_name = lp_idmap_sized(sizeof(int));
 
-    if (trunks->n > 0) {
-        RosterIdVec level = { 0 };
-        RosterIdVec held_recs = { 0 };
-        lp_idmap *seen = lp_idmap_new();
-        for (size_t i = 0; i < trunks->n; i++) {
-            bool fr = false;
-            lp_idmap_put(seen, &trunks->v[i], &fr);
-            if (fr) lp_push(&level, trunks->v[i]);
-        }
-        for (int depth = 0; depth < 12 && level.n > 0; depth++) {
-            CHECK_FOR_INTERRUPTS();
-            RosterIdVec next = { 0 };
-            WalkContainerCtx wcc = { depth, seen, &next, &held_recs };
-            lp_pg_lookup_paths(level.v, level.n, false, walk_container_visit, &wcc);
-            lp_vec_free(&level);
-            level = next;
-        }
-        lp_vec_free(&level);
-        lp_idmap_free(seen);
+    bool reused = share && roster_acquire(&key,&tmp_roster);
+    if (!reused && nw > 0) {
+        lp_idmap *pair_counts = lp_idmap_sized(sizeof(int64));
+        roster_played_pairs(rc,witnesses,pair_counts);
+        elog(DEBUG1, "Laplace roster: %zu distinct pairs", lp_idmap_count(pair_counts));
+        if (lp_idmap_count(pair_counts) > 0) {
+            RosterPairEntryVec pairs = { 0 };
+            lp_idmap *seat_set = lp_idmap_new();
+            PairToSeatCtx psc = { pair_counts, &pairs, seat_set };
+            lp_pg_lookup_paths(lp_idmap_keys(pair_counts), lp_idmap_count(pair_counts), false, pair_to_seat_visit, &psc);
 
-        elog(DEBUG1, "Laplace roster: %zu trunks, %zu distinct records", trunks->n, held_recs.n);
-        if (held_recs.n > 0) {
-            lp_idmap *rec_once = lp_idmap_new();
-            RosterIdVec direct_meta_cands = { 0 };
-            RosterIdVec wrapped_games = { 0 };
-            UnwrapRecCtx urc = { rec_once, &direct_meta_cands, &wrapped_games };
-            lp_pg_lookup_paths(held_recs.v, held_recs.n, false, unwrap_rec_visit, &urc);
-            elog(DEBUG1, "Laplace roster: %zu direct metadata candidates, %zu wrapped games",
-                 direct_meta_cands.n, wrapped_games.n);
-            lp_idmap_free(rec_once);
-            lp_vec_free(&held_recs);
-
-            lp_idmap *meta_counts = lp_idmap_sized(sizeof(int64));
-            for (size_t i = 0; i < direct_meta_cands.n; i++)
-                (*(int64 *)lp_idmap_get(meta_counts, &direct_meta_cands.v[i], NULL))++;
-            lp_vec_free(&direct_meta_cands);
-
-            if (wrapped_games.n > 0) {
-                GameToMetaCtx gmc = { meta_counts };
-                lp_pg_lookup_paths(wrapped_games.v, wrapped_games.n, false, game_to_meta_visit, &gmc);
+            elog(DEBUG1, "Laplace roster: %zu distinct seats", lp_idmap_count(seat_set));
+            lp_idmap *seat_names = lp_idmap_sized(sizeof(RosterSeatName));
+            if (lp_idmap_count(seat_set) > 0) {
+                SeatDecodeCtx sdc = { rc, seat_names };
+                lp_pg_lookup_paths(lp_idmap_keys(seat_set), lp_idmap_count(seat_set), false, seat_decode_visit, &sdc);
             }
-            lp_vec_free(&wrapped_games);
+            lp_idmap_free(seat_set);
 
-            elog(DEBUG1, "Laplace roster: %zu distinct metadata handles", lp_idmap_count(meta_counts));
-            if (lp_idmap_count(meta_counts) > 0) {
-                lp_idmap *pair_counts = lp_idmap_sized(sizeof(int64));
-                MetaToPairCtx mpc = { rc, meta_counts, pair_counts };
-                lp_pg_lookup_paths(lp_idmap_keys(meta_counts), lp_idmap_count(meta_counts), false, meta_to_pair_visit, &mpc);
-
-                elog(DEBUG1, "Laplace roster: %zu distinct pairs", lp_idmap_count(pair_counts));
-                if (lp_idmap_count(pair_counts) > 0) {
-                    RosterPairEntryVec pairs = { 0 };
-                    lp_idmap *seat_set = lp_idmap_new();
-                    PairToSeatCtx psc = { pair_counts, &pairs, seat_set };
-                    lp_pg_lookup_paths(lp_idmap_keys(pair_counts), lp_idmap_count(pair_counts), false, pair_to_seat_visit, &psc);
-
-                    elog(DEBUG1, "Laplace roster: %zu distinct seats", lp_idmap_count(seat_set));
-                    lp_idmap *seat_names = lp_idmap_sized(sizeof(RosterSeatName));
-                    if (lp_idmap_count(seat_set) > 0) {
-                        SeatDecodeCtx sdc = { rc, seat_names };
-                        lp_pg_lookup_paths(lp_idmap_keys(seat_set), lp_idmap_count(seat_set), false, seat_decode_visit, &sdc);
+            for (size_t i = 0; i < pairs.n; i++) {
+                const RosterSeatName *s0 = (const RosterSeatName *)lp_idmap_lookup(seat_names, &pairs.v[i].s0);
+                const RosterSeatName *s1 = (const RosterSeatName *)lp_idmap_lookup(seat_names, &pairs.v[i].s1);
+                if (s0 && s0->has_name) {
+                    bool nf = false;
+                    size_t slot = lp_idmap_put(tmp_by_name, &s0->name, &nf);
+                    if (nf) {
+                        *(int *)lp_idmap_at(tmp_by_name, slot) = (int)tmp_roster.n;
+                        RosterPlayer *pe = lp_vec_add(&tmp_roster);
+                        memset(pe, 0, sizeof(*pe));
+                        pe->name = s0->name;
                     }
-                    lp_idmap_free(seat_set);
-
-                    for (size_t i = 0; i < pairs.n; i++) {
-                        const RosterSeatName *s0 = (const RosterSeatName *)lp_idmap_lookup(seat_names, &pairs.v[i].s0);
-                        const RosterSeatName *s1 = (const RosterSeatName *)lp_idmap_lookup(seat_names, &pairs.v[i].s1);
-                        if (s0 && s0->has_name) {
-                            bool nf = false;
-                            size_t slot = lp_idmap_put(tmp_by_name, &s0->name, &nf);
-                            if (nf) {
-                                *(int *)lp_idmap_at(tmp_by_name, slot) = (int)tmp_roster.n;
-                                RosterPlayer *pe = lp_vec_add(&tmp_roster);
-                                memset(pe, 0, sizeof(*pe));
-                                pe->name = s0->name;
-                            }
-                            RosterPlayer *p0 = &tmp_roster.v[*(int *)lp_idmap_at(tmp_by_name, slot)];
-                            p0->games += pairs.v[i].count;
-                            p0->has_fide |= s0->has_fide;
-                        }
-                        if (s1 && s1->has_name && !(s0 && s0->has_name && lp_id_eq(&s0->name, &s1->name))) {
-                            bool nf = false;
-                            size_t slot = lp_idmap_put(tmp_by_name, &s1->name, &nf);
-                            if (nf) {
-                                *(int *)lp_idmap_at(tmp_by_name, slot) = (int)tmp_roster.n;
-                                RosterPlayer *pe = lp_vec_add(&tmp_roster);
-                                memset(pe, 0, sizeof(*pe));
-                                pe->name = s1->name;
-                            }
-                            RosterPlayer *p1 = &tmp_roster.v[*(int *)lp_idmap_at(tmp_by_name, slot)];
-                            p1->games += pairs.v[i].count;
-                            p1->has_fide |= s1->has_fide;
-                        }
-                    }
-                    lp_idmap_free(seat_names);
-                    lp_vec_free(&pairs);
+                    RosterPlayer *p0 = &tmp_roster.v[*(int *)lp_idmap_at(tmp_by_name, slot)];
+                    p0->games += pairs.v[i].count;
+                    p0->has_fide |= s0->has_fide;
                 }
-                lp_idmap_free(pair_counts);
+                if (s1 && s1->has_name && !(s0 && s0->has_name && lp_id_eq(&s0->name, &s1->name))) {
+                    bool nf = false;
+                    size_t slot = lp_idmap_put(tmp_by_name, &s1->name, &nf);
+                    if (nf) {
+                        *(int *)lp_idmap_at(tmp_by_name, slot) = (int)tmp_roster.n;
+                        RosterPlayer *pe = lp_vec_add(&tmp_roster);
+                        memset(pe, 0, sizeof(*pe));
+                        pe->name = s1->name;
+                    }
+                    RosterPlayer *p1 = &tmp_roster.v[*(int *)lp_idmap_at(tmp_by_name, slot)];
+                    p1->games += pairs.v[i].count;
+                    p1->has_fide |= s1->has_fide;
+                }
             }
-            lp_idmap_free(meta_counts);
+            lp_idmap_free(seat_names);
+            lp_vec_free(&pairs);
         }
+        lp_idmap_free(pair_counts);
     }
+    lp_idmap_free(witnesses);
 
-    if (tmp_roster.n > 1)
+    if (!reused && tmp_roster.n > 1)
         lp_sort(tmp_roster.v, tmp_roster.n, sizeof(RosterPlayer), cmp_roster_player);
 
+    if (share && !reused) roster_publish(&key,&tmp_roster);
     g_roster_cache_ctx = AllocSetContextCreate(TopMemoryContext, "laplace_chess_roster_cache", ALLOCSET_DEFAULT_SIZES);
     if (tmp_roster.n > 0) {
         g_roster_items = (CachedRosterItem *)MemoryContextAllocZero(g_roster_cache_ctx, sizeof(CachedRosterItem) * tmp_roster.n);
@@ -171,9 +143,8 @@ static void ensure_trunk_roster_cached(const RosterConsts *rc, const RosterIdVec
     }
     g_roster_nitems = tmp_roster.n;
     elog(DEBUG1, "Laplace roster: %zu ranked players", g_roster_nitems);
-    g_roster_trunk_sig = sig;
-    g_roster_trunk_count = trunks->n;
-    g_roster_valid = true;
+    g_roster_key = key;
+    g_roster_valid = share;
 
     lp_idmap_free(tmp_by_name);
     lp_vec_free(&tmp_roster);
@@ -222,9 +193,11 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_chess_players: off must be >= 0 (got %d)", off)));
 
+    if (GinFuzzySearchLimit)
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                       errmsg("laplace_chess_players requires complete postings (gin_fuzzy_search_limit=0)")));
     RosterConsts rc;
     roster_consts_init(&rc);
-    const lp_mask tuple_bits = UINT64_C(1) << LP_KIND_TUPLE;
     const lp_mask claim_bits = UINT64_C(1) << LP_KIND_CLAIM;
 
     MemoryContext caller_ctx = CurrentMemoryContext;
@@ -327,11 +300,9 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
                 }
                 lp_vec_free(&cand_fnodes);
 
-                RosterIdVec trunks = { 0 };
-                discover_chess_trunks_direct(&rc, work_ctx, &trunks);
-                if (trunks.n > 0) {
+                ensure_trunk_roster_cached(&rc,fcinfo->flinfo->fn_oid);
+                if (g_roster_nitems > 0) {
                     /* Match both FIDE-expanded handles (val_once) and case-insensitive substrings directly against cached trunk roster */
-                    ensure_trunk_roster_cached(&rc, &trunks);
                     ensure_roster_labels(work_ctx);
                     for (size_t i = 0; i < g_roster_nitems; i++) {
                         const CachedRosterItem *ci = &g_roster_items[i];
@@ -349,121 +320,14 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
                             ex->has_fide |= ci->player.has_fide;
                         }
                     }
-                    lp_idmap_free(valid_fn);
-                    lp_vec_free(&values);
-                    lp_idmap_free(val_once);
-                } else {
-                    lp_idmap_free(val_once);
-                    RosterIdVec seat_ids = { 0 };
-                    RosterIntVec seat_owner = { 0 };
-                    lp_idmap *seat_owners = lp_idmap_sized(sizeof(int));
-                    if (values.n > 0) {
-                        SearchSeatCtx ssc = { &rc, values.v, (int)values.n, valid_fn, by_name, &roster, seat_owners, &seat_ids, &seat_owner };
-                        lp_pg_holders_direct(values.v, (int)values.n, NULL, 0, true, -1, -1, 2, tuple_bits, 0, search_seat_hit, &ssc);
-                    }
-                    lp_idmap_free(valid_fn);
-                    lp_vec_free(&values);
-
-                    if (seat_ids.n > 0 && roster.n > 0) {
-                        PairOwnerVec pairs = { 0 };
-                        SearchPairCtx spc = { seat_owners, &pairs };
-                        lp_pg_holders_direct(seat_ids.v, (int)seat_ids.n, NULL, 0, false, -1, -1, 2, tuple_bits, 0, search_pair_hit, &spc);
-                        if (pairs.n > 0) {
-                            RosterIdVec u_pairs = { 0 };
-                            RosterIntVec pair_head = { 0 };
-                            int *pair_next = (int *)palloc(sizeof(int) * pairs.n);
-                            lp_idmap *pair_idx = lp_idmap_sized(sizeof(int));
-                            for (size_t i = 0; i < pairs.n; i++) {
-                                bool fr = false;
-                                size_t at = lp_idmap_put(pair_idx, &pairs.v[i].pair, &fr);
-                                int u;
-                                if (fr) {
-                                    u = (int)u_pairs.n;
-                                    *(int *)lp_idmap_at(pair_idx, at) = u;
-                                    lp_push(&u_pairs, pairs.v[i].pair);
-                                    lp_push(&pair_head, -1);
-                                } else {
-                                    u = *(int *)lp_idmap_at(pair_idx, at);
-                                }
-                                pair_next[i] = pair_head.v[u];
-                                pair_head.v[u] = (int)i;
-                            }
-                            MetaUPairVec metas = { 0 };
-                            SearchMetaCtx smc = { &rc, pair_idx, &metas };
-                            lp_pg_holders_direct(u_pairs.v, (int)u_pairs.n, NULL, 0, false, -1, -1, 2, tuple_bits, 1, search_meta_hit, &smc);
-                            if (metas.n > 0) {
-                                RosterIdVec u_metas = { 0 };
-                                RosterIntVec meta_head = { 0 };
-                                int *meta_next = (int *)palloc(sizeof(int) * metas.n);
-                                lp_idmap *meta_idx = lp_idmap_sized(sizeof(int));
-                                for (size_t i = 0; i < metas.n; i++) {
-                                    bool fr = false;
-                                    size_t at = lp_idmap_put(meta_idx, &metas.v[i].meta, &fr);
-                                    int um;
-                                    if (fr) {
-                                        um = (int)u_metas.n;
-                                        *(int *)lp_idmap_at(meta_idx, at) = um;
-                                        lp_push(&u_metas, metas.v[i].meta);
-                                        lp_push(&meta_head, -1);
-                                    } else {
-                                        um = *(int *)lp_idmap_at(meta_idx, at);
-                                    }
-                                    meta_next[i] = meta_head.v[um];
-                                    meta_head.v[um] = (int)i;
-                                }
-                                GameUMetaVec games = { 0 };
-                                SearchGameCtx sgc = { meta_idx, &games };
-                                lp_pg_holders_direct(u_metas.v, (int)u_metas.n, NULL, 0, false, -1, -1, 2, 0, 0, search_game_hit, &sgc);
-                                lp_strmap *og_seen = lp_strmap_sized(1);
-                                for (size_t i = 0; i < games.n; i++) {
-                                    for (int mi = meta_head.v[games.v[i].u_meta]; mi >= 0; mi = meta_next[mi]) {
-                                        int up = metas.v[mi].u_pair;
-                                        for (int pi = pair_head.v[up]; pi >= 0; pi = pair_next[pi]) {
-                                            int owner = pairs.v[pi].owner;
-                                            uint8_t key[20];
-                                            memcpy(key, games.v[i].rec.b, 16);
-                                            memcpy(key + 16, &owner, 4);
-                                            bool fr = false;
-                                            lp_strmap_put(og_seen, key, sizeof(key), &fr);
-                                            if (fr) roster.v[owner].games++;
-                                        }
-                                    }
-                                }
-                                lp_strmap_free(og_seen);
-                                lp_vec_free(&games);
-                                lp_idmap_free(meta_idx);
-                                lp_vec_free(&meta_head);
-                                lp_vec_free(&u_metas);
-                            }
-                            lp_vec_free(&metas);
-                            lp_idmap_free(pair_idx);
-                            lp_vec_free(&pair_head);
-                            lp_vec_free(&u_pairs);
-                        }
-                        lp_vec_free(&pairs);
-                    }
-                    lp_idmap_free(seat_owners);
-                    lp_vec_free(&seat_ids);
-                    lp_vec_free(&seat_owner);
                 }
-                lp_vec_free(&trunks);
-
-                size_t keep = 0;
-                for (size_t i = 0; i < roster.n; i++) {
-                    if (roster.v[i].games > 0 || roster.v[i].has_fide || roster.v[i].capped)
-                        roster.v[keep++] = roster.v[i];
-                }
-                roster.n = keep;
+                lp_idmap_free(valid_fn);
+                lp_vec_free(&values);
+                lp_idmap_free(val_once);
             }
         } else {
-            /* Unfiltered roster: trunk-signature-verified cache over chess witness trunks */
-            RosterIdVec trunks = { 0 };
-            discover_chess_trunks_direct(&rc, work_ctx, &trunks);
-            if (trunks.n > 0) {
-                ensure_trunk_roster_cached(&rc, &trunks);
-                cached_page = g_roster_nitems != 0;
-            }
-            lp_vec_free(&trunks);
+            ensure_trunk_roster_cached(&rc,fcinfo->flinfo->fn_oid);
+            cached_page = g_roster_nitems != 0;
 
             /* Also include FIDE registered players when no played PGN trunks exist yet */
             if (!cached_page && roster.n == 0 && rc.has_fide_lex) {
@@ -608,8 +472,7 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
                 appendStringInfo(&out, "%s{\"name\":", i > 0 ? "," : "");
                 if (nl && nl->text) roster_json_cstr(&out, nl->text, nl->len);
                 else roster_json_cstr(&out, "", 0);
-                appendStringInfo(&out, ",\"games\":" INT64_FORMAT ",\"games_complete\":%s,\"fide_id\":",
-                                 pe->games, pe->capped ? "false" : "true");
+                appendStringInfo(&out, ",\"games\":" INT64_FORMAT ",\"games_complete\":true,\"fide_id\":",pe->games);
                 if (fl->has_fide && fl->digits[0]) roster_json_cstr(&out, fl->digits, (int)strlen(fl->digits));
                 else appendStringInfoString(&out, "null");
                 appendStringInfoString(&out, ",\"title\":");
