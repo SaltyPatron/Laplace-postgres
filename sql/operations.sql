@@ -404,6 +404,15 @@ BEGIN
       (@extschema@.laplace_confidence(rating, deviation, 2::double precision) DESC, matches DESC, claim)
       WHERE matches > 0;
   END IF;
+  -- Duplicate match counts can share B-tree posting lists. The operator
+  -- resolves the full boundary tie by confidence and canonical claim ID.
+  CREATE INDEX IF NOT EXISTS consensus_matches ON @extschema@.consensus (matches DESC);
+  -- The second logical child is the predicate only for claims of arity >= 3.
+  -- Keep the containing ID and tier in the same index for MVCC index-only reads.
+  CREATE INDEX IF NOT EXISTS physicality_predicates ON @extschema@.physicality
+    (@extschema@.laplace_claim_predicate(path), entity, tier)
+    WHERE @extschema@.laplace_mask256_has(mask, 0::smallint)
+      AND @extschema@.laplace_path_length(path) >= 3;
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'laplace_modular_web') THEN
     EXECUTE pg_catalog.format('GRANT CONNECT ON DATABASE %I TO laplace_modular_web', pg_catalog.current_database());
     GRANT USAGE ON SCHEMA @extschema@ TO laplace_modular_web;

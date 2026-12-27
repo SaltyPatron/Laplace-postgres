@@ -1,6 +1,9 @@
 /* Shared array/JSON adapters, 16-way consensus_standing merge cursor, and
  * substrate-native ISO-639 language scoring for zero-SPI read operators. */
 #include "read_ops_internal.h"
+#include "catalog/partition.h"
+#include "utils/fmgroids.h"
+#include "utils/lsyscache.h"
 
 lp_id *lp_pg_ro_bytea_array_to_ids(ArrayType *arr, const char *fn_name, int *out_n)
 {
@@ -145,10 +148,28 @@ void lp_pg_ro_standing_merge_open(StandingMerge *m, int64 min_matches)
     lp_pg_ro_band_merge_open(m,min_matches,NULL,NULL);
 }
 
+static void standing_merge_begin(StandingMerge *m, int64 min_matches, lp_idmap *bands,
+                                 const uint32 *remaining, bool by_matches);
+
+void lp_pg_ro_matches_merge_open(StandingMerge *m,int64 min_matches)
+{
+    standing_merge_begin(m,min_matches,NULL,NULL,true);
+}
+
 void lp_pg_ro_band_merge_open(StandingMerge *m,int64 min_matches,lp_idmap *bands,const uint32 *remaining)
+{
+    standing_merge_begin(m,min_matches,bands,remaining,false);
+}
+
+static void standing_merge_begin(StandingMerge *m,int64 min_matches,lp_idmap *bands,
+                                 const uint32 *remaining,bool by_matches)
 {
     memset(m, 0, sizeof(*m));
     m->advance=-1;
+    m->by_matches=by_matches;
+    Oid matches_index = by_matches ? get_relname_relid("consensus_matches",lp_pg_schema()) : InvalidOid;
+    if (by_matches && !OidIsValid(matches_index))
+        ereport(ERROR,(errmsg("match order requires consensus_matches, reconcile the extension")));
     m->min_matches = min_matches;
     m->ctx = AllocSetContextCreate(CurrentMemoryContext, "StandingMerge", ALLOCSET_DEFAULT_SIZES);
 
@@ -185,7 +206,10 @@ void lp_pg_ro_band_merge_open(StandingMerge *m,int64 min_matches,lp_idmap *bands
         pc->a_vol = get_attnum(parts[p], "volatility");
         pc->a_matches = get_attnum(parts[p], "matches");
 
-        Oid idx_oid = (min_matches >= 1) ? find_consensus_standing_index(pc->part, pc->a_claim, pc->a_matches) : InvalidOid;
+        Oid idx_oid = by_matches ? index_get_partition(pc->part,matches_index) :
+            (min_matches >= 1) ? find_consensus_standing_index(pc->part, pc->a_claim, pc->a_matches) : InvalidOid;
+        if (by_matches && !OidIsValid(idx_oid))
+            ereport(ERROR,(errmsg("missing consensus_matches partition for %s",RelationGetRelationName(pc->part))));
         if (OidIsValid(idx_oid)) {
             pc->bands=bands;
             pc->prefix=prefix;
@@ -193,9 +217,18 @@ void lp_pg_ro_band_merge_open(StandingMerge *m,int64 min_matches,lp_idmap *bands
             pc->remaining=remaining;
             pc->idx = index_open(idx_oid, AccessShareLock);
             pc->slot = table_slot_create(pc->part, NULL);
-            pc->iscan = index_beginscan(pc->part, pc->idx, snap, NULL, 0, 0);
+            ScanKeyData key;
+            if (by_matches) {
+                if (!pc->idx->rd_index->indisvalid || !pc->idx->rd_index->indisready ||
+                    pc->idx->rd_index->indnkeyatts != 1 ||
+                    pc->idx->rd_index->indkey.values[0] != pc->a_matches ||
+                    !(pc->idx->rd_indoption[0] & INDOPTION_DESC))
+                    ereport(ERROR,(errmsg("invalid consensus_matches index on %s",RelationGetRelationName(pc->part))));
+                ScanKeyInit(&key,1,BTGreaterEqualStrategyNumber,F_INT8GE,Int64GetDatum(min_matches));
+            }
+            pc->iscan = index_beginscan(pc->part, pc->idx, snap, NULL, by_matches ? 1 : 0, 0);
             pc->iscan->xs_want_itup=bands!=NULL;
-            index_rescan(pc->iscan, NULL, 0, NULL, 0);
+            index_rescan(pc->iscan, by_matches ? &key : NULL, by_matches ? 1 : 0, NULL, 0);
             (void)standing_part_advance(pc, min_matches);
         } else {
             if (bands) ereport(ERROR,(errmsg("banded reads require a valid consensus_standing index")));
@@ -235,7 +268,9 @@ bool lp_pg_ro_standing_merge_next(StandingMerge *m, StandingRow *out)
     int best = -1;
     for (int p = 0; p < m->nparts; p++) {
         if (!m->parts[p].active) continue;
-        if (best < 0 || lp_pg_ro_cmp_standing_row_desc(&m->parts[p].cur, &m->parts[best].cur) < 0)
+        if (best < 0 || (m->by_matches
+            ? m->parts[p].cur.matches > m->parts[best].cur.matches
+            : lp_pg_ro_cmp_standing_row_desc(&m->parts[p].cur, &m->parts[best].cur) < 0))
             best = p;
     }
     if (best < 0) return false;

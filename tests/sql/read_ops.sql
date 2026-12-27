@@ -307,6 +307,23 @@ BEGIN
   END;
 
   -- 2. laplace_leaderboard: governed bands 1 & 2 honored honestly + global mode + invalid band fails loud
+  -- An index key is the second logical position even when the first two
+  -- children share one run. Binary membership has no predicate.
+  IF laplace_claim_predicate(laplace_path(ARRAY[w_a,w_a,w_b])) IS DISTINCT FROM w_a
+     OR laplace_claim_predicate(laplace_path(ARRAY[w_a,w_b,w_b])) IS DISTINCT FROM w_b
+     OR laplace_claim_predicate(laplace_path(ARRAY[w_a,w_b])) IS NOT NULL THEN
+    RAISE EXCEPTION 'claim predicate did not preserve run or membership semantics';
+  END IF;
+  -- The fixture writes its own rows in this transaction. Verify their
+  -- visibility and every tie at a nonzero offset against a full SQL sort.
+  IF ARRAY(SELECT id FROM public.laplace_leaderboard(NULL,7,3,1,160,NULL,NULL,true)
+             WITH ORDINALITY AS page ORDER BY page.ordinality)
+     IS DISTINCT FROM ARRAY(
+       SELECT blake3_send(c.claim) FROM consensus c WHERE c.matches>=1
+       ORDER BY c.matches DESC, laplace_confidence(c.rating,c.deviation,2::float8) DESC,c.claim
+       LIMIT 7 OFFSET 3) THEN
+    RAISE EXCEPTION 'match-count page lost a tie, order or visible row';
+  END IF;
   SELECT count(*) FILTER (WHERE band = 1 AND band_name = 'definition'),
          count(*) FILTER (WHERE band = 2 AND band_name = 'taxonomy')
     INTO n_band1, n_band2

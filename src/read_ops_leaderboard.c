@@ -2,6 +2,11 @@
  * plus CILI ILI label resolution (laplace_leaderboard). */
 #include "read_ops_internal.h"
 #include "frontier_gin_internal.h"
+#include "access/visibilitymap.h"
+#include "catalog/partition.h"
+#include "storage/bufmgr.h"
+#include "storage/predicate.h"
+#include "utils/lsyscache.h"
 
 typedef struct {
     int32 band;
@@ -76,64 +81,101 @@ static void lb_path_visit(const lp_id *id, Datum path, Datum mask, void *context
     }
 }
 
-/* One union across requested bands. Only the second logical position
- * names a relation. Preserve runs and leave label resolution to the page. */
+/* The same logical position as the assertion reader, including runs that
+ * span the predicate or the object. Never expand the trajectory to an array. */
+PG_FUNCTION_INFO_V1(laplace_claim_predicate);
+Datum laplace_claim_predicate(PG_FUNCTION_ARGS)
+{
+    Geo g = geo_of(PG_GETARG_DATUM(0));
+    uint64 arity = 0;
+    for (size_t i=0; i<g.p.n && arity<3; i++) arity += lp_path_run(g.p,i);
+    if (arity<3) {
+        geo_free(&g);
+        PG_RETURN_NULL();
+    }
+    lp_id *id = palloc(sizeof(*id));
+    *id = lp_path_id(g.p,lp_path_run(g.p,0)>=2 ? 0 : 1);
+    geo_free(&g);
+    PG_RETURN_POINTER(id);
+}
+
 typedef struct {
     lp_idmap *predicates, *claims;
     int tier;
-    MemoryContext owner;
     uint32 populated;
-    AttrNumber entity_col, tier_col, path_col, mask_col;
-    lp_mask256 bits;
 } LbQualified;
 
-/* Project directly from the shared GIN bitmap. No per-input ordinals
- * are emitted here. Deduplicate only the qualified claim set, once. */
-static bool lb_qualify(TupleTableSlot *slot, void *context)
+/* Probe exactly the requested predicate keys. The partial index restricts
+ * kind and arity. A visibility map miss still requires the heap check. */
+static void lb_collect_partition(LbQualified *q,Relation table,Oid parent_index)
 {
-    LbQualified *q = context;
-    bool missing;
-    if (q->tier>=0) {
-        Datum tier=slot_getattr(slot,q->tier_col,&missing);
-        if (missing || DatumGetInt16(tier)!=q->tier) return true;
+    Oid oid = index_get_partition(table,parent_index);
+    if (!OidIsValid(oid))
+        ereport(ERROR,(errmsg("missing physicality_predicates partition for %s",RelationGetRelationName(table))));
+    Relation index = index_open(oid,AccessShareLock);
+    if (!index->rd_index->indisvalid || !index->rd_index->indisready ||
+        index->rd_index->indnkeyatts!=3 || index->rd_index->indkey.values[0]!=0 ||
+        index->rd_index->indkey.values[1]!=get_attnum(RelationGetRelid(table),"entity") ||
+        index->rd_index->indkey.values[2]!=get_attnum(RelationGetRelid(table),"tier"))
+        ereport(ERROR,(errmsg("invalid physicality_predicates on %s",RelationGetRelationName(table))));
+    Oid type = index->rd_opcintype[0];
+    Oid equal = get_opfamily_member(index->rd_opfamily[0],type,type,BTEqualStrategyNumber);
+    if (!OidIsValid(equal)) ereport(ERROR,(errmsg("predicate key has no B-tree equality operator")));
+    Snapshot snap = GetActiveSnapshot();
+    IndexScanDesc scan = index_beginscan(table,index,snap,NULL,1,0);
+    scan->xs_want_itup = true;
+    TupleTableSlot *slot = table_slot_create(table,NULL);
+    Buffer vm = InvalidBuffer;
+    for (size_t i=0;i<lp_idmap_count(q->predicates);i++) {
+        ScanKeyData key;
+        const lp_id *pred = lp_idmap_key(q->predicates,i);
+        const uint32 bits = *(const uint32 *)lp_idmap_at(q->predicates,i);
+        ScanKeyInit(&key,1,BTEqualStrategyNumber,get_opcode(equal),PointerGetDatum(pred));
+        index_rescan(scan,&key,1,NULL,0);
+        ItemPointer tid;
+        while ((tid=index_getnext_tid(scan,ForwardScanDirection))!=NULL) {
+            CHECK_FOR_INTERRUPTS();
+            if (scan->xs_recheck || !scan->xs_itup)
+                ereport(ERROR,(errmsg("predicate index did not supply an exact index tuple")));
+            bool missing;
+            if (q->tier>=0) {
+                Datum tier=index_getattr(scan->xs_itup,3,scan->xs_itupdesc,&missing);
+                if (missing || DatumGetInt16(tier)!=q->tier) continue;
+            }
+            BlockNumber block=ItemPointerGetBlockNumber(tid);
+            if (VM_ALL_VISIBLE(table,block,&vm)) {
+                PredicateLockPage(table,block,snap);
+            } else {
+                if (!index_fetch_heap(scan,slot)) continue;
+                ExecClearTuple(slot);
+            }
+            Datum id=index_getattr(scan->xs_itup,2,scan->xs_itupdesc,&missing);
+            if (missing) ereport(ERROR,(errmsg("null predicate index entity")));
+            *(uint32 *)lp_idmap_get(q->claims,(const lp_id *)DatumGetPointer(id),NULL) = bits;
+            q->populated |= bits;
+        }
     }
-    Datum flags=slot_getattr(slot,q->mask_col,&missing);
-    if (missing || !lp_pg_gin_mask_matches(flags,&q->bits)) return true;
-    Datum path=slot_getattr(slot,q->path_col,&missing);
-    if (missing) ereport(ERROR,(errmsg("null leaderboard claim path")));
-    Geo g = geo_of(path);
-    uint64 arity = 0;
-    for (size_t i = 0; i < g.p.n && arity < 3; i++)
-        arity += lp_path_run(g.p, i);
-    if (arity < 3) return true;
-    lp_id predicate = lp_path_id(g.p, lp_path_run(g.p, 0) >= 2 ? 0 : 1);
-    const uint32 *mask = lp_idmap_lookup(q->predicates, &predicate);
-    if (!mask) return true;
-    Datum entity=slot_getattr(slot,q->entity_col,&missing);
-    if (missing) ereport(ERROR,(errmsg("null leaderboard claim ID")));
-    q->populated|=*mask;
-    MemoryContext previous = MemoryContextSwitchTo(q->owner);
-    *(uint32 *)lp_idmap_get(q->claims, (const lp_id *)DatumGetPointer(entity), NULL) = *mask;
-    MemoryContextSwitchTo(previous);
-    return true;
+    if (BufferIsValid(vm)) ReleaseBuffer(vm);
+    ExecDropSingleTupleTableSlot(slot);
+    index_endscan(scan);
+    index_close(index,AccessShareLock);
 }
 
 static void lb_collect_bands(LbQualified *q,PgBandFrontier *frontier)
 {
     const char *columns[]={"entity","path","tier","mask"}, *key;
-    Oid rel=lp_pg_relation("physicality");
-    Relation paths=lp_pg_read_parent(rel,&key,columns,lengthof(columns));
-    if (lp_pg_band_restore(frontier,q->claims)) {
-        table_close(paths,NoLock);
-        return;
+    Relation paths=lp_pg_read_parent(lp_pg_relation("physicality"),&key,columns,lengthof(columns));
+    if (!lp_pg_band_restore(frontier,q->claims)) {
+        Oid idx=get_relname_relid("physicality_predicates",lp_pg_schema());
+        if (!OidIsValid(idx)) ereport(ERROR,(errmsg("missing physicality_predicates, reconcile the extension")));
+        const Oid *parts=NULL;
+        int n=lp_pg_canonical_partitions("physicality",&parts,NULL,NULL,NULL);
+        for (int p=0; p<n; p++) {
+            Relation table=table_open(parts[p],AccessShareLock);
+            lb_collect_partition(q,table,idx);
+            table_close(table,NoLock);
+        }
     }
-    q->entity_col=get_attnum(rel,"entity");
-    q->tier_col=get_attnum(rel,"tier");
-    q->path_col=get_attnum(rel,"path");
-    q->mask_col=get_attnum(rel,"mask");
-    q->bits=lp_pg_gin_low_mask(lp_pg_kind_mask(LP_KIND_CLAIM));
-    lp_pg_gin_scan_container_rows(paths,key,q->predicates,3,NULL,false,0,NULL,q->bits,
-        false,0,q->tier>=0?(int16)(q->tier-1):-1,(int16)q->tier,lb_qualify,q);
     table_close(paths,NoLock);
 }
 
@@ -468,10 +510,11 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
 
         size_t need = (size_t)off + (size_t)lim;
         if (!has_band_filter || want_band0) {
-            lp_pg_ro_standing_merge_open(&merge, min_matches);
+            if (sort_by_matches) lp_pg_ro_matches_merge_open(&merge,min_matches);
+            else lp_pg_ro_standing_merge_open(&merge, min_matches);
             StandingRowVec ranked = {0};
-            /* Confidence is index ordered. Other orderings must see the
-             * entire eligible set before returning the requested page. */
+            /* Match count is index ordered. Resolve ties across every
+             * partition before closing a page, even across tier windows. */
             size_t window = Min(frontier_window_ids(), Max(need, BLCKSZ / sizeof(StandingRow)));
             while (sort_by_matches || ranked.n < need) {
                 size_t first = ranked.n;
@@ -479,6 +522,8 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
                 size_t take = !sort_by_matches && !has_target_tier ? Min(need-first, window) : window;
                 while (ranked.n-first < take && lp_pg_ro_standing_merge_next(&merge,&sr)) {
                     CHECK_FOR_INTERRUPTS();
+                    if (sort_by_matches && first>=need && sr.matches<ranked.v[need-1].matches)
+                        break;
                     lp_push(&ranked,sr);
                 }
                 size_t count = ranked.n-first;
@@ -527,9 +572,9 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
 
             /* Qualify tier and position before reading standings. Every
              * qualified ID competes, even for sparse bands. Page size only
-             * bounds the retained sort prefix, never the GIN posting lists. */
+             * bounds the retained sort prefix, never the matching claims. */
             LbQualified q = {.predicates=pred_to_mask,.claims=lp_idmap_sized(sizeof(uint32)),
-                             .tier=has_target_tier ? target_tier : -1,.owner=lbctx};
+                             .tier=has_target_tier ? target_tier : -1};
             PgBandFrontier *frontier=lp_pg_band_frontier(fcinfo->flinfo->fn_oid,want_bands,
                 n_bands,pred_to_mask,q.tier,min_matches,sort_by_matches,need);
             lb_collect_bands(&q,frontier);

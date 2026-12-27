@@ -1,5 +1,9 @@
 -- Current versioned Native API: one declaration for install, upgrade and repair.
 -- Planner support and operator selectivity hooks must come before functions and operators that reference them.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_claim_predicate(@extschema:postgis@.geometry)
+    RETURNS @extschema@.blake3 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_claim_predicate';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_srf_support(internal) RETURNS internal
     LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_srf_support';
