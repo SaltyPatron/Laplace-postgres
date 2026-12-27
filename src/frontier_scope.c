@@ -13,6 +13,7 @@ typedef struct {
     size_t remaining;
     bool abandon;
     bool testimony_only;
+    lp_pg_testimony_batch visit;
 } ScopeProbe;
 
 /* Accept a full leading witness index or the canonical games > 0
@@ -90,6 +91,7 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
         index_rescan(scan,&sk,1,NULL,0);
         TupleTableSlot *slot=table_slot_create(tab,NULL);
         bool filter_registration=p->testimony_only && RelationGetIndexPredicate(idx)==NIL;
+        lp_vec(ItemPointerData) tids={0};
         while (!p->abandon && index_getnext_slot(scan,ForwardScanDirection,slot)){
             CHECK_FOR_INTERRUPTS();
             bool missing;
@@ -104,12 +106,17 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
             Datum id=slot_getattr(slot,ac,&missing);
             if (missing) ereport(ERROR,(errmsg("null claim in witness index")));
             remember(p,p->claims,(const lp_id *)DatumGetPointer(id));
+            if (p->visit) lp_push(&tids,slot->tts_tid);
             ExecClearTuple(slot);
         }
         ExecDropSingleTupleTableSlot(slot);
         index_endscan(scan);
         index_close(idx,NoLock);
         table_close(tab,NoLock);
+        /* Finish the index scan before the caller mutates the partition.
+         * Retain every lineage's row even when the claim set deduplicates. */
+        if (p->visit && tids.n) p->visit(part,tids.v,tids.n);
+        lp_vec_free(&tids);
     }
     pfree(wanted);
     table_close(parent,NoLock);
@@ -119,8 +126,9 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
 /* Registration is deleted separately by the (claim,witness) primary key.
  * Unlike nomination, retirement requires every testimony row, including
  * claims whose content is shared with the surviving source. */
-void lp_pg_testimony_claims(const lp_id *witnesses,size_t count,lp_idmap *claims){
-    ScopeProbe p={.claims=claims,.remaining=SIZE_MAX,.testimony_only=true};
+void lp_pg_testimony_claims(const lp_id *witnesses,size_t count,lp_idmap *claims,
+                            lp_pg_testimony_batch visit){
+    ScopeProbe p={.claims=claims,.remaining=SIZE_MAX,.testimony_only=true,.visit=visit};
     if (!count) return;
     if (count>(MaxAllocSize-ARR_OVERHEAD_NONULLS(1))/sizeof(lp_id) ||
         !direct_claims(&p,witnesses,(int)count))

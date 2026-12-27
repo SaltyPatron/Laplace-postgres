@@ -1,6 +1,5 @@
 #include "attribution_internal.h"
 
-void lp_pg_attr_sweep_collect_witness_ref(const lp_id *id, const lp_id *lineage, double trust, void *context);
 int64 lp_pg_attr_sweep_orphan_map(lp_idmap *cand, Oid native_id);
 
 static void forget_collect_wit(const lp_id *id, const lp_id *lineage, double trust, void *context)
@@ -103,6 +102,20 @@ typedef struct {
 static int forget_tid_cmp(const void *a, const void *b)
 {
     return (int)ItemPointerCompare((ItemPointer)a, (ItemPointer)b);
+}
+
+static void forget_testimony_batch(Oid part, ItemPointerData *tids, size_t count)
+{
+    PgRelWriter w;
+    lp_pg_attr_writer_open(&w, part, false);
+    if (count > 1) lp_sort(tids, count, sizeof(*tids), forget_tid_cmp);
+    for (size_t i = 0; i < count; i++) {
+        CHECK_FOR_INTERRUPTS();
+        if (!lp_pg_attr_writer_delete_tid(&w, tids + i))
+            ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+                            errmsg("witness testimony changed during retirement")));
+    }
+    lp_pg_attr_writer_close(&w);
 }
 
 static int part_probe_cmp(const void *a, const void *b)
@@ -324,16 +337,16 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
         }
         lp_idmap_free(cons_in_cand);
 
-        /* Filter valid_claims to those present in candidates. */
+        /* The witness index supplies both the exact rows to retire and the
+         * claims to recompute, including testimony outside a structural path.
+         * Do not seek every shared claim again through the primary key. */
         lp_idmap *claims_to_replay = lp_idmap_new();
         uint16_t claim_buckets = 0;
-        if (retained) {
-            lp_pg_testimony_claims(root_list.v, root_list.n, claims_to_replay);
-            for (size_t i=0; i<lp_idmap_count(claims_to_replay); i++)
-                claim_buckets |= (uint16_t)(1u << (lp_idmap_key(claims_to_replay,i)->b[0] >> 4));
-            elog(DEBUG1,"Laplace retirement: %zu structural candidates, %zu distinct testimony claims",
-                 lp_idmap_count(candidates),lp_idmap_count(claims_to_replay));
-        }
+        lp_pg_testimony_claims(root_list.v, root_list.n, claims_to_replay, forget_testimony_batch);
+        for (size_t i = 0; i < lp_idmap_count(claims_to_replay); i++)
+            claim_buckets |= (uint16_t)(1u << (lp_idmap_key(claims_to_replay, i)->b[0] >> 4));
+        elog(DEBUG1,"Laplace retirement: %zu structural candidates, %zu distinct testimony claims",
+             lp_idmap_count(candidates),lp_idmap_count(claims_to_replay));
         for (size_t i = 0; i < lp_idmap_count(valid_claims); i++) {
             const lp_id *cid = lp_idmap_key(valid_claims, i);
             if (lp_idmap_find(candidates, cid) >= 0) {
@@ -343,37 +356,25 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
         }
         lp_idmap_free(valid_claims);
 
-        /* 2. Delete attestation rows of the forgotten witness roots (claim rows + self-registrations). */
-        lp_idmap *root_map = lp_idmap_new();
-        for (size_t i = 0; i < root_list.n; i++) lp_idmap_put(root_map, &root_list.v[i], NULL);
-
-        const Oid *att_parts = NULL, *att_pks = NULL;
-        int n_att = lp_pg_canonical_partitions("attestation", &att_parts, &att_pks, NULL, NULL);
-        if (retained || lp_idmap_count(candidates) > root_list.n) {
-            /* Only claim entities (claims_to_replay + stale_cons) and witness self-registration
-             * roots can appear as attestation.claim; non-claim words/paragraphs never do. */
-            lp_idmap *del_keys_map = lp_idmap_new();
-            for (size_t i = 0; i < lp_idmap_count(claims_to_replay); i++)
-                lp_idmap_put(del_keys_map, lp_idmap_key(claims_to_replay, i), NULL);
-            for (size_t i = 0; i < stale_cons.n; i++)
-                lp_idmap_put(del_keys_map, &stale_cons.v[i], NULL);
-            for (size_t i = 0; i < root_list.n; i++)
-                lp_idmap_put(del_keys_map, &root_list.v[i], NULL);
-            size_t ndel = lp_idmap_count(del_keys_map);
+        /* The partial witness index omits registrations. Look up only the
+         * selected roots here and require claim = witness for each row. */
+        {
+            const Oid *att_parts = NULL, *att_pks = NULL;
+            int n_att = lp_pg_canonical_partitions("attestation", &att_parts, &att_pks, NULL, NULL);
+            size_t ndel = root_list.n;
 
             Relation att_parent = table_open(att_oid, AccessShareLock);
             PartitionKey pkey = RelationGetPartitionKey(att_parent);
             PartitionDesc pdesc = pkey ? RelationGetPartitionDesc(att_parent, true) : NULL;
             PartProbeItem *pitems = palloc_extended(sizeof(*pitems) * ndel, MCXT_ALLOC_HUGE);
             for (size_t i = 0; i < ndel; i++) {
-                const lp_id *kid = lp_idmap_key(del_keys_map, i);
+                const lp_id *kid = root_list.v + i;
                 pitems[i] = (PartProbeItem){
                     .id = *kid,
                     .partition = lp_pg_enrichment_partition(att_oid, pkey, pdesc, PointerGetDatum(kid))
                 };
             }
             table_close(att_parent, NoLock);
-            lp_idmap_free(del_keys_map);
             lp_sort(pitems, ndel, sizeof(*pitems), part_probe_cmp);
 
             size_t array_ids = Min((MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id), (size_t)262144u);
@@ -418,9 +419,11 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
                     }
                     index_rescan(iscan, sk, nkeys, NULL, 0);
                     while (index_getnext_slot(iscan, ForwardScanDirection, w.old_slot)) {
-                        bool nw = false;
+                        bool nw = false, nc = false;
                         Datum dw = slot_getattr(w.old_slot, aw, &nw);
-                        if (!nw && lp_idmap_find(root_map, (const lp_id *)DatumGetPointer(dw)) >= 0)
+                        Datum dc = slot_getattr(w.old_slot, ac, &nc);
+                        if (!nw && !nc && lp_id_eq((const lp_id *)DatumGetPointer(dw),
+                                                   (const lp_id *)DatumGetPointer(dc)))
                             lp_push(&tids, w.old_slot->tts_tid);
                         ExecClearTuple(w.old_slot);
                     }
@@ -438,87 +441,7 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
                 begin = end;
             }
             pfree(pitems);
-        } else {
-            /* Synthetic witness with no stored physicality tree: check ~16 KB witness registry first so
-             * forgetting unregistered/nonexistent synthetic witnesses never seqscans all 16 attestation partitions. */
-            lp_idmap *reg_hits = lp_idmap_new();
-            if (root_list.n > 0)
-                lp_pg_lookup_witnesses(root_list.v, root_list.n, false, lp_pg_attr_sweep_collect_witness_ref, reg_hits);
-            bool any_registered = (lp_idmap_count(reg_hits) > 0);
-            lp_idmap_free(reg_hits);
-            for (int p = 0; any_registered && p < n_att; p++) {
-                CHECK_FOR_INTERRUPTS();
-                PgRelWriter w;
-                lp_pg_attr_writer_open(&w, att_parts[p], false);
-                AttrNumber aw = get_attnum(att_parts[p], "witness");
-                Oid widx_oid = InvalidOid;
-                List *idxs = RelationGetIndexList(w.rel);
-                ListCell *lc;
-                foreach(lc, idxs) {
-                    Oid ioid = lfirst_oid(lc);
-                    Relation cand = index_open(ioid, AccessShareLock);
-                    if (cand->rd_rel->relam == BTREE_AM_OID && cand->rd_index &&
-                        cand->rd_index->indisvalid && cand->rd_index->indisready && cand->rd_index->indislive &&
-                        cand->rd_indpred == NIL && cand->rd_index->indnkeyatts >= 1 &&
-                        cand->rd_index->indkey.values[0] == aw) {
-                        widx_oid = ioid;
-                        index_close(cand, NoLock);
-                        break;
-                    }
-                    index_close(cand, NoLock);
-                }
-                list_free(idxs);
-
-                lp_vec(ItemPointerData) tids = {0};
-                if (OidIsValid(widx_oid) && root_list.n > 0) {
-                    Relation idx = index_open(widx_oid, AccessShareLock);
-                    Oid eq_op = get_opfamily_member(idx->rd_opfamily[0], native_id, native_id, BTEqualStrategyNumber);
-                    RegProcedure eq_proc = get_opcode(eq_op);
-                    IndexScanDesc scan = index_beginscan(w.rel, idx, w.snap, NULL, 1, 0);
-                    const size_t array_ids = 4096;
-                    for (size_t c0 = 0; c0 < root_list.n;) {
-                        CHECK_FOR_INTERRUPTS();
-                        size_t c1 = Min(root_list.n, c0 + array_ids);
-                        size_t len = c1 - c0;
-                        Datum *vals = palloc(sizeof(Datum) * len);
-                        for (size_t k = 0; k < len; k++) vals[k] = PointerGetDatum(&root_list.v[c0 + k]);
-                        ArrayType *wanted = construct_array(vals, (int)len, native_id, sizeof(lp_id), false, TYPALIGN_CHAR);
-                        pfree(vals);
-                        ScanKeyData sk;
-                        ScanKeyEntryInitialize(&sk, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
-                                               idx->rd_indcollation[0], eq_proc, PointerGetDatum(wanted));
-                        index_rescan(scan, &sk, 1, NULL, 0);
-                        while (index_getnext_slot(scan, ForwardScanDirection, w.old_slot)) {
-                            CHECK_FOR_INTERRUPTS();
-                            lp_push(&tids, w.old_slot->tts_tid);
-                            ExecClearTuple(w.old_slot);
-                        }
-                        pfree(wanted);
-                        c0 = c1;
-                    }
-                    index_endscan(scan);
-                    index_close(idx, NoLock);
-                } else {
-                    TableScanDesc scan = table_beginscan(w.rel, w.snap, 0, NULL);
-                    while (table_scan_getnextslot(scan, ForwardScanDirection, w.old_slot)) {
-                        bool nw = false;
-                        Datum dw = slot_getattr(w.old_slot, aw, &nw);
-                        if (!nw && lp_idmap_find(root_map, (const lp_id *)DatumGetPointer(dw)) >= 0)
-                            lp_push(&tids, w.old_slot->tts_tid);
-                        ExecClearTuple(w.old_slot);
-                    }
-                    table_endscan(scan);
-                }
-                if (tids.n > 1) lp_sort(tids.v, tids.n, sizeof(ItemPointerData), forget_tid_cmp);
-                for (size_t k = 0; k < tids.n; k++) {
-                    CHECK_FOR_INTERRUPTS();
-                    lp_pg_attr_writer_delete_tid(&w, &tids.v[k]);
-                }
-                lp_vec_free(&tids);
-                lp_pg_attr_writer_close(&w);
-            }
         }
-        lp_idmap_free(root_map);
 
         if (stale_cons.n > 0)
             lp_pg_attr_delete_ids_from_partitioned("consensus", "claim", native_id, stale_cons.v, stale_cons.n);

@@ -126,7 +126,9 @@ void lp_pg_language_tuples(const lp_id *ids,size_t count,lp_idmap *out);
 typedef void (*lp_pg_witness_visit)(const lp_id *id,const lp_id *lineage,double trust,void *context);
 void lp_pg_lookup_witnesses(const lp_id *ids,size_t count,bool lineage,lp_pg_witness_visit visit,void *context);
 void lp_pg_scan_all_witnesses(lp_pg_witness_visit visit,void *context);
-void lp_pg_testimony_claims(const lp_id *witnesses,size_t count,lp_idmap *claims);
+typedef void (*lp_pg_testimony_batch)(Oid partition, ItemPointerData *tids, size_t count);
+void lp_pg_testimony_claims(const lp_id *witnesses,size_t count,lp_idmap *claims,
+                            lp_pg_testimony_batch visit);
 Relation lp_pg_testimony_index(Relation table,AttrNumber witness,AttrNumber games);
 /* Complete direct-container frontier through canonical GIN indexes, with
  * PostgreSQL bitmap visibility/lossy rechecks and ascending parent-ID visits. */
