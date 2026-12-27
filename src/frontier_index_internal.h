@@ -40,6 +40,10 @@ typedef struct {
 } WitnessPick;
 
 Oid lp_pg_fi_find_unique_col_btree(Relation part, AttrNumber target_col);
+void lp_pg_fi_claim_bitmap(Relation table,Relation index,Snapshot snap,ScanKey key,
+                            AttrNumber attr,PresenceKey *keys,size_t begin,size_t end,
+                            TupleConversionMap *conversion,TupleTableSlot *projected,
+                            TupleTableSlot *slot,NativeKeyVisit visit,void *context);
 int lp_pg_fi_presence_order(const void *a, const void *b);
 int lp_pg_fi_cmp_lp_id(const void *a, const void *b);
 void lp_pg_fi_indexed_keys_until(Relation parent, const char *column, PresenceKey *keys, size_t count,

@@ -166,7 +166,7 @@ Relation lp_pg_presence_parent(Oid target,const char **column,int columns);
 void lp_pg_presence_keys(FunctionCallInfo fcinfo,Tuplestorestate *output,TupleDesc descriptor,Relation parent,const char *column,PresenceKey *keys,int count);
 
 typedef struct { lp_id claim, trunk; double games, tokens, score; uint32_t position; double trust; int witness, share_bp;
-                 lp_id dependence; double source_trust, fisher; uint8_t has_dependence; } PgAttrRow;
+                 lp_id dependence; double source_trust, fisher; uint8_t has_dependence, trust_missing; } PgAttrRow;
 typedef lp_vec(PgAttrRow) PgAttrRows;
 typedef struct {
     double trust;                 /* first member: shared provenance lookup */

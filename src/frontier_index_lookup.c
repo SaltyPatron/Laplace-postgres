@@ -922,6 +922,65 @@ void lp_pg_read_attestation_pk(const lp_id *claims, int n, const lp_idmap *roots
     lp_pg_read_attestation_pk_present(claims, n, roots, out, witnesses, NULL);
 }
 
+typedef struct {
+    const lp_idmap *roots;
+    lp_idmap *published, *seen_wits;
+    PgAttrRows *out;
+    AttrNumber ac, aw, al, ag, atk, asc, ap, at;
+} AttestationScan;
+
+/* The unique claim/witness/lineage index orders null lineages last.
+ * Bitmap heap order must never become floating point reduction order. */
+static int attestation_key_order(const void *a, const void *b)
+{
+    const PgAttrRow *x = a, *y = b;
+    int cmp = lp_id_cmp(&x->claim, &y->claim);
+    if (!cmp) cmp = lp_id_cmp(&x->trunk, &y->trunk);
+    if (!cmp) cmp = (int)y->has_dependence - (int)x->has_dependence;
+    if (!cmp && x->has_dependence) cmp = lp_id_cmp(&x->dependence, &y->dependence);
+    return cmp;
+}
+
+static void read_attestation_row(TupleTableSlot *slot, const PresenceKey *key, void *context)
+{
+    AttestationScan *scan = context;
+    (void)key;
+    CHECK_FOR_INTERRUPTS();
+    bool missing; Datum val;
+    PgAttrRow row = {.witness = 1};
+    val = slot_getattr(slot, scan->ac, &missing);
+    if (missing) ereport(ERROR, (errmsg("laplace attestation: null claim")));
+    memcpy(row.claim.b, DatumGetPointer(val), 16);
+    val = slot_getattr(slot, scan->aw, &missing);
+    if (missing) ereport(ERROR, (errmsg("laplace attestation: null witness")));
+    memcpy(row.trunk.b, DatumGetPointer(val), 16);
+    if (lp_id_eq(&row.claim, &row.trunk)) { return; }
+    /* The claim is published even if the caller excludes this witness.
+     * Do not fetch excluded testimony or hydrate its registry. */
+    if (scan->published) lp_idmap_put(scan->published, &row.claim, NULL);
+    if (scan->roots && lp_idmap_find(scan->roots, &row.trunk) < 0) { return; }
+    val = slot_getattr(slot, scan->al, &missing);
+    row.has_dependence = !missing;
+    if (!missing) memcpy(row.dependence.b, DatumGetPointer(val), 16);
+    val = slot_getattr(slot, scan->ag, &missing);
+    int64 games = missing ? 0 : DatumGetInt64(val);
+    val = slot_getattr(slot, scan->atk, &missing);
+    int64 tokens = missing ? games : DatumGetInt64(val);
+    val = slot_getattr(slot, scan->asc, &missing);
+    double mean_score = missing ? 0.0 : DatumGetFloat8(val);
+    val = slot_getattr(slot, scan->ap, &missing);
+    row.position = missing ? 0 : (uint32_t)DatumGetInt32(val);
+    val = slot_getattr(slot, scan->at, &missing);
+    row.trust = missing ? 0.0 : DatumGetFloat8(val);
+    row.source_trust = row.trust;
+    row.games = (double)games;
+    row.tokens = (double)(tokens >= games ? tokens : games);
+    row.score = (double)games * mean_score;
+    lp_idmap_put(scan->seen_wits, &row.trunk, NULL);
+    row.trust_missing = missing;
+    lp_push(scan->out, row);
+}
+
 void lp_pg_read_attestation_pk_present(const lp_id *claims, int n, const lp_idmap *roots, PgAttrRows *out, lp_idmap *witnesses, lp_idmap *published)
 {
     if (n <= 0) return;
@@ -953,7 +1012,6 @@ void lp_pg_read_attestation_pk_present(const lp_id *claims, int n, const lp_idma
 
     size_t start_n = out->n;
     lp_idmap *seen_wits = lp_idmap_new();
-    lp_vec(uint8_t) trust_null = {0};
 
     PG_TRY(); {
         for (size_t begin = 0; begin < nuniq;) {
@@ -979,52 +1037,31 @@ void lp_pg_read_attestation_pk_present(const lp_id *claims, int n, const lp_idma
             ScanKeyData sk;
             ScanKeyEntryInitialize(&sk, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
                 idx->rd_indcollation[0], get_opcode(eq_op), PointerGetDatum(wanted));
-            IndexScanDesc scan = index_beginscan(part, idx, snap, NULL, 1, 0);
-            index_rescan(scan, &sk, 1, NULL, 0);
-
-            AttrNumber ac = get_attnum(partOid, "claim"), aw = get_attnum(partOid, "witness"),
-                       al = get_attnum(partOid, "lineage"), ag = get_attnum(partOid, "games"),
-                       atk = get_attnum(partOid, "tokens"), asc = get_attnum(partOid, "score"),
-                       ap = get_attnum(partOid, "position"), at = get_attnum(partOid, "trust");
+            AttestationScan reader = {
+                .roots = roots, .published = published, .seen_wits = seen_wits, .out = out,
+                .ac = get_attnum(partOid, "claim"), .aw = get_attnum(partOid, "witness"),
+                .al = get_attnum(partOid, "lineage"), .ag = get_attnum(partOid, "games"),
+                .atk = get_attnum(partOid, "tokens"), .asc = get_attnum(partOid, "score"),
+                .ap = get_attnum(partOid, "position"), .at = get_attnum(partOid, "trust")
+            };
             TupleTableSlot *slot = table_slot_create(part, NULL);
-            while (index_getnext_slot(scan, ForwardScanDirection, slot)) {
-                CHECK_FOR_INTERRUPTS();
-                bool missing; Datum val;
-                PgAttrRow row = {.witness = 1};
-                val = slot_getattr(slot, ac, &missing);
-                if (missing) ereport(ERROR, (errmsg("laplace attestation: null claim")));
-                memcpy(row.claim.b, DatumGetPointer(val), 16);
-                val = slot_getattr(slot, aw, &missing);
-                if (missing) ereport(ERROR, (errmsg("laplace attestation: null witness")));
-                memcpy(row.trunk.b, DatumGetPointer(val), 16);
-                if (lp_id_eq(&row.claim, &row.trunk)) { ExecClearTuple(slot); continue; }
-                /* The claim is published even if the caller excludes this witness.
-                 * Do not fetch excluded testimony or hydrate its registry. */
-                if (published) lp_idmap_put(published, &row.claim, NULL);
-                if (roots && lp_idmap_find(roots, &row.trunk) < 0) { ExecClearTuple(slot); continue; }
-                val = slot_getattr(slot, al, &missing);
-                row.has_dependence = !missing;
-                if (!missing) memcpy(row.dependence.b, DatumGetPointer(val), 16);
-                val = slot_getattr(slot, ag, &missing);
-                int64 games = missing ? 0 : DatumGetInt64(val);
-                val = slot_getattr(slot, atk, &missing);
-                int64 tokens = missing ? games : DatumGetInt64(val);
-                val = slot_getattr(slot, asc, &missing);
-                double mean_score = missing ? 0.0 : DatumGetFloat8(val);
-                val = slot_getattr(slot, ap, &missing);
-                row.position = missing ? 0 : (uint32_t)DatumGetInt32(val);
-                val = slot_getattr(slot, at, &missing);
-                row.trust = missing ? 0.0 : DatumGetFloat8(val);
-                row.source_trust = row.trust;
-                row.games = (double)games;
-                row.tokens = (double)(tokens >= games ? tokens : games);
-                row.score = (double)games * mean_score;
-                lp_idmap_put(seen_wits, &row.trunk, NULL);
-                lp_push(&trust_null, (uint8_t)(missing ? 1 : 0));
-                lp_push(out, row);
-                ExecClearTuple(slot);
+            if (end - begin > 1) {
+                size_t before = out->n;
+                lp_pg_fi_claim_bitmap(part, idx, snap, &sk, reader.ac, keys, begin, end,
+                                      NULL, NULL, slot, read_attestation_row, &reader);
+                if (out->n - before > 1)
+                    lp_sort(out->v + before, out->n - before, sizeof(PgAttrRow), attestation_key_order);
+            } else {
+                IndexScanDesc scan = index_beginscan(part, idx, snap, NULL, 1, 0);
+                index_rescan(scan, &sk, 1, NULL, 0);
+                while (index_getnext_slot(scan, ForwardScanDirection, slot)) {
+                    read_attestation_row(slot, keys + begin, &reader);
+                    ExecClearTuple(slot);
+                }
+                index_endscan(scan);
             }
-            ExecDropSingleTupleTableSlot(slot); index_endscan(scan); pfree(wanted);
+            ExecDropSingleTupleTableSlot(slot);
+            pfree(wanted);
             index_close(idx, NoLock); table_close(part, NoLock);
             begin = end;
         }
@@ -1036,7 +1073,7 @@ void lp_pg_read_attestation_pk_present(const lp_id *claims, int n, const lp_idma
                 for (size_t k = start_n; k < out->n; k++) {
                     PgAttrRow *r = &out->v[k];
                     const PgSeriesWitness *rw = lp_idmap_lookup(reg, &r->trunk);
-                    uint8_t tn = trust_null.v[k - start_n];
+                    bool tn = r->trust_missing;
                     if (rw) {
                         r->source_trust = rw->trust;
                         if (tn) r->trust = rw->trust;
@@ -1060,7 +1097,6 @@ void lp_pg_read_attestation_pk_present(const lp_id *claims, int n, const lp_idma
             } PG_END_TRY();
         }
     } PG_FINALLY(); {
-        lp_vec_free(&trust_null);
         lp_idmap_free(seen_wits);
         pfree(keys);
     } PG_END_TRY();

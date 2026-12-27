@@ -4,12 +4,12 @@
 #include "frontier_index_internal.h"
 #include "nodes/tidbitmap.h"
 
-/* A consensus window is consumed by ID/ordinal, never heap order. Collect
+/* Consensus and attestation readers restore canonical order. Collect
  * matching PK locations before fetching tuples so that PG18 can schedule
  * heap reads in block order. Recheck every ID (including lossy pages) and
  * scatter all duplicate ordinals. The snapshot and array are the same as
  * for the ordered index path. */
-static void standing_bitmap(Relation table,Relation index,Snapshot snap,ScanKey key,
+void lp_pg_fi_claim_bitmap(Relation table,Relation index,Snapshot snap,ScanKey key,
                             AttrNumber attr,PresenceKey *keys,size_t begin,size_t end,
                             TupleConversionMap *conversion,TupleTableSlot *projected,
                             TupleTableSlot *slot,NativeKeyVisit visit,void *context)
@@ -28,7 +28,7 @@ static void standing_bitmap(Relation table,Relation index,Snapshot snap,ScanKey 
             CHECK_FOR_INTERRUPTS();
             bool missing;
             Datum found=slot_getattr(slot,attr,&missing);
-            if(missing)ereport(ERROR,(errmsg("Native standing reader: null claim ID")));
+            if(missing)ereport(ERROR,(errmsg("Native bitmap reader: null claim ID")));
             const lp_id *id=(const lp_id *)DatumGetPointer(found);
             size_t lo=begin,hi=end;
             while(lo<hi){
@@ -45,8 +45,8 @@ static void standing_bitmap(Relation table,Relation index,Snapshot snap,ScanKey 
         }
         tbm_end_iterate(&heap->st.rs_tbmiterator);
         table_endscan(heap);
-        elog(DEBUG1,"Laplace standing bitmap keys=%zu exact_pages=" UINT64_FORMAT " lossy_pages=" UINT64_FORMAT,
-             end-begin,exact,lossy);
+        elog(DEBUG1,"Laplace %s bitmap keys=%zu exact_pages=" UINT64_FORMAT " lossy_pages=" UINT64_FORMAT,
+             RelationGetRelationName(table),end-begin,exact,lossy);
     }
     tbm_free(pages);
 }
@@ -582,7 +582,7 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
             ScanKeyEntryInitialize(&scan_key, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
                 index->rd_indcollation[0], get_opcode(equality), PointerGetDatum(wanted));
             if(unordered_standings && !covering_index && nvals>1){
-                standing_bitmap(table,index,snap,&scan_key,stored_attribute,keys,begin,end,
+                lp_pg_fi_claim_bitmap(table,index,snap,&scan_key,stored_attribute,keys,begin,end,
                                 conversion,projected,slot,visit,context);
                 pfree(wanted);
                 begin=end;
