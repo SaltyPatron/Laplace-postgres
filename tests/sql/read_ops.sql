@@ -188,6 +188,24 @@ BEGIN
     RAISE EXCEPTION 'predicate index and directed claim selection disagree';
   END IF;
 
+  -- An opposite-role set can span several index windows. The same
+  -- directed bindings must survive either input order and duplicate keys.
+  DECLARE
+    distractors blake3[] := ARRAY(SELECT laplace_cp_id(15000+i) FROM generate_series(1,137) i);
+    left_keys blake3[] := ARRAY[w_a] || distractors || ARRAY[w_b,w_a];
+    right_keys blake3[] := distractors || ARRAY[w_bridge];
+  BEGIN
+    IF (SELECT array_agg(i ORDER BY i) FROM laplace_claims_each(left_keys,NULL,'{0}','{}',
+          1::smallint,ARRAY[w_hyp],3,right_keys) WHERE entity=cl_hyp)
+          IS DISTINCT FROM ARRAY[1,140]::bigint[]
+       OR NOT EXISTS (SELECT FROM laplace_claims_each(right_keys,NULL,'{0}','{}',
+          2::smallint,ARRAY[w_def],3,left_keys) WHERE entity=cl_def AND i=138)
+       OR EXISTS (SELECT FROM laplace_claims_each(right_keys,NULL,'{0}','{}',
+          1::smallint,ARRAY[w_def,w_hyp],3,left_keys) WHERE entity IN (cl_def,cl_hyp)) THEN
+      RAISE EXCEPTION 'directed set join lost an occurrence or transposed the endpoint roles';
+    END IF;
+  END;
+
   cl := pg_temp.put_node(ARRAY[w_bridge, w_hyp, w_r2_a], c_mask);
   INSERT INTO consensus(claim, rating, deviation, volatility, matches)
     VALUES (cl, 1950.0, 50.0, 0.06, 3) ON CONFLICT DO NOTHING;

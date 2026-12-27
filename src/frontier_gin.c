@@ -168,10 +168,10 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
     Snapshot snapshot=GetActiveSnapshot();
     MemoryContext scratch=AllocSetContextCreate(CurrentMemoryContext,"Native GIN tuple",ALLOCSET_SMALL_SIZES);
     size_t budget=frontier_window_ids(),unique=lp_idmap_count(wanted);uint64 epoch=0;bool proceed=true;
-    /* Every extra key needs an entry-tree probe in each partition. A broader
-     * opposite set is cheaper to test against the acquired primary candidates;
-     * claim_nominate still qualifies its complete set before standing and fan. */
-    bool indexed_opposite=opposite && lp_idmap_count(opposite)>0 && lp_idmap_count(opposite)<=budget;
+    /* Opposite roles are independent postings. Build each union once,
+     * then intersect by TID. The visitor verifies complete endpoints and
+     * direction on the packed path even for lossy bitmap pages. */
+    size_t nopposite=opposite?lp_idmap_count(opposite):0;
     bool first_leaf=true;
     elog(DEBUG1,"Native containment frontier: %zu IDs; strategy %u; endpoint %d",unique,strategy,endpoint);
     size_t nrequired=required?lp_idmap_count(required):0;
@@ -190,11 +190,11 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
     /* Intersect the required posting set once per tier. Giving GIN a
      * large OR and a required key in one scan made it walk the full
      * array for every match. Both bitmaps recheck against the full sets. */
-    bool anchors_first=required_any && strategy==3 && !indexed_opposite && !nom_cap &&
+    bool anchors_first=required_any && strategy==3 && !nom_cap &&
                        ((nrequired>merge_width && nrequired>unique) || (endpoint==2 && unique>merge_width));
-    bool intersect=anchors_first || (required_keys && strategy==3 && !indexed_opposite && !nom_cap &&
+    bool intersect=anchors_first || (required_keys && strategy==3 && !nom_cap &&
                    unique>merge_width && (visit==holder_row || required_any));
-    bool chunked_or=(!indexed_opposite && (!required_keys || intersect) &&
+    bool chunked_or=((!required_keys || intersect) &&
                      (endpoint!=0 || strategy==3) && unique>merge_width);
     lp_id *sorted_wanted=NULL;
     if(chunked_or && !nom_cap){
@@ -202,13 +202,13 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
         memcpy(sorted_wanted,lp_idmap_keys(wanted),sizeof(lp_id)*unique);
         lp_sort(sorted_wanted,unique,sizeof(lp_id),lp_id_cmp);
     }
-    ArrayType *single_keys=(!chunked_or && unique<=budget && !indexed_opposite && !nom_cap)?id_array_of(element,lp_idmap_keys(wanted),(int)unique):NULL;
+    ArrayType *single_keys=(!chunked_or && unique<=budget && !nom_cap)?id_array_of(element,lp_idmap_keys(wanted),(int)unique):NULL;
     lp_id *nom_buf=(nom_cap && (endpoint || h_kinds))?palloc(sizeof(lp_id)*(1+2*Min(budget,unique))):NULL;
     /* Let PostgreSQL's work_mem govern bitmap precision. A second,
      * lower ceiling makes broad postings lossy even when the exact TIDs
      * fit the session budget, forcing heap-wide path rechecks. */
     Size bm_mem=(Size)work_mem*1024;
-    if(intersect)bm_mem/=2;
+    if(intersect || nopposite)bm_mem/=2;
     TIDBitmap *bitmap=tbm_create(bm_mem,NULL);
     AttrNumber parent_path=get_attnum(RelationGetRelid(parent),"path");
     List *parent_predicate=NIL;
@@ -305,7 +305,6 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             if(required_any)selection=LP_PG_GIN_EXACT_OVERLAPS;
             ScanKeyEntryInitialize(key+1,0,index_column,selection,array_type,index->rd_indcollation[index_column-1],get_opcode(operation),PointerGetDatum(required_keys));
         }
-        int opposite_key=indexed_opposite?nkeys++:-1;
         bool skip_tuple_mask_key=(chunked_or && !nom_cap && nbits==1 && bits.w[0]==lp_pg_kind_mask(LP_KIND_TUPLE));
         if(mask_keys && !skip_tuple_mask_key){
             AttrNumber mask=get_attnum(relation_id,"mask");
@@ -368,19 +367,11 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
                         keys=id_array_of(element,nom_buf,nk);
                     }
                 }else keys=(single_keys && begin==0 && amount==unique)?single_keys:id_array_of(element,scan_ids+begin,(int)amount);
-                size_t opposite_count=indexed_opposite?lp_idmap_count(opposite):1;
-                for(size_t other=0;other<opposite_count;other+=window){
-                    ArrayType *other_keys=NULL;
-                    if(indexed_opposite){
-                        other_keys=id_array_of(element,lp_idmap_keys(opposite)+other,(int)Min(window,opposite_count-other));
-                        ScanKeyEntryInitialize(key+opposite_key,0,index_column,opp_strat,array_type,
-                            index->rd_indcollation[index_column-1],operation,PointerGetDatum(other_keys));
-                    }
-                    ScanKeyEntryInitialize(key,0,index_column,endpoint?end_strat:nomination,endpoint?array_type:operand,
-                        index->rd_indcollation[index_column-1],operation,PointerGetDatum(keys));
-                    index_rescan(scan,key,scan_keys,NULL,0);nominated+=index_getbitmap(scan,bitmap);bitmap_scans++;
-                    if(other_keys)pfree(other_keys);
-                }
+                ScanKeyEntryInitialize(key,0,index_column,endpoint?end_strat:nomination,endpoint?array_type:operand,
+                    index->rd_indcollation[index_column-1],operation,PointerGetDatum(keys));
+                index_rescan(scan,key,scan_keys,NULL,0);
+                nominated+=index_getbitmap(scan,bitmap);
+                bitmap_scans++;
                 if(keys!=single_keys)pfree(keys);
             }
             /* Each predicate posting needs at least one tree lookup.
@@ -398,6 +389,29 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             if(qualifier){
                 tbm_intersect(bitmap,qualifier);
                 tbm_free(qualifier);
+            }
+            /* Each role key costs at least one lookup. With fewer
+             * candidate TIDs, the full opposite map is already available
+             * for direct recheck without another tree traversal. */
+            if(nopposite && nominated>nopposite && !tbm_is_empty(bitmap)){
+                TIDBitmap *partners=tbm_create(bm_mem,NULL);
+                IndexScanDesc gate=index_beginscan_bitmap(index,snapshot,NULL,1);
+                size_t stride=Min(merge_width,budget);
+                for(size_t at=0;at<nopposite;at+=stride){
+                    CHECK_FOR_INTERRUPTS();
+                    ArrayType *ids=id_array_of(element,lp_idmap_keys(opposite)+at,
+                                               (int)Min(stride,nopposite-at));
+                    ScanKeyData other;
+                    ScanKeyEntryInitialize(&other,0,index_column,opp_strat,array_type,
+                        index->rd_indcollation[index_column-1],operation,PointerGetDatum(ids));
+                    index_rescan(gate,&other,1,NULL,0);
+                    index_getbitmap(gate,partners);
+                    bitmap_scans++;
+                    pfree(ids);
+                }
+                index_endscan(gate);
+                tbm_intersect(bitmap,partners);
+                tbm_free(partners);
             }
             if(profiling)INSTR_TIME_SET_CURRENT(acquired);
             if(!tbm_is_empty(bitmap)){
