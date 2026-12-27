@@ -1254,5 +1254,39 @@ BEGIN
   END;
 END $$;
 
+-- Narrow beams must still see the only connected path through stronger dead ends.
+DO $$
+DECLARE
+  a blake3 := pg_temp.put_text('reachxa');
+  b blake3 := pg_temp.put_text('reachxb');
+  c blake3 := pg_temp.put_text('reachxc');
+  d blake3 := pg_temp.put_text('reachxd');
+  e blake3 := pg_temp.put_text('reachxe');
+  other blake3 := pg_temp.put_text('reachxf');
+  rel blake3 := pg_temp.put_text('hypernym');
+  bits bigint := laplace_mask_slot('kind', 'claim');
+  n int;
+  result text;
+BEGIN
+  INSERT INTO consensus(claim, rating, deviation, volatility, matches)
+    SELECT pg_temp.put_node(ARRAY[x,rel,y],bits), rating, 50, 0.06, 2
+    FROM (VALUES (a,b,1600),(b,c,1600),(d,c,1600),(e,d,1600),
+                 (a,other,2200),(e,pg_temp.put_text('reachxg'),2200)) edges(x,y,rating);
+  SELECT count(*), min(reply) INTO n, result FROM laplace_converse_intent(
+    'reason', blake3_send(a), blake3_send(e), 'hypernym', NULL,NULL,NULL,4,1,10,false,false,NULL);
+  IF n <> 1 OR result <> 'reachxa -> reachxb -> reachxc -> reachxd -> reachxe' THEN
+    RAISE EXCEPTION 'reason lost or duplicated the connected path: %, %',n,result;
+  END IF;
+  IF EXISTS (SELECT FROM laplace_converse_intent(
+      'reason', blake3_send(a), blake3_send(e), 'hypernym', NULL,NULL,NULL,3,1,10,false,false,NULL))
+     OR EXISTS (SELECT FROM laplace_converse_intent(
+      'reason', blake3_send(a), blake3_send(e), 'hyponym', NULL,NULL,NULL,4,1,10,false,false,NULL)) THEN
+    RAISE EXCEPTION 'reason escaped requested depth or relation';
+  END IF;
+  SELECT count(*) INTO n FROM laplace_converse_intent(
+    'reason', blake3_send(a), blake3_send(b), 'hypernym', NULL,NULL,NULL,1,1,10,false,false,NULL);
+  IF n <> 1 THEN RAISE EXCEPTION 'reason lost direct one-hop evidence'; END IF;
+END $$;
+
 ROLLBACK;
 SELECT 'read_ops: laplace_response_field, laplace_leaderboard, laplace_browse_entities, laplace_lexical_resolve, laplace_taxonomy_tree, and laplace_chess_player verified';

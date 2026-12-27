@@ -28,7 +28,7 @@ static lp_id *exp_parse_bytea_ids(ArrayType *arr, int *out_n, const char *fn)
 static inline double exp_conf2(double rating, double dev, double vol)
 {
     lp_rating r = { rating, dev, vol };
-    return lp_confidence(&r, 2.0);
+    return lp_confidence(&r, LP_QUERY_CONFIDENCE_K);
 }
 
 static inline double exp_conf0(double rating, double dev, double vol)
@@ -494,7 +494,7 @@ static int cmp_web_claim(const void *a, const void *b)
 {
     const WebClaim *x = (const WebClaim *)a, *y = (const WebClaim *)b;
     if (x->i != y->i) return x->i < y->i ? -1 : 1;
-    double a_conf=lp_confidence(&x->r,2.0), b_conf=lp_confidence(&y->r,2.0);
+    double a_conf=lp_confidence(&x->r,LP_QUERY_CONFIDENCE_K), b_conf=lp_confidence(&y->r,LP_QUERY_CONFIDENCE_K);
     if (a_conf != b_conf) return a_conf > b_conf ? -1 : 1;
     return memcmp(x->claim.b, y->claim.b, sizeof(lp_id));
 }
@@ -656,7 +656,7 @@ Datum laplace_entity_web(PG_FUNCTION_ARGS)
                 int64 target_df = dc ? dc->df : 0;
                 bool is_bank = dc ? dc->is_bank_type : false;
                 double step_bits = log2((double)(target_df + 2));
-                double cost = cand->at->cost + lp_cost(&cand->cl->r, 400.0, 0.25) + step_bits;
+                double cost = cand->at->cost + lp_cost(&cand->cl->r, LP_QUERY_CONFIDENCE_K, 0.25) + step_bits;
                 if (lp_frontier_reach(f, &cand->target, &cand->at->id, &cand->cl->claim, cost, 0, cand->at->hops + 1)) {
                     WebNodeInfo *ni = (WebNodeInfo *)lp_idmap_get(info, &cand->target, NULL);
                     ni->from = cand->at->id;

@@ -326,7 +326,7 @@ int lp_pg_q_reconstruct_chain(const lp_frontier *f, lp_idmap *meta_map, const lp
         if (!pm->forward_edge) fwd_ok = false;
         if (!has_r) {
             mr = pm->rating; md = pm->deviation; lm = pm->matches > 0 ? pm->matches : 1; has_r = true;
-        } else if (pm->rating < mr) {
+        } else if (lp_pg_q_conf(pm->rating, pm->deviation) < lp_pg_q_conf(mr, md)) {
             mr = pm->rating; md = pm->deviation;
         }
         if (claims_out) (*claims_out)[pos] = pm->claim;
@@ -378,15 +378,12 @@ static void pull_pending(lp_idmap *pending,lp_idmap *edges,PgRoutes *routes,lp_i
     lp_idmap_clear(pending);
 }
 
-void lp_pg_q_run_frontier_pull(const lp_id *seeds, int nseeds, const lp_id *goals, int ngoals,
+static void run_frontier(const lp_id *seeds, int nseeds, const lp_id *goals, int ngoals,
                                int max_hops, int64 fan,
                                const lp_id *middles, int nmiddles, bool require_directed,
                                lp_frontier **out_f, lp_idmap **out_meta,
                                lp_id **out_closed, int64 *out_nclosed)
 {
-    if (max_hops < 1 || fan < 1)
-        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("depth and breadth must be positive")));
-
     lp_frontier *f = lp_frontier_new();
     for (int i = 0; i < nseeds; i++)
         lp_frontier_reach(f, &seeds[i], NULL, NULL, 0.0, 0, 0);
@@ -453,7 +450,7 @@ void lp_pg_q_run_frontier_pull(const lp_id *seeds, int nseeds, const lp_id *goal
           QClaimVec *list=lp_idmap_lookup(edges,exp+k);
           if (!list) ereport(ERROR,(errmsg("missing settled pull frontier")));
           int64 used=0;
-          for (size_t i=0;i<list->n && used<fan;i++) {
+          for (size_t i=0;i<list->n && (fan < 0 || used < fan);i++) {
             const QClaimRow *cr=&list->v[i];
             const lp_reached *at = lp_frontier_find(f, &exp[k]);
             if (!at) continue;
@@ -466,7 +463,7 @@ void lp_pg_q_run_frontier_pull(const lp_id *seeds, int nseeds, const lp_id *goal
 
             used++;
             lp_rating gr = { cr->rating, cr->deviation, cr->volatility };
-            double step_cost = lp_cost(&gr, 400.0, 0.25);
+            double step_cost = lp_cost(&gr, LP_QUERY_CONFIDENCE_K, 0.25);
             /* Insertion may relocate the frontier storage. */
             lp_id from = at->id;
             if (lp_frontier_reach(f, &target, &from, &cr->claim, at->cost + step_cost, 0, at->hops + 1)) {
@@ -500,6 +497,33 @@ void lp_pg_q_run_frontier_pull(const lp_id *seeds, int nseeds, const lp_id *goal
     *out_meta = meta;
     *out_closed = closed;
     *out_nclosed = nclosed;
+}
+
+void lp_pg_q_run_frontier_pull(const lp_id *seeds, int nseeds, const lp_id *goals, int ngoals,
+                               int max_hops, int64 fan,
+                               const lp_id *middles, int nmiddles, bool require_directed,
+                               lp_frontier **out_f, lp_idmap **out_meta,
+                               lp_id **out_closed, int64 *out_nclosed)
+{
+    if (max_hops < 1 || fan < 1)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("depth and breadth must be positive")));
+    run_frontier(seeds, nseeds, goals, ngoals, max_hops, fan, middles, nmiddles, require_directed,
+                 out_f, out_meta, out_closed, out_nclosed);
+}
+
+void lp_pg_q_half_paths(lp_idmap *seeds, int hops, const lp_id *mids, int nmids, QHalfPath *out)
+{
+    /* A zero-hop side contains just the seeds. No endpoint is a bound on
+     * the other side until we intersect the two attained sets. */
+    run_frontier(lp_idmap_keys(seeds), (int)lp_idmap_count(seeds), NULL, 0,
+                 hops, -1, mids, nmids, false, &out->frontier, &out->meta, &out->ids, &out->count);
+}
+
+void lp_pg_q_free_half(QHalfPath *half)
+{
+    pfree(half->ids);
+    lp_idmap_free(half->meta);
+    lp_frontier_free(half->frontier);
 }
 
 char *lp_pg_q_format_chain_string(const lp_id *chain, int n_nodes, lp_idmap *lmap, lp_idmap *ili_map,

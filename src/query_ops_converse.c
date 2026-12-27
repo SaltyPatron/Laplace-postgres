@@ -150,6 +150,100 @@ static void completion_replies(lp_idmap *acc,lp_idmap *labels,int32 lim,
     } PG_END_TRY();
 }
 
+/* Expand from both sets of readings. Breadth belongs to the beam of
+ * connected paths at each reading, never the unrelated claims of a hub.
+ * Keep the two half paths in handle space until that beam is selected. */
+typedef struct {
+    lp_id *path;
+    int n;
+    double cost, confidence;
+    int64 matches;
+} QConnection;
+
+static int compare_connections(const void *a, const void *b)
+{
+    const QConnection *x = a, *y = b;
+    int root = memcmp(x->path, y->path, sizeof(lp_id));
+    if (root) return root;
+    if (x->cost != y->cost) return x->cost < y->cost ? -1 : 1;
+    if (x->confidence != y->confidence) return x->confidence > y->confidence ? -1 : 1;
+    if (x->matches != y->matches) return x->matches > y->matches ? -1 : 1;
+    if (x->n != y->n) return x->n < y->n ? -1 : 1;
+    return memcmp(x->path, y->path, x->n * sizeof(lp_id));
+}
+
+static void reason_replies(lp_idmap *src, lp_idmap *dst, const lp_id *mids, int nmids,
+                           int depth, int breadth, lp_idmap *lmap, lp_idmap *ili_map,
+                           MemoryContext ctx, QReplyVec *replies)
+{
+    if (depth < 1 || breadth < 1 || nmids < 1)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("reason requires a positive depth, breadth and resolved relations")));
+    QHalfPath left, right;
+    lp_pg_q_half_paths(src, depth - depth / 2, mids, nmids, &left);
+    lp_pg_q_half_paths(dst, depth / 2, mids, nmids, &right);
+    lp_vec(QConnection) paths = {0};
+    for (int64 i = 0; i < left.count; i++) {
+        CHECK_FOR_INTERRUPTS();
+        const lp_id *meet = left.ids + i;
+        const lp_reached *r = lp_frontier_find(right.frontier, meet);
+        if (!r) continue;
+        const lp_reached *l = lp_frontier_find(left.frontier, meet);
+        if (!(l->hops + r->hops)) continue;
+        lp_id *a, *b;
+        double lr, ld, rr, rd;
+        int64 lm, rm;
+        int na = lp_pg_q_reconstruct_chain(left.frontier, left.meta, meet, &a, NULL, NULL, &lr, &ld, &lm);
+        int nb = lp_pg_q_reconstruct_chain(right.frontier, right.meta, meet, &b, NULL, NULL, &rr, &rd, &rm);
+        /* Shared prefixes in the two predecessor trees can meet more than
+         * once. Do not turn the return through an earlier join into evidence. */
+        bool cycle = false;
+        for (int j = 0; j < na-1 && !cycle; j++)
+            for (int k = 0; k < nb-1; k++)
+                if (lp_id_eq(a+j,b+k)) { cycle = true; break; }
+        if (cycle) { pfree(a); pfree(b); continue; }
+        a = repalloc_array(a, lp_id, na + nb - 1);
+        for (int k = nb-2; k >= 0; k--) a[na++] = b[k];
+        pfree(b);
+        double lc = l->hops ? lp_pg_q_conf(lr, ld) : 1.0;
+        double rc = r->hops ? lp_pg_q_conf(rr, rd) : 1.0;
+        QConnection c = {a, na, l->cost + r->cost, Min(lc,rc),
+                         !l->hops ? rm : !r->hops ? lm : Min(lm,rm)};
+        lp_push(&paths, c);
+    }
+    lp_pg_q_free_half(&left);
+    lp_pg_q_free_half(&right);
+
+    if (paths.n > 1) lp_sort(paths.v, paths.n, sizeof(QConnection), compare_connections);
+    lp_idmap *req = lp_idmap_new();
+    int width = 0;
+    size_t kept = 0;
+    for (size_t i = 0; i < paths.n; i++) {
+        QConnection *p = paths.v+i, *prev = kept ? paths.v+kept-1 : NULL;
+        if (!prev || !lp_id_eq(p->path, prev->path)) width = 0;
+        if (width == breadth || (prev && p->n == prev->n &&
+                !memcmp(p->path, prev->path, p->n * sizeof(lp_id)))) {
+            pfree(p->path);
+            continue;
+        }
+        for (int j=0; j<p->n; j++) lp_idmap_put(req, p->path+j, NULL);
+        paths.v[kept++] = *p;
+        width++;
+    }
+    if (kept)
+        lp_pg_q_resolve_labels_with_ili(lp_idmap_keys(req), lp_idmap_count(req), NULL, 0, 0, ctx, lmap, ili_map);
+    lp_idmap_free(req);
+    for (size_t i = 0; i < kept; i++) {
+        QConnection *p = paths.v+i;
+        int len = 0;
+        char *s = lp_pg_q_format_chain_string(p->path, p->n, lmap, ili_map, ctx, &len);
+        QReplyCand answer = {s, len, p->confidence, p->matches, 0.0, 0, p->cost};
+        lp_push(replies, answer);
+        pfree(p->path);
+    }
+    lp_vec_free(&paths);
+}
+
 PG_FUNCTION_INFO_V1(laplace_converse_intent);
 Datum laplace_converse_intent(PG_FUNCTION_ARGS)
 {
@@ -454,7 +548,9 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
                 nmids = lp_pg_q_text_ids_from_names(Q_HYP_RELS, lengthof(Q_HYP_RELS), mid_buf);
                 mids = mid_buf;
             } else if (is_reason) {
-                if (rel_str && rel_len > 0 && lp_text_id(lp_pg_text_context(), rel_str, (size_t)rel_len, &mid_buf[0])) {
+                if (rel_str && rel_len > 0) {
+                    if (!lp_text_id(lp_pg_text_context(), rel_str, (size_t)rel_len, &mid_buf[0]))
+                        ereport(ERROR, (errmsg("reason: failed to resolve requested relation")));
                     nmids = 1; mids = mid_buf;
                 } else {
                     nmids = lp_pg_q_text_ids_from_names(Q_REASON_RELS, lengthof(Q_REASON_RELS), mid_buf);
@@ -462,96 +558,65 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
                 }
             }
 
-            bool req_dir = is_is_a ? true : (is_astar ? directed : false);
-
-            lp_frontier *f = NULL; lp_idmap *meta = NULL; lp_id *closed = NULL; int64 nclosed = 0;
-            lp_pg_q_run_frontier_pull(lp_idmap_keys(src_seeds), (int)lp_idmap_count(src_seeds),
-                                      lp_idmap_keys(dst_seeds), (int)lp_idmap_count(dst_seeds),
-                                      depth, breadth, mids, nmids, req_dir,
-                                      &f, &meta, &closed, &nclosed);
-
-            /* Also check bidirectional meeting points for reason when direct pull didn't reach dst_seeds */
-            lp_frontier *fb = NULL; lp_idmap *metab = NULL; lp_id *closedb = NULL; int64 nclosedb = 0;
             if (is_reason) {
-                lp_pg_q_run_frontier_pull(lp_idmap_keys(dst_seeds), (int)lp_idmap_count(dst_seeds),
-                                          lp_idmap_keys(src_seeds), (int)lp_idmap_count(src_seeds),
-                                          depth, breadth, mids, nmids, false,
-                                          &fb, &metab, &closedb, &nclosedb);
-            }
+                reason_replies(src_seeds, dst_seeds, mids, nmids, depth, breadth, lmap, ili_map, qctx, &replies);
+            } else {
+                bool req_dir = is_is_a || directed;
 
-            lp_idmap *req = lp_idmap_new();
-            lp_idmap_put(req, &topic, NULL);
-            lp_idmap_put(req, &topic2, NULL);
-            for (int64 i = 0; i < nclosed; i++) lp_idmap_put(req, &closed[i], NULL);
-            for (int64 i = 0; i < nclosedb; i++) lp_idmap_put(req, &closedb[i], NULL);
-            lp_pg_q_resolve_labels_with_ili(lp_idmap_keys(req), lp_idmap_count(req), NULL, 0, 0, qctx, lmap, ili_map);
+                lp_frontier *f = NULL; lp_idmap *meta = NULL; lp_id *closed = NULL; int64 nclosed = 0;
+                lp_pg_q_run_frontier_pull(lp_idmap_keys(src_seeds), (int)lp_idmap_count(src_seeds),
+                                          lp_idmap_keys(dst_seeds), (int)lp_idmap_count(dst_seeds),
+                                          depth, breadth, mids, nmids, req_dir,
+                                          &f, &meta, &closed, &nclosed);
 
-            lp_idmap *cmap = lp_idmap_sized(sizeof(PgCoord4));
-            if (is_astar && use_geometry) {
-                for (size_t ri = 0; ri < lp_idmap_count(req); ri++)
-                    lp_idmap_put(cmap, lp_idmap_key(req, ri), NULL);
-                lp_pg_coords_load(cmap);
-            }
-            lp_idmap_free(req);
+                lp_idmap *req = lp_idmap_new();
+                lp_idmap_put(req, &topic, NULL);
+                lp_idmap_put(req, &topic2, NULL);
+                for (int64 i = 0; i < nclosed; i++) lp_idmap_put(req, &closed[i], NULL);
+                lp_pg_q_resolve_labels_with_ili(lp_idmap_keys(req), lp_idmap_count(req), NULL, 0, 0, qctx, lmap, ili_map);
 
-            const PgCoord4 *goal_c = (is_astar && use_geometry) ? (const PgCoord4 *)lp_idmap_lookup(cmap, &topic2) : NULL;
-
-            for (int64 i = 0; i < nclosed; i++) {
-                if (lp_idmap_find(dst_seeds, &closed[i]) < 0) continue;
-                const lp_reached *r = lp_frontier_find(f, &closed[i]);
-                if (!r || r->hops <= 0) continue;
-                lp_id *chain;
-                bool fwd_ok = true; double mr = 1500.0, md = 350.0; int64 lm = 1;
-                int nn = lp_pg_q_reconstruct_chain(f, meta, &closed[i], &chain, NULL, &fwd_ok, &mr, &md, &lm);
-                if (req_dir && !fwd_ok) { pfree(chain); continue; }
-
-                double adj_cost = r->cost;
-                if (goal_c && goal_c->has && nn > 1) {
-                    double dsum = 0.0; int dcnt = 0;
-                    for (int k = 0; k < nn - 1; k++) {
-                        const PgCoord4 *hc = (const PgCoord4 *)lp_idmap_lookup(cmap, &chain[k]);
-                        if (hc && hc->has) {
-                            dsum += lp_distance4(hc->x, goal_c->x);
-                            dcnt++;
-                        }
-                    }
-                    if (dcnt > 0) adj_cost += 0.1 * (dsum / (double)dcnt);
+                lp_idmap *cmap = lp_idmap_sized(sizeof(PgCoord4));
+                if (is_astar && use_geometry) {
+                    for (size_t ri = 0; ri < lp_idmap_count(req); ri++)
+                        lp_idmap_put(cmap, lp_idmap_key(req, ri), NULL);
+                    lp_pg_coords_load(cmap);
                 }
+                lp_idmap_free(req);
 
-                int sl = 0;
-                char *s = lp_pg_q_format_chain_string(chain, nn, lmap, ili_map, qctx, &sl);
-                pfree(chain);
-                QReplyCand rc = { s, sl, lp_pg_q_conf(mr, md), lm, 0.0, 0, adj_cost };
-                lp_push(&replies, rc);
-            }
+                const PgCoord4 *goal_c = (is_astar && use_geometry) ? (const PgCoord4 *)lp_idmap_lookup(cmap, &topic2) : NULL;
 
-            if (is_reason && fb) {
                 for (int64 i = 0; i < nclosed; i++) {
-                    const lp_reached *r1 = lp_frontier_find(f, &closed[i]);
-                    const lp_reached *r2 = lp_frontier_find(fb, &closed[i]);
-                    if (!r1 || !r2 || r1->hops <= 0 || r2->hops <= 0) continue;
-                    if ((uint64)r1->hops + r2->hops > (uint64)depth) continue;
-                    lp_id *ch1, *ch2;
-                    double mr1 = 1500.0, md1 = 350.0, mr2 = 1500.0, md2 = 350.0;
-                    int64 lm1 = 1, lm2 = 1;
-                    int n1 = lp_pg_q_reconstruct_chain(f, meta, &closed[i], &ch1, NULL, NULL, &mr1, &md1, &lm1);
-                    int n2 = lp_pg_q_reconstruct_chain(fb, metab, &closed[i], &ch2, NULL, NULL, &mr2, &md2, &lm2);
-                    ch1 = repalloc_array(ch1, lp_id, n1 + n2 - 1);
-                    for (int k = n2 - 2; k >= 0; k--) ch1[n1++] = ch2[k];
-                    pfree(ch2);
-                    double mr = mr1 <= mr2 ? mr1 : mr2;
-                    double md = mr1 <= mr2 ? md1 : md2;
+                    if (lp_idmap_find(dst_seeds, &closed[i]) < 0) continue;
+                    const lp_reached *r = lp_frontier_find(f, &closed[i]);
+                    if (!r || r->hops <= 0) continue;
+                    lp_id *chain;
+                    bool fwd_ok = true; double mr = 1500.0, md = 350.0; int64 lm = 1;
+                    int nn = lp_pg_q_reconstruct_chain(f, meta, &closed[i], &chain, NULL, &fwd_ok, &mr, &md, &lm);
+                    if (req_dir && !fwd_ok) { pfree(chain); continue; }
+
+                    double adj_cost = r->cost;
+                    if (goal_c && goal_c->has && nn > 1) {
+                        double dsum = 0.0; int dcnt = 0;
+                        for (int k = 0; k < nn - 1; k++) {
+                            const PgCoord4 *hc = (const PgCoord4 *)lp_idmap_lookup(cmap, &chain[k]);
+                            if (hc && hc->has) {
+                                dsum += lp_distance4(hc->x, goal_c->x);
+                                dcnt++;
+                            }
+                        }
+                        if (dcnt > 0) adj_cost += 0.1 * (dsum / (double)dcnt);
+                    }
+
                     int sl = 0;
-                    char *s = lp_pg_q_format_chain_string(ch1, n1, lmap, ili_map, qctx, &sl);
-                    pfree(ch1);
-                    QReplyCand rc = { s, sl, lp_pg_q_conf(mr, md), Min(lm1, lm2), 0.0, 0, r1->cost + r2->cost };
+                    char *s = lp_pg_q_format_chain_string(chain, nn, lmap, ili_map, qctx, &sl);
+                    pfree(chain);
+                    QReplyCand rc = { s, sl, lp_pg_q_conf(mr, md), lm, 0.0, 0, adj_cost };
                     lp_push(&replies, rc);
                 }
-            }
 
-            lp_idmap_free(cmap);
-            if (fb) { pfree(closedb); lp_idmap_free(metab); lp_frontier_free(fb); }
-            pfree(closed); lp_idmap_free(meta); lp_frontier_free(f);
+                lp_idmap_free(cmap);
+                pfree(closed); lp_idmap_free(meta); lp_frontier_free(f);
+            }
             lp_idmap_free(dst_seeds); lp_idmap_free(src_seeds);
             q_emit_dedup_replies(fcinfo, ts, td, &replies, lim);
         } else if (is_walk || is_walk_beam) {

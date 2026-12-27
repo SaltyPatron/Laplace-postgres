@@ -309,7 +309,7 @@ static void rank_claim_window(ClaimRead *read,bool selecting)
              * confidence rounds to 0 or 1 or k differs from the display k. */
             score=read->rank_edges && !read->strand
                 ? -lp_cost(&rt,read->k,read->per_hop)
-                : lp_confidence(&rt,read->strand ? read->k : 2.0);
+                : lp_confidence(&rt,read->strand ? read->k : LP_QUERY_CONFIDENCE_K);
             if (!read->defer_path && read->emit_routes && (!read->rank_edges || read->strand) && st->path) {
                 Geo g = geo_of(st->path);
                 lp_claim_parts cparts;

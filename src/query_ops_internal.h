@@ -12,7 +12,6 @@
 #include <math.h>
 #include <string.h>
 
-#define LP_QUERY_CONFIDENCE_K 2.0
 static inline double lp_pg_q_conf(double rating, double deviation)
 {
     lp_rating r = { rating, deviation, LP_GLICKO_VOLATILITY };
@@ -89,6 +88,14 @@ void lp_pg_q_coord_visit(int64 ord, const lp_id *id, int16 tier, Datum coord, in
 int lp_pg_q_reconstruct_chain(const lp_frontier *f, lp_idmap *meta_map, const lp_id *leaf,
                               lp_id **chain_out, lp_id **claims_out,
                               bool *all_forward, double *min_rating, double *min_dev, int64 *last_matches);
+typedef struct {
+    lp_frontier *frontier;
+    lp_idmap *meta;
+    lp_id *ids;
+    int64 count;
+} QHalfPath;
+void lp_pg_q_half_paths(lp_idmap *seeds, int hops, const lp_id *mids, int nmids, QHalfPath *out);
+void lp_pg_q_free_half(QHalfPath *half);
 void lp_pg_q_run_frontier_pull(const lp_id *seeds, int nseeds, const lp_id *goals, int ngoals,
                                int max_hops, int64 fan,
                                const lp_id *middles, int nmiddles, bool require_directed,

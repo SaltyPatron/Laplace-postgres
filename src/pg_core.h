@@ -347,6 +347,7 @@ typedef struct {
     lp_mask mask;
     lp_mask256 form;
 } PgClaimHit;
+#define LP_QUERY_CONFIDENCE_K 2.0
 typedef void (*lp_pg_claim_visit)(const PgClaimHit *hit, void *context);
 typedef struct {
     const lp_id *middle, *refuse, *witnesses;
