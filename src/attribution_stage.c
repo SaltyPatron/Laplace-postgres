@@ -96,7 +96,8 @@ Datum laplace_replay_verify(PG_FUNCTION_ARGS)
 
     PgEvaluatedSeries eval = {0};
     if (lp_idmap_count(valid_claims) > 0)
-        lp_pg_attr_eval_series_for_claims(InvalidOid, native_id, valid_claims, CurrentMemoryContext, &eval);
+        lp_pg_attr_eval_series_ex(InvalidOid, native_id, valid_claims, NULL,
+                                  PG_RIVALRY_GROUP_ONLY, true, CurrentMemoryContext, &eval);
     lp_idmap_free(valid_claims);
 
     int64 identical = 0, different = 0;

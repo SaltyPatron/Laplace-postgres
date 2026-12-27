@@ -292,6 +292,8 @@ static void rank_claim_window(ClaimRead *read,bool selecting)
      * can emit a row or consume a fan slot. Keep the same score/ID order. */
     RankedClaimKey *ranked=palloc_extended(n*sizeof(*ranked),MCXT_ALLOC_HUGE);
     size_t eligible=0;
+    const lp_highway *rank_hw = (!read->defer_path && read->emit_routes && (!read->rank_edges || read->strand))
+        ? lp_pg_highway() : NULL;
     for(size_t i=0;i<n;i++){
         const ClaimStanding *st=lp_idmap_at(read->parents,i);
         if(!st->known)continue;
@@ -303,6 +305,13 @@ static void rank_claim_window(ClaimRead *read,bool selecting)
             score=read->rank_edges && !read->strand
                 ? -lp_cost(&rt,read->k,read->per_hop)
                 : lp_confidence(&rt,read->strand ? read->k : 2.0);
+            if (!read->defer_path && read->emit_routes && (!read->rank_edges || read->strand) && st->path) {
+                Geo g = geo_of(st->path);
+                lp_claim_parts cparts;
+                if (lp_claim_decode(g.p, &cparts))
+                    score *= lp_pg_claim_priority_weight(read->emit_routes, rank_hw, &cparts);
+                geo_free(&g);
+            }
             if (!isfinite(score)) ereport(ERROR,(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),errmsg("non-finite claim rank")));
         }
         ranked[eligible++]=(RankedClaimKey){.key={.id=*lp_idmap_key(read->parents,i),.ordinal=(int64)i+1},.conf=score};

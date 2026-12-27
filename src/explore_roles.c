@@ -15,7 +15,8 @@ struct PgRoutes {
     const lp_highway *hw;
     const lp_tier0_record *t0;
     const lp_perfcache *cache;
-    const lp_section *local,*only,*internal,*refused;
+    const lp_section *local,*only,*internal,*refused,*riv_prom,*riv_excl;
+    const lp_section *tax_eq,*tax_ant,*tax_isa,*tax_sub,*weights;
     lp_id image;
     lp_idmap *pending,*heads;
     size_t count;
@@ -51,11 +52,21 @@ PgRoutes *lp_pg_routes(void)
     r->only=lp_perfcache_section(cache,"only");
     r->internal=lp_perfcache_section(cache,"internal");
     r->refused=lp_perfcache_section(cache,"refused");
+    r->riv_prom=lp_perfcache_section(cache,"riv_prom");
+    r->riv_excl=lp_perfcache_section(cache,"riv_excl");
+    r->tax_eq=lp_perfcache_section(cache,"tax_eq");
+    r->tax_ant=lp_perfcache_section(cache,"tax_ant");
+    r->tax_isa=lp_perfcache_section(cache,"tax_isa");
+    r->tax_sub=lp_perfcache_section(cache,"tax_sub");
+    r->weights=lp_perfcache_section(cache,"weights");
     if (!r->local || !r->only || !r->internal || !r->refused) ereport(ERROR,(errmsg("incomplete pull route image")));
     for (size_t i=0;i<cache->nsections;i++) {
         const lp_section *s=cache->section+i;
         if (s->kind!=LP_PERFCACHE_PAIRS) ereport(ERROR,(errmsg("invalid pull selector section")));
-        if (s==r->local || s==r->only || s==r->internal || s==r->refused || s==binding) continue;
+        if (s==r->local || s==r->only || s==r->internal || s==r->refused ||
+            s==r->riv_prom || s==r->riv_excl ||
+            s==r->tax_eq || s==r->tax_ant || s==r->tax_isa || s==r->tax_sub ||
+            s==r->weights || s==binding) continue;
         char *end;
         size_t position=strtoul(s->name+2,&end,10);
         if (s->name[1]!='/' || !strchr("apb",s->name[0]) || end==s->name+2 || *end!='/' ||
@@ -77,6 +88,24 @@ void lp_pg_routes_free(PgRoutes *r)
     lp_idmap_free(r->heads);
     lp_idmap_free(r->pending);
     pfree(r);
+}
+
+PgRoutes *lp_pg_routes_optional(void)
+{
+    const char *file=GetConfigOption("laplace.routes",true,false);
+    if (!file || !*file) return NULL;
+    const lp_perfcache *cache=lp_perfcache_map(file);
+    const lp_tier0_record *t0=lp_pg_tier0();
+    const lp_highway *hw=lp_pg_highway();
+    if (!cache || !t0 || !hw || strcmp(cache->module,"pull-routes-v2") || !lp_perfcache_bound(cache,t0))
+        return NULL;
+    const lp_section *binding=lp_perfcache_section(cache,"binding");
+    if (!binding || binding->count!=1 || binding->kind!=LP_PERFCACHE_PAIRS) return NULL;
+    const lp_pair *identity=cache->pair+binding->first;
+    uint8 fp[32];
+    lp_highway_fingerprint(hw,fp);
+    if (memcmp(fp,identity->a.b,16) || memcmp(fp+16,identity->b.b,16)) return NULL;
+    return lp_pg_routes();
 }
 
 static bool selected(const PgRoutes *r,const lp_section *s,const lp_id *id)
@@ -123,8 +152,99 @@ void lp_pg_routes_resolve(PgRoutes *r)
 
 bool lp_pg_internal_head(const PgRoutes *r,const lp_id *id)
 {
+    if (!r) return false;
     const bool *value=lp_idmap_lookup(r->heads,id);
     return value && *value;
+}
+
+void lp_pg_routes_queue_predicate(PgRoutes *r, const lp_id *rel)
+{
+    if (!r || !rel || !r->internal->count || lp_tier0_codepoint(r->t0, rel) >= 0) return;
+    bool fresh = false;
+    bool *head = lp_idmap_get(r->heads, rel, &fresh);
+    if (fresh) {
+        *head = false;
+        lp_idmap_put(r->pending, rel, NULL);
+    }
+}
+
+bool lp_pg_path_is_packaging(lp_path path)
+{
+    for (size_t i = 0; i < path.n; i++) {
+        unsigned s = lp_path_said(path, i);
+        if (s == LP_SAID_METADATA || s == LP_SAID_HOLDS || s == LP_SAID_DEPENDENCE)
+            return true;
+    }
+    return false;
+}
+
+static bool highway_is_concept_not_bank(const lp_highway *hw, const lp_id *id)
+{
+    if (!hw || !id || !lp_highway_contains(hw, id)) return false;
+    int32_t slot = -1;
+    if (lp_highway_bank_of(hw, id, &slot) != NULL) return false;
+    const lp_list *lang_list = lp_highway_list(hw, "language");
+    if (lang_list && lp_highway_slot(hw, lang_list, id) >= 0) return false;
+    return true;
+}
+
+typedef struct {
+    const lp_highway *hw;
+    lp_idmap *packaging;
+    lp_idmap *feat_tuple;
+} TargetClassifyCtx;
+
+static void classify_target_visit(const lp_id *id, Datum path, Datum mask, void *context)
+{
+    TargetClassifyCtx *ctx = (TargetClassifyCtx *)context;
+    if (!path) return;
+    Geo g = geo_of(path);
+    if (ctx->packaging && lp_pg_path_is_packaging(g.p)) {
+        lp_idmap_put(ctx->packaging, id, NULL);
+    }
+    if (ctx->feat_tuple && mask) {
+        lp_mask m0 = lp_pg_phys_mask_w0(mask);
+        if ((m0 & lp_pg_kind_mask(LP_KIND_TUPLE)) != 0) {
+            bool has_concept = false;
+            for (size_t i = 0; i < g.p.n && !has_concept; i++) {
+                lp_id cid = lp_path_id(g.p, i);
+                if (highway_is_concept_not_bank(ctx->hw, &cid)) has_concept = true;
+            }
+            if (!has_concept) lp_idmap_put(ctx->feat_tuple, id, NULL);
+        }
+    }
+    geo_free(&g);
+}
+
+void lp_pg_classify_claim_targets(const lp_highway *hw, const lp_id *ids, size_t count,
+                                  lp_idmap *packaging_out, lp_idmap *feat_tuple_out)
+{
+    if (!ids || !count || (!packaging_out && !feat_tuple_out)) return;
+    TargetClassifyCtx ctx = { .hw = hw, .packaging = packaging_out, .feat_tuple = feat_tuple_out };
+    lp_pg_lookup_paths(ids, count, feat_tuple_out != NULL, classify_target_visit, &ctx);
+}
+
+bool lp_pg_is_structural_claim(PgRoutes *r, const lp_highway *hw,
+                               const lp_claim_parts *c, lp_mask mask, lp_path path)
+{
+    if (!c || lp_pg_path_is_packaging(path)) return true;
+    int32_t slot = -1;
+    if (c->arity == 2) {
+        if (path.n > 0 && lp_path_said(path, path.n - 1) == LP_SAID_TUPLE) return true;
+        if (hw && lp_highway_bank_of(hw, &c->obj, &slot) != NULL) return true;
+        if (r && lp_pg_local_step(r, c, mask, path, true)) return true;
+        return false;
+    }
+    if (c->arity >= 3 && c->has_relation) {
+        if (hw && lp_highway_bank_of(hw, &c->rel, &slot) != NULL) return true;
+        if (r) {
+            if (selected(r, r->refused, &c->rel) ||
+                selected(r, r->internal, &c->rel) ||
+                lp_pg_internal_head(r, &c->rel))
+                return true;
+        }
+    }
+    return false;
 }
 
 bool lp_pg_local_step(PgRoutes *r,const lp_claim_parts *c,lp_mask mask,lp_path path,bool outbound)
@@ -159,4 +279,100 @@ bool lp_pg_local_step(PgRoutes *r,const lp_claim_parts *c,lp_mask mask,lp_path p
             return true;
     }
     return false;
+}
+
+int32 lp_pg_rivalry_slot_mode(const PgRoutes *r, const lp_highway *hw,
+                              const lp_claim_parts *c)
+{
+    if (!c || c->arity != 3 || !c->has_relation || lp_id_eq(&c->subj, &c->obj))
+        return LP_RIVALRY_NONE;
+    if (r && r->riv_excl && selected(r, r->riv_excl, &c->rel))
+        return LP_RIVALRY_EXCLUSIVE;
+    if (r && r->riv_prom && selected(r, r->riv_prom, &c->rel))
+        return LP_RIVALRY_PROMINENCE;
+    if (hw) {
+        const lp_list *lang_list = lp_highway_list(hw, "language");
+        if (lang_list && lp_highway_slot(hw, lang_list, &c->rel) >= 0)
+            return LP_RIVALRY_PROMINENCE;
+    }
+    return LP_RIVALRY_NONE;
+}
+
+bool lp_pg_rivalry_slot_classify(const PgRoutes *r, const lp_highway *hw,
+                                 const lp_claim_parts *c,
+                                 int32 *mode_out, uint8 *key_out, uint32 *side_out,
+                                 lp_id *probe_id_out, int16 *probe_endpoint_out)
+{
+    if (!c || c->arity != 3 || !c->has_relation || lp_id_eq(&c->subj, &c->obj))
+        return false;
+
+    if (r) {
+        int cmp = memcmp(c->subj.b, c->obj.b, 16);
+        const lp_id *lo = cmp < 0 ? &c->subj : &c->obj;
+        const lp_id *hi = cmp < 0 ? &c->obj : &c->subj;
+        uint32 side = 0;
+        lp_id probe = c->subj;
+        if (r->tax_ant && selected(r, r->tax_ant, &c->rel)) {
+            side = 2u;
+        } else if (r->tax_isa && selected(r, r->tax_isa, &c->rel)) {
+            side = cmp < 0 ? 3u : 4u;
+            probe = c->subj; /* specific child in [child, hypernym, parent] */
+        } else if (r->tax_sub && selected(r, r->tax_sub, &c->rel)) {
+            side = cmp < 0 ? 4u : 3u;
+            probe = c->obj;  /* specific child in [parent, hyponym, child] */
+        } else if (r->tax_eq && selected(r, r->tax_eq, &c->rel)) {
+            side = 1u;
+        }
+        if (side != 0) {
+            *mode_out = LP_RIVALRY_EXCLUSIVE;
+            key_out[0] = 0xFFu;
+            memcpy(key_out + 1, lo->b, 16);
+            memcpy(key_out + 17, hi->b, 16);
+            *side_out = side;
+            if (probe_id_out) *probe_id_out = probe;
+            if (probe_endpoint_out) *probe_endpoint_out = 3;
+            return true;
+        }
+    }
+
+    int32 smode = lp_pg_rivalry_slot_mode(r, hw, c);
+    if (smode != LP_RIVALRY_NONE) {
+        *mode_out = smode;
+        key_out[0] = (uint8)smode;
+        memcpy(key_out + 1, c->subj.b, 16);
+        memcpy(key_out + 17, c->rel.b, 16);
+        *side_out = 0u;
+        if (probe_id_out) *probe_id_out = c->subj;
+        if (probe_endpoint_out) *probe_endpoint_out = 1;
+        return true;
+    }
+    return false;
+}
+
+double lp_pg_route_weight(const PgRoutes *r, const lp_id *rel)
+{
+    if (!r || !r->weights || !rel) return 1.0;
+    const lp_pair *p = lp_perfcache_pair(r->cache, r->weights, rel, &r->image);
+    if (!p) return 1.0;
+    uint32 bp = (uint32)p->c.b[0] | ((uint32)p->c.b[1] << 8) |
+                ((uint32)p->c.b[2] << 16) | ((uint32)p->c.b[3] << 24);
+    if (bp > 10000u) bp = 10000u;
+    return (double)bp / 10000.0;
+}
+
+double lp_pg_claim_priority_weight(const PgRoutes *r, const lp_highway *hw,
+                                   const lp_claim_parts *c)
+{
+    if (!c) return 1.0;
+    double wr = (c->has_relation && c->arity >= 3) ? lp_pg_route_weight(r, &c->rel) : 1.0;
+    if (!hw) return wr;
+    int32 ss = lp_highway_id_stratum(hw, &c->subj);
+    int32 so = lp_highway_id_stratum(hw, &c->obj);
+    double ws = lp_highway_stratum_weight(ss);
+    double wo = lp_highway_stratum_weight(so);
+    double endpoint_factor = 0.5 * (ws + wo);
+    double norm = endpoint_factor / 0.85;
+    if (norm > 1.0) norm = 0.92 + 0.08 * ((endpoint_factor - 0.85) / 0.15);
+    double out = wr * norm;
+    return out > 1.0 ? 1.0 : (out < 0.0 ? 0.0 : out);
 }

@@ -168,45 +168,29 @@ static void run_taxonomy_bfs(const lp_id *root, const lp_id *anchors, size_t nan
     PG_END_TRY();
 }
 
-/* Optional WordNet ILI member-label enrichment (e.g., i46360 -> "dog, domestic dog") */
-static bool is_ili_code_str(const char *s, int len)
-{
-    if (len < 2 || s[0] != 'i') return false;
-    for (int i = 1; i < len; i++) {
-        if (s[i] < '0' || s[i] > '9') return false;
-    }
-    return true;
-}
-
-static bool is_clean_member_label(const char *s, int len)
-{
-    if (len <= 0 || len > 64) return false;
-    if (is_ili_code_str(s, len)) return false;
-    if (len >= 8 && memcmp(s, "I hold \"", 8) == 0) return false;
-    if ((len > 5 && memcmp(s, "noun.", 5) == 0) ||
-        (len > 5 && memcmp(s, "verb.", 5) == 0) ||
-        (len > 4 && memcmp(s, "adj.", 4) == 0) ||
-        (len > 4 && memcmp(s, "adv.", 4) == 0))
-        return false;
-    static const char *const upos[] = {
-        "NOUN", "VERB", "ADJ", "ADV", "PROPN", "PRON", "DET", "ADP",
-        "CONJ", "SCONJ", "CCONJ", "NUM", "PART", "INTJ", "AUX", "SYM", "PUNCT", "X"
-    };
-    for (size_t i = 0; i < lengthof(upos); i++) {
-        if ((int)strlen(upos[i]) == len && memcmp(s, upos[i], (size_t)len) == 0)
-            return false;
-    }
-    return true;
-}
-
+/* Optional WordNet ILI member-label enrichment (e.g., i46360 -> "dog, domestic dog")
+ * Strictly ID/highway/role-bit gated: zero hardcoded UPOS/lexfile/"I hold" string filters. */
 typedef lp_vec(lp_id) LexIdVec;
 
 typedef struct {
     const lp_id *ili_ids;
     int nili;
+    const lp_highway *hw;
+    const lp_list *ili_list;
     LexIdVec *members; /* array of nili vectors */
     lp_idmap *all_member_ids;
 } IliMemberCollect;
+
+static bool valid_ili_member_id(const IliMemberCollect *c, const lp_id *cand)
+{
+    if (!cand) return false;
+    if (c->hw) {
+        int32_t bslot = -1;
+        if (lp_highway_bank_of(c->hw, cand, &bslot) != NULL) return false;
+        if (c->ili_list && lp_highway_slot(c->hw, c->ili_list, cand) >= 0) return false;
+    }
+    return true;
+}
 
 static void ili_member_hit(const PgClaimHit *hit, void *context)
 {
@@ -214,9 +198,11 @@ static void ili_member_hit(const PgClaimHit *hit, void *context)
     int idx = (int)hit->i - 1;
     if (idx < 0 || idx >= c->nili || !hit->path) return;
     Geo g = geo_of(hit->path);
+    if (lp_pg_path_is_packaging(g.p)) { geo_free(&g); return; }
     lp_id part[4];
-    if (lp_path_len(g.p) != 2 || lp_path_expand(g.p, part, 4) != 2) return;
-    if (!lp_id_eq(&part[0], &c->ili_ids[idx])) return;
+    if (lp_path_len(g.p) != 2 || lp_path_expand(g.p, part, 4) != 2) { geo_free(&g); return; }
+    geo_free(&g);
+    if (!lp_id_eq(&part[0], &c->ili_ids[idx]) || !valid_ili_member_id(c, &part[1])) return;
     for (size_t k = 0; k < c->members[idx].n; k++) {
         if (lp_id_eq(&c->members[idx].v[k], &part[1])) return;
     }
@@ -230,9 +216,11 @@ static void ili_synlemma_hit(const PgClaimHit *hit, void *context)
     int idx = (int)hit->i - 1;
     if (idx < 0 || idx >= c->nili || !hit->path) return;
     Geo g = geo_of(hit->path);
+    if (lp_pg_path_is_packaging(g.p)) { geo_free(&g); return; }
     lp_id part[4];
-    if (lp_path_len(g.p) != 3 || lp_path_expand(g.p, part, 4) != 3) return;
-    if (!lp_id_eq(&part[2], &c->ili_ids[idx])) return;
+    if (lp_path_len(g.p) != 3 || lp_path_expand(g.p, part, 4) != 3) { geo_free(&g); return; }
+    geo_free(&g);
+    if (!lp_id_eq(&part[2], &c->ili_ids[idx]) || !valid_ili_member_id(c, &part[0])) return;
     for (size_t k = 0; k < c->members[idx].n; k++) {
         if (lp_id_eq(&c->members[idx].v[k], &part[0])) return;
     }
@@ -242,11 +230,15 @@ static void ili_synlemma_hit(const PgClaimHit *hit, void *context)
 
 static void enrich_ili_labels(lp_idmap *label_map, int32 max_text, MemoryContext ctx)
 {
+    const lp_highway *hw = lp_pg_highway();
+    const lp_list *ili_list = hw ? lp_highway_list(hw, "ili") : NULL;
+    if (!ili_list) return;
+
     lp_vec(lp_id) ili_ids = { 0 };
     for (size_t i = 0; i < lp_idmap_count(label_map); i++) {
-        const PgLabelEntry *le = lp_idmap_at(label_map, i);
-        if (le && !le->is_hex && is_ili_code_str(le->text, le->len))
-            lp_push(&ili_ids, *lp_idmap_key(label_map, i));
+        const lp_id *key = lp_idmap_key(label_map, i);
+        if (lp_highway_slot(hw, ili_list, key) >= 0)
+            lp_push(&ili_ids, *key);
     }
     if (ili_ids.n == 0) {
         lp_vec_free(&ili_ids);
@@ -256,12 +248,15 @@ static void enrich_ili_labels(lp_idmap *label_map, int32 max_text, MemoryContext
     LexIdVec *members = palloc0(sizeof(LexIdVec) * ili_ids.n);
     lp_idmap *all_mids = lp_idmap_new();
     lp_idmap *m_labels = lp_idmap_sized(sizeof(PgLabelEntry));
+    lp_idmap *packaging = lp_idmap_new();
 
     PG_TRY();
     {
         IliMemberCollect mc = {
             .ili_ids = ili_ids.v,
             .nili = (int)ili_ids.n,
+            .hw = hw,
+            .ili_list = ili_list,
             .members = members,
             .all_member_ids = all_mids
         };
@@ -275,6 +270,8 @@ static void enrich_ili_labels(lp_idmap *label_map, int32 max_text, MemoryContext
                                      ili_synlemma_hit, &mc);
         }
         if (lp_idmap_count(all_mids) > 0) {
+            lp_pg_classify_claim_targets(hw, lp_idmap_keys(all_mids), lp_idmap_count(all_mids),
+                                         packaging, NULL);
             lp_pg_realize_labels_map(lp_idmap_keys(all_mids), lp_idmap_count(all_mids),
                                      64, false, ctx, m_labels);
             for (size_t i = 0; i < ili_ids.n; i++) {
@@ -282,8 +279,9 @@ static void enrich_ili_labels(lp_idmap *label_map, int32 max_text, MemoryContext
                 StringInfoData joined;
                 initStringInfo(&joined);
                 for (size_t k = 0; k < members[i].n; k++) {
+                    if (lp_idmap_find(packaging, &members[i].v[k]) >= 0) continue;
                     const PgLabelEntry *ml = lp_idmap_lookup(m_labels, &members[i].v[k]);
-                    if (!ml || ml->is_hex || !is_clean_member_label(ml->text, ml->len)) continue;
+                    if (!ml || ml->is_hex || ml->len <= 0 || ml->len > 64) continue;
                     if (joined.len > 0) appendStringInfoString(&joined, ", ");
                     appendBinaryStringInfo(&joined, ml->text, ml->len);
                 }
@@ -307,6 +305,7 @@ static void enrich_ili_labels(lp_idmap *label_map, int32 max_text, MemoryContext
     {
         for (size_t i = 0; i < ili_ids.n; i++) lp_vec_free(&members[i]);
         pfree(members);
+        lp_idmap_free(packaging);
         lp_idmap_free(m_labels);
         lp_idmap_free(all_mids);
         lp_vec_free(&ili_ids);

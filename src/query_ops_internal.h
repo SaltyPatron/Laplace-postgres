@@ -41,7 +41,9 @@ typedef struct {
     QClaimVec rows;
     lp_id id_member;
     PgRoutes *routes;
+    const lp_highway *hw;
     const lp_id *anchors;
+    bool filter_structural;
 } QClaimCollect;
 
 typedef struct {
@@ -66,7 +68,6 @@ typedef struct {
     lp_id id;
 } QTraceOrder;
 
-bool lp_pg_q_is_meta_rel(const char *s, int len);
 lp_id *lp_pg_q_parse_bytea_ids(ArrayType *arr, int *out_n, const char *fn);
 int lp_pg_q_text_ids_from_names(const char *const *names, size_t count, lp_id *out);
 bool lp_pg_q_hex_to_id(const char *hex, int len, lp_id *out);

@@ -162,59 +162,391 @@ static void scan_pending_for_claims(Oid pending_oid, Oid native_id, PgSeriesBatc
     table_close(pending, NoLock);
 }
 
-/* Group the client-computed claim set once. Only the stored carrier and
- * kind mask establish a claim. A different structural altitude can occur
- * for an existing ID, so resolve any misses together across partitions. */
-static void verify_claim_set(lp_idmap *claims, lp_idmap *tiers)
+typedef struct {
+    PgClaimBinding binding;
+    lp_idmap *front;
+    size_t found;
+    PgRivalryEvalMode rmode;
+    const PgRoutes *routes;
+    const lp_highway *hw;
+    MemoryContext caller_ctx;
+    lp_idmap *claim_slots;
+    lp_strmap *touched_slots;
+    lp_idmap *touched_subjs;
+    lp_idmap *touched_pair_probes;
+} VerifySlotCtx;
+
+static void verify_and_slot_row(const lp_id *id, Datum path, Datum mask, void *context)
 {
-    const lp_id *ids = lp_idmap_keys(claims);
-    size_t count = lp_idmap_count(claims);
-    PgClaimFrontier verified = {0};
-    lp_pg_claim_bind(&verified.binding);
-    if (!tiers) {
-        lp_pg_lookup_paths(ids, count, true, lp_pg_claim_frontier_row, &verified);
-    } else {
-        size_t sizes[256] = {0}, starts[256], next[256], offset = 0;
-        uint8 *levels = palloc(count);
-        lp_id *ordered = palloc_extended(count * sizeof(*ordered), MCXT_ALLOC_HUGE);
-        for (size_t i = 0; i < count; i++) {
-            const uint8 *tier = claims == tiers ? lp_idmap_at(tiers, i) : lp_idmap_lookup(tiers, ids + i);
-            levels[i] = tier ? *tier : 0;
-            sizes[levels[i]]++;
+    VerifySlotCtx *ctx = (VerifySlotCtx *)context;
+    if (!id || !path || !mask) return;
+    if ((lp_pg_phys_mask_w0(mask) & ctx->binding.claim) == 0) return;
+
+    MemoryContext prev = MemoryContextSwitchTo(ctx->binding.context);
+    Geo g = geo_of(path);
+    lp_claim_parts parts;
+    bool ok = lp_claim_decode(g.p, &parts);
+    if (ok && parts.arity == 3 && parts.has_relation) {
+        size_t total = 0;
+        for (size_t i = 0; i < g.p.n; i++) {
+            uint32_t run = lp_path_run(g.p, i);
+            if (run > (uint32_t)(PG_INT64_MAX - (int64)total))
+                ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+                                errmsg("laplace_path_length: run count exceeds bigint")));
+            total += run;
         }
-        for (int level = 0; level < 256; level++) {
-            starts[level] = next[level] = offset;
-            offset += sizes[level];
-        }
-        for (size_t i = 0; i < count; i++) ordered[next[levels[i]]++] = ids[i];
-        verified.front = lp_idmap_new();
-        for (int level = 1; level < 256; level++) {
-            if (sizes[level])
-                lp_pg_lookup_paths_tiers(ordered + starts[level], sizes[level], true, level, level,
-                                         lp_pg_claim_frontier_row, &verified);
-        }
-        size_t misses = sizes[0];
-        if (lp_idmap_count(verified.front) != count - sizes[0]) {
-            for (size_t i = sizes[0]; i < count; i++)
-                if (lp_idmap_find(verified.front, ordered + i) < 0) ordered[misses++] = ordered[i];
-            ereport(WARNING, (errmsg("claim verification: %llu tier misses require cross-partition lookup",
-                                    (unsigned long long)(misses - sizes[0]))));
-        }
-        if (misses) lp_pg_lookup_paths(ordered, misses, true, lp_pg_claim_frontier_row, &verified);
-        size_t distinct = lp_idmap_count(verified.front);
-        lp_idmap_free(verified.front);
-        if (distinct != count) lp_pg_attr_series_invalid();
     }
-    MemoryContextDelete(verified.binding.context);
-    if (verified.found != count) lp_pg_attr_series_invalid();
+    MemoryContextSwitchTo(prev);
+    MemoryContextReset(ctx->binding.context);
+    if (!ok) return;
+
+    if (ctx->front) {
+        bool fresh = false;
+        lp_idmap_put(ctx->front, id, &fresh);
+        if (!fresh) return;
+    }
+    ctx->found++;
+
+    if (ctx->rmode != PG_RIVALRY_ISOLATED && ctx->claim_slots) {
+        int32 smode = LP_RIVALRY_NONE;
+        uint32 sside = 0;
+        uint8_t skey[33];
+        lp_id probe_id = {{0}};
+        int16 probe_ep = 1;
+        if (lp_pg_rivalry_slot_classify(ctx->routes, ctx->hw, &parts, &smode, skey, &sside,
+                                        &probe_id, &probe_ep)) {
+            MemoryContext old = MemoryContextSwitchTo(ctx->caller_ctx);
+            PgClaimSlotInfo *si = lp_idmap_get(ctx->claim_slots, id, NULL);
+            si->mode = smode;
+            si->side = sside;
+            memcpy(si->key, skey, sizeof skey);
+            if (ctx->rmode == PG_RIVALRY_EXPAND) {
+                lp_strmap_put(ctx->touched_slots, si->key, sizeof si->key, NULL);
+                if (probe_ep == 3 && ctx->touched_pair_probes)
+                    lp_idmap_put(ctx->touched_pair_probes, &probe_id, NULL);
+                else
+                    lp_idmap_put(ctx->touched_subjs, &probe_id, NULL);
+            }
+            MemoryContextSwitchTo(old);
+        }
+    }
 }
 
-static void eval_series(Oid pending_oid, Oid native_id, lp_idmap *claims, lp_idmap *tiers,
-                        MemoryContext result_ctx, PgEvaluatedSeries *out)
+typedef struct {
+    const PgRoutes *routes;
+    const lp_highway *hw;
+    lp_strmap *touched_slots;
+    lp_idmap *claims;
+    lp_idmap *claim_slots;
+    MemoryContext row_ctx;
+    MemoryContext caller_ctx;
+} ExpandSiblingCtx;
+
+static void expand_sibling_visit(const PgHolderHit *hit, void *context)
 {
-    memset(out, 0, sizeof *out);
+    ExpandSiblingCtx *ctx = (ExpandSiblingCtx *)context;
+    if (!hit || hit->hub || !hit->path) return;
+    MemoryContext prev = MemoryContextSwitchTo(ctx->row_ctx);
+    Geo g = geo_of(hit->path);
+    lp_claim_parts parts;
+    bool ok = lp_claim_decode(g.p, &parts);
+    MemoryContextSwitchTo(prev);
+    MemoryContextReset(ctx->row_ctx);
+    if (!ok) return;
+
+    int32 smode = LP_RIVALRY_NONE;
+    uint32 sside = 0;
+    uint8_t skey[33];
+    if (!lp_pg_rivalry_slot_classify(ctx->routes, ctx->hw, &parts, &smode, skey, &sside, NULL, NULL))
+        return;
+    if (lp_strmap_find(ctx->touched_slots, skey, sizeof skey) < 0) return;
+
+    MemoryContext old = MemoryContextSwitchTo(ctx->caller_ctx);
+    lp_idmap_put(ctx->claims, &hit->entity, NULL);
+    PgClaimSlotInfo *si = lp_idmap_get(ctx->claim_slots, &hit->entity, NULL);
+    si->mode = smode;
+    si->side = sside;
+    memcpy(si->key, skey, sizeof skey);
+    MemoryContextSwitchTo(old);
+}
+
+/* Group the client-computed claim set once, classify rivalry slots via
+ * laplace.routes + tier0.highway, and optionally expand touched rivalry slots
+ * via GIN to include all existing sibling claims. */
+void lp_pg_attr_prepare_rivalry_slots(lp_idmap *claims, lp_idmap *tiers, bool verify,
+                                      PgRivalryEvalMode rmode, lp_idmap *out_claim_slots)
+{
     size_t count = lp_idmap_count(claims);
     if (!count) return;
+
+    PgRoutes *routes = (rmode != PG_RIVALRY_ISOLATED) ? lp_pg_routes_optional() : NULL;
+    const lp_highway *hw = (rmode != PG_RIVALRY_ISOLATED) ? lp_pg_highway() : NULL;
+    VerifySlotCtx vctx = {
+        .rmode = rmode,
+        .routes = routes,
+        .hw = hw,
+        .caller_ctx = CurrentMemoryContext,
+        .claim_slots = out_claim_slots,
+        .touched_slots = (rmode == PG_RIVALRY_EXPAND) ? lp_strmap_sized(1) : NULL,
+        .touched_subjs = (rmode == PG_RIVALRY_EXPAND) ? lp_idmap_new() : NULL,
+        .touched_pair_probes = (rmode == PG_RIVALRY_EXPAND) ? lp_idmap_new() : NULL
+    };
+    lp_pg_claim_bind(&vctx.binding);
+
+    PG_TRY(); {
+        const lp_id *ids = lp_idmap_keys(claims);
+        if (!tiers) {
+            lp_pg_lookup_paths(ids, count, true, verify_and_slot_row, &vctx);
+        } else {
+            size_t sizes[256] = {0}, starts[256], next[256], offset = 0;
+            uint8 *levels = palloc(count);
+            lp_id *ordered = palloc_extended(count * sizeof(*ordered), MCXT_ALLOC_HUGE);
+            for (size_t i = 0; i < count; i++) {
+                const uint8 *tier = claims == tiers ? lp_idmap_at(tiers, i) : lp_idmap_lookup(tiers, ids + i);
+                levels[i] = tier ? *tier : 0;
+                sizes[levels[i]]++;
+            }
+            for (int level = 0; level < 256; level++) {
+                starts[level] = next[level] = offset;
+                offset += sizes[level];
+            }
+            for (size_t i = 0; i < count; i++) ordered[next[levels[i]]++] = ids[i];
+            vctx.front = lp_idmap_new();
+            for (int level = 1; level < 256; level++) {
+                if (sizes[level])
+                    lp_pg_lookup_paths_tiers(ordered + starts[level], sizes[level], true, level, level,
+                                             verify_and_slot_row, &vctx);
+            }
+            size_t misses = sizes[0];
+            if (lp_idmap_count(vctx.front) != count - sizes[0]) {
+                for (size_t i = sizes[0]; i < count; i++)
+                    if (lp_idmap_find(vctx.front, ordered + i) < 0) ordered[misses++] = ordered[i];
+                if (verify)
+                    ereport(WARNING, (errmsg("claim verification: %llu tier misses require cross-partition lookup",
+                                            (unsigned long long)(misses - sizes[0]))));
+            }
+            if (misses) lp_pg_lookup_paths(ordered, misses, true, verify_and_slot_row, &vctx);
+            size_t distinct = lp_idmap_count(vctx.front);
+            lp_idmap_free(vctx.front);
+            vctx.front = NULL;
+            pfree(ordered);
+            pfree(levels);
+            if (verify && distinct != count) lp_pg_attr_series_invalid();
+        }
+        if (verify && vctx.found != count) lp_pg_attr_series_invalid();
+
+        if (rmode == PG_RIVALRY_EXPAND && vctx.touched_slots && lp_strmap_count(vctx.touched_slots) > 0) {
+            ExpandSiblingCtx ectx = {
+                .routes = routes,
+                .hw = hw,
+                .touched_slots = vctx.touched_slots,
+                .claims = claims,
+                .claim_slots = out_claim_slots,
+                .row_ctx = vctx.binding.context,
+                .caller_ctx = CurrentMemoryContext
+            };
+            const size_t win = 4096u;
+            if (vctx.touched_subjs && lp_idmap_count(vctx.touched_subjs) > 0) {
+                size_t nsubjs = lp_idmap_count(vctx.touched_subjs);
+                const lp_id *subjs = lp_idmap_keys(vctx.touched_subjs);
+                for (size_t off = 0; off < nsubjs; off += win) {
+                    CHECK_FOR_INTERRUPTS();
+                    int take = (int)Min(win, nsubjs - off);
+                    lp_pg_holders_direct(subjs + off, take, NULL, 0, false, -1, -1, 1,
+                                         vctx.binding.claim, 1, expand_sibling_visit, &ectx);
+                }
+            }
+            if (vctx.touched_pair_probes && lp_idmap_count(vctx.touched_pair_probes) > 0) {
+                size_t npairs = lp_idmap_count(vctx.touched_pair_probes);
+                const lp_id *pprobes = lp_idmap_keys(vctx.touched_pair_probes);
+                for (size_t off = 0; off < npairs; off += win) {
+                    CHECK_FOR_INTERRUPTS();
+                    int take = (int)Min(win, npairs - off);
+                    lp_pg_holders_direct(pprobes + off, take, NULL, 0, false, -1, -1, 1,
+                                         vctx.binding.claim, 3, expand_sibling_visit, &ectx);
+                }
+            }
+        }
+    } PG_FINALLY(); {
+        if (vctx.front) lp_idmap_free(vctx.front);
+        if (vctx.touched_slots) lp_strmap_free(vctx.touched_slots);
+        if (vctx.touched_subjs) lp_idmap_free(vctx.touched_subjs);
+        if (vctx.touched_pair_probes) lp_idmap_free(vctx.touched_pair_probes);
+        MemoryContextDelete(vctx.binding.context);
+        lp_pg_routes_free(routes);
+    } PG_END_TRY();
+}
+
+typedef struct {
+    uint8_t key[33];
+    int32 mode;
+    uint32 side;
+    size_t claim_idx;
+} SlotMemberRef;
+
+static int slot_member_cmp(const void *a, const void *b)
+{
+    const SlotMemberRef *x = (const SlotMemberRef *)a;
+    const SlotMemberRef *y = (const SlotMemberRef *)b;
+    int c = memcmp(x->key, y->key, sizeof x->key);
+    if (c) return c;
+    return x->claim_idx < y->claim_idx ? -1 : (x->claim_idx > y->claim_idx ? 1 : 0);
+}
+
+void lp_pg_attr_solve_rivalry_groups(const lp_id *ordered_claims, size_t nclaims,
+                                     const size_t *entry_offs, const lp_series_entry *all_entries, size_t nentries,
+                                     lp_idmap *claim_slots, lp_standing *standings_out, bool *present_out,
+                                     lp_series_information **info_out, size_t **info_offs_out,
+                                     MemoryContext alloc_ctx)
+{
+    if (!nclaims) return;
+    bool want_info = (info_out != NULL && info_offs_out != NULL);
+    lp_series_information *all_info = NULL;
+    size_t *claim_info_first = NULL;
+    size_t *claim_info_len = NULL;
+    size_t all_info_at = 0;
+    if (want_info) {
+        all_info = MemoryContextAllocZero(alloc_ctx, (nentries ? nentries : 1) * sizeof(*all_info));
+        claim_info_first = palloc0(nclaims * sizeof(*claim_info_first));
+        claim_info_len = palloc0(nclaims * sizeof(*claim_info_len));
+    }
+
+    uint8_t *handled = palloc0(nclaims);
+    lp_vec(SlotMemberRef) slotted = {0};
+    if (claim_slots && lp_idmap_count(claim_slots) > 0) {
+        for (size_t i = 0; i < nclaims; i++) {
+            const PgClaimSlotInfo *si = lp_idmap_lookup(claim_slots, &ordered_claims[i]);
+            if (si && si->mode != LP_RIVALRY_NONE) {
+                SlotMemberRef ref = { .mode = si->mode, .side = si->side, .claim_idx = i };
+                memcpy(ref.key, si->key, sizeof ref.key);
+                lp_push(&slotted, ref);
+            }
+        }
+    }
+
+    lp_rating prior = lp_rating_stock();
+    if (slotted.n >= 2) {
+        lp_sort(slotted.v, slotted.n, sizeof(*slotted.v), slot_member_cmp);
+        for (size_t s = 0; s < slotted.n;) {
+            CHECK_FOR_INTERRUPTS();
+            size_t e = s + 1;
+            while (e < slotted.n && memcmp(slotted.v[s].key, slotted.v[e].key, 33) == 0) e++;
+            size_t m = e - s;
+            if (m >= 2) {
+                lp_rivalry_claim *rc = palloc(m * sizeof(*rc));
+                lp_standing *rst = palloc0(m * sizeof(*rst));
+                size_t total_slot_entries = 0;
+                for (size_t k = 0; k < m; k++) {
+                    size_t ci = slotted.v[s + k].claim_idx;
+                    handled[ci] = 1;
+                    size_t cnt = entry_offs[ci + 1] - entry_offs[ci];
+                    rc[k] = (lp_rivalry_claim){
+                        .claim = ordered_claims[ci],
+                        .first = entry_offs[ci],
+                        .count = cnt,
+                        .side = slotted.v[s + k].side
+                    };
+                    total_slot_entries += cnt;
+                }
+                size_t *roffs = want_info ? palloc0((m + 1) * sizeof(*roffs)) : NULL;
+                lp_series_information *rinfo = (want_info && total_slot_entries)
+                    ? palloc(total_slot_entries * sizeof(*rinfo)) : NULL;
+                if (!lp_series_rivalry(&prior, slotted.v[s].mode, rc, m, all_entries, nentries,
+                                       rst, rinfo, total_slot_entries, roffs)) {
+                    int saved_errno = errno;
+                    ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+                                    errmsg("laplace_series: invalid or non-convergent slot rivalry"),
+                                    errdetail("errno=%d mode=%d claims=%zu entries=%zu",
+                                              saved_errno, (int)slotted.v[s].mode, m, total_slot_entries)));
+                }
+                for (size_t k = 0; k < m; k++) {
+                    size_t ci = slotted.v[s + k].claim_idx;
+                    size_t cnt = entry_offs[ci + 1] - entry_offs[ci];
+                    if (rst[k].matches > PG_INT64_MAX)
+                        ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+                                        errmsg("laplace_series: match count exceeds bigint")));
+                    if (cnt > 0) {
+                        standings_out[ci] = rst[k];
+                        if (present_out) present_out[ci] = true;
+                    }
+                    if (want_info) {
+                        size_t ilen = roffs[k + 1] - roffs[k];
+                        claim_info_first[ci] = all_info_at;
+                        claim_info_len[ci] = ilen;
+                        if (ilen > 0 && rinfo)
+                            memcpy(all_info + all_info_at, rinfo + roffs[k], ilen * sizeof(*all_info));
+                        all_info_at += ilen;
+                    }
+                }
+                if (rinfo) pfree(rinfo);
+                if (roffs) pfree(roffs);
+                pfree(rst);
+                pfree(rc);
+            }
+            s = e;
+        }
+    }
+    lp_vec_free(&slotted);
+
+    for (size_t i = 0; i < nclaims; i++) {
+        if (handled[i]) continue;
+        CHECK_FOR_INTERRUPTS();
+        size_t first = entry_offs[i];
+        size_t cnt = entry_offs[i + 1] - first;
+        if (!cnt) continue;
+        lp_standing standing = {0};
+        size_t written = 0;
+        bool ok = want_info
+            ? lp_series_evaluate(&prior, all_entries + first, cnt, &standing,
+                                 all_info + all_info_at, cnt, &written)
+            : lp_series(all_entries + first, cnt, &standing);
+        if (!ok || standing.matches > PG_INT64_MAX) {
+            int saved_errno = errno;
+            const lp_series_entry *e0 = all_entries + first;
+            ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+                            errmsg("laplace_series: invalid or non-convergent rooted series"),
+                            errdetail("errno=%d entries=%zu matches=%llu e0=(games=%llu wins=%.17g trust=%.17g wdev=%.17g opp=%.17g/%.17g)",
+                                      saved_errno, cnt, (unsigned long long)standing.matches,
+                                      (unsigned long long)e0->games, e0->wins, e0->trust,
+                                      e0->witness_deviation, e0->opponent.rating, e0->opponent.deviation)));
+        }
+        standings_out[i] = standing;
+        if (present_out) present_out[i] = true;
+        if (want_info) {
+            claim_info_first[i] = all_info_at;
+            claim_info_len[i] = written;
+            all_info_at += written;
+        }
+    }
+    pfree(handled);
+
+    if (want_info) {
+        lp_series_information *packed = MemoryContextAllocZero(alloc_ctx, (all_info_at ? all_info_at : 1) * sizeof(*packed));
+        size_t *offs = MemoryContextAllocZero(alloc_ctx, (nclaims + 1) * sizeof(*offs));
+        size_t cur = 0;
+        for (size_t i = 0; i < nclaims; i++) {
+            offs[i] = cur;
+            size_t len = claim_info_len[i];
+            if (len > 0)
+                memcpy(packed + cur, all_info + claim_info_first[i], len * sizeof(*packed));
+            cur += len;
+        }
+        offs[nclaims] = cur;
+        pfree(claim_info_len);
+        pfree(claim_info_first);
+        pfree(all_info);
+        *info_out = packed;
+        *info_offs_out = offs;
+    }
+}
+
+void lp_pg_attr_eval_series_ex(Oid pending_oid, Oid native_id, lp_idmap *claims, lp_idmap *tiers,
+                               PgRivalryEvalMode rmode, bool keep_only_requested,
+                               MemoryContext result_ctx, PgEvaluatedSeries *out)
+{
+    memset(out, 0, sizeof *out);
+    size_t req_count = lp_idmap_count(claims);
+    if (!req_count) return;
 
     MemoryContext caller = CurrentMemoryContext;
     MemoryContext context = AllocSetContextCreate(caller, "Native series batch", ALLOCSET_DEFAULT_SIZES);
@@ -223,13 +555,23 @@ static void eval_series(Oid pending_oid, Oid native_id, lp_idmap *claims, lp_idm
     MemoryContextCallback *cleanup = palloc(sizeof *cleanup);
     *cleanup = (MemoryContextCallback){ .func = lp_pg_attr_series_batch_free, .arg = batch };
     MemoryContextRegisterResetCallback(context, cleanup);
+
+    lp_idmap *req_only = NULL;
+    if (keep_only_requested && rmode == PG_RIVALRY_EXPAND) {
+        req_only = lp_idmap_new();
+        const lp_id *rkeys = lp_idmap_keys(claims);
+        for (size_t i = 0; i < req_count; i++) lp_idmap_put(req_only, &rkeys[i], NULL);
+    }
+
+    lp_idmap *claim_slots = (rmode != PG_RIVALRY_ISOLATED) ? lp_idmap_sized(sizeof(PgClaimSlotInfo)) : NULL;
+    lp_pg_attr_prepare_rivalry_slots(claims, tiers, true, rmode, claim_slots);
+    size_t count = lp_idmap_count(claims);
+
     batch->claims = claims;
     batch->witnesses = lp_idmap_sized(sizeof(PgSeriesWitness));
     batch->pending = lp_strmap_sized(1);
     batch->pairs = lp_strmap_sized(1);
     batch->trusts = lp_strmap_sized(sizeof(double));
-
-    verify_claim_set(claims, tiers);
 
     if (OidIsValid(pending_oid))
         scan_pending_for_claims(pending_oid, native_id, batch);
@@ -277,16 +619,18 @@ static void eval_series(Oid pending_oid, Oid native_id, lp_idmap *claims, lp_idm
 
     lp_sort(batch->observations.v, batch->observations.n, sizeof(PgSeriesObservation), pg_series_by_claim);
 
-    lp_id *ordered = MemoryContextAlloc(result_ctx, count * sizeof(lp_id));
-    lp_standing *standings = MemoryContextAllocZero(result_ctx, count * sizeof(lp_standing));
-    bool *present = MemoryContextAllocZero(result_ctx, count * sizeof(bool));
+    lp_id *ordered = palloc_extended(count * sizeof(lp_id), MCXT_ALLOC_HUGE);
+    lp_standing *standings = palloc_extended(count * sizeof(lp_standing), MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
+    bool *present = palloc_extended(count * sizeof(bool), MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
+    size_t *entry_offs = palloc_extended((count + 1) * sizeof(size_t), MCXT_ALLOC_HUGE);
     memcpy(ordered, lp_idmap_keys(batch->claims), count * sizeof(lp_id));
     lp_sort(ordered, count, sizeof(lp_id), lp_id_cmp);
 
+    batch->entries.n = 0;
     size_t at = 0;
     for (size_t i = 0; i < count; i++) {
         CHECK_FOR_INTERRUPTS();
-        batch->entries.n = 0;
+        entry_offs[i] = batch->entries.n;
         while (at < batch->observations.n && lp_id_eq(&batch->observations.v[at].claim, ordered + i)) {
             const PgSeriesObservation *o = batch->observations.v + at++;
             lp_id root = lp_pg_attr_series_root(batch, o->has_lineage ? o->lineage : o->witness);
@@ -296,37 +640,41 @@ static void eval_series(Oid pending_oid, Oid native_id, lp_idmap *claims, lp_idm
                 lp_pg_attr_series_invalid();
             lp_push(&batch->entries, entry);
         }
-        if (batch->entries.n) {
-            lp_standing standing = {0};
-            if (!lp_series(batch->entries.v, batch->entries.n, &standing) || standing.matches > PG_INT64_MAX) {
-                int saved_errno = errno;
-                const lp_series_entry *e0 = batch->entries.v;
-                ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-                                errmsg("laplace_series: invalid or non-convergent rooted series"),
-                                errdetail("errno=%d entries=%zu matches=%llu e0=(games=%llu wins=%.17g trust=%.17g wdev=%.17g opp=%.17g/%.17g)",
-                                          saved_errno, batch->entries.n, (unsigned long long)standing.matches,
-                                          (unsigned long long)e0->games, e0->wins, e0->trust,
-                                          e0->witness_deviation, e0->opponent.rating, e0->opponent.deviation)));
-            }
-            standings[i] = standing;
-            present[i] = true;
-        }
+    }
+    entry_offs[count] = batch->entries.n;
+
+    lp_pg_attr_solve_rivalry_groups(ordered, count, entry_offs, batch->entries.v, batch->entries.n,
+                                    claim_slots, standings, present, NULL, NULL, context);
+
+    size_t out_n = req_only ? req_count : count;
+    lp_id *out_claims = MemoryContextAlloc(result_ctx, (out_n ? out_n : 1) * sizeof(lp_id));
+    lp_standing *out_standings = MemoryContextAllocZero(result_ctx, (out_n ? out_n : 1) * sizeof(lp_standing));
+    bool *out_present = MemoryContextAllocZero(result_ctx, (out_n ? out_n : 1) * sizeof(bool));
+    size_t dst = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (req_only && lp_idmap_find(req_only, &ordered[i]) < 0) continue;
+        out_claims[dst] = ordered[i];
+        out_standings[dst] = standings[i];
+        out_present[dst] = present[i];
+        dst++;
     }
 
+    if (claim_slots) lp_idmap_free(claim_slots);
+    if (req_only) lp_idmap_free(req_only);
     batch->claims = NULL; /* Caller owns lifetime of claims map if separate */
     MemoryContextSwitchTo(caller);
     MemoryContextDelete(context);
 
-    out->claims = ordered;
-    out->standings = standings;
-    out->present = present;
-    out->count = count;
+    out->claims = out_claims;
+    out->standings = out_standings;
+    out->present = out_present;
+    out->count = dst;
 }
 
 void lp_pg_attr_eval_series_for_claims(Oid pending_oid, Oid native_id, lp_idmap *claims,
                                        MemoryContext result_ctx, PgEvaluatedSeries *out)
 {
-    eval_series(pending_oid, native_id, claims, NULL, result_ctx, out);
+    lp_pg_attr_eval_series_ex(pending_oid, native_id, claims, NULL, PG_RIVALRY_EXPAND, true, result_ctx, out);
 }
 
 PG_FUNCTION_INFO_V1(laplace_series_snapshot);
@@ -523,28 +871,65 @@ int64 lp_pg_attr_write_consensus_items(ConsensusWriteItem *items, size_t count, 
 
 int64 lp_pg_attr_attest_stage_core(Oid pending_oid, Oid native_id, lp_idmap *claims, uint16_t buckets)
 {
-    return lp_pg_attr_attest_tiered(pending_oid, native_id, claims, buckets, NULL);
+    return lp_pg_attr_attest_tiered_ex(pending_oid, native_id, claims, buckets, NULL, PG_RIVALRY_EXPAND);
 }
 
 int64 lp_pg_attr_attest_tiered(Oid pending_oid, Oid native_id, lp_idmap *claims, uint16_t buckets, lp_idmap *tiers)
 {
-    size_t total = lp_idmap_count(claims);
-    if (total == 0) return 0;
+    return lp_pg_attr_attest_tiered_ex(pending_oid, native_id, claims, buckets, tiers, PG_RIVALRY_EXPAND);
+}
+
+static void lock_new_claim_buckets(const lp_idmap *claims, uint8_t locked[256])
+{
+    uint8_t want[256] = {0};
+    size_t n = lp_idmap_count(claims);
+    const lp_id *ckeys = lp_idmap_keys(claims);
+    for (size_t i = 0; i < n; i++) {
+        uint8_t b = ckeys[i].b[0];
+        if (!locked[b]) want[b] = 1;
+    }
+    for (int b = 0; b < 256; b++) {
+        if (want[b]) {
+            DirectFunctionCall2(pg_advisory_xact_lock_int4, Int32GetDatum(1279348803), Int32GetDatum(b));
+            locked[b] = 1;
+        }
+    }
+}
+
+int64 lp_pg_attr_attest_tiered_ex(Oid pending_oid, Oid native_id, lp_idmap *claims, uint16_t buckets,
+                                  lp_idmap *tiers, PgRivalryEvalMode rmode)
+{
+    size_t initial_total = lp_idmap_count(claims);
+    if (initial_total == 0) return 0;
 
     (void)buckets;
-    uint8_t b0_seen[256] = {0};
-    const lp_id *ckeys = lp_idmap_keys(claims);
-    for (size_t i = 0; i < total; i++) b0_seen[ckeys[i].b[0]] = 1;
-    for (int b = 0; b < 256; b++)
-        if (b0_seen[b])
-            DirectFunctionCall2(pg_advisory_xact_lock_int4, Int32GetDatum(1279348803), Int32GetDatum(b));
+    uint8_t b0_locked[256] = {0};
+
+    /* When expanding rivalry slots on a single-wave batch, discover sibling claims
+     * before taking ascending 0..255 advisory locks and the evaluation snapshot. */
+    if (rmode == PG_RIVALRY_EXPAND && initial_total <= LP_PG_CONSENSUS_CHUNK_CLAIMS) {
+        PushActiveSnapshot(IsolationUsesXactSnapshot() ? GetTransactionSnapshot() : GetLatestSnapshot());
+        PG_TRY(); {
+            lp_idmap *pre_slots = lp_idmap_sized(sizeof(PgClaimSlotInfo));
+            lp_pg_attr_prepare_rivalry_slots(claims, tiers, true, PG_RIVALRY_EXPAND, pre_slots);
+            lp_idmap_free(pre_slots);
+        } PG_FINALLY(); {
+            PopActiveSnapshot();
+        } PG_END_TRY();
+    }
+
+    lock_new_claim_buckets(claims, b0_locked);
+    size_t total = lp_idmap_count(claims);
 
     int64 affected = 0;
-    PushActiveSnapshot(GetTransactionSnapshot());
+    PushActiveSnapshot(IsolationUsesXactSnapshot() ? GetTransactionSnapshot() : GetLatestSnapshot());
     PG_TRY(); {
         if (total <= LP_PG_CONSENSUS_CHUNK_CLAIMS) {
             PgEvaluatedSeries eval = {0};
-            eval_series(pending_oid, native_id, claims, tiers, CurrentMemoryContext, &eval);
+            lp_pg_attr_eval_series_ex(pending_oid, native_id, claims,
+                                      (total == initial_total) ? tiers : NULL,
+                                      rmode == PG_RIVALRY_EXPAND ? PG_RIVALRY_GROUP_ONLY : rmode,
+                                      false, CurrentMemoryContext, &eval);
             if (eval.count > 0) {
                 ConsensusWriteItem *items = palloc_extended(sizeof(*items) * eval.count, MCXT_ALLOC_HUGE);
                 for (size_t i = 0; i < eval.count; i++) {
@@ -565,6 +950,14 @@ int64 lp_pg_attr_attest_tiered(Oid pending_oid, Oid native_id, lp_idmap *claims,
         } else {
             /* Bound per-wave consensus evaluation and B-tree upsert memory on multi-million-claim
              * ingests while keeping each 64K-claim wave ordered by ID for sequential leaf access. */
+            if (rmode == PG_RIVALRY_EXPAND) {
+                for (int b = 0; b < 256; b++) {
+                    if (!b0_locked[b]) {
+                        DirectFunctionCall2(pg_advisory_xact_lock_int4, Int32GetDatum(1279348803), Int32GetDatum(b));
+                        b0_locked[b] = 1;
+                    }
+                }
+            }
             lp_id *sorted = palloc_extended(sizeof(lp_id) * total, MCXT_ALLOC_HUGE);
             memcpy(sorted, lp_idmap_keys(claims), sizeof(lp_id) * total);
             lp_sort(sorted, total, sizeof(lp_id), lp_id_cmp);
@@ -582,7 +975,9 @@ int64 lp_pg_attr_attest_tiered(Oid pending_oid, Oid native_id, lp_idmap *claims,
 
                     MemoryContextSwitchTo(chunk_ctx);
                     PgEvaluatedSeries eval = {0};
-                    eval_series(pending_oid, native_id, chunk_claims, tiers, chunk_ctx, &eval);
+                    lp_pg_attr_eval_series_ex(pending_oid, native_id, chunk_claims,
+                                              (rmode == PG_RIVALRY_EXPAND) ? NULL : tiers,
+                                              rmode, false, chunk_ctx, &eval);
                     lp_idmap_free(chunk_claims);
                     chunk_claims = NULL;
 
@@ -614,6 +1009,64 @@ int64 lp_pg_attr_attest_tiered(Oid pending_oid, Oid native_id, lp_idmap *claims,
     } PG_END_TRY();
 
     return affected;
+}
+
+/* Reconcile rivalry-slot claims staged in an UNLOGGED pending table (including
+ * partitioned stage.lp_pending_*) after parallel bucket attestation waves commit. */
+PG_FUNCTION_INFO_V1(laplace_attest_rivalry_stage);
+Datum laplace_attest_rivalry_stage(PG_FUNCTION_ARGS)
+{
+    if (PG_ARGISNULL(0))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("laplace_attest_rivalry_stage requires an UNLOGGED pending stage table")));
+    Oid pending_oid = PG_GETARG_OID(0);
+    lp_pg_attr_require_stage_kind_ex(pending_oid, true, true,
+                                     "laplace_attest_rivalry_stage requires an UNLOGGED pending stage table");
+    lp_pg_attr_require_rel_priv(pending_oid, ACL_SELECT);
+
+    Oid physicality = lp_pg_relation("physicality");
+    Oid native_id = get_atttype(physicality, get_attnum(physicality, "entity"));
+
+    lp_idmap *staged = lp_idmap_new();
+    Relation pending_rel = table_open(pending_oid, AccessShareLock);
+    if (pending_rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE) {
+        PartitionDesc pdesc = RelationGetPartitionDesc(pending_rel, true);
+        int nparts = pdesc ? pdesc->nparts : 0;
+        Oid *leaf_oids = nparts > 0 ? palloc(sizeof(Oid) * (size_t)nparts) : NULL;
+        for (int p = 0; p < nparts; p++) leaf_oids[p] = pdesc->oids[p];
+        table_close(pending_rel, NoLock);
+        for (int p = 0; p < nparts; p++)
+            lp_pg_attr_collect_stage_claims(leaf_oids[p], native_id, staged, NULL);
+        if (leaf_oids) pfree(leaf_oids);
+    } else {
+        table_close(pending_rel, NoLock);
+        lp_pg_attr_collect_stage_claims(pending_oid, native_id, staged, NULL);
+    }
+
+    int64 affected = 0;
+    if (lp_idmap_count(staged) > 0) {
+        lp_idmap *slot_claims = lp_idmap_sized(sizeof(PgClaimSlotInfo));
+        lp_pg_attr_prepare_rivalry_slots(staged, NULL, false, PG_RIVALRY_GROUP_ONLY, slot_claims);
+        lp_idmap_free(staged);
+        staged = NULL;
+
+        if (lp_idmap_count(slot_claims) > 0) {
+            lp_idmap *rivalry_only = lp_idmap_new();
+            size_t ns = lp_idmap_count(slot_claims);
+            for (size_t i = 0; i < ns; i++)
+                lp_idmap_put(rivalry_only, lp_idmap_key(slot_claims, i), NULL);
+            lp_idmap_free(slot_claims);
+            slot_claims = NULL;
+            affected = lp_pg_attr_attest_tiered_ex(InvalidOid, native_id, rivalry_only, 0xFFFFu,
+                                                   NULL, PG_RIVALRY_EXPAND);
+            lp_idmap_free(rivalry_only);
+        } else {
+            lp_idmap_free(slot_claims);
+        }
+    } else {
+        lp_idmap_free(staged);
+    }
+    PG_RETURN_INT64(affected);
 }
 
 PG_FUNCTION_INFO_V1(laplace_attest_stage);

@@ -325,16 +325,42 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
                                          lp_pg_q_claim_hit, &dcol);
             }
 
-            QClaimCollect xcol = { .id_member=id_member };
+            PgRoutes *xroutes = is_describe ? lp_pg_routes_optional() : NULL;
+            QClaimCollect xcol = {
+                .id_member = id_member,
+                .routes = xroutes,
+                .hw = lp_pg_highway(),
+                .anchors = &topic,
+                .filter_structural = true
+            };
+            lp_idmap *xpack = is_describe ? lp_idmap_new() : NULL;
+            lp_idmap *xfeat = is_describe ? lp_idmap_new() : NULL;
             if (is_describe) {
-                lp_pg_claims_each_direct(&topic, 1, -1, claim_bits, NULL, 0, 1, NULL, 0, 0, NULL, 0, lp_pg_q_claim_hit, &xcol);
+                lp_id *xrefuse = NULL;
+                int nxrefuse = xroutes ? lp_pg_route_refusals(xroutes, &xrefuse) : 0;
+                lp_pg_claims_each_direct(&topic, 1, -1, claim_bits, xrefuse, nxrefuse, 1, NULL, 0, 0, NULL, 0, lp_pg_q_claim_hit, &xcol);
+                if (xrefuse) pfree(xrefuse);
+                if (xroutes) lp_pg_routes_resolve(xroutes);
+                if (xcol.rows.n > 0) {
+                    lp_idmap *tchk = lp_idmap_new();
+                    for (size_t i = 0; i < xcol.rows.n; i++) {
+                        if (xcol.rows.v[i].nparts >= 3 && lp_pg_internal_head(xroutes, &xcol.rows.v[i].rel)) continue;
+                        lp_idmap_put(tchk, &xcol.rows.v[i].obj, NULL);
+                    }
+                    lp_pg_classify_claim_targets(xcol.hw, lp_idmap_keys(tchk), lp_idmap_count(tchk), xpack, xfeat);
+                    lp_idmap_free(tchk);
+                }
             }
 
             lp_idmap *req = lp_idmap_new();
             for (size_t i = 0; i < dcol.rows.n; i++) lp_idmap_put(req, &dcol.rows.v[i].obj, NULL);
             for (size_t i = 0; i < xcol.rows.n; i++) {
-                lp_idmap_put(req, &xcol.rows.v[i].rel, NULL);
-                lp_idmap_put(req, &xcol.rows.v[i].obj, NULL);
+                const QClaimRow *cr = &xcol.rows.v[i];
+                if (cr->nparts >= 3 && lp_pg_internal_head(xroutes, &cr->rel)) continue;
+                if (xpack && lp_idmap_find(xpack, &cr->obj) >= 0) continue;
+                if (cr->nparts == 2 && xfeat && lp_idmap_find(xfeat, &cr->obj) >= 0) continue;
+                lp_idmap_put(req, &cr->rel, NULL);
+                lp_idmap_put(req, &cr->obj, NULL);
             }
             lp_pg_q_resolve_labels_with_ili(lp_idmap_keys(req), lp_idmap_count(req), lang_str, lang_len, 0, qctx, lmap, ili_map);
             lp_idmap_free(req);
@@ -354,11 +380,12 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
 
             for (size_t i = 0; i < xcol.rows.n; i++) {
                 const QClaimRow *cr = &xcol.rows.v[i];
+                if (cr->nparts >= 3 && lp_pg_internal_head(xroutes, &cr->rel)) continue;
+                if (xpack && lp_idmap_find(xpack, &cr->obj) >= 0) continue;
+                if (cr->nparts == 2 && xfeat && lp_idmap_find(xfeat, &cr->obj) >= 0) continue;
                 char rhx[33], ohx[33]; int rlen = 0, olen = 0;
                 const char *rlbl = lp_pg_q_best_label(&cr->rel, lmap, NULL, rhx, &rlen);
                 const char *olbl = lp_pg_q_best_label(&cr->obj, lmap, ili_map, ohx, &olen);
-                if (cr->nparts >= 3 && lp_pg_q_is_meta_rel(rlbl, rlen)) continue;
-                if (olen >= 8 && strncmp(olbl, "I hold \"", 8) == 0) continue;
                 StringInfoData sb;
                 MemoryContext old = MemoryContextSwitchTo(qctx);
                 initStringInfo(&sb);
@@ -371,6 +398,9 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
                 QReplyCand rc = { sb.data, sb.len, cr->conf, cr->matches, lp_pg_q_ctx_score(ctx_boost, &cr->obj), 0, 0.0 };
                 lp_push(&replies, rc);
             }
+            if (xpack) lp_idmap_free(xpack);
+            if (xfeat) lp_idmap_free(xfeat);
+            if (xroutes) lp_pg_routes_free(xroutes);
 
             lp_vec_free(&xcol.rows);
             lp_vec_free(&dcol.rows);

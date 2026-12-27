@@ -8,27 +8,6 @@ static const char *const Q_SENSE_RELS[] = {
     "reference"
 };
 
-static const char *const Q_META_RELS[] = {
-    "upos", "xpos", "lexfile", "deprel",
-    "part of speech", "part_of_speech", "part of speech annotation",
-    "grammatical property category", "variety of language",
-    "HAS_SENSE_FREQUENCY", "HAS SENSE FREQUENCY", "sense_key", "sense key", "I hold",
-    "pronunciation", "pronunciation of a form", "identifies",
-    "syntactic behaviour", "type", "identifier vocabulary", "CLDR short name of sequence"
-};
-
-bool lp_pg_q_is_meta_rel(const char *s, int len)
-{
-    if (!s || len <= 0) return true;
-    if (len >= 21 && pg_strncasecmp(s, "type of pointer that ", 21) == 0) return true;
-    for (size_t i = 0; i < lengthof(Q_META_RELS); i++) {
-        size_t mlen = strlen(Q_META_RELS[i]);
-        if ((size_t)len == mlen && pg_strncasecmp(s, Q_META_RELS[i], mlen) == 0)
-            return true;
-    }
-    return false;
-}
-
 lp_id *lp_pg_q_parse_bytea_ids(ArrayType *arr, int *out_n, const char *fn)
 {
     lp_id *ids = lp_pg_parse_bytea_ids(arr, out_n, fn, true, true);
@@ -103,7 +82,16 @@ void lp_pg_q_claim_hit(const PgClaimHit *hit, void *ctx)
         .matches = hit->matches > 0 ? hit->matches : 1,
         .src_idx = (int)hit->i - 1
     };
-    if (c->routes)
+    if (c->filter_structural) {
+        if (lp_pg_is_structural_claim(c->routes, c->hw, &claim, hit->mask, g.p)) {
+            geo_free(&g);
+            return;
+        }
+        if (claim.arity >= 3 && claim.has_relation)
+            lp_pg_routes_queue_predicate(c->routes, &claim.rel);
+        r.conf *= lp_pg_claim_priority_weight(c->routes, c->hw, &claim);
+    }
+    if (c->routes && c->anchors)
         r.local=lp_pg_local_step(c->routes,&claim,hit->mask,g.p,lp_id_eq(&claim.subj,c->anchors+r.src_idx));
     geo_free(&g);
     lp_push(&c->rows, r);

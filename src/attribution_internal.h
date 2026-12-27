@@ -147,14 +147,39 @@ bool lp_pg_attr_writer_delete_tid(PgRelWriter *w, ItemPointer tid);
 #define LP_PG_SEARCH_ARRAY_CHUNK 65536u
 #define LP_PG_CONSENSUS_CHUNK_CLAIMS 65536u
 
+typedef enum {
+    PG_RIVALRY_ISOLATED   = 0,
+    PG_RIVALRY_GROUP_ONLY = 1,
+    PG_RIVALRY_EXPAND     = 2
+} PgRivalryEvalMode;
+
+typedef struct {
+    int32 mode;
+    uint32 side;
+    uint8_t key[33]; /* [tag (1B), idA (16B), idB (16B)] */
+} PgClaimSlotInfo;
+
+void lp_pg_attr_prepare_rivalry_slots(lp_idmap *claims, lp_idmap *tiers, bool verify,
+                                      PgRivalryEvalMode rmode, lp_idmap *out_claim_slots);
+void lp_pg_attr_solve_rivalry_groups(const lp_id *ordered_claims, size_t nclaims,
+                                     const size_t *entry_offs, const lp_series_entry *all_entries, size_t nentries,
+                                     lp_idmap *claim_slots, lp_standing *standings_out, bool *present_out,
+                                     lp_series_information **info_out, size_t **info_offs_out,
+                                     MemoryContext alloc_ctx);
+
 void lp_pg_attr_collect_stage_claims_masked(Oid relid, Oid native_id, uint16_t bucket_mask, uint16_t sub_mask,
                                             lp_idmap *claims, uint16_t *buckets_out);
 void lp_pg_attr_collect_stage_claims(Oid relid, Oid native_id, lp_idmap *claims, uint16_t *buckets_out);
+void lp_pg_attr_eval_series_ex(Oid pending_oid, Oid native_id, lp_idmap *claims, lp_idmap *tiers,
+                               PgRivalryEvalMode rmode, bool keep_only_requested,
+                               MemoryContext result_ctx, PgEvaluatedSeries *out);
 void lp_pg_attr_eval_series_for_claims(Oid pending_oid, Oid native_id, lp_idmap *claims,
                                        MemoryContext result_ctx, PgEvaluatedSeries *out);
 int64 lp_pg_attr_write_consensus_items(ConsensusWriteItem *items, size_t count, Oid native_id);
 int64 lp_pg_attr_attest_stage_core(Oid pending_oid, Oid native_id, lp_idmap *claims, uint16_t buckets);
 int64 lp_pg_attr_attest_tiered(Oid pending_oid, Oid native_id, lp_idmap *claims, uint16_t buckets, lp_idmap *tiers);
+int64 lp_pg_attr_attest_tiered_ex(Oid pending_oid, Oid native_id, lp_idmap *claims, uint16_t buckets,
+                                  lp_idmap *tiers, PgRivalryEvalMode rmode);
 int64 lp_pg_attr_accumulate_series_core(Oid pending_oid, Oid delta_oid, Oid affected_oid, const char *caller_name);
 
 /* Witness registration & slot writers defined in attribution_witness.c */

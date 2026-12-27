@@ -442,6 +442,7 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
                 tbm_end_iterate(&heap->st.rs_tbmiterator);table_endscan(heap);
                 tbm_free(bitmap);bitmap=tbm_create(bm_mem,NULL);
             }
+            lp_pg_record_scan_counters((uint64)bitmap_scans, nominated, visited, exact, lossy);
             if(profiling){
                 INSTR_TIME_SET_CURRENT(finished);
                 INSTR_TIME_SUBTRACT(finished,acquired);

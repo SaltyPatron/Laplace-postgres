@@ -311,6 +311,10 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_stage_publish_attestations(pendin
     LANGUAGE c VOLATILE
     AS 'MODULE_PATHNAME', 'laplace_stage_publish_attestations';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_attest_rivalry_stage(pending regclass) RETURNS bigint
+    LANGUAGE c VOLATILE
+    AS 'MODULE_PATHNAME', 'laplace_attest_rivalry_stage';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_present_ids_tier(ids @extschema@.blake3[], target_tier smallint,
     OUT id @extschema@.blake3, OUT ordinal bigint) RETURNS SETOF record
     LANGUAGE c STABLE STRICT SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
@@ -1496,3 +1500,13 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_witness_role_diff(
     OUT mask_b bigint) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 256 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_witness_role_diff';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_scan_counters(
+    reset boolean DEFAULT false,
+    OUT gin_scans bigint,
+    OUT postings_nominated bigint,
+    OUT heap_visited bigint,
+    OUT exact_pages bigint,
+    OUT lossy_pages bigint) RETURNS record
+    LANGUAGE c VOLATILE PARALLEL UNSAFE
+    AS 'MODULE_PATHNAME', 'laplace_scan_counters';

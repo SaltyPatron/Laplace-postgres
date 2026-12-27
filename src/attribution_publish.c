@@ -577,7 +577,8 @@ Datum laplace_stage_publish_attestations(PG_FUNCTION_ARGS)
     int64 consensus_rows = 0;
     if (derive_affected) {
         if (derived_claims && lp_idmap_count(derived_claims) > 0)
-            consensus_rows = lp_pg_attr_attest_tiered(InvalidOid, native_id, derived_claims, derived_buckets, derived_claims);
+            consensus_rows = lp_pg_attr_attest_tiered_ex(InvalidOid, native_id, derived_claims, derived_buckets,
+                                                         derived_claims, ranged ? PG_RIVALRY_ISOLATED : PG_RIVALRY_EXPAND);
         if (derived_claims) lp_idmap_free(derived_claims);
     } else if (OidIsValid(affected_oid) && bucket_mask != 0 && sub_mask != 0) {
         lp_idmap *claims = lp_idmap_new();

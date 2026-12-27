@@ -26,14 +26,41 @@ const lp_layout *lp_pg_flags(void);
 const lp_highway *lp_pg_highway(void);
 typedef struct PgRoutes PgRoutes;
 PgRoutes *lp_pg_routes(void);
+PgRoutes *lp_pg_routes_optional(void);
 void lp_pg_routes_free(PgRoutes *routes);
 void lp_pg_routes_resolve(PgRoutes *routes);
+void lp_pg_routes_queue_predicate(PgRoutes *routes,const lp_id *rel);
 int lp_pg_route_refusals(const PgRoutes *routes,lp_id **ids);
 bool lp_pg_route_lateral(const PgRoutes *routes,const lp_id *id);
 bool lp_pg_layout_id(const lp_tier0_record *t0,const lp_layout *flags,const lp_id *id);
 bool lp_pg_internal_head(const PgRoutes *routes,const lp_id *id);
 bool lp_pg_local_step(PgRoutes *routes, const lp_claim_parts *claim,
                       lp_mask mask, lp_path path, bool outbound);
+bool lp_pg_path_is_packaging(lp_path path);
+bool lp_pg_is_structural_claim(PgRoutes *routes, const lp_highway *hw,
+                               const lp_claim_parts *claim, lp_mask mask, lp_path path);
+int32 lp_pg_rivalry_slot_mode(const PgRoutes *routes, const lp_highway *hw,
+                              const lp_claim_parts *claim);
+bool lp_pg_rivalry_slot_classify(const PgRoutes *routes, const lp_highway *hw,
+                                 const lp_claim_parts *claim,
+                                 int32 *mode_out, uint8 *key_out, uint32 *side_out,
+                                 lp_id *probe_id_out, int16 *probe_endpoint_out);
+double lp_pg_route_weight(const PgRoutes *routes, const lp_id *rel);
+double lp_pg_claim_priority_weight(const PgRoutes *routes, const lp_highway *hw,
+                                   const lp_claim_parts *claim);
+void lp_pg_classify_claim_targets(const lp_highway *hw, const lp_id *ids, size_t count,
+                                  lp_idmap *packaging_out, lp_idmap *feat_tuple_out);
+
+typedef struct {
+    uint64 gin_scans;
+    uint64 postings_nominated;
+    uint64 heap_visited;
+    uint64 exact_pages;
+    uint64 lossy_pages;
+} PgScanCounters;
+void lp_pg_record_scan_counters(uint64 gin_scans, uint64 nominated, uint64 visited,
+                                uint64 exact_pages, uint64 lossy_pages);
+PgScanCounters lp_pg_get_scan_counters(bool reset);
 /* The chess perf-cache laplace.chess names; required: an error rather than NULL when none is configured or there. */
 const lp_perfcache *lp_pg_chess(bool required);
 /* Typed mask accessors: entity.mask is pass-by-value bigint (64-bit),

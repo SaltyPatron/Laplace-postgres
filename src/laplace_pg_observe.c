@@ -879,3 +879,43 @@ Datum laplace_entity_tier_count(PG_FUNCTION_ARGS)
     }
     PG_RETURN_INT64(total);
 }
+
+static PgScanCounters lp_backend_scan_counters = { 0, 0, 0, 0, 0 };
+
+void lp_pg_record_scan_counters(uint64 gin_scans, uint64 nominated, uint64 visited,
+                                uint64 exact_pages, uint64 lossy_pages)
+{
+    lp_backend_scan_counters.gin_scans += gin_scans;
+    lp_backend_scan_counters.postings_nominated += nominated;
+    lp_backend_scan_counters.heap_visited += visited;
+    lp_backend_scan_counters.exact_pages += exact_pages;
+    lp_backend_scan_counters.lossy_pages += lossy_pages;
+}
+
+PgScanCounters lp_pg_get_scan_counters(bool reset)
+{
+    PgScanCounters snap = lp_backend_scan_counters;
+    if (reset) memset(&lp_backend_scan_counters, 0, sizeof(lp_backend_scan_counters));
+    return snap;
+}
+
+PG_FUNCTION_INFO_V1(laplace_scan_counters);
+Datum laplace_scan_counters(PG_FUNCTION_ARGS)
+{
+    bool reset = (PG_NARGS() > 0 && !PG_ARGISNULL(0)) ? PG_GETARG_BOOL(0) : false;
+    PgScanCounters snap = lp_pg_get_scan_counters(reset);
+    TupleDesc td;
+    if (get_call_result_type(fcinfo, NULL, &td) != TYPEFUNC_COMPOSITE)
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                        errmsg("laplace_scan_counters requires composite result context")));
+    BlessTupleDesc(td);
+    Datum vals[5] = {
+        Int64GetDatum((int64)snap.gin_scans),
+        Int64GetDatum((int64)snap.postings_nominated),
+        Int64GetDatum((int64)snap.heap_visited),
+        Int64GetDatum((int64)snap.exact_pages),
+        Int64GetDatum((int64)snap.lossy_pages)
+    };
+    bool nulls[5] = { false, false, false, false, false };
+    PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(td, vals, nulls)));
+}

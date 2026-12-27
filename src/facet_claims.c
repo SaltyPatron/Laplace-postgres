@@ -3,33 +3,20 @@
 
 /* ---------------------------------------------------------------- 5. laplace_entity_claims & laplace_claim_testimony_labeled */
 
-static bool is_grammar_meta_rel(const char *s)
-{
-    if (!s || !*s) return true;
-    static const char *const skip[] = {
-        "upos", "xpos", "lexfile", "deprel",
-        "part of speech", "part_of_speech", "part of speech annotation",
-        "grammatical property category", "variety of language",
-        "HAS_SENSE_FREQUENCY", "HAS SENSE FREQUENCY",
-        "sense_key", "sense key", "I hold"
-    };
-    for (size_t i = 0; i < lengthof(skip); i++) {
-        if (pg_strcasecmp(s, skip[i]) == 0) return true;
-    }
-    if (pg_strncasecmp(s, "type of pointer that lemma", 26) == 0) return true;
-    return false;
-}
-
 typedef struct {
     int64 ord;
     lp_id claim, subj, rel, obj;
     uint32 nparts;
-    double rating, deviation, confidence;
+    lp_mask mask;
+    double rating, deviation, confidence, priority;
     int64 matches;
 } ParsedClaimRow;
 
 typedef struct {
     lp_id id_member;
+    PgRoutes *routes;
+    const lp_highway *hw;
+    bool filter_meta;
     lp_vec(ParsedClaimRow) rows;
 } ParsedClaimCollect;
 
@@ -39,9 +26,20 @@ static void parsed_claim_hit(const PgClaimHit *hit, void *ctx)
     if (!hit->path) return;
     Geo g = geo_of(hit->path);
     lp_claim_parts claim;
-    bool decoded=lp_claim_decode(g.p,&claim);
+    bool decoded = lp_claim_decode(g.p, &claim);
+    if (!decoded) {
+        geo_free(&g);
+        return;
+    }
+    if (c->filter_meta) {
+        if (lp_pg_is_structural_claim(c->routes, c->hw, &claim, hit->mask, g.p)) {
+            geo_free(&g);
+            return;
+        }
+        if (claim.arity >= 3 && claim.has_relation)
+            lp_pg_routes_queue_predicate(c->routes, &claim.rel);
+    }
     geo_free(&g);
-    if (!decoded) return;
     ParsedClaimRow r = { 0 };
     r.ord = hit->i;
     r.claim = hit->entity;
@@ -49,11 +47,14 @@ static void parsed_claim_hit(const PgClaimHit *hit, void *ctx)
     r.rel = claim.has_relation ? claim.rel : c->id_member;
     r.obj = claim.obj;
     r.nparts = claim.arity;
+    r.mask = hit->mask;
     r.rating = hit->rating;
     r.deviation = hit->deviation;
     {
         lp_rating pr_tmp = { hit->rating, hit->deviation, hit->volatility };
         r.confidence = lp_confidence(&pr_tmp, 2.0);
+        r.priority = r.confidence * (c->filter_meta
+            ? lp_pg_claim_priority_weight(c->routes, c->hw, &claim) : 1.0);
     }
     r.matches = hit->matches;
     lp_push(&c->rows, r);
@@ -63,6 +64,7 @@ static int cmp_parsed_claim_desc(const void *a, const void *b)
 {
     const ParsedClaimRow *x = (const ParsedClaimRow *)a, *y = (const ParsedClaimRow *)b;
     if (x->ord != y->ord) return x->ord < y->ord ? -1 : 1;
+    if (x->priority != y->priority) return x->priority > y->priority ? -1 : 1;
     if (x->confidence != y->confidence) return x->confidence > y->confidence ? -1 : 1;
     if (x->matches != y->matches) return x->matches > y->matches ? -1 : 1;
     return memcmp(x->claim.b, y->claim.b, sizeof(lp_id));
@@ -90,31 +92,49 @@ Datum laplace_entity_claims(PG_FUNCTION_ARGS)
     if (lim == 0) { pfree(ids); PG_RETURN_NULL(); }
 
     MemoryContext cctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_entity_claims", ALLOCSET_DEFAULT_SIZES);
-    ParsedClaimCollect col = { { { 0 } }, { 0 } };
+    PgRoutes *routes = filter_meta ? lp_pg_routes_optional() : NULL;
+    ParsedClaimCollect col = {
+        .id_member = { { 0 } },
+        .routes = routes,
+        .hw = lp_pg_highway(),
+        .filter_meta = filter_meta,
+        .rows = { 0 }
+    };
     lp_text_id(lp_pg_text_context(), "member", 6, &col.id_member);
     lp_idmap *lmap = lp_idmap_sized(sizeof(PgLabelEntry));
     lp_idmap *wmap = lp_idmap_sized(sizeof(PgWitnessNameEntry));
 
     PG_TRY();
     {
-        /* Metadata filtering and matches tie-breaking follow the probe. */
+        lp_id *refuse_ids = NULL;
+        int nrefuse = (filter_meta && routes) ? lp_pg_route_refusals(routes, &refuse_ids) : 0;
         lp_pg_claims_each_direct(ids, n_ids, -1, lp_pg_kind_mask(LP_KIND_CLAIM),
-                                 NULL, 0, direction, NULL, 0, 0, NULL, 0,
+                                 refuse_ids, nrefuse, direction, NULL, 0, 0, NULL, 0,
                                  parsed_claim_hit, &col);
+        if (refuse_ids) pfree(refuse_ids);
+
         if (col.rows.n > 0) {
+            if (filter_meta && routes)
+                lp_pg_routes_resolve(routes);
             if (col.rows.n > 1)
                 lp_sort(col.rows.v, col.rows.n, sizeof(ParsedClaimRow), cmp_parsed_claim_desc);
 
-            lp_idmap *req = lp_idmap_new();
-            for (size_t i = 0; i < col.rows.n; i++) {
-                lp_idmap_put(req, &col.rows.v[i].subj, NULL);
-                lp_idmap_put(req, &col.rows.v[i].rel, NULL);
-                lp_idmap_put(req, &col.rows.v[i].obj, NULL);
+            lp_idmap *packaging = filter_meta ? lp_idmap_new() : NULL;
+            lp_idmap *feat_tuples = filter_meta ? lp_idmap_new() : NULL;
+            if (filter_meta) {
+                lp_idmap *tchk = lp_idmap_new();
+                for (size_t i = 0; i < col.rows.n; i++) {
+                    const ParsedClaimRow *r = &col.rows.v[i];
+                    if (r->nparts >= 3 && lp_pg_internal_head(routes, &r->rel)) continue;
+                    lp_idmap_put(tchk, &r->subj, NULL);
+                    lp_idmap_put(tchk, &r->obj, NULL);
+                }
+                lp_pg_classify_claim_targets(col.hw, lp_idmap_keys(tchk), lp_idmap_count(tchk),
+                                             packaging, feat_tuples);
+                lp_idmap_free(tchk);
             }
-            lp_pg_realize_labels_map(lp_idmap_keys(req), lp_idmap_count(req), max_text, false, cctx, lmap);
-            lp_idmap_free(req);
 
-            /* Filter & limit per input ordinal (unbounded when lim < 0) */
+            /* Role/bank filter & per-ordinal limit BEFORE label realization. */
             lp_vec(ParsedClaimRow) kept = { 0 };
             int32 *per_ord = (int32 *)palloc0(sizeof(int32) * (Size)(n_ids + 1));
             for (size_t i = 0; i < col.rows.n; i++) {
@@ -122,17 +142,27 @@ Datum laplace_entity_claims(PG_FUNCTION_ARGS)
                 if (r->ord < 1 || r->ord > n_ids) continue;
                 if (!unbounded && per_ord[r->ord] >= lim) continue;
                 if (filter_meta) {
-                    const PgLabelEntry *rl = (const PgLabelEntry *)lp_idmap_lookup(lmap, &r->rel);
-                    const PgLabelEntry *ol = (const PgLabelEntry *)lp_idmap_lookup(lmap, &r->obj);
-                    const PgLabelEntry *sl = (const PgLabelEntry *)lp_idmap_lookup(lmap, &r->subj);
-                    if (r->nparts >= 3 && rl && is_grammar_meta_rel(rl->text)) continue;
-                    if (ol && ol->text && strncmp(ol->text, "I hold \"", 8) == 0) continue;
-                    if (sl && sl->text && strncmp(sl->text, "I hold \"", 8) == 0) continue;
+                    if (r->nparts >= 3 && lp_pg_internal_head(routes, &r->rel)) continue;
+                    if (lp_idmap_find(packaging, &r->subj) >= 0 || lp_idmap_find(packaging, &r->obj) >= 0) continue;
+                    if (r->nparts == 2 && lp_idmap_find(feat_tuples, &r->obj) >= 0) continue;
                 }
                 per_ord[r->ord]++;
                 lp_push(&kept, *r);
             }
             pfree(per_ord);
+            if (packaging) lp_idmap_free(packaging);
+            if (feat_tuples) lp_idmap_free(feat_tuples);
+
+            if (kept.n > 0) {
+                lp_idmap *req = lp_idmap_new();
+                for (size_t i = 0; i < kept.n; i++) {
+                    lp_idmap_put(req, &kept.v[i].subj, NULL);
+                    lp_idmap_put(req, &kept.v[i].rel, NULL);
+                    lp_idmap_put(req, &kept.v[i].obj, NULL);
+                }
+                lp_pg_realize_labels_map(lp_idmap_keys(req), lp_idmap_count(req), max_text, false, cctx, lmap);
+                lp_idmap_free(req);
+            }
 
             lp_idmap *src_csv_map = lp_idmap_sized(sizeof(char *));
             lp_idmap *wit_cnt_map = lp_idmap_sized(sizeof(int64));
@@ -233,6 +263,7 @@ Datum laplace_entity_claims(PG_FUNCTION_ARGS)
     }
     PG_FINALLY();
     {
+        if (routes) lp_pg_routes_free(routes);
         lp_idmap_free(wmap);
         lp_idmap_free(lmap);
         lp_vec_free(&col.rows);
@@ -287,7 +318,8 @@ Datum laplace_claim_testimony_labeled(PG_FUNCTION_ARGS)
     if (lim == 0) { pfree(ids); PG_RETURN_NULL(); }
 
     MemoryContext tctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_claim_testimony_labeled", ALLOCSET_DEFAULT_SIZES);
-    ParsedClaimCollect col = { { { 0 } }, { 0 } };
+    ParsedClaimCollect col;
+    memset(&col, 0, sizeof col);
     lp_text_id(lp_pg_text_context(), "member", 6, &col.id_member);
     lp_idmap *claim_meta = lp_idmap_sized(sizeof(size_t));
     lp_idmap *inputs=lp_idmap_new();

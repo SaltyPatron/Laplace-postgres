@@ -189,8 +189,14 @@ static int pg_information_order(const void *a,const void *b)
     return lp_id_cmp(a,&((const lp_series_information *)b)->dependence_root);
 }
 
+static int pg_attr_row_by_claim(const void *a, const void *b)
+{
+    return memcmp(((const PgAttrRow *)a)->claim.b, ((const PgAttrRow *)b)->claim.b, sizeof(lp_id));
+}
+
 static void compute_attribution_rows(const lp_id *claims,int n,Oid idarr,const lp_idmap *scope,PgAttrRows *out,PgSolvedStandings *solved)
 {
+    if (n <= 0 || !claims) return;
     MemoryContext caller=CurrentMemoryContext;
     MemoryContext context=AllocSetContextCreate(caller,"Native source attribution",ALLOCSET_DEFAULT_SIZES);
     MemoryContextSwitchTo(context);
@@ -198,50 +204,97 @@ static void compute_attribution_rows(const lp_id *claims,int n,Oid idarr,const l
     *cleanup=(MemoryContextCallback){.func=lp_pg_attr_series_batch_free,.arg=batch};
     MemoryContextRegisterResetCallback(context,cleanup);
     batch->witnesses=lp_idmap_sized(sizeof(PgSeriesWitness));
-    lp_pg_read_claim_evidence(claims,n,idarr,0,scope,&batch->historical,batch->witnesses);
+
+    lp_idmap *req_map = lp_idmap_new();
+    lp_idmap *eval_claims = lp_idmap_new();
+    for (int i = 0; i < n; i++) {
+        lp_idmap_put(req_map, &claims[i], NULL);
+        lp_idmap_put(eval_claims, &claims[i], NULL);
+    }
+    lp_idmap *claim_slots = lp_idmap_sized(sizeof(PgClaimSlotInfo));
+    lp_pg_attr_prepare_rivalry_slots(eval_claims, NULL, false, PG_RIVALRY_EXPAND, claim_slots);
+
+    lp_pg_read_claim_evidence(lp_idmap_keys(eval_claims), (int)lp_idmap_count(eval_claims),
+                              idarr, 0, scope, &batch->historical, batch->witnesses);
     PgAttrRows *rows=&batch->historical;size_t kept=0;
     for(size_t i=0;i<rows->n;i++)if(rows->v[i].witness&&(!scope||lp_idmap_find(scope,&rows->v[i].trunk)>=0))
         rows->v[kept++]=rows->v[i];
     rows->n=kept;
+    if (rows->n > 1)
+        lp_sort(rows->v, rows->n, sizeof(PgAttrRow), pg_attr_row_by_claim);
     lp_pg_attr_ancestors(batch);
-    for(size_t i=0;i<rows->n;){
-        CHECK_FOR_INTERRUPTS();size_t j=i+1;
-        while(j<rows->n&&lp_id_eq(&rows->v[i].claim,&rows->v[j].claim))j++;
-        batch->entries.n=0;
-        for(size_t k=i;k<j;k++){
-            const PgAttrRow *r=rows->v+k;const PgSeriesWitness *w=lp_idmap_lookup(batch->witnesses,&r->trunk);
-            double trust=r->has_dependence?r->trust:w->trust;
-            lp_id root=lp_pg_attr_series_root(batch,r->has_dependence?r->dependence:w->has_lineage?w->lineage:r->trunk);
-            lp_series_entry entry;                            /* the one law for an attestation row (lp_series_attested) */
-            if(!lp_series_attested(root,r->games,r->score,trust,&entry))lp_pg_attr_series_invalid();
-            lp_push(&batch->entries,entry);
+
+    size_t neval = lp_idmap_count(eval_claims);
+    lp_id *ordered = palloc_extended(neval * sizeof(lp_id), MCXT_ALLOC_HUGE);
+    memcpy(ordered, lp_idmap_keys(eval_claims), neval * sizeof(lp_id));
+    lp_sort(ordered, neval, sizeof(lp_id), lp_id_cmp);
+
+    size_t *entry_offs = palloc_extended((neval + 1) * sizeof(size_t), MCXT_ALLOC_HUGE);
+    size_t *row_begin = palloc_extended(neval * sizeof(size_t), MCXT_ALLOC_HUGE);
+    size_t *row_end = palloc_extended(neval * sizeof(size_t), MCXT_ALLOC_HUGE);
+    batch->entries.n = 0;
+    size_t at = 0;
+    for (size_t ci = 0; ci < neval; ci++) {
+        CHECK_FOR_INTERRUPTS();
+        entry_offs[ci] = batch->entries.n;
+        while (at < rows->n && memcmp(rows->v[at].claim.b, ordered[ci].b, 16) < 0) at++;
+        row_begin[ci] = at;
+        while (at < rows->n && lp_id_eq(&rows->v[at].claim, &ordered[ci])) {
+            const PgAttrRow *r = rows->v + at++;
+            const PgSeriesWitness *w = lp_idmap_lookup(batch->witnesses, &r->trunk);
+            double trust = r->has_dependence ? r->trust : w->trust;
+            lp_id root = lp_pg_attr_series_root(batch, r->has_dependence ? r->dependence : w->has_lineage ? w->lineage : r->trunk);
+            lp_series_entry entry;
+            if (!lp_series_attested(root, r->games, r->score, trust, &entry)) lp_pg_attr_series_invalid();
+            lp_push(&batch->entries, entry);
         }
-        lp_series_information *information=solved?NULL:palloc((j-i)*sizeof *information);size_t written=0;lp_standing standing;
-        lp_rating prior=lp_rating_stock();
-        bool valid=solved?lp_series(batch->entries.v,batch->entries.n,&standing)
-            :lp_series_evaluate(&prior,batch->entries.v,batch->entries.n,&standing,information,j-i,&written);
-        if(!valid||standing.matches>PG_INT64_MAX){
-            int saved_errno=errno;
-            const lp_series_entry *e0=batch->entries.v;
-            ereport(ERROR,(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-                errmsg("laplace attribution: invalid or non-convergent rooted series"),
-                errdetail("errno=%d entries=%zu matches=%llu e0=(games=%llu wins=%.17g trust=%.17g wdev=%.17g opp=%.17g/%.17g)",
-                    saved_errno,batch->entries.n,(unsigned long long)standing.matches,
-                    (unsigned long long)(batch->entries.n?e0->games:0),batch->entries.n?e0->wins:0.0,
-                    batch->entries.n?e0->trust:0.0,batch->entries.n?e0->witness_deviation:0.0,
-                    batch->entries.n?e0->opponent.rating:0.0,batch->entries.n?e0->opponent.deviation:0.0)));
-        }
-        if(solved)lp_push(solved,((PgSolvedStanding){rows->v[i].claim,standing}));
-        else for(size_t k=i;k<j;k++){
-            const lp_series_entry *entry=batch->entries.v+(k-i);
-            const lp_series_information *root=bsearch(&entry->dependence_root,information,written,sizeof *information,pg_information_order);
-            /* The Schur-complement curvature of a shared root is distributed
-             * across its actual observations; it is never counted per copy. */
-            rows->v[k].fisher=root?root->information*((double)entry->games/(double)root->games):0;
-        }
-        if(information)pfree(information);i=j;
+        row_end[ci] = at;
     }
-    if(solved){MemoryContextSwitchTo(caller);MemoryContextDelete(context);return;}
+    entry_offs[neval] = batch->entries.n;
+
+    lp_standing *standings = palloc_extended(neval * sizeof(lp_standing), MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
+    bool *present = palloc_extended(neval * sizeof(bool), MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
+    lp_series_information *all_info = NULL;
+    size_t *info_offs = NULL;
+    lp_pg_attr_solve_rivalry_groups(ordered, neval, entry_offs, batch->entries.v, batch->entries.n,
+                                    claim_slots, standings, present,
+                                    solved ? NULL : &all_info, solved ? NULL : &info_offs, context);
+
+    if (solved) {
+        for (size_t ci = 0; ci < neval; ci++) {
+            if (!present[ci] || lp_idmap_find(req_map, &ordered[ci]) < 0) continue;
+            lp_push(solved, ((PgSolvedStanding){ ordered[ci], standings[ci] }));
+        }
+        lp_idmap_free(claim_slots);
+        lp_idmap_free(eval_claims);
+        lp_idmap_free(req_map);
+        MemoryContextSwitchTo(caller);
+        MemoryContextDelete(context);
+        return;
+    }
+
+    size_t out_kept = 0;
+    for (size_t ci = 0; ci < neval; ci++) {
+        if (!present[ci] || lp_idmap_find(req_map, &ordered[ci]) < 0) continue;
+        size_t ifirst = info_offs[ci], ilen = info_offs[ci + 1] - ifirst;
+        size_t efirst = entry_offs[ci];
+        for (size_t k = row_begin[ci]; k < row_end[ci]; k++) {
+            const lp_series_entry *entry = batch->entries.v + efirst + (k - row_begin[ci]);
+            const lp_series_information *root = ilen > 0
+                ? bsearch(&entry->dependence_root, all_info + ifirst, ilen, sizeof *all_info, pg_information_order)
+                : NULL;
+            PgAttrRow r = rows->v[k];
+            r.fisher = (root && root->games > 0)
+                ? root->information * ((double)entry->games / (double)root->games) : 0.0;
+            rows->v[out_kept++] = r;
+        }
+    }
+    rows->n = out_kept;
+
+    lp_idmap_free(claim_slots);
+    lp_idmap_free(eval_claims);
+    lp_idmap_free(req_map);
+
     lp_pg_rollup_sources(rows);
     for(size_t i=0;i<rows->n;){
         size_t j=i+1;while(j<rows->n&&lp_id_eq(&rows->v[i].claim,&rows->v[j].claim))j++;
