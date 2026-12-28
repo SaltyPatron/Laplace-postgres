@@ -703,56 +703,33 @@ static ItemPointer next_overlap(binaryheap *active,binaryheap *other)
     return tid_u64(&a->cur)>tid_u64(&b->cur) ? &a->cur : &b->cur;
 }
 
-/* Share a mask cursor across the endpoint union and a second union of
- * opposite endpoints or required members. A member posting proves no
- * position: the packed path still has to pass the caller's role checks.
- * Pending entries and main-tree entries use the same stream layout. */
-bool lp_pg_gin_masked_paths(Relation index, int path_col, int mask_col, Datum mask_key,
-                            int endpoint, lp_idmap *wanted, lp_idmap *partners_map, uint8 partner_role,
-                            TIDBitmap *bitmap, uint64 *nominated)
+static void masked_slice(GinState *gin, int path_col, int mask_col, Datum mask_key,
+                         int endpoint, const lp_id *ids, size_t count, Pending *entries,
+                         size_t first, size_t primary, const lp_id *other_ids, Pending *other_entries,
+                         size_t partners, uint8 partner_role, Pending *mask_tids,
+                         TIDBitmap *bitmap, uint64 *nominated)
 {
-    size_t count = lp_idmap_count(wanted);
-    size_t primary=count * (endpoint==3 ? 2 : 1);
-    size_t partners=partners_map ? lp_idmap_count(partners_map) : 0;
     size_t n = primary + partners;
-    Assert(!partners || (endpoint && !(partner_role & endpoint)));
-    const lp_id *ids = lp_idmap_keys(wanted);
-    /* Use the access method for serializable predicate locks.
-     * A posting leaf can encode at most one TID per payload byte. */
-    if (IsolationIsSerializable() || !n || n>MaxAllocSize/sizeof(PostingStream) ||
-        n + 1 > (Size)work_mem * 1024 / (sizeof(PostingStream) + BLCKSZ * sizeof(ItemPointerData)))
-        return false;
-    GinState gin;
-    initGinState(&gin, index);
-    Pending *entries = palloc0_array(Pending, n);
-    PendingMask mask = {.column = (OffsetNumber)mask_col, .bit = DatumGetInt16(mask_key),
-                        .endpoint=endpoint, .partners=partners_map, .partner_role=partner_role};
-    if (!pending_members(&gin, path_col, wanted, entries, &mask, NULL)) {
-        for (size_t k = 0; k < n; k++) lp_vec_free(entries + k);
-        lp_vec_free(&mask.tids);
-        pfree(entries);
-        return false;
-    }
     PostingStream *paths = palloc_array(PostingStream, n);
     PostingStream gate;
     binaryheap *active=binaryheap_allocate((int)primary,earlier_posting,NULL);
     binaryheap *other=partners ? binaryheap_allocate((int)partners,earlier_posting,NULL) : NULL;
     for (size_t k = 0; k < n; k++) {
-        sort_pending(entries + k);
-        uint8 role=endpoint==3 ? (k<count ? PATH_FIRST : PATH_LAST) : (uint8)endpoint;
+        CHECK_FOR_INTERRUPTS();
+        uint8 role=endpoint==3 ? (first+k<count ? PATH_FIRST : PATH_LAST) : (uint8)endpoint;
         bool partner=k>=primary;
         if (partner) role=partner_role;
-        Datum key=lp_pg_gin_path_key(partner ? lp_idmap_key(partners_map,k-primary) : ids+(k%count),role);
-        posting_stream_key(paths + k, &gin, path_col, NULL, key, entries + k);
+        Datum key=lp_pg_gin_path_key(partner ? other_ids+(k-primary) : ids+((first+k)%count),role);
+        posting_stream_key(paths+k,gin,path_col,NULL,key,
+                           partner ? other_entries+(k-primary) : entries+first+k);
         pfree(DatumGetPointer(key));
         if (!paths[k].done) binaryheap_add_unordered(partner?other:active,PointerGetDatum(paths+k));
     }
     binaryheap_build(active);
     if (other) binaryheap_build(other);
-    sort_pending(&mask.tids);
     bool opened=next_overlap(active,other)!=NULL;
     if (opened)
-        posting_stream_key(&gate, &gin, mask_col, NULL, mask_key, &mask.tids);
+        posting_stream_key(&gate,gin,mask_col,NULL,mask_key,mask_tids);
     uint8 *seen = NULL;
     int capacity = 0;
     while (opened && !gate.done) {
@@ -779,20 +756,63 @@ bool lp_pg_gin_masked_paths(Relation index, int path_col, int mask_col, Datum ma
         }
         elog(DEBUG1,"Laplace masked %s endpoint=%d streams=%zu steps=" UINT64_FORMAT
              " seeks=" UINT64_FORMAT " mask_steps=" UINT64_FORMAT " mask_seeks=" UINT64_FORMAT,
-             RelationGetRelationName(index),endpoint,n,steps,seeks,
+             RelationGetRelationName(gin->index),endpoint,n,steps,seeks,
              opened?gate.steps:(uint64)0,opened?gate.seeks:(uint64)0);
     }
     if (opened) posting_stream_end(&gate);
     binaryheap_free(active);
     if (other) binaryheap_free(other);
-    lp_vec_free(&mask.tids);
-    for (size_t k = 0; k < n; k++) {
-        posting_stream_end(paths + k);
-        lp_vec_free(entries + k);
-    }
-    pfree(entries);
+    for (size_t k=0;k<n;k++) posting_stream_end(paths+k);
     pfree(paths);
-    return true;
+}
+
+/* Distribute intersection over union when a posting frontier is wider
+ * than work_mem. Keep the smaller union whole. Read the pending list once,
+ * before any main-tree stream, and union the exact candidate TIDs before
+ * MVCC and packed-position rechecks. No slice determines rank or fan. */
+bool lp_pg_gin_masked_paths(Relation index, int path_col, int mask_col, Datum mask_key,
+                            int endpoint, lp_idmap *wanted, lp_idmap *partners_map, uint8 partner_role,
+                            TIDBitmap *bitmap, uint64 *nominated)
+{
+    size_t count=lp_idmap_count(wanted);
+    size_t primary=count*(endpoint==3 ? 2 : 1);
+    size_t partners=partners_map ? lp_idmap_count(partners_map) : 0;
+    size_t n=primary+partners;
+    Assert(!partners || (endpoint && !(partner_role & endpoint)));
+    /* One decoded leaf per stream, including the mask. Use the access
+     * method for serializable predicate locking or two oversized arms. */
+    size_t budget=(Size)work_mem*1024;
+    if (IsolationIsSerializable() || !primary || n>Min(budget,MaxAllocSize)/sizeof(Pending))
+        return false;
+    size_t slots=Min((budget-n*sizeof(Pending))/(sizeof(PostingStream)+BLCKSZ*sizeof(ItemPointerData)),
+                     MaxAllocSize/sizeof(PostingStream));
+    bool split_other=partners>primary;
+    size_t fixed=Min(primary,partners), total=Max(primary,partners);
+    if (slots<=fixed+1) return false;
+    size_t width=slots-fixed-1;
+    GinState gin;
+    initGinState(&gin,index);
+    Pending *entries=palloc0_array(Pending,n);
+    PendingMask mask={.column=(OffsetNumber)mask_col,.bit=DatumGetInt16(mask_key),
+                      .endpoint=endpoint,.partners=partners_map,.partner_role=partner_role};
+    bool complete=pending_members(&gin,path_col,wanted,entries,&mask,NULL);
+    if (complete) {
+        const lp_id *other=partners ? lp_idmap_keys(partners_map) : NULL;
+        for (size_t i=0;i<n;i++) sort_pending(entries+i);
+        sort_pending(&mask.tids);
+        for (size_t at=0;at<total;at+=width) {
+            size_t len=Min(width,total-at);
+            size_t off=split_other ? at : 0;
+            masked_slice(&gin,path_col,mask_col,mask_key,endpoint,lp_idmap_keys(wanted),count,entries,
+                         split_other ? 0 : at,split_other ? primary : len,
+                         other ? other+off : NULL,entries+primary+off,
+                         split_other ? len : partners,partner_role,&mask.tids,bitmap,nominated);
+        }
+    }
+    lp_vec_free(&mask.tids);
+    for (size_t k=0;k<n;k++) lp_vec_free(entries+k);
+    pfree(entries);
+    return complete;
 }
 
 static int64 count_pair_postings(GinState *gin, int col, PostingVis *vis,
