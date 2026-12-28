@@ -175,7 +175,6 @@ typedef struct {
 typedef struct {
     const lp_id *base_vals;
     int n_base;
-    lp_id rel;
     lp_idmap *cand_seen;
     RosterIdVec *cand_fnodes;
 } FideReverseCollect;

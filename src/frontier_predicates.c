@@ -27,7 +27,13 @@ static bool scan_partition(Relation table, Oid parent_index, const lp_idmap *pre
     IndexScanDesc scan = index_beginscan(table,index,snap,NULL,1,0);
     scan->xs_want_itup = true;
     TupleTableSlot *slot = table_slot_create(table,NULL);
-    Buffer vm = InvalidBuffer;
+    /* Adjacent claim keys can point anywhere in the heap. Pin VM pages,
+     * never visibility decisions. PG rechecks the mapping and flag per TID. */
+    const uint32 span = (BLCKSZ - MAXALIGN(SizeOfPageHeaderData)) * (8 / BITS_PER_HEAPBLOCK);
+    uint32 pins = 1 + RelationGetNumberOfBlocks(table) / span;
+    LimitAdditionalPins(&pins);
+    pins = Max(pins, 1u);
+    Buffer *vm = palloc0_array(Buffer, pins);
     bool complete = true;
     for (size_t i=0; complete && i<lp_idmap_count(predicates); i++) {
         ScanKeyData key;
@@ -45,7 +51,7 @@ static bool scan_partition(Relation table, Oid parent_index, const lp_idmap *pre
                 if (missing || DatumGetInt16(tier)!=tier_filter) continue;
             }
             BlockNumber block=ItemPointerGetBlockNumber(tid);
-            if (VM_ALL_VISIBLE(table,block,&vm)) {
+            if (VM_ALL_VISIBLE(table,block,&vm[(block/span)%pins])) {
                 PredicateLockPage(table,block,snap);
             } else {
                 if (!index_fetch_heap(scan,slot)) continue;
@@ -59,7 +65,8 @@ static bool scan_partition(Relation table, Oid parent_index, const lp_idmap *pre
             }
         }
     }
-    if (BufferIsValid(vm)) ReleaseBuffer(vm);
+    for (uint32 i=0; i<pins; i++) if (BufferIsValid(vm[i])) ReleaseBuffer(vm[i]);
+    pfree(vm);
     ExecDropSingleTupleTableSlot(slot);
     index_endscan(scan);
     index_close(index,AccessShareLock);

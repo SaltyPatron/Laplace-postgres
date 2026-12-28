@@ -259,7 +259,8 @@ static int tier_probe_priority(int16 lo, int16 hi, bool is_paths)
  * overlap verification. Neither path reads coordinates to establish identity. */
 static void indexed_keys_until(Relation parent, const char *column, PresenceKey *keys, size_t count,
                                NativeKeyVisit visit, void *context, const bool *done, bool presence_only,
-                               bool unordered_standings, int16 min_tier, int16 max_tier)
+                               bool unordered_standings, int16 min_tier, int16 max_tier,
+                               int16 *tier_output)
 {
     if (!count) return;
     Oid target = RelationGetRelid(parent);
@@ -379,7 +380,14 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
                 if (!OidIsValid(primary)) ereport(ERROR, (errmsg("Native ID reader: relation partition has no unique ID index")));
                 Relation index = index_open(primary, AccessShareLock);
                 Oid equality = get_opfamily_member(index->rd_opfamily[0], native_id, native_id, BTEqualStrategyNumber);
-                bool index_only = presence_only && !need_tier_recheck && index_can_return(index, 1);
+                /* The canonical physicality key already contains both fields.
+                 * No path, mask or TOAST fetch is needed to scatter tiers. */
+                bool tier_key = tier_output && part_tier_att > 0 &&
+                    index->rd_index->indnkeyatts >= 2 &&
+                    index->rd_index->indkey.values[0] == stored_attribute &&
+                    index->rd_index->indkey.values[1] == part_tier_att &&
+                    index_can_return(index, 2);
+                bool index_only = (presence_only || tier_key) && !need_tier_recheck && index_can_return(index, 1);
                 TupleTableSlot *slot = table_slot_create(table, NULL);
                 Buffer vmbuffer = InvalidBuffer;
                 IndexScanDesc scan = index_beginscan(table, index, snap, NULL, 1, 0);
@@ -447,7 +455,10 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
                         ItemPointer tid;
                         while ((!done || !*done) && (tid = index_getnext_tid(scan, ForwardScanDirection)) != NULL) {
                             CHECK_FOR_INTERRUPTS();
-                            if (!VM_ALL_VISIBLE(table, ItemPointerGetBlockNumber(tid), &vmbuffer)) {
+                            BlockNumber block = ItemPointerGetBlockNumber(tid);
+                            if (VM_ALL_VISIBLE(table, block, &vmbuffer)) {
+                                PredicateLockPage(table, block, snap);
+                            } else {
                                 if (!index_fetch_heap(scan, slot)) continue;
                                 ExecClearTuple(slot);
                             }
@@ -459,8 +470,18 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
                             if (at < c1 && lp_id_eq(&rem_ids[at], id)) {
                                 size_t ui = rem_u[at];
                                 matched[ui] = true;
-                                for (size_t k = spans[ui].begin; k < spans[ui].end && (!done || !*done); k++)
-                                    visit(NULL, &keys[k], context);
+                                int16 tier = 0;
+                                if (tier_key) {
+                                    Datum value = index_getattr(scan->xs_itup, 2, scan->xs_itupdesc, &missing);
+                                    if (missing) ereport(ERROR, (errmsg("Native ID reader: null tier")));
+                                    tier = DatumGetInt16(value);
+                                }
+                                for (size_t k = spans[ui].begin; k < spans[ui].end && (!done || !*done); k++) {
+                                    if (tier_key) {
+                                        int16 *out = tier_output + keys[k].ordinal - 1;
+                                        if (*out < 0 || tier < *out) *out = tier;
+                                    } else visit(NULL, &keys[k], context);
+                                }
                             }
                         }
                     } else {
@@ -680,13 +701,19 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
 void lp_pg_fi_indexed_keys_until(Relation parent,const char *column,PresenceKey *keys,size_t count,
                                  NativeKeyVisit visit,void *context,const bool *done,bool presence_only)
 {
-    indexed_keys_until(parent,column,keys,count,visit,context,done,presence_only,false,-1,-1);
+    indexed_keys_until(parent,column,keys,count,visit,context,done,presence_only,false,-1,-1,NULL);
+}
+
+void lp_pg_fi_indexed_tiers(Relation parent,const char *column,PresenceKey *keys,size_t count,
+                            NativeKeyVisit visit,void *context,int16 *tiers)
+{
+    indexed_keys_until(parent,column,keys,count,visit,context,NULL,false,false,-1,-1,tiers);
 }
 
 void lp_pg_standing_keys(Relation parent,const char *column,PresenceKey *keys,size_t count,
                          NativeKeyVisit visit,void *context)
 {
-    indexed_keys_until(parent,column,keys,count,visit,context,NULL,false,true,-1,-1);
+    indexed_keys_until(parent,column,keys,count,visit,context,NULL,false,true,-1,-1,NULL);
 }
 
 void lp_pg_indexed_keys(Relation parent, const char *column, PresenceKey *keys, size_t count,
@@ -914,7 +941,7 @@ void lp_pg_lookup_paths_tiers(const lp_id *ids, size_t count, bool masks, int16 
     for (size_t i = 0; i < count; i++) keys[i] = (PresenceKey){.id = ids[i], .ordinal = (int64)i + 1};
     PathFrontier front = {visit, context, get_attnum(target, "path"), masks ? get_attnum(target, "mask") : InvalidAttrNumber,
         AllocSetContextCreate(CurrentMemoryContext, "Native path frontier tuple", ALLOCSET_DEFAULT_SIZES)};
-    indexed_keys_until(parent, column, keys, count, path_frontier_visit, &front, NULL, false, true, min_tier, max_tier);
+    indexed_keys_until(parent, column, keys, count, path_frontier_visit, &front, NULL, false, true, min_tier, max_tier,NULL);
     MemoryContextDelete(front.tuple_context); pfree(keys); table_close(parent, NoLock);
 }
 

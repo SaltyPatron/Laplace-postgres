@@ -255,7 +255,7 @@ void fide_reverse_hit(const PgClaimHit *hit, void *ctx)
     lp_id ids[3]; uint32 saids[3];
     if (roster_expand_small(g.p, ids, saids, 3) != 3) return;
     if ((saids[0] == 0 || saids[0] == LP_SAID_TUPLE) && saids[1] == 0 && saids[2] == 0 &&
-        lp_id_eq(&ids[1], &c->rel) && lp_id_eq(&ids[2], &c->base_vals[src])) {
+        lp_id_eq(&ids[2], &c->base_vals[src])) {
         bool fr = false;
         lp_idmap_put(c->cand_seen, &ids[0], &fr);
         if (fr) lp_push(c->cand_fnodes, ids[0]);

@@ -247,16 +247,15 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             window=Min(budget,merge_width);
             if(!endpoint && strategy==3){
                 nomination=LP_PG_GIN_EXACT_OVERLAPS;
-                /* Each bitmap rescan also searches the unsorted pending list.
-                 * When those repeated visits alone cost at least one pass over
-                 * the entry pages, use the existing exact membership range.
-                 * Never turn endpoint keys into ordinary member keys. */
+                /* A membership range visits at most the entry tree.
+                 * Compare with separate seeks plus pending list rescans.
+                 * Even after a drain the exact key union can be dense. */
                 if(!nom_cap && unique>=LP_PG_GIN_RANGE_IDS &&
                    unique<=(MaxAllocSize-ARR_OVERHEAD_NONULLS(1))/sizeof(lp_id)){
                     GinStatsData stats;ginGetStats(index,&stats);
                     BlockNumber entries=stats.nEntryPages>1?stats.nEntryPages:RelationGetNumberOfBlocks(index);
                     uint64 repeats=(unique-1)/window;
-                    if(stats.nPendingPages && repeats*stats.nPendingPages>=entries){
+                    if(unique + repeats*stats.nPendingPages >= entries){
                         nomination=strategy;
                         window=unique;
                     }

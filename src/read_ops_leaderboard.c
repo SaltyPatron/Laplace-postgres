@@ -102,6 +102,8 @@ Datum laplace_claim_predicate(PG_FUNCTION_ARGS)
 
 typedef struct {
     lp_idmap *predicates, *claims;
+    PgBandPostings *postings;
+    size_t direct_limit;
     int tier;
     uint32 populated;
     size_t members[lengthof(governed_bands)];
@@ -111,13 +113,17 @@ static bool lb_add_member(size_t ordinal, const lp_id *id, void *context)
 {
     LbQualified *q=context;
     uint32 bits=*(const uint32 *)lp_idmap_at(q->predicates,ordinal);
-    bool fresh;
-    uint32 *member=lp_idmap_get(q->claims,id,&fresh);
-    uint32 added=fresh ? bits : bits & ~*member;
-    *member=fresh ? bits : *member | bits;
-    for (uint32 pending=added; pending; pending&=pending-1)
-        q->members[pg_rightmost_one_pos32(pending)]++;
     q->populated |= bits;
+    if (q->postings) {
+        lp_pg_band_append(q->postings,id,bits);
+        uint32 keep=0;
+        for (uint32 r=bits;r;r&=r-1) {
+            int bi=pg_rightmost_one_pos32(r);
+            if (++q->members[bi]<=q->direct_limit) keep|=1u<<bi;
+        }
+        bits=keep;
+    }
+    if (bits) *(uint32 *)lp_idmap_get(q->claims,id,NULL)|=bits;
     return true;
 }
 
@@ -125,8 +131,11 @@ static void lb_collect_bands(LbQualified *q,PgBandFrontier *frontier)
 {
     const char *columns[]={"entity","path","tier","mask"}, *key;
     Relation paths=lp_pg_read_parent(lp_pg_relation("physicality"),&key,columns,lengthof(columns));
-    if (!lp_pg_band_restore(frontier,q->claims))
+    if (!lp_pg_band_restore(frontier,q->claims)) {
+        if (q->direct_limit) q->postings=lp_pg_band_postings();
         lp_pg_scan_predicates(q->predicates,q->tier,lb_add_member,q);
+        lp_pg_band_finish(q->postings);
+    }
     table_close(paths,NoLock);
 }
 
@@ -345,16 +354,16 @@ static void lb_match_bands(StandingMerge *merge,LbQualified *q,int64 minimum,
         }
         pending &= ~group;
         uint32 remaining=group;
-        lp_pg_ro_band_merge_open(merge,lower,q->claims,&remaining);
+        lp_pg_ro_band_merge_open(merge,lower,q->postings,&remaining);
         StandingRow sr;
         while (remaining && lp_pg_ro_standing_merge_next(merge,&sr)) {
-            uint32 *member=lp_idmap_lookup(q->claims,&sr.claim);
+            uint32 member=lp_pg_band_member(q->postings,&sr.claim,remaining);
             if (!member) ereport(ERROR,(errmsg("Unqualified claim in band merge")));
-            for (uint32 r=*member & remaining;r;r&=r-1) {
+            for (uint32 r=member;r;r&=r-1) {
                 int bi=pg_rightmost_one_pos32(r);
                 uint32 bit=1u<<bi;
                 lp_push(&rows[bi],sr);
-                *member &= ~bit;
+                lp_pg_band_consume(q->postings,&sr.claim,bit);
                 if (++added[bi]==need) remaining &= ~bit;
             }
         }
@@ -558,28 +567,29 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
                              .tier=has_target_tier ? target_tier : -1};
             PgBandFrontier *frontier=lp_pg_band_frontier(fcinfo->flinfo->fn_oid,want_bands,
                 n_bands,pred_to_mask,q.tier,min_matches,sort_by_matches,need);
+            if (min_matches>=1) q.direct_limit=Max(need,BLCKSZ/sizeof(StandingRow));
             lb_collect_bands(&q,frontier);
             size_t total = lp_idmap_count(q.claims), window = frontier_window_ids();
             /* Small sets use the covering primary key directly. */
-            if (q.populated && min_matches>=1 && need<total && (sort_by_matches || total>window)) {
+            if (q.populated && q.postings) {
                 /* A sparse band must never hold the ranked cursor open
                  * after every other page is full. Intersect all its IDs
                  * with the primary key, including absent/low-match rows. */
                 uint32 direct=0;
                 for (int bi=0;bi<n_bands;bi++)
-                    if (q.members[bi]<=(sort_by_matches ? need : Max(need,BLCKSZ/sizeof(StandingRow))))
+                    if (q.members[bi]<=q.direct_limit)
                         direct |= q.populated & (1u<<bi);
                 uint32 remaining=q.populated & ~direct;
                 if (sort_by_matches) {
                     lb_match_bands(&merge,&q,min_matches,remaining,band_rows,need);
                 } else {
-                    if (remaining) lp_pg_ro_band_merge_open(&merge,min_matches,q.claims,&remaining);
+                    if (remaining) lp_pg_ro_band_merge_open(&merge,min_matches,q.postings,&remaining);
                     StandingRow sr;
                     while (remaining && lp_pg_ro_standing_merge_next(&merge,&sr)) {
-                        const uint32 *mask=lp_idmap_lookup(q.claims,&sr.claim);
+                        uint32 mask=lp_pg_band_member(q.postings,&sr.claim,remaining);
                         for (int bi=0;bi<n_bands;bi++) {
                             uint32 bit=1u<<bi;
-                            if (!(remaining & *mask & bit)) continue;
+                            if (!(remaining & mask & bit)) continue;
                             lp_push(&band_rows[bi],sr);
                             if (band_rows[bi].n==need) remaining &= ~bit;
                         }
@@ -599,6 +609,7 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
                     total=lp_idmap_count(subset);
                 }
             }
+            lp_pg_band_close(q.postings);
             for (size_t begin = 0; begin < total; begin += window) {
                 size_t count = Min(total - begin, window);
                 const lp_id *ids = lp_idmap_keys(q.claims) + begin;
