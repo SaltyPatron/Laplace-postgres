@@ -17,6 +17,8 @@ typedef struct {
     bool selecting,defer_path,rank_edges,strand;
     PgRoutes *emit_routes;
     const lp_id *exclude_target;
+    const lp_frontier *frontier;
+    bool stream;
     double k, per_hop;
     int floor,endpoint;int64 arity;lp_mask256 bits,forbid_bits;
     bool has_forbid_mask,has_min_tier,has_max_tier;int16 min_tier,max_tier;
@@ -126,7 +128,10 @@ static bool claim_nominate(TupleTableSlot *slot,void *context)
     if(read->emit_routes){
         lp_claim_parts c;
         if(!lp_claim_decode(path.p,&c))return true;
-        if(lp_pg_local_step(read->emit_routes,&c,carrier_mask,path.p,true) &&
+        if(read->frontier && c.has_relation)lp_pg_routes_queue_predicate(read->emit_routes,&c.rel);
+        /* A walk can terminate on a local assignment. Emission and
+         * continued traversal are separate decisions for such a walk. */
+        if(!read->frontier && lp_pg_local_step(read->emit_routes,&c,carrier_mask,path.p,true) &&
            (!c.has_relation || !lp_pg_route_lateral(read->emit_routes,&c.rel))){
             if(!(read->endpoint&2) || lp_idmap_find(read->wanted,&c.obj)<0 ||
                lp_pg_local_step(read->emit_routes,&c,carrier_mask,path.p,false))return true;
@@ -154,11 +159,17 @@ static bool claim_nominate(TupleTableSlot *slot,void *context)
         standing->inbound_only=inbound_only;
     }
     standing->carrier=(CarrierLocation){slot->tts_tableOid,slot->tts_tid};
-    if(fresh && read->limit<UINT64_MAX){
+    if(fresh && (read->stream || read->limit<UINT64_MAX)){
         read->pending++;
         read->bytes_pending+=VARSIZE_ANY(detoasted);
-        if(read->pending>=read->window || read->bytes_pending>=(size_t)work_mem*1024)
-            rank_claim_window(read,true);
+        if(read->pending>=read->window || read->bytes_pending>=(size_t)work_mem*1024){
+            if(read->stream){
+                rank_claim_window(read,false);
+                lp_idmap_clear(read->parents);
+                MemoryContextReset(read->tuple_context);
+                read->pending=read->bytes_pending=0;
+            }else rank_claim_window(read,true);
+        }
     }
     return true;
 }
@@ -202,6 +213,17 @@ static void claim_emit_cached(ClaimRead *read,const PresenceKey *key)
             i=claim_next_position(read->endpoint,i,geometry.p.n)){
             if(standing->inbound_only && !i)continue;
             lp_id id=lp_path_id(geometry.p,i);int64 at=lp_idmap_find(read->wanted,&id);if(at<0)continue;
+            if(read->frontier){
+                lp_id other=lp_path_id(geometry.p,i==0?geometry.p.n-1:0);
+                const lp_reached *prev=lp_frontier_find(read->frontier,&other);
+                if(prev){
+                    const lp_reached *origin=lp_frontier_find(read->frontier,&id);
+                    if(!origin)ereport(ERROR,(errmsg("Missing origin in ranked frontier")));
+                    lp_rating rating={standing->rating,standing->deviation,standing->volatility};
+                    double cost=origin->cost+lp_cost(&rating,read->k,read->per_hop);
+                    if(prev->cost<cost || (prev->cost==cost && prev->hops<=origin->hops+1))continue;
+                }
+            }
             if (read->opposite) {
                 lp_id other=lp_path_id(geometry.p,i==0?geometry.p.n-1:0);
                 if(lp_idmap_find(read->opposite,&other)<0)continue;
@@ -321,7 +343,7 @@ static void rank_claim_window(ClaimRead *read,bool selecting)
         }
         ranked[eligible++]=(RankedClaimKey){.key={.id=*lp_idmap_key(read->parents,i),.ordinal=(int64)i+1},.conf=score};
     }
-    if(eligible>1)lp_sort(ranked,eligible,sizeof(*ranked),cmp_ranked_claim_key);
+    if(!read->stream && eligible>1)lp_sort(ranked,eligible,sizeof(*ranked),cmp_ranked_claim_key);
     for(size_t i=0;i<eligible && !read->done;i++)claim_emit_cached(read,&ranked[i].key);
     pfree(ranked);
     if(!selecting)return;
@@ -479,6 +501,7 @@ void lp_pg_ranked_edges(const lp_id *ids, int count, int64 prefix, const PgEdgeQ
     ClaimRead read={
         .each=true,.limit=(uint64)prefix,.endpoint=q->directed?1:3,.arity=q->strand?0:3,
         .strand=q->strand,.exclude_target=q->exclude_target,.emit_routes=q->emit_routes,
+        .frontier=q->frontier,
         .bits=bits,.forbid_bits=q->forbid_mask,.has_forbid_mask=q->has_forbid_mask,
         .has_min_tier=q->has_min_tier,.min_tier=q->min_tier,
         .has_max_tier=q->has_max_tier,.max_tier=q->max_tier,
@@ -487,6 +510,15 @@ void lp_pg_ranked_edges(const lp_id *ids, int count, int64 prefix, const PgEdgeQ
         .refuse=(lp_id *)q->refuse,.nrefuse=q->nrefuse,.include=(lp_id *)q->middle,.ninclude=q->nmiddle,
         .visit=visit,.visit_context=ctx
     };
+    run_claims_query(&read,ids,count,NULL,0);
+}
+
+void lp_pg_claim_windows(const lp_id *ids,int count,lp_pg_claim_visit visit,void *ctx)
+{
+    if(count<=0)return;
+    ClaimRead read={.each=true,.stream=true,.limit=UINT64_MAX,
+        .bits=lp_pg_gin_low_mask(lp_pg_kind_mask(LP_KIND_CLAIM)),
+        .visit=visit,.visit_context=ctx};
     run_claims_query(&read,ids,count,NULL,0);
 }
 
@@ -808,6 +840,11 @@ static void posting_stats(const lp_id *ids, int count, PgSalience *out, bool nor
     if (tiers) pfree(tiers);
 }
 
+void lp_pg_posting_counts(const lp_id *ids, int count, PgSalience *out)
+{
+    posting_stats(ids,count,out,false);
+}
+
 void lp_pg_salience_df(const lp_id *ids, int count, PgSalience *out)
 {
     posting_stats(ids, count, out, true);
@@ -829,7 +866,7 @@ Datum laplace_posting_stats(PG_FUNCTION_ARGS)
     PgSalience *stats = counts && n ? palloc(sizeof(*stats) * (size_t)n) : NULL;
     lp_idmap *meta = masks ? lp_idmap_sized(sizeof(PgEntityMeta)) : NULL;
     if (meta) lp_pg_lookup_entity_masks(ids, (size_t)n, meta);
-    if (stats) posting_stats(ids, n, stats, false);
+    if (stats) lp_pg_posting_counts(ids,n,stats);
     for (int i = 0; i < n; i++) {
         const PgEntityMeta *m = meta ? lp_idmap_lookup(meta, ids + i) : NULL;
         bool nulls[5] = {false, !m || !m->present, !counts, !counts, !counts};

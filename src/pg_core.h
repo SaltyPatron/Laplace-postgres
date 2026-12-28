@@ -361,11 +361,16 @@ typedef struct {
     int16 min_tier, max_tier;
     PgRoutes *emit_routes;
     const lp_id *exclude_target;
+    /* A settled graph walk can exclude destinations already reached more
+     * cheaply. Ordinary ranked reads have no search state. */
+    const lp_frontier *frontier;
     Oid idarr;
     double k, per_hop;
 } PgEdgeQuery;
 void lp_pg_ranked_edges(const lp_id *ids, int count, int64 prefix, const PgEdgeQuery *q,
                         lp_pg_claim_visit visit, void *ctx);
+/* Unordered, complete claim stream for a consumer with its own ranking. */
+void lp_pg_claim_windows(const lp_id *ids, int count, lp_pg_claim_visit visit, void *ctx);
 void lp_pg_claims_each_direct(const lp_id *ids, int count, int64 fan, lp_mask bits,
                               const lp_id *refuse, int nrefuse, int16 endpoint,
                               const lp_id *include, int ninclude, int64 arity,
@@ -397,6 +402,7 @@ typedef struct PgSalience {
 } PgSalience;
 
 void lp_pg_salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope, PgSalience *out);
+void lp_pg_posting_counts(const lp_id *ids, int count, PgSalience *out);
 void lp_pg_salience_df(const lp_id *ids, int count, PgSalience *out);
 
 typedef struct {
