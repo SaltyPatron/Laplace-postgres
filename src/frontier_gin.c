@@ -391,6 +391,23 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             bool exact_set=sorted_wanted && !nom_buf && probe_count>window &&
                 ((!endpoint && nomination==LP_PG_GIN_EXACT_OVERLAPS) ||
                  (endpoint && window<LP_PG_GIN_RANGE_IDS));
+            bool merged=false;
+            if(exact_set && !endpoint && nkeys==1 && !separate && !required_keys){
+                merged=lp_pg_gin_union_members(index,index_column,scan_ids,wanted,bitmap,&nominated);
+                if(merged){
+                    probe_count=0;
+                    bitmap_scans++;
+                }else{
+                    /* A concurrent split or pending-list cleanup can make
+                     * an entire read-ahead pass inconclusive. Never mix its
+                     * tentative output into the access method's result. */
+                    tbm_free(bitmap);
+                    bitmap=tbm_create(bm_mem,NULL);
+                    nominated=0;
+                    elog(DEBUG1,"Laplace GIN replay %s via access method, serializable=%d",
+                         RelationGetRelationName(index),IsolationIsSerializable());
+                }
+            }
             for(size_t begin=0;begin<probe_count;begin+=window){
                 CHECK_FOR_INTERRUPTS();
                 if(exact_set && begin>=ready){
@@ -510,7 +527,7 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
                 INSTR_TIME_SUBTRACT(acquired,start);
                 elog(DEBUG1,"Laplace GIN join %s endpoint=%d required=%zu mask_bits=%d mode=%s opposite=%zu/%zu nominations=" UINT64_FORMAT,
                      RelationGetRelationName(index),endpoint,nrequired,nbits,
-                     streamed?"posting_merge":separate?"intersect":nkeys>1?"combined":"path",
+                     merged?"union":streamed?"posting_merge":separate?"intersect":nkeys>1?"combined":"path",
                      partners_scanned?nopposite:(size_t)0,nopposite,nominated);
                 elog(DEBUG1,"Laplace bitmap %s strategy=%u keys=%zu scans=%zu visited=" UINT64_FORMAT
                      " exact_pages=" UINT64_FORMAT " lossy_pages=" UINT64_FORMAT

@@ -54,7 +54,7 @@ typedef struct {
 } PendingMask;
 
 static bool pending_members(GinState *gin, int col, lp_idmap *wanted, Pending *entries,
-                            PendingMask *mask)
+                            PendingMask *mask, PgGinUnion *out)
 {
     Relation index=gin->index;
     Buffer buf=ReadBuffer(index,GIN_METAPAGE_BLKNO);
@@ -89,7 +89,11 @@ static bool pending_members(GinState *gin, int col, lp_idmap *wanted, Pending *e
             lp_id id;
             memcpy(&id,b+1,sizeof(id));
             int64 at=lp_idmap_find(wanted,&id);
-            if (at>=0) lp_push(entries+at,t->t_tid);
+            if (at<0) continue;
+            if (out) {
+                tbm_add_tuples(out->bitmap,&t->t_tid,1,false);
+                out->nominated++;
+            } else lp_push(entries+at,t->t_tid);
         }
         blk=GinPageGetOpaque(page)->rightlink;
     }
@@ -567,6 +571,46 @@ static void posting_consume(PostingStream *s, PostingSpan span, int used, ItemPo
     posting_stream_advance(s, NULL, target);
 }
 
+/* Exact union. Pending entries are read first, as for the masked merge.
+ * The bitmap deduplicates TIDs moved by cleanup. Heap visibility, HOT
+ * chains and lossy-page rechecks remain with the normal holder reader.
+ * Keep deterministic key order and bound I/O workspace per read batch. */
+bool lp_pg_gin_union_members(Relation index,int column,const lp_id *sorted,lp_idmap *wanted,
+                             TIDBitmap *bitmap,uint64 *nominated)
+{
+    size_t count=lp_idmap_count(wanted);
+    size_t width=Min(count,Min((size_t)NBuffers,frontier_window_ids()));
+    if (IsolationIsSerializable() || !width) return false;
+    GinState gin;
+    initGinState(&gin,index);
+    PgGinUnion out={.bitmap=bitmap};
+    if (!pending_members(&gin,column,wanted,NULL,NULL,&out)) return false;
+    out.trees=palloc_array(lp_id,width);
+    for (size_t pos=0;pos<count;pos+=width) {
+        out.ntrees=0;
+        if (!lp_pg_gin_union_leaves(&gin,column,sorted+pos,Min(width,count-pos),&out)) {
+            pfree(out.trees);
+            return false;
+        }
+        for (size_t i=0;i<out.ntrees;i++) {
+            CHECK_FOR_INTERRUPTS();
+            Pending empty={0};
+            PostingStream tree;
+            posting_stream_begin(&tree,&gin,column,NULL,out.trees+i,&empty);
+            while (!tree.done) {
+                PostingSpan span=posting_span(&tree);
+                tbm_add_tuples(bitmap,span.items,span.count,false);
+                out.nominated+=span.count;
+                posting_consume(&tree,span,span.count,NULL);
+            }
+            posting_stream_end(&tree);
+        }
+    }
+    pfree(out.trees);
+    *nominated=out.nominated;
+    return true;
+}
+
 /* (member_1 OR ... OR member_n) AND one intrinsic mask bit. Share the
  * mask cursor across the complete union. Only a single leaf of each
  * posting is resident. The normal bitmap heap reader retains responsibility
@@ -585,7 +629,7 @@ bool lp_pg_gin_masked_members(Relation index, int path_col, int mask_col, Datum 
     initGinState(&gin, index);
     Pending *entries = palloc0_array(Pending, n);
     PendingMask mask = {.column = (OffsetNumber)mask_col, .bit = DatumGetInt16(mask_key)};
-    if (!pending_members(&gin, path_col, wanted, entries, &mask)) {
+    if (!pending_members(&gin, path_col, wanted, entries, &mask, NULL)) {
         for (size_t k = 0; k < n; k++) lp_vec_free(entries + k);
         lp_vec_free(&mask.tids);
         pfree(entries);
@@ -878,7 +922,7 @@ int64 lp_pg_member_counts(Oid phys_oid, const lp_id *ids,
             GinState gin;
             initGinState(&gin,index);
             Pending *entries=palloc0_array(Pending,nkeys);
-            bool direct=pending_members(&gin,col,wanted,entries,NULL);
+            bool direct=pending_members(&gin,col,wanted,entries,NULL,NULL);
             if (!direct) {
                 scan=index_beginscan_bitmap(index,snap,NULL,1);
                 ScanKeyEntryInitialize(&key,0,col,7,array_type,index->rd_indcollation[col-1],operation,(Datum)0);
@@ -964,7 +1008,7 @@ void lp_pg_pre_retire_obs_hubs(Oid phys_oid, lp_idmap *wanted, int64 cap,
         GinState gin;
         initGinState(&gin,index);
         Pending *entries=palloc0_array(Pending,nkeys);
-        if (pending_members(&gin,col,wanted,entries,NULL)) {
+        if (pending_members(&gin,col,wanted,entries,NULL,NULL)) {
             PostingVis vis={.table=table,.snap=snap,.vm=InvalidBuffer,.vm_blk=InvalidBlockNumber};
             for (size_t i=0;i<nkeys;i++) {
                 HolderKey *hk=lp_idmap_at(wanted,i);
