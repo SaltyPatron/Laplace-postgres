@@ -2,10 +2,12 @@
  * Discovery drops duplicate vertices, never ordered placements. The final
  * induced read also returns links across branches and back to earlier hops. */
 #include "pg_core.h"
-#include "geo.h"
+#include "frontier_gin_internal.h"
 #include "catalog/pg_type.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "executor/instrument.h"
+#include "portability/instr_time.h"
 #include <ctype.h>
 
 #define GF_CONSENSUS   1u
@@ -34,7 +36,7 @@ typedef struct {
 } RelationParts;
 typedef struct {
     lp_idmap *nodes, *projections, *standing, *counts, *retired, *expanded;
-    lp_idmap *assignments;
+    lp_idmap *assignments, *sources, *scoped, *branch_tiers;
     PgRoutes *properties;
     lp_id *front;
     int n, fan, limit;
@@ -49,6 +51,37 @@ typedef struct {
     TupleDesc desc;
     Tuplestorestate *rows;
 } Graph;
+
+/* EXPLAIN sees one function scan. Expose the work inside that scan to a
+ * diagnostic session, without logging handles, labels or witness data. */
+typedef struct {
+    instr_time time;
+    int64 hits, reads;
+    bool enabled;
+} GraphTrace;
+
+static GraphTrace graph_trace(void)
+{
+    GraphTrace t = {.enabled = message_level_is_interesting(DEBUG1)};
+    if (t.enabled) {
+        INSTR_TIME_SET_CURRENT(t.time);
+        t.hits = pgBufferUsage.shared_blks_hit;
+        t.reads = pgBufferUsage.shared_blks_read;
+    }
+    return t;
+}
+
+static void graph_phase(GraphTrace *t, const char *stage, size_t inputs, size_t results)
+{
+    if (!t->enabled) return;
+    GraphTrace next = graph_trace();
+    instr_time elapsed = next.time;
+    INSTR_TIME_SUBTRACT(elapsed, t->time);
+    elog(DEBUG1, "graph %s inputs=%zu results=%zu hits=" INT64_FORMAT
+         " reads=" INT64_FORMAT " ms=%.3f", stage, inputs, results,
+         next.hits - t->hits, next.reads - t->reads, INSTR_TIME_GET_MILLISEC(elapsed));
+    *t = next;
+}
 
 /* Admission consumes fanout only after qualification and after checking the
  * whole graph for duplicates. Any number of earlier proposals can fail either
@@ -144,7 +177,26 @@ static void branches(Graph *g,int i,lp_path path,bool collection)
     size_t n=lp_idmap_count(candidate);
     if (!n) {lp_idmap_free(candidate);return;}
     int16 *tiers=palloc_array(int16,n);
-    lp_pg_lookup_entity_tiers(lp_idmap_keys(candidate),n,tiers);
+    /* The witness traversal already read the tier of each visible file
+     * wrapper. Resolve only misses (including a partially consumed level). */
+    if (collection && lp_idmap_count(g->branch_tiers)) {
+        lp_idmap *missing=lp_idmap_new();
+        for (size_t k=0;k<n;k++) {
+            const lp_id *id=lp_idmap_key(candidate,k);
+            const int16 *tier=lp_idmap_lookup(g->branch_tiers,id);
+            if (tier) tiers[k]=*tier;
+            else lp_idmap_put(missing,id,NULL);
+        }
+        size_t nm=lp_idmap_count(missing);
+        if (nm) {
+            int16 *values=palloc_array(int16,nm);
+            lp_pg_lookup_entity_tiers(lp_idmap_keys(missing),nm,values);
+            for (size_t k=0;k<nm;k++)
+                tiers[lp_idmap_find(candidate,lp_idmap_key(missing,k))]=values[k];
+            pfree(values);
+        }
+        lp_idmap_free(missing);
+    } else lp_pg_lookup_entity_tiers(lp_idmap_keys(candidate),n,tiers);
     Branch *ranked=palloc_array(Branch,n);
     for (size_t k=0;k<n;k++) ranked[k]=(Branch){k,tiers[k]};
     lp_sort(ranked,n,sizeof(Branch),branch_order);
@@ -249,27 +301,107 @@ static void parents(const PgHolderHit *hit,void *ctx)
  * attested itself and contain other claims. Stop at claim leaves, then require
  * the source's own testimony. Graph hops count edges, not storage wrappers. */
 typedef struct {
-    lp_idmap *next, *visited, *claims;
-    lp_mask claim_bit;
+    Graph *g;
+    int index;
+    lp_idmap *next, *visited, *claims, *roots, *predicates, *fallback;
     const lp_id *root;
+    size_t offset, window, slots, verified, exclusive, all_slots;
+    bool spare, collection_children;
+    bool done;
 } Seek;
+
+/* Every distinct first predicate precedes every replay. Nothing after
+ * slots+1 unseen first choices can win this layer, even if all the other
+ * nodes admit overlapping choices first. One extra proves truncation.
+ * A prefix of raw records, duplicate predicates or misses proves nothing. */
+static bool exclusive_choice(const Seek *s,const lp_id *id)
+{
+    Graph *g=s->g;
+    for (int j=0;j<g->n;j++) {
+        if (j==s->index) continue;
+        for (int k=0;k<LANES;k++) {
+            lp_idmap *lane=g->next[j].lane[k];
+            if (lane && lp_idmap_find(lane,id)>=0) return false;
+        }
+    }
+    return true;
+}
+
+static void verify_candidates(Seek *s)
+{
+    Graph *g=s->g;
+    const lp_id *ids=lp_idmap_keys(s->claims)+s->offset;
+    size_t count=lp_idmap_count(s->claims)-s->offset;
+    if (!count) return;
+    PgAttrRows rows={0};
+    lp_pg_read_attestation_pk(ids,(int)count,s->roots,&rows,NULL);
+    lp_idmap *verified=lp_idmap_new();
+    for (size_t k=0;k<rows.n;k++) lp_idmap_put(verified,&rows.v[k].claim,NULL);
+    lp_vec_free(&rows);
+    size_t n=lp_idmap_count(verified);
+    s->verified+=n;
+    Graph batch={.projections=lp_idmap_sized(sizeof(RelationParts)),.claim_bit=g->claim_bit};
+    if (n) lp_pg_lookup_paths(lp_idmap_keys(verified),n,true,branch_tuple,&batch);
+    int16 *tiers=NULL;
+    if (g->has_min_tier || g->has_max_tier) {
+        tiers=palloc_array(int16,count);
+        lp_pg_lookup_entity_tiers(ids,count,tiers);
+    }
+    static const lp_id bin_key={{0}};
+    for (size_t k=0;k<count && !s->done;k++) {
+        const lp_id *cid=ids+k;
+        if (lp_idmap_find(verified,cid)<0) continue;
+        if (lp_idmap_find(g->nodes,cid)>=0) continue;
+        if (tiers && (tiers[k]<0 || (g->has_min_tier && tiers[k]<g->min_tier) ||
+                      (g->has_max_tier && tiers[k]>g->max_tier))) continue;
+        const RelationParts *p=lp_idmap_lookup(batch.projections,cid);
+        bool first=false;
+        if (p) lp_idmap_put(s->predicates,p->binary ? &bin_key : &p->predicate,&first);
+        if (first) {
+            offer(g,s->index,TESTIMONY,*cid);
+            if (exclusive_choice(s,cid)) s->exclusive++;
+        } else if (lp_idmap_count(s->fallback)<=s->all_slots) {
+            lp_idmap_put(s->fallback,cid,NULL);
+            if (!s->spare && exclusive_choice(s,cid)) s->spare=true;
+        }
+        /* A distinct fallback also proves omission once no first choice
+         * can enter. It cannot outrank a first choice. */
+        s->done=s->exclusive>s->slots || (s->exclusive==s->slots && s->spare) ||
+                (g->next[s->index].lane[TESTIMONY] && lp_idmap_count(g->next[s->index].lane[TESTIMONY])>s->all_slots);
+    }
+    if (tiers) pfree(tiers);
+    lp_idmap_free(batch.projections);
+    lp_idmap_free(verified);
+    s->offset+=count;
+
+    /* Grow the I/O window on sparse lanes. Its size never limits evidence. */
+    if (count==s->window) s->window=Min(frontier_window_ids(),s->window*2);
+}
+
+static void seek_candidate(Seek *s,const lp_id *id)
+{
+    lp_idmap_put(s->claims,id,NULL);
+    if (lp_idmap_count(s->claims)-s->offset>=s->window) verify_candidates(s);
+}
 
 static void seek_path(const lp_id *id, Datum path, Datum mask, void *ctx)
 {
     Seek *s=ctx;
-    if (!lp_id_eq(id,s->root) && mask && (lp_pg_phys_mask_w0(mask) & s->claim_bit)) {
-        lp_idmap_put(s->claims,id,NULL);
+    if (!lp_id_eq(id,s->root) && mask && (lp_pg_phys_mask_w0(mask) & s->g->claim_bit)) {
+        seek_candidate(s,id);
         return;
     }
+    lp_idmap *collections=s->g->next[s->index].lane[DOWN];
+    if (collections && lp_idmap_find(collections,id)>=0) s->collection_children=true;
     Geo geo=geo_of(path);
     bool records=has_records(geo.p);
-    for (size_t k=0; k<geo.p.n; k++) {
+    for (size_t k=0; k<geo.p.n && !s->done; k++) {
         uint32 role=lp_path_said(geo.p,k);
         if (role==LP_SAID_METADATA || role==LP_SAID_VOICE || role==LP_SAID_TUPLE) continue;
         if (!role && records) continue;
         lp_id child=lp_path_id(geo.p,k);
         if (role==LP_SAID_CLAIM || role==LP_SAID_RECORD)
-            lp_idmap_put(s->claims,&child,NULL);
+            seek_candidate(s,&child);
         if (role!=LP_SAID_CLAIM) {
             bool fresh;
             lp_idmap_put(s->visited,&child,&fresh);
@@ -286,66 +418,50 @@ static void seek_witness(const lp_id *id,const lp_id *lineage,double trust,void 
     (void)lineage; (void)trust;
     if (i<0 || g->next[i].step.provenance) return;
     g->next[i].witness=true;
-    Seek s={.claims=lp_idmap_new(),.visited=lp_idmap_new(),.root=id,.claim_bit=g->claim_bit};
+    lp_idmap_put(g->sources,id,NULL);
+    /* Previous endpoint scans did not include this source. Recheck the
+     * corresponding induced pairs under the enlarged witness set. */
+    if (lp_idmap_count(g->scoped)) {
+        lp_idmap_free(g->scoped);
+        g->scoped=lp_idmap_new();
+    }
+}
+
+static void seek_testimony(Graph *g,int i)
+{
+    const lp_id *id=&g->front[i];
+    uint64 sources=1;
+    for (int j=i+1;j<g->n;j++) if(g->next[j].witness) sources++;
+    size_t slots=Min(sources*g->fan,(uint64)g->limit-lp_idmap_count(g->nodes));
+    Seek s={.g=g,.index=i,.claims=lp_idmap_new(),.visited=lp_idmap_new(),.root=id,
+            .predicates=lp_idmap_new(),.roots=lp_idmap_new(),.fallback=lp_idmap_new(),
+            .all_slots=Min((uint64)g->n*g->fan,(uint64)g->limit-lp_idmap_count(g->nodes)),
+            .slots=slots,.window=Min(slots+1,frontier_window_ids())};
     lp_idmap *level=lp_idmap_new();
+    lp_idmap_put(s.roots,id,NULL);
     lp_idmap_put(level,id,NULL);
     lp_idmap_put(s.visited,id,NULL);
-    while (lp_idmap_count(level)) {
+    GraphTrace trace=graph_trace();
+    while (!s.done && lp_idmap_count(level)) {
         CHECK_FOR_INTERRUPTS();
         s.next=lp_idmap_new();
-        lp_pg_lookup_paths(lp_idmap_keys(level),lp_idmap_count(level),true,seek_path,&s);
+        lp_idmap *tiers=s.collection_children ? g->branch_tiers : NULL;
+        s.collection_children=false;
+        lp_pg_lookup_paths_until(lp_idmap_keys(level),lp_idmap_count(level),true,seek_path,&s,&s.done,tiers);
+        if (!s.done && lp_idmap_count(s.claims)>s.offset) verify_candidates(&s);
+        graph_phase(&trace,"witness level",lp_idmap_count(level),lp_idmap_count(s.next));
+        elog(DEBUG1,"graph candidates=%zu verified=%zu predicates=%zu",s.offset,s.verified,lp_idmap_count(s.predicates));
         lp_idmap_free(level);
         level=s.next;
     }
+    for (size_t k=0;k<lp_idmap_count(s.fallback);k++)
+        offer(g,i,TESTIMONY,*lp_idmap_key(s.fallback,k));
     lp_idmap_free(level);
     lp_idmap_free(s.visited);
-
-    lp_idmap *verified=lp_idmap_new(), *roots=lp_idmap_new();
-    lp_idmap_put(roots,id,NULL);
-    /* work_mem sizes one PK lookup batch. Every claim enters exactly one
-     * batch and verified IDs share one set across all batches. */
-    size_t batch=frontier_window_ids();
-    for (size_t start=0; start<lp_idmap_count(s.claims); ) {
-        CHECK_FOR_INTERRUPTS();
-        size_t count=Min(batch,lp_idmap_count(s.claims)-start);
-        PgAttrRows a={0};
-        lp_pg_read_attestation_pk(lp_idmap_keys(s.claims)+start,(int)count,roots,&a,NULL);
-        for (size_t k=0;k<a.n;k++) lp_idmap_put(verified,&a.v[k].claim,NULL);
-        lp_vec_free(&a);
-        start+=count;
-    }
-    lp_idmap_free(roots);
-    /* PK results arrive in partition order. Replay discovery order so
-     * work_mem cannot influence which qualifying claim gets a slot. */
-    lp_idmap *matches=verified;
-    verified=lp_idmap_new();
-    for (size_t k=0;k<lp_idmap_count(s.claims);k++) {
-        const lp_id *claim=lp_idmap_key(s.claims,k);
-        if (lp_idmap_find(matches,claim)>=0) lp_idmap_put(verified,claim,NULL);
-    }
-    lp_idmap_free(matches);
     lp_idmap_free(s.claims);
-    size_t nv = lp_idmap_count(verified);
-    if (nv > 0) {
-        /* Project verified claims and give each distinct predicate a first turn
-         * before filling remaining TESTIMONY slots. */
-        lp_pg_lookup_paths(lp_idmap_keys(verified), nv, true, branch_tuple, g);
-        lp_idmap *seen_pred = lp_idmap_new();
-        static const lp_id bin_key = {{0}};
-        for (size_t k = 0; k < nv; k++) {
-            const lp_id *cid = lp_idmap_key(verified, k);
-            const RelationParts *p = lp_idmap_lookup(g->projections, cid);
-            if (!p) continue;
-            const lp_id *pkey = p->binary ? &bin_key : &p->predicate;
-            bool fresh = false;
-            lp_idmap_put(seen_pred, pkey, &fresh);
-            if (fresh) offer(g, i, TESTIMONY, *cid);
-        }
-        lp_idmap_free(seen_pred);
-        for (size_t k = 0; k < nv; k++)
-            offer(g, i, TESTIMONY, *lp_idmap_key(verified, k));
-    }
-    lp_idmap_free(verified);
+    lp_idmap_free(s.roots);
+    lp_idmap_free(s.predicates);
+    lp_idmap_free(s.fallback);
 }
 
 typedef struct {
@@ -449,12 +565,88 @@ static void missing_standings(Graph *g,lp_idmap *claims)
     lp_idmap_free(unknown);
 }
 
+typedef struct {
+    lp_idmap *wanted, *candidates;
+    AttrNumber entity, path, mask;
+    lp_mask256 bits;
+    bool both;
+} WitnessJoin;
+
+static bool witness_candidate(TupleTableSlot *slot,void *ctx)
+{
+    WitnessJoin *j=ctx;
+    bool missing;
+    Datum mask=slot_getattr(slot,j->mask,&missing);
+    if (missing || !lp_pg_gin_mask_matches(mask,&j->bits)) return true;
+    Datum datum=slot_getattr(slot,j->path,&missing);
+    if (missing) ereport(ERROR,(errmsg("null claim path in graph witness join")));
+    Geo geo=geo_of(datum);
+    uint64 len=lp_path_len(geo.p);
+    if (len==2 || len==3) {
+        lp_id first=lp_path_id(geo.p,0),last=lp_path_id(geo.p,geo.p.n-1);
+        bool a=lp_idmap_find(j->wanted,&first)>=0,b=lp_idmap_find(j->wanted,&last)>=0;
+        if (j->both ? a && b : a || b) {
+            Datum id=slot_getattr(slot,j->entity,&missing);
+            if (missing) ereport(ERROR,(errmsg("null claim identity in graph witness join")));
+            lp_idmap_put(j->candidates,(const lp_id *)DatumGetPointer(id),NULL);
+        }
+    }
+    geo_free(&geo);
+    return true;
+}
+
+/* Project only witnessed claims incident to an endpoint we need. The
+ * predicate preview is an admission order, never a pool of peer edges. */
+static void witness_edges(Graph *g,bool induced)
+{
+    if (!lp_idmap_count(g->sources) || !(g->family_mask & GF_CONSENSUS) ||
+        (!induced && g->min_witnesses)) return;
+    size_t total=induced ? lp_idmap_count(g->nodes) : (size_t)g->n;
+    const lp_id *keys=induced ? lp_idmap_keys(g->nodes) : g->front;
+    lp_id *rest=palloc_array(lp_id,total);
+    int count=0;
+    for (size_t k=0;k<total;k++) {
+        if (lp_idmap_find(g->expanded,keys+k)>=0 || lp_idmap_find(g->scoped,keys+k)>=0) continue;
+        rest[count++]=keys[k];
+        if (!induced) lp_idmap_put(g->scoped,keys+k,NULL);
+    }
+    if (count) {
+        lp_idmap *wanted=lp_idmap_new(), *observed=lp_idmap_new();
+        Oid target=lp_pg_relation("physicality");
+        const char *cols[]={"entity","path","tier","mask"},*column;
+        Relation paths=lp_pg_read_parent(target,&column,cols,lengthof(cols));
+        WitnessJoin join={.wanted=lp_idmap_new(),.candidates=wanted,.both=induced,
+                         .entity=get_attnum(target,"entity"),.path=get_attnum(target,"path"),
+                         .mask=get_attnum(target,"mask"),.bits=lp_pg_gin_low_mask(g->claim_bit)};
+        for (int k=0;k<count;k++) lp_idmap_put(join.wanted,rest+k,NULL);
+        lp_pg_gin_scan_container_rows(paths,column,join.wanted,3,NULL,false,
+                                      induced ? 1 : 3,induced ? join.wanted : NULL,
+                                      join.bits,false,0,-1,-1,witness_candidate,&join);
+        table_close(paths,NoLock);
+        lp_idmap_free(join.wanted);
+        PgAttrRows rows={0};
+        if (lp_idmap_count(wanted))
+            lp_pg_read_attestation_pk(lp_idmap_keys(wanted),(int)lp_idmap_count(wanted),g->sources,&rows,NULL);
+        for(size_t k=0;k<rows.n;k++) lp_idmap_put(observed,&rows.v[k].claim,NULL);
+        lp_vec_free(&rows);
+        if (lp_idmap_count(observed))
+            lp_pg_lookup_paths(lp_idmap_keys(observed),lp_idmap_count(observed),true,branch_tuple,g);
+        elog(DEBUG1,"graph scoped endpoints=%d candidates=%zu witnessed=%zu",count,lp_idmap_count(wanted),lp_idmap_count(observed));
+        lp_idmap_free(wanted);
+        lp_idmap_free(observed);
+    }
+    pfree(rest);
+}
+
 static void discover(Graph *g)
 {
+    GraphTrace trace=graph_trace();
     if (g->family_mask & GF_ATTESTATION)
         lp_pg_lookup_witnesses(g->front,g->n,false,seek_witness,g);
+    graph_phase(&trace,"witnesses",g->n,lp_idmap_count(g->projections));
     if (g->family_mask & GF_PATH)
         lp_pg_lookup_paths(g->front,g->n,true,children,g);
+    graph_phase(&trace,"children",g->n,lp_idmap_count(g->projections));
 
     lp_id *up_ids=palloc_array(lp_id,g->n);
     int *up_map=palloc_array(int,g->n);
@@ -473,6 +665,7 @@ static void discover(Graph *g)
         else
             lp_pg_holders_until(up_ids,n_up,parents,parents_complete,&u);
     }
+    graph_phase(&trace,"parents",n_up,lp_idmap_count(g->projections));
     if (n_up>0 && (g->family_mask & GF_CONSENSUS)) {
         PeerCtx pc={.g=g,.map=up_map,.n=n_up};
         /* Only first/last endpoints can be peers. No raw claim prefix
@@ -557,7 +750,9 @@ static void discover(Graph *g)
     }
     pfree(up_map);
     pfree(up_ids);
+    graph_phase(&trace,"peers",n_up,lp_idmap_count(g->projections));
 
+    witness_edges(g,false);
     if (g->family_mask & GF_ATTESTATION) {
         PgAttrRows a={0};
         lp_pg_read_attestation_pk(g->front,g->n,NULL,&a,NULL);
@@ -569,15 +764,44 @@ static void discover(Graph *g)
     }
     if ((g->family_mask & GF_CONSENSUS) && g->min_witnesses == 0 && lp_idmap_count(g->projections) > 0) {
         missing_standings(g,g->projections);
+        /* A bitmap is visited by heap location and its partition order is
+         * adaptive. Rank projected claims by the same evidence and identity
+         * order as direct peers before offering either endpoint. */
+        PeerHitVec projected={0};
         for (size_t k=0; k<lp_idmap_count(g->projections); k++) {
+            const RelationParts *p=lp_idmap_at(g->projections,k);
+            int i=front_index(g,&p->subject), j=front_index(g,&p->object);
+            if (i<0 && j<0) continue;
             const lp_id *id=lp_idmap_key(g->projections,k);
             const PgStandingEntry *st=lp_idmap_lookup(g->standing,id);
             if (!st || !st->present) continue;
-            const RelationParts *p=lp_idmap_at(g->projections,k);
-            int i=front_index(g,&p->subject), j=front_index(g,&p->object);
-            if (i>=0) offer(g,i,PEER,p->object);
-            if (j>=0) offer(g,j,PEER,p->subject);
+            lp_rating rating={st->rating,st->deviation,st->volatility};
+            double confidence=lp_confidence(&rating,2.0);
+            if (i>=0) {
+                PeerHit *hit=lp_vec_add(&projected);
+                *hit=(PeerHit){.claim=*id,.peer=p->object,.front_idx=i,.confidence=confidence,.matches=st->matches};
+            }
+            if (j>=0) {
+                PeerHit *hit=lp_vec_add(&projected);
+                *hit=(PeerHit){.claim=*id,.peer=p->subject,.front_idx=j,.confidence=confidence,.matches=st->matches};
+            }
         }
+        if (projected.n>1) lp_sort(projected.v,projected.n,sizeof(PeerHit),peer_hit_order);
+        for (size_t k=0;k<projected.n;k++) {
+            const PeerHit *hit=projected.v+k;
+            offer(g,hit->front_idx,PEER,hit->peer);
+        }
+        lp_vec_free(&projected);
+    }
+    graph_phase(&trace,"evidence",g->n,lp_idmap_count(g->standing));
+    for (int i=0;i<g->n;i++) {
+        if (!g->next[i].witness) continue;
+        lp_idmap *inverse=g->next[i].lane[TESTIMONY];
+        g->next[i].lane[TESTIMONY]=NULL;
+        seek_testimony(g,i);
+        for (size_t k=0;k<lp_idmap_count(inverse);k++)
+            offer(g,i,TESTIMONY,*lp_idmap_key(inverse,k));
+        lp_idmap_free(inverse);
     }
 }
 
@@ -794,6 +1018,7 @@ static void induced(Graph *g)
                                      3,rest,count,induced_claim,g);
         pfree(rest);
     }
+    witness_edges(g,true);
     lp_idmap *claims=lp_idmap_new();
     if (g->family_mask & GF_ATTESTATION)
         for(size_t i=0;i<n;i++) lp_idmap_put(claims,&ids[i],NULL);
@@ -919,9 +1144,13 @@ Datum laplace_graph_walk(PG_FUNCTION_ARGS)
     g.standing=lp_idmap_sized(sizeof(PgStandingEntry));
     g.counts=lp_idmap_sized(sizeof(int64));
     *(Step *)lp_idmap_get(g.nodes,(const lp_id *)PG_GETARG_POINTER(0),NULL)=(Step){0};
+    g.branch_tiers=lp_idmap_sized(sizeof(int16));
+    g.sources=lp_idmap_new();g.scoped=lp_idmap_new();
     walk(&g,hops);
     induced(&g);
     lp_pg_routes_free(g.properties);
+    lp_idmap_free(g.branch_tiers);
+    lp_idmap_free(g.sources);lp_idmap_free(g.scoped);
     lp_idmap_free(g.retired);
     lp_idmap_free(g.expanded);
     lp_idmap_free(g.counts);lp_idmap_free(g.standing);

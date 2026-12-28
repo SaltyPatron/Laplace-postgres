@@ -1008,6 +1008,11 @@ void lp_pg_read_attestation_pk_present(const lp_id *claims, int n, const lp_idma
     const Oid *parts = NULL, *pks = NULL;
     int nparts = lp_pg_canonical_partitions("attestation", &parts, &pks, NULL, NULL);
     Snapshot snap = GetActiveSnapshot();
+    /* A presence request must also see excluded witnesses. Otherwise
+     * intersect both PK columns before fetching testimony from the heap. */
+    size_t nw = roots && !published ? lp_idmap_count(roots) : 0;
+    ArrayType *scope = nw && nw <= frontier_window_ids()
+        ? id_array_of(native_id,lp_idmap_keys(roots),(int)nw) : NULL;
     size_t start_n = out->n;
     lp_idmap *seen_wits = lp_idmap_new();
 
@@ -1032,10 +1037,19 @@ void lp_pg_read_attestation_pk_present(const lp_id *claims, int n, const lp_idma
                 .ap = get_attnum(partOid, "position"), .at = get_attnum(partOid, "trust")
             };
             TupleTableSlot *slot = table_slot_create(part, NULL);
-            if (end - begin > 1) {
+            ScanKeyData witness;
+            bool scoped = scope && idx->rd_index->indnkeyatts >= 2 &&
+                          idx->rd_index->indkey.values[1] == reader.aw;
+            if (scoped) {
+                Oid eq = get_opfamily_member(idx->rd_opfamily[1],native_id,native_id,BTEqualStrategyNumber);
+                ScanKeyEntryInitialize(&witness,SK_SEARCHARRAY,2,BTEqualStrategyNumber,native_id,
+                                       idx->rd_indcollation[1],get_opcode(eq),PointerGetDatum(scope));
+            }
+            if (end - begin > 1 || scoped) {
                 size_t before = out->n;
                 lp_pg_fi_batch_bitmap(part, idx, snap, native_id, reader.ac, keys + begin,
-                                      end - begin, NULL, NULL, NULL, slot, read_attestation_row, &reader);
+                                      end - begin, NULL, NULL, NULL, slot, read_attestation_row, &reader, NULL,
+                                      scoped ? &witness : NULL);
                 if (out->n - before > 1)
                     lp_sort(out->v + before, out->n - before, sizeof(PgAttrRow), attestation_key_order);
             } else {
@@ -1056,6 +1070,7 @@ void lp_pg_read_attestation_pk_present(const lp_id *claims, int n, const lp_idma
             begin = end;
         }
 
+        if (scope) pfree(scope);
         if (lp_idmap_count(seen_wits) > 0) {
             lp_idmap *reg = lp_idmap_sized(sizeof(PgSeriesWitness));
             PG_TRY(); {

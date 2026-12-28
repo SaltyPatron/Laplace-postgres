@@ -117,6 +117,7 @@ char *lp_pg_sql(const char *sql);
  * indexes retain ascending ID order without sorting geometry in SQL. */
 typedef void (*lp_pg_path_visit)(const lp_id *id,Datum path,Datum mask,void *context);
 void lp_pg_lookup_paths(const lp_id *ids,size_t count,bool masks,lp_pg_path_visit visit,void *context);
+void lp_pg_lookup_paths_until(const lp_id *ids,size_t count,bool masks,lp_pg_path_visit visit,void *context,const bool *done,lp_idmap *tiers);
 void lp_pg_lookup_paths_tiers(const lp_id *ids,size_t count,bool masks,int16 min_tier,int16 max_tier,lp_pg_path_visit visit,void *context);
 /* Packed [text,language] and [lemma,language,concept] only. The output
  * maps the tuple ID to lp_claim_parts, with language checked in the ROM. */

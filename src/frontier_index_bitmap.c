@@ -13,10 +13,12 @@ static inline const lp_id *bitmap_id(const PresenceKey *keys, const PgTierScatte
 void lp_pg_fi_batch_bitmap(Relation table, Relation index, Snapshot snap, Oid native_id,
                            AttrNumber attr, PresenceKey *keys, size_t count, PgTierScatter *tiers,
                            TupleConversionMap *conversion, TupleTableSlot *projected,
-                           TupleTableSlot *slot, NativeKeyVisit visit, void *context)
+                           TupleTableSlot *slot, NativeKeyVisit visit, void *context, const bool *done,
+                           const ScanKeyData *second)
 {
     TIDBitmap *pages = tbm_create((size_t)work_mem * 1024, NULL);
-    IndexScanDesc scan = index_beginscan_bitmap(index, snap, NULL, 1);
+    int nkeys = second ? 2 : 1;
+    IndexScanDesc scan = index_beginscan_bitmap(index, snap, NULL, nkeys);
     Oid equality = get_opfamily_member(index->rd_opfamily[0], native_id, native_id, BTEqualStrategyNumber);
     size_t width = Min(count, lp_pg_fi_array_ids());
     Datum *values = palloc_array(Datum, width);
@@ -30,10 +32,11 @@ void lp_pg_fi_batch_bitmap(Relation table, Relation index, Snapshot snap, Oid na
             while (i < count && lp_id_eq(id, bitmap_id(keys, tiers, i))) i++;
         }
         ArrayType *wanted = construct_array(values, n, native_id, sizeof(lp_id), false, TYPALIGN_CHAR);
-        ScanKeyData key;
-        ScanKeyEntryInitialize(&key, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
+        ScanKeyData key[2];
+        if (second) key[1] = *second;
+        ScanKeyEntryInitialize(key, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
                                index->rd_indcollation[0], get_opcode(equality), PointerGetDatum(wanted));
-        index_rescan(scan, &key, 1, NULL, 0);
+        index_rescan(scan, key, nkeys, NULL, 0);
         index_getbitmap(scan, pages);
         pfree(wanted);
         arrays++;
@@ -46,7 +49,7 @@ void lp_pg_fi_batch_bitmap(Relation table, Relation index, Snapshot snap, Oid na
         TableScanDesc heap = table_beginscan_bm(table, snap, 0, NULL);
         heap->st.rs_tbmiterator = tbm_begin_iterate(pages, NULL, InvalidDsaPointer);
         bool recheck;
-        while (table_scan_bitmap_next_tuple(heap, slot, &recheck, &lossy, &exact)) {
+        while ((!done || !*done) && table_scan_bitmap_next_tuple(heap, slot, &recheck, &lossy, &exact)) {
             CHECK_FOR_INTERRUPTS();
             bool missing;
             if (tiers && AttributeNumberIsValid(tiers->tier)) {
@@ -76,7 +79,7 @@ void lp_pg_fi_batch_bitmap(Relation table, Relation index, Snapshot snap, Oid na
                     while (span.end < count && lp_id_eq(&keys[span.end].id, id)) span.end++;
                 }
                 TupleTableSlot *row = conversion ? execute_attr_map_slot(conversion->attrMap, slot, projected) : slot;
-                for (size_t k = span.begin; k < span.end; k++) visit(row, keys + k, context);
+                for (size_t k = span.begin; k < span.end && (!done || !*done); k++) visit(row, keys + k, context);
                 if (projected) ExecClearTuple(projected);
                 hits++;
             }
