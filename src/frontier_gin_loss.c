@@ -16,7 +16,8 @@ typedef struct {
 
 typedef struct {
     Tuplesortstate *sort;
-    lp_idmap *wanted;
+    lp_idmap *wanted, *excluded;
+    uint64 excluded_rows;
     lp_mask bits;
     bool require_marked;
     AttrNumber id, path, mask;
@@ -71,6 +72,18 @@ static bool loss_project(TupleTableSlot *slot, void *context)
         hit->score = Min(1.0, Max(0.0, hit->score));
     }
     if (s->require_marked && !is_claim && !p->scored) return true;
+    /* Relation policy applies to ordinary claim testimony. An explicit
+     * trajectory outcome is evidence in its own right, even when the
+     * relation also serves as a structural cue. Decode the logical
+     * predicate (including runs), never arbitrary matching vertices. */
+    if (is_claim && !p->scored && s->excluded) {
+        lp_claim_parts parts;
+        if (lp_claim_decode(g.p, &parts) && parts.has_relation &&
+            lp_idmap_find(s->excluded, &parts.rel) >= 0) {
+            s->excluded_rows++;
+            return true;
+        }
+    }
     size_t bytes = offsetof(LossProjection, hits) + p->n * sizeof(LossHit);
     tuplesort_putdatum(s->sort, PointerGetDatum(bytes_datum((const uint8 *)p, bytes)), false);
     return true;              /* the GIN visitor resets its per-tuple context */
@@ -131,7 +144,7 @@ static void loss_reduce(lp_idmap *batch, lp_idmap *roots, const lp_id *scope, in
 }
 
 void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
-                         const lp_id *scope, int nscope, double *contrast)
+                         const lp_id *scope, int nscope, const lp_id *exclude, int nexclude, double *contrast)
 {
     const char *selected[] = {"entity", "path", "mask"}, *column = NULL;
     Relation parent = lp_pg_read_parent(phys, &column, selected, lengthof(selected));
@@ -141,6 +154,7 @@ void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
     MemoryContext buf = AllocSetContextCreate(work, "Salience batch", ALLOCSET_DEFAULT_SIZES);
     LossScan s = {
         .sort = tuplesort_begin_datum(BYTEAOID, ByteaLessOperator, InvalidOid, false, work_mem, NULL, TUPLESORT_NONE),
+        .excluded = nexclude ? lp_idmap_new() : NULL,
         .wanted = lp_idmap_sized(sizeof(int)), .bits = lp_pg_kind_mask(LP_KIND_CLAIM),
         .id = get_attnum(phys, "entity"), .path = get_attnum(phys, "path"), .mask = get_attnum(phys, "mask"),
         .seen = palloc0_array(bool, n)
@@ -152,6 +166,7 @@ void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
         for (int i = 0; i < n; i++)
             if (!glue[i]) *(int *)lp_idmap_get(s.wanted, &ids[i], NULL) = i;
         for (int i = 0; i < nscope; i++) lp_idmap_put(roots, &scope[i], NULL);
+        for (int i = 0; i < nexclude; i++) lp_idmap_put(s.excluded, exclude + i, NULL);
         /* Posting predictions are ranking inputs. Neither they nor the
          * child's tier establish absence of an outcome on a parent.
          * When scoped to a bounded witness subgraph, scan only the
@@ -173,6 +188,7 @@ void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
             lp_pg_gin_scan_container_rows(parent, column, s.wanted, 3, NULL, false, 0, NULL,
                                           (lp_mask256){0}, true, 0, -1, -1, loss_project, &s);
         }
+        elog(DEBUG1, "Laplace salience excluded claim projections=" UINT64_FORMAT, s.excluded_rows);
         tuplesort_performsort(s.sort);
         MemoryContextSwitchTo(buf);
         lp_id last = {0};
@@ -206,6 +222,7 @@ void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
         tuplesort_end(s.sort);
         lp_idmap_free(roots);
         lp_idmap_free(batch);
+        lp_idmap_free(s.excluded);
         lp_idmap_free(s.wanted);
         MemoryContextDelete(work);
         table_close(parent, NoLock);
