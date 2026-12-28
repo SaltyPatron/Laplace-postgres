@@ -130,6 +130,19 @@ static bool container_endpoint_matches(TupleTableSlot *slot,AttrNumber path,lp_i
     return ((endpoint&1) && lp_idmap_find(wanted,&first)>=0)
         || ((endpoint&2) && lp_idmap_find(wanted,&last)>=0);
 }
+/* Required role/membership and structural bits are independent of the
+ * OR window. Submit their conjunction once to the composite index. */
+static TIDBitmap *qualifying_postings(Relation index,Snapshot snapshot,
+                                      ScanKey keys,int count,Size bytes)
+{
+    TIDBitmap *rows=tbm_create(bytes,NULL);
+    IndexScanDesc gate=index_beginscan_bitmap(index,snapshot,NULL,count);
+    index_rescan(gate,keys,count,NULL,0);
+    index_getbitmap(gate,rows);
+    index_endscan(gate);
+    return rows;
+}
+
 /* Shared GIN nomination for overlap, all-key containment and endpoint sets.
  * Endpoint seeks union existing first/last postings into one bounded bitmap;
  * they never acquire all the text parents of a common predicate or word.
@@ -208,7 +221,7 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
      * lower ceiling makes broad postings lossy even when the exact TIDs
      * fit the session budget, forcing heap-wide path rechecks. */
     Size bm_mem=(Size)work_mem*1024;
-    if(intersect || nopposite)bm_mem/=2;
+    if(intersect || nopposite || (chunked_or && nbits))bm_mem/=2;
     TIDBitmap *bitmap=tbm_create(bm_mem,NULL);
     AttrNumber parent_path=get_attnum(RelationGetRelid(parent),"path");
     List *parent_predicate=NIL;
@@ -305,24 +318,32 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             if(required_any)selection=LP_PG_GIN_EXACT_OVERLAPS;
             ScanKeyEntryInitialize(key+1,0,index_column,selection,array_type,index->rd_indcollation[index_column-1],get_opcode(operation),PointerGetDatum(required_keys));
         }
-        bool skip_tuple_mask_key=(chunked_or && !nom_cap && nbits==1 && bits.w[0]==lp_pg_kind_mask(LP_KIND_TUPLE));
-        if(mask_keys && !skip_tuple_mask_key){
+        int mask_key=-1;
+        if(mask_keys){
             AttrNumber mask=get_attnum(relation_id,"mask");
             for(int i=0;i<index->rd_index->indnkeyatts;i++)if(index->rd_index->indkey.values[i]==mask){
                 Oid op=get_opfamily_member(index->rd_opfamily[i],get_atttype(relation_id,mask),INT2ARRAYOID,2);
-                if(OidIsValid(op)){ScanKeyEntryInitialize(key+nkeys++,0,i+1,2,INT2ARRAYOID,index->rd_indcollation[i],get_opcode(op),PointerGetDatum(mask_keys));break;}
+                if(OidIsValid(op)){
+                    mask_key=nkeys++;
+                    ScanKeyEntryInitialize(key+mask_key,0,i+1,2,INT2ARRAYOID,
+                        index->rd_indcollation[i],get_opcode(op),PointerGetDatum(mask_keys));
+                    break;
+                }
             }
         }
+        if(mask_keys && mask_key<0)
+            ereport(ERROR,(errcode(ERRCODE_UNDEFINED_OBJECT),
+                errmsg("Native masked containment requires a mask256 GIN key on %s",
+                       RelationGetRelationName(index))));
         bool profiling=message_level_is_interesting(DEBUG1);
         instr_time start,acquired,finished;
         size_t bitmap_scans=0;
         uint64 visited=0;
-        /* On a wider predicate set, obtain the masked anchors first. Keep
-         * the predicate scan key separate from the path and mask keys. */
-        if(anchors_first && nkeys>2){
-            ScanKeyData swap=key[1];key[1]=key[nkeys-1];key[nkeys-1]=swap;
-        }
-        int scan_keys=anchors_first?nkeys-1:intersect?1:nkeys;
+        /* A multi-window union must not reacquire the same qualifying
+         * postings per window. Intersect complete TID sets once per tier.
+         * A single window passes all conjuncts in one multicolumn scan. */
+        bool separate=nkeys>1 && (intersect || (chunked_or && unique>window));
+        int scan_keys=separate ? 1 : nkeys;
         IndexScanDesc scan=index_beginscan_bitmap(index,snapshot,NULL,scan_keys);
         StrategyNumber end_strat=endpoint==1?LP_PG_GIN_FIRST_ANY:endpoint==2?LP_PG_GIN_LAST_ANY:LP_PG_GIN_BOTH_ANY;
         StrategyNumber opp_strat=endpoint==1?LP_PG_GIN_LAST_ANY:endpoint==2?LP_PG_GIN_FIRST_ANY:LP_PG_GIN_BOTH_ANY;
@@ -337,12 +358,9 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             visited=0;bitmap_scans=0;
             if(profiling)INSTR_TIME_SET_CURRENT(start);
             TIDBitmap *qualifier=NULL;
-            if(intersect && !anchors_first){
-                qualifier=tbm_create(bm_mem,NULL);
-                IndexScanDesc gate=index_beginscan_bitmap(index,snapshot,NULL,nkeys-1);
-                index_rescan(gate,key+1,nkeys-1,NULL,0);
-                index_getbitmap(gate,qualifier);
-                index_endscan(gate);
+            bool anchor_side_first=anchors_first || !required_keys;
+            if(separate && !anchor_side_first){
+                qualifier=qualifying_postings(index,snapshot,key+1,nkeys-1,bm_mem);
                 bitmap_scans++;
             }
             const lp_id *scan_ids=sorted_wanted?sorted_wanted:lp_idmap_keys(wanted);
@@ -387,16 +405,10 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
                 bitmap_scans++;
                 if(keys!=single_keys)pfree(keys);
             }
-            /* Each predicate posting needs at least one tree lookup.
-             * When there are fewer anchor hits, test their packed middle
-             * directly against the full predicate set in claim_nominate.
-             * Empty partitions incur no predicate probes at all. */
-            if(anchors_first && nominated>Max(nrequired,(size_t)256) && !tbm_is_empty(bitmap)){
-                qualifier=tbm_create(bm_mem,NULL);
-                IndexScanDesc gate=index_beginscan_bitmap(index,snapshot,NULL,1);
-                index_rescan(gate,key+scan_keys,1,NULL,0);
-                index_getbitmap(gate,qualifier);
-                index_endscan(gate);
+            /* For an anchor-first join an empty anchor set needs no
+             * qualifier. Otherwise apply the requested role and mask together. */
+            if(separate && anchor_side_first && !tbm_is_empty(bitmap)){
+                qualifier=qualifying_postings(index,snapshot,key+1,nkeys-1,bm_mem);
                 bitmap_scans++;
             }
             if(qualifier){
@@ -406,7 +418,9 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             /* Each role key costs at least one lookup. With fewer
              * candidate TIDs, the full opposite map is already available
              * for direct recheck without another tree traversal. */
+            bool partners_scanned=false;
             if(nopposite && nominated>nopposite && !tbm_is_empty(bitmap)){
+                partners_scanned=true;
                 TIDBitmap *partners=tbm_create(bm_mem,NULL);
                 IndexScanDesc gate=index_beginscan_bitmap(index,snapshot,NULL,1);
                 size_t stride=Min(merge_width,budget);
@@ -474,6 +488,9 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
                 INSTR_TIME_SET_CURRENT(finished);
                 INSTR_TIME_SUBTRACT(finished,acquired);
                 INSTR_TIME_SUBTRACT(acquired,start);
+                elog(DEBUG1,"Laplace GIN join %s endpoint=%d required=%zu mask_bits=%d mode=%s opposite=%zu/%zu nominations=" UINT64_FORMAT,
+                     RelationGetRelationName(index),endpoint,nrequired,nbits,
+                     separate?"intersect":nkeys>1?"combined":"path",partners_scanned?nopposite:(size_t)0,nopposite,nominated);
                 elog(DEBUG1,"Laplace bitmap %s strategy=%u keys=%zu scans=%zu visited=" UINT64_FORMAT
                      " exact_pages=" UINT64_FORMAT " lossy_pages=" UINT64_FORMAT
                      " gin_ms=%.3f heap_ms=%.3f",RelationGetRelationName(table),nomination,unique,bitmap_scans,visited,exact,lossy,
