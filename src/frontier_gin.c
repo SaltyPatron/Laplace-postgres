@@ -368,7 +368,7 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             bool streamed = !separate && !endpoint && nomination==3 && !nom_buf &&
                 nkeys==2 && mask_key==1 && nbits==1 && probe_count>0 && probe_count<=window &&
                 lp_pg_gin_masked_members(index,index_column,key[mask_key].sk_attno,mask_values[0],
-                                         scan_ids,probe_count,bitmap,&nominated);
+                                         wanted,bitmap,&nominated);
             if(streamed){probe_count=0;bitmap_scans++;}
             /* Route independent entry reads in batches before GIN resolves
              * exact postings. A partial-range scan already walks the leaves. */

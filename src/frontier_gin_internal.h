@@ -41,7 +41,7 @@ void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
 
 void lp_pg_gin_read_entries(Relation index,int column,const lp_id *ids,size_t count,int endpoint);
 bool lp_pg_gin_masked_members(Relation index, int path_col, int mask_col, Datum mask_key,
-                              const lp_id *ids, size_t n, TIDBitmap *bitmap, uint64 *nominated);
+                              lp_idmap *wanted, TIDBitmap *bitmap, uint64 *nominated);
 
 enum { PATH_MEMBER, PATH_FIRST, PATH_LAST };
 

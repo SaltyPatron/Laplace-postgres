@@ -47,7 +47,14 @@ static int tid_order(const void *a, const void *b)
     return ginCompareItemPointers((ItemPointer)a,(ItemPointer)b);
 }
 
-static bool pending_members(GinState *gin, int col, lp_idmap *wanted, Pending *entries)
+typedef struct {
+    OffsetNumber column;
+    int16 bit;
+    Pending tids;
+} PendingMask;
+
+static bool pending_members(GinState *gin, int col, lp_idmap *wanted, Pending *entries,
+                            PendingMask *mask)
 {
     Relation index=gin->index;
     Buffer buf=ReadBuffer(index,GIN_METAPAGE_BLKNO);
@@ -67,9 +74,15 @@ static bool pending_members(GinState *gin, int col, lp_idmap *wanted, Pending *e
         OffsetNumber end=PageGetMaxOffsetNumber(page);
         for (OffsetNumber i=FirstOffsetNumber;i<=end;i++) {
             IndexTuple t=(IndexTuple)PageGetItem(page,PageGetItemId(page,i));
-            if (gintuple_get_attrnum(gin,t)!=(OffsetNumber)col) continue;
+            OffsetNumber att = gintuple_get_attrnum(gin,t);
+            if (att != (OffsetNumber)col && (!mask || att != mask->column)) continue;
             GinNullCategory cat=GIN_CAT_NORM_KEY;
             Datum key=gintuple_get_key(gin,t,&cat);
+            if (mask && att == mask->column) {
+                if (cat == GIN_CAT_NORM_KEY && DatumGetInt16(key) == mask->bit)
+                    lp_push(&mask->tids, t->t_tid);
+                continue;
+            }
             if (cat!=GIN_CAT_NORM_KEY || VARSIZE_ANY_EXHDR(key)!=1+sizeof(lp_id)) continue;
             const uint8 *b=(const uint8 *)VARDATA_ANY(key);
             if (b[0]) continue;
@@ -202,8 +215,7 @@ static void merge_postings(PostingCount *c, ItemPointer items, int n)
     }
 }
 
-static int64 count_postings_capped(GinState *gin, int col, PostingVis *vis,
-                                   const lp_id *id, Pending *pending, int64 limit)
+static void sort_pending(Pending *pending)
 {
     if (pending->n>1) {
         lp_sort(pending->v,pending->n,sizeof(ItemPointerData),tid_order);
@@ -214,6 +226,12 @@ static int64 count_postings_capped(GinState *gin, int col, PostingVis *vis,
         }
         pending->n=unique;
     }
+}
+
+static int64 count_postings_capped(GinState *gin, int col, PostingVis *vis,
+                                   const lp_id *id, Pending *pending, int64 limit)
+{
+    sort_pending(pending);
     PostingCount count={.vis=vis,.pending=pending,.limit=limit};
     Datum key=lp_pg_gin_path_member_key(id);
     GinBtreeData entry;
@@ -526,75 +544,109 @@ static inline int leaf_seek(const ItemPointerData *items, int i, int end, uint64
     return i;
 }
 
+/* An inline/tree run ends at the next pending TID. The shared advance
+ * routine then merges pending entries and handles duplicates from cleanup. */
+typedef struct { ItemPointer items; int count; } PostingSpan;
+
+static PostingSpan posting_span(PostingStream *s)
+{
+    if (!s->items || !s->idx || !ItemPointerEquals(s->items + s->idx - 1, &s->cur))
+        return (PostingSpan){&s->cur, 1};
+    PostingSpan span = {s->items + s->idx - 1, s->nitems - s->idx + 1};
+    if (s->pnext < s->pending->n) {
+        uint64 pending = tid_u64(s->pending->v + s->pnext);
+        if (pending <= tid_u64(span.items + span.count - 1))
+            span.count = leaf_seek(span.items, 0, span.count, pending);
+    }
+    return span;
+}
+
+static void posting_consume(PostingStream *s, PostingSpan span, int used, ItemPointer target)
+{
+    if (span.items != &s->cur) s->idx += used - 1;
+    posting_stream_advance(s, NULL, target);
+}
+
 /* (member_1 OR ... OR member_n) AND one intrinsic mask bit. Share the
  * mask cursor across the complete union. Only a single leaf of each
  * posting is resident. The normal bitmap heap reader retains responsibility
  * for MVCC, HOT chains and rechecks on any lossy pages. */
 bool lp_pg_gin_masked_members(Relation index, int path_col, int mask_col, Datum mask_key,
-                              const lp_id *ids, size_t n, TIDBitmap *bitmap, uint64 *nominated)
+                              lp_idmap *wanted, TIDBitmap *bitmap, uint64 *nominated)
 {
-    /* Native GIN owns predicate locks and the merge with pending lists.
+    size_t n = lp_idmap_count(wanted);
+    const lp_id *ids = lp_idmap_keys(wanted);
+    /* Use the access method for serializable predicate locks.
      * A posting leaf can encode at most one TID per payload byte. */
     if (IsolationIsSerializable() ||
         n + 1 > (Size)work_mem * 1024 / (sizeof(PostingStream) + BLCKSZ * sizeof(ItemPointerData)))
         return false;
-    Buffer meta = ReadBuffer(index, GIN_METAPAGE_BLKNO);
-    LockBuffer(meta, GIN_SHARE);
-    bool pending = BlockNumberIsValid(GinPageGetMeta(BufferGetPage(meta))->head);
-    UnlockReleaseBuffer(meta);
-    if (pending) return false;
-
     GinState gin;
     initGinState(&gin, index);
-    Pending empty = {0};
+    Pending *entries = palloc0_array(Pending, n);
+    PendingMask mask = {.column = (OffsetNumber)mask_col, .bit = DatumGetInt16(mask_key)};
+    if (!pending_members(&gin, path_col, wanted, entries, &mask)) {
+        for (size_t k = 0; k < n; k++) lp_vec_free(entries + k);
+        lp_vec_free(&mask.tids);
+        pfree(entries);
+        return false;
+    }
     PostingStream *paths = palloc_array(PostingStream, n);
     PostingStream gate;
-    for (size_t k = 0; k < n; k++)
-        posting_stream_begin(paths + k, &gin, path_col, NULL, ids + k, &empty);
-    posting_stream_key(&gate, &gin, mask_col, NULL, mask_key, &empty);
+    for (size_t k = 0; k < n; k++) {
+        sort_pending(entries + k);
+        posting_stream_begin(paths + k, &gin, path_col, NULL, ids + k, entries + k);
+    }
+    sort_pending(&mask.tids);
+    posting_stream_key(&gate, &gin, mask_col, NULL, mask_key, &mask.tids);
     bool *seen = NULL;
     int capacity = 0;
     while (!gate.done) {
         CHECK_FOR_INTERRUPTS();
-        if (gate.nitems > capacity) {
+        PostingSpan bits = posting_span(&gate);
+        if (bits.count > capacity) {
             if (seen) pfree(seen);
-            capacity = gate.nitems;
+            capacity = bits.count;
             seen = palloc_array(bool, capacity);
         }
-        memset(seen, 0, gate.nitems * sizeof(bool));
-        uint64 last = tid_u64(gate.items + gate.nitems - 1);
+        memset(seen, 0, bits.count * sizeof(bool));
+        uint64 last = tid_u64(bits.items + bits.count - 1);
         ItemPointer earliest = NULL;
         for (size_t k = 0; k < n; k++) {
             PostingStream *s = paths + k;
-            int j = gate.idx - 1;
+            int j = 0;
             while (!s->done && tid_u64(&s->cur) <= last) {
-                int i = s->idx - 1;
-                while (i < s->nitems && j < gate.nitems) {
-                    uint64 a = tid_u64(s->items + i), b = tid_u64(gate.items + j);
-                    if (a < b) i = leaf_seek(s->items, i, s->nitems, b);
-                    else if (b < a) j = leaf_seek(gate.items, j, gate.nitems, a);
+                PostingSpan members = posting_span(s);
+                int i = 0;
+                while (i < members.count && j < bits.count) {
+                    uint64 a = tid_u64(members.items + i), b = tid_u64(bits.items + j);
+                    if (a < b) i = leaf_seek(members.items, i, members.count, b);
+                    else if (b < a) j = leaf_seek(bits.items, j, bits.count, a);
                     else {
                         if (!seen[j]) {
-                            tbm_add_tuples(bitmap, gate.items + j, 1, false);
+                            tbm_add_tuples(bitmap, bits.items + j, 1, false);
                             seen[j] = true;
                             (*nominated)++;
                         }
                         i++; j++;
                     }
                 }
-                s->idx = i;
-                posting_stream_advance(s, NULL, &gate.cur);
+                posting_consume(s, members, i, &gate.cur);
             }
             if (!s->done && (!earliest || tid_u64(&s->cur) < tid_u64(earliest)))
                 earliest = &s->cur;
         }
         if (!earliest) break;
-        gate.idx = gate.nitems;
-        posting_stream_advance(&gate, NULL, earliest);
+        posting_consume(&gate, bits, bits.count, earliest);
     }
     if (seen) pfree(seen);
     posting_stream_end(&gate);
-    for (size_t k = 0; k < n; k++) posting_stream_end(paths + k);
+    lp_vec_free(&mask.tids);
+    for (size_t k = 0; k < n; k++) {
+        posting_stream_end(paths + k);
+        lp_vec_free(entries + k);
+    }
+    pfree(entries);
     pfree(paths);
     return true;
 }
@@ -826,7 +878,7 @@ int64 lp_pg_member_counts(Oid phys_oid, const lp_id *ids,
             GinState gin;
             initGinState(&gin,index);
             Pending *entries=palloc0_array(Pending,nkeys);
-            bool direct=pending_members(&gin,col,wanted,entries);
+            bool direct=pending_members(&gin,col,wanted,entries,NULL);
             if (!direct) {
                 scan=index_beginscan_bitmap(index,snap,NULL,1);
                 ScanKeyEntryInitialize(&key,0,col,7,array_type,index->rd_indcollation[col-1],operation,(Datum)0);
@@ -912,7 +964,7 @@ void lp_pg_pre_retire_obs_hubs(Oid phys_oid, lp_idmap *wanted, int64 cap,
         GinState gin;
         initGinState(&gin,index);
         Pending *entries=palloc0_array(Pending,nkeys);
-        if (pending_members(&gin,col,wanted,entries)) {
+        if (pending_members(&gin,col,wanted,entries,NULL)) {
             PostingVis vis={.table=table,.snap=snap,.vm=InvalidBuffer,.vm_blk=InvalidBlockNumber};
             for (size_t i=0;i<nkeys;i++) {
                 HolderKey *hk=lp_idmap_at(wanted,i);
