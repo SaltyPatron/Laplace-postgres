@@ -1,7 +1,6 @@
 /* GIN over path geometry: membership and endpoint postings for 128-bit BLAKE3
  * constituents packed in 4D ZM vertices, plus streamed partial-match overlap. */
-#include "pg_core.h"
-#include "geo.h"
+#include "frontier_gin_internal.h"
 #include "access/gin.h"
 #include "access/htup_details.h"
 #include "access/stratnum.h"
@@ -14,7 +13,6 @@
 #define LP_STRAT_OVERLAPS 3        /* path && blake3[] */
 #define LP_STRAT_FIRST 8           /* path ^@ blake3 */
 #define LP_STRAT_LAST 9            /* path @^ blake3 */
-enum { PATH_MEMBER, PATH_FIRST, PATH_LAST };
 
 /* Roles are edge metadata, never entity identity. This predicate deliberately
  * reads the stored M values rather than inferring roles from a child's mask. */
@@ -35,12 +33,6 @@ Datum laplace_path_has_roles(PG_FUNCTION_ARGS){
     PG_RETURN_BOOL(lp_pg_path_has_roles(PG_GETARG_DATUM(0),(uint8)roles));
 }
 
-/* The role byte belongs to an index key, never to an entity's identity. Keeping
- * all 128 ID bits avoids collisions between membership and endpoint postings. */
-static Datum path_key(const lp_id *id, uint8 role){
-    uint8 bytes[17]; bytes[0] = role; memcpy(bytes + 1, id->b, 16);
-    return PointerGetDatum(bytes_datum(bytes, sizeof bytes));
-}
 
 /* A large overlap query is one exact set match over the membership-key range,
  * rather than one entry-tree seek per input ID in every partition. The GIN
@@ -104,6 +96,8 @@ static PathOverlapSet *path_overlap_acquire(ArrayType *array,uint8 role){
 
 PG_FUNCTION_INFO_V1(laplace_gin_compare_partial);
 Datum laplace_gin_compare_partial(PG_FUNCTION_ARGS){
+    /* One range can cover an entire partition inside index_getbitmap. */
+    CHECK_FOR_INTERRUPTS();
     PathOverlapSet *set=(PathOverlapSet *)PG_GETARG_POINTER(3);
     StrategyNumber st=PG_GETARG_UINT16(2);
     if((st!=LP_STRAT_OVERLAPS && st!=LP_PG_GIN_FIRST_ANY && st!=LP_PG_GIN_LAST_ANY) || !set)
@@ -175,8 +169,8 @@ Datum laplace_gin_extract_value(PG_FUNCTION_ARGS){
     int m = (int)lp_ids_unique(keys.ids, keys.count); lp_id *k = keys.ids;
     lp_pg_path_ends ends = keys.ends;
     Datum *d = palloc(sizeof(Datum) * (m + 2));
-    for (int i = 0; i < m; i++) d[i] = path_key(&k[i], PATH_MEMBER);
-    if (ends.found) { d[m++] = path_key(&ends.first, PATH_FIRST); d[m++] = path_key(&ends.last, PATH_LAST); }
+    for (int i = 0; i < m; i++) d[i] = lp_pg_gin_path_key(&k[i], PATH_MEMBER);
+    if (ends.found) { d[m++] = lp_pg_gin_path_key(&ends.first, PATH_FIRST); d[m++] = lp_pg_gin_path_key(&ends.last, PATH_LAST); }
     if (keys.heap_ids) pfree(keys.heap_ids);
     *n = m; PG_RETURN_POINTER(d);
 }
@@ -186,7 +180,7 @@ Datum laplace_gin_extract_query(PG_FUNCTION_ARGS){
     int32 *n = (int32 *)PG_GETARG_POINTER(1); StrategyNumber st = PG_GETARG_UINT16(2); int32 *mode = (int32 *)PG_GETARG_POINTER(6);
     if (st == LP_STRAT_FIRST || st == LP_STRAT_LAST) {
         Datum *d = palloc(sizeof(Datum));
-        d[0] = path_key((const lp_id *)PG_GETARG_POINTER(0), st == LP_STRAT_FIRST ? PATH_FIRST : PATH_LAST);
+        d[0] = lp_pg_gin_path_key((const lp_id *)PG_GETARG_POINTER(0), st == LP_STRAT_FIRST ? PATH_FIRST : PATH_LAST);
         *n = 1; PG_RETURN_POINTER(d);
     }
     bool endpoint_set=st==LP_PG_GIN_FIRST_ANY || st==LP_PG_GIN_LAST_ANY || st==LP_PG_GIN_BOTH_ANY;
@@ -202,7 +196,7 @@ Datum laplace_gin_extract_query(PG_FUNCTION_ARGS){
         if(!lp_idmap_count(set->ids)){*n=0;PG_RETURN_POINTER(NULL);}
         bool **partial=(bool **)PG_GETARG_POINTER(3);*partial=palloc(sizeof(bool));(*partial)[0]=true;
         Pointer **extra=(Pointer **)PG_GETARG_POINTER(4);*extra=palloc(sizeof(Pointer));(*extra)[0]=(Pointer)set;
-        Datum *d=palloc(sizeof(Datum));d[0]=path_key(&set->first,role);*n=1;
+        Datum *d=palloc(sizeof(Datum));d[0]=lp_pg_gin_path_key(&set->first,role);*n=1;
         PG_RETURN_POINTER(d);
     }
     int k;lp_id *ids=ids_of(array,&k);
@@ -214,13 +208,13 @@ Datum laplace_gin_extract_query(PG_FUNCTION_ARGS){
             first_ids=ids+1;last_ids=ids+1+nf;
         }
         int total=(int)(nf+nl);Datum *d=palloc(sizeof(Datum)*(total?total:1));
-        for(uint32 i=0;i<nf;i++)d[i]=path_key(&first_ids[i],PATH_FIRST);
-        for(uint32 i=0;i<nl;i++)d[nf+i]=path_key(&last_ids[i],PATH_LAST);
+        for(uint32 i=0;i<nf;i++)d[i]=lp_pg_gin_path_key(&first_ids[i],PATH_FIRST);
+        for(uint32 i=0;i<nl;i++)d[nf+i]=lp_pg_gin_path_key(&last_ids[i],PATH_LAST);
         pfree(ids);*n=total;if(!total)*mode=GIN_SEARCH_MODE_DEFAULT;
         PG_RETURN_POINTER(d);
     }
     uint8 role=st==LP_PG_GIN_FIRST_ANY?PATH_FIRST:st==LP_PG_GIN_LAST_ANY?PATH_LAST:PATH_MEMBER;
-    Datum *d = palloc(sizeof(Datum) * (k ? k : 1)); for (int i = 0; i < k; i++) d[i] = path_key(&ids[i], role);
+    Datum *d = palloc(sizeof(Datum) * (k ? k : 1)); for (int i = 0; i < k; i++) d[i] = lp_pg_gin_path_key(&ids[i], role);
     pfree(ids);
     *n = k; if (k == 0) *mode = st == LP_STRAT_CONTAINS ? GIN_SEARCH_MODE_ALL : GIN_SEARCH_MODE_DEFAULT;
     PG_RETURN_POINTER(d);

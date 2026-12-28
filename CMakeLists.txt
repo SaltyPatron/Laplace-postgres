@@ -84,6 +84,7 @@ add_library(laplace_pg MODULE
   src/frontier_index_catalog.c
   src/witness_inventory.c
   src/frontier_gin.c
+  src/frontier_gin_entries.c
   src/frontier_gin_holders.c
   src/frontier_gin_held.c
   src/frontier_gin_claims.c
