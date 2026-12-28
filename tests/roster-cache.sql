@@ -28,14 +28,22 @@ BEGIN
 END $$;
 
 SET client_min_messages = debug1;
+INSERT INTO attestation(claim,witness,lineage,games,tokens,score,"position",trust)
+  SELECT original,original,NULL,0,0,0,NULL,0.90 FROM pg_temp.roster_roots;
+SELECT pg_temp.check_played(0);
+BEGIN;
+DELETE FROM attestation USING pg_temp.roster_roots WHERE claim=original AND witness=original;
+INSERT INTO attestation(claim,witness,lineage,games,tokens,score,"position",trust)
+  SELECT replacement,replacement,NULL,0,0,0,NULL,0.90 FROM pg_temp.roster_roots;
+COMMIT;
 SELECT pg_temp.check_played(0);
 INSERT INTO attestation(claim,witness,lineage,games,tokens,score,"position",trust)
   SELECT played,played,NULL,0,0,0,NULL,0.90 FROM pg_temp.roster_roots;
 SELECT pg_temp.check_played(1);
 INSERT INTO attestation(claim,witness,lineage,games,tokens,score,"position",trust)
-  SELECT unrelated,unrelated,NULL,0,0,0,NULL,0.90 FROM pg_temp.roster_roots;
+  SELECT original,original,NULL,0,0,0,NULL,0.90 FROM pg_temp.roster_roots;
 SELECT pg_temp.check_played(1);
-DELETE FROM attestation USING pg_temp.roster_roots WHERE claim=unrelated AND witness=unrelated;
+DELETE FROM attestation USING pg_temp.roster_roots WHERE claim=original AND witness=original;
 SELECT pg_temp.check_played(1);
 DELETE FROM attestation USING pg_temp.roster_roots WHERE claim=played AND witness=played;
 SELECT pg_temp.check_played(0);

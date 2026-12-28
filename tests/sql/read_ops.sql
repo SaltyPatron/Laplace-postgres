@@ -850,8 +850,12 @@ BEGIN
                      WHERE p->>'name'=tag || 'bob' AND (p->>'games')::int=1) THEN
         RAISE EXCEPTION 'missed late raw record or counted unwitnessed replay: %',roster;
       END IF;
+      -- The same occurrence appears under two unchanged container links
+      -- without a RECORD there. Its later RECORD use must still be checked.
       CREATE TEMP TABLE roster_roots AS
-        SELECT node_id AS played, children[1] AS unrelated, tag || 'bob' AS player;
+        SELECT node_id AS played, tag || 'bob' AS player,
+               pg_temp.put_node(ARRAY[pg_temp.put_node(ARRAY[w_rec2,children[1]]),children[2]]) AS original,
+               pg_temp.put_node(ARRAY[pg_temp.put_node(ARRAY[w_rec2,children[3]]),children[4]]) AS replacement;
       DELETE FROM attestation WHERE claim=node_id AND witness=node_id;
       roster := public.laplace_chess_players(NULL,25,0)::jsonb;
       IF EXISTS (SELECT FROM jsonb_array_elements(roster->'players') p

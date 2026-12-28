@@ -153,7 +153,9 @@ typedef struct { lp_id id; bool supplies_games; } RosterRoot;
 bool roster_can_share(void);
 bool roster_acquire(const RosterKey *key, RosterPlayerVec *players, lp_idmap *roots, const RosterConsts *rc);
 void roster_publish(const RosterKey *key, const RosterPlayerVec *players, lp_idmap *roots);
-bool roster_roots_compatible(const RosterRoot *previous, size_t count, lp_idmap *roots, const RosterConsts *rc);
+lp_idmap *roster_file_containers(lp_idmap *roots);
+bool roster_roots_compatible(const RosterRoot *previous, size_t count, const lp_id *files,
+                             size_t nfiles, lp_idmap *roots, const RosterConsts *rc);
 bool roster_meta_pair(lp_path path, const RosterConsts *rc, lp_id *pair);
 size_t roster_game_metas(lp_path path, lp_id *metas);
 bool roster_wrapper(lp_path path);
