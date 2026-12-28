@@ -17,12 +17,49 @@ typedef struct {
 typedef struct {
     Tuplesortstate *sort;
     lp_idmap *wanted, *excluded;
-    uint64 excluded_rows;
+    uint64 excluded_rows, decoded_rows, decoded_vertices;
+    MemoryContext work;
+    lp_vertex *vertices;
+    size_t capacity;
+    LossProjection *projection;
     lp_mask bits;
     bool require_marked;
     AttrNumber id, path, mask;
     bool *seen;
 } LossScan;
+
+static inline bool loss_marked(uint32 said, uint32 outcome)
+{
+    return said == LP_SAID_RECORD || said == LP_SAID_CLAIM || outcome != 0;
+}
+
+/* Only inspect packed M here. Even a refused relation can carry an explicit
+ * outcome on any vertex, including a vertex outside the prompt. */
+static bool loss_has_marks(lp_path path)
+{
+    for (size_t i = 0; i < path.n; i++) {
+        double m;
+        memcpy(&m, path.v + (4 * i + 3) * sizeof m, sizeof m);
+        if (loss_marked(lp_m_said(m), lp_m_outcome(m))) return true;
+    }
+    return false;
+}
+
+/* The visitor's tuple context is reset after each row. Retain one aligned
+ * decode buffer and one projection in the scan context. tuplesort copies
+ * each variable-width datum before returning to the visitor. */
+static void loss_reserve(LossScan *s, size_t n)
+{
+    if (n <= s->capacity) return;
+    if (s->vertices) pfree(s->vertices);
+    if (s->projection) pfree((char *)s->projection - MAXALIGN(VARHDRSZ));
+    s->vertices = MemoryContextAlloc(s->work, mul_size(n, sizeof(lp_vertex)));
+    Size bytes = add_size(offsetof(LossProjection, hits),
+                          mul_size(sizeof(LossHit), Min(n, lp_idmap_count(s->wanted))));
+    char *buffer = MemoryContextAllocZero(s->work, add_size(MAXALIGN(VARHDRSZ), bytes));
+    s->projection = (LossProjection *)(buffer + MAXALIGN(VARHDRSZ));
+    s->capacity = n;
+}
 
 static bool loss_project(TupleTableSlot *slot, void *context)
 {
@@ -40,16 +77,29 @@ static bool loss_project(TupleTableSlot *slot, void *context)
     Datum path = slot_getattr(slot, s->path, &missing);
     if (missing) ereport(ERROR, (errmsg("Native loss path is null")));
     Geo g = geo_of(path);
-    lp_vertex *v = palloc_array(lp_vertex, g.p.n);
+    if (!g.p.n) return true;
+    if (is_claim && s->excluded) {
+        lp_claim_parts parts;
+        if (lp_claim_decode(g.p, &parts) && parts.has_relation &&
+            lp_idmap_find(s->excluded, &parts.rel) >= 0 && !loss_has_marks(g.p)) {
+            s->excluded_rows++;
+            return true;
+        }
+    }
+    if (s->require_marked && !is_claim && !loss_has_marks(g.p)) return true;
+    loss_reserve(s, g.p.n);
+    lp_vertex *v = s->vertices;
     size_t nv = lp_path_decode(g.p, v, g.p.n);
     if (nv != g.p.n) ereport(ERROR, (errmsg("Native loss path decode failed")));
-    LossProjection *p = palloc0(add_size(offsetof(LossProjection, hits),
-        mul_size(sizeof(LossHit), Min(nv, lp_idmap_count(s->wanted)))));
+    s->decoded_rows++;
+    s->decoded_vertices += nv;
+    LossProjection *p = s->projection;
+    p->n = 0;
     p->id = *(const lp_id *)DatumGetPointer(id);
     p->route = (s->bits || is_claim) ? 0 : 1;
     double sum = 0, weight = 0;
     for (size_t i = 0; i < nv; i++) {
-        bool marked = v[i].said == LP_SAID_RECORD || v[i].said == LP_SAID_CLAIM || v[i].outcome != 0;
+        bool marked = loss_marked(v[i].said, v[i].outcome);
         double score = marked ? lp_outcome_score(v[i].outcome, v[i].spare) : 0;
         if (marked) {
             double run = v[i].run ? (double)v[i].run : 1.0;
@@ -71,21 +121,10 @@ static bool loss_project(TupleTableSlot *slot, void *context)
         if (isnan(hit->score)) hit->score = p->scored ? sum / weight : 0;
         hit->score = Min(1.0, Max(0.0, hit->score));
     }
-    if (s->require_marked && !is_claim && !p->scored) return true;
-    /* Relation policy applies to ordinary claim testimony. An explicit
-     * trajectory outcome is evidence in its own right, even when the
-     * relation also serves as a structural cue. Decode the logical
-     * predicate (including runs), never arbitrary matching vertices. */
-    if (is_claim && !p->scored && s->excluded) {
-        lp_claim_parts parts;
-        if (lp_claim_decode(g.p, &parts) && parts.has_relation &&
-            lp_idmap_find(s->excluded, &parts.rel) >= 0) {
-            s->excluded_rows++;
-            return true;
-        }
-    }
     size_t bytes = offsetof(LossProjection, hits) + p->n * sizeof(LossHit);
-    tuplesort_putdatum(s->sort, PointerGetDatum(bytes_datum((const uint8 *)p, bytes)), false);
+    bytea *record = (bytea *)((char *)p - VARHDRSZ);
+    SET_VARSIZE(record, add_size(VARHDRSZ, bytes));
+    tuplesort_putdatum(s->sort, PointerGetDatum(record), false);
     return true;              /* the GIN visitor resets its per-tuple context */
 }
 
@@ -153,6 +192,7 @@ void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
     MemoryContextSwitchTo(work);
     MemoryContext buf = AllocSetContextCreate(work, "Salience batch", ALLOCSET_DEFAULT_SIZES);
     LossScan s = {
+        .work = work,
         .sort = tuplesort_begin_datum(BYTEAOID, ByteaLessOperator, InvalidOid, false, work_mem, NULL, TUPLESORT_NONE),
         .excluded = nexclude ? lp_idmap_new() : NULL,
         .wanted = lp_idmap_sized(sizeof(int)), .bits = lp_pg_kind_mask(LP_KIND_CLAIM),
@@ -188,7 +228,9 @@ void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
             lp_pg_gin_scan_container_rows(parent, column, s.wanted, 3, NULL, false, 0, NULL,
                                           (lp_mask256){0}, true, 0, -1, -1, loss_project, &s);
         }
-        elog(DEBUG1, "Laplace salience excluded claim projections=" UINT64_FORMAT, s.excluded_rows);
+        elog(DEBUG1, "Laplace salience excluded claim projections=" UINT64_FORMAT
+             " decoded=" UINT64_FORMAT " vertices=" UINT64_FORMAT,
+             s.excluded_rows, s.decoded_rows, s.decoded_vertices);
         tuplesort_performsort(s.sort);
         MemoryContextSwitchTo(buf);
         lp_id last = {0};
