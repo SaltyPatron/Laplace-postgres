@@ -875,7 +875,8 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
     }
     PG_FINALLY();
     {
-        lp_pg_ro_standing_merge_close(&merge);
+        /* A canceled index scan may be between buffer operations. Let
+         * PostgreSQL's resource owner unwind that scan on ERROR. */
         lp_pg_ro_pref_lang_free(&pref_lang);
         lp_idmap_free(witness_counts);
         lp_idmap_free(ili_label_map);

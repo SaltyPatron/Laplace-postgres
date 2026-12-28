@@ -526,11 +526,15 @@ BEGIN
     games bigint := 1 + coalesce((SELECT matches FROM consensus ORDER BY matches DESC LIMIT 1),0);
     tied blake3[];
     band_source blake3 := pg_temp.put_text(tag || 'bandtie');
+    original_work_mem text := current_setting('work_mem');
   BEGIN
+    -- Span several posting blocks and force temporary storage. Every
+    -- candidate is visible only to the writing transaction.
+    PERFORM set_config('work_mem','64kB',true);
     WITH inserted AS (
       INSERT INTO consensus(claim,rating,deviation,volatility,matches)
       SELECT pg_temp.put_node(ARRAY[band_source,w_hyp,laplace_cp_id(12500+j)],c_mask),
-             1750+(j%3)*20,40,0.06,games FROM generate_series(1,17) j
+             1750+(j%3)*20,40,0.06,games FROM generate_series(1,4097) j
       RETURNING claim
     )
     SELECT array_agg(claim) INTO tied FROM inserted;
@@ -542,6 +546,15 @@ BEGIN
          LIMIT 4 OFFSET 2) THEN
       RAISE EXCEPTION 'banded match-count page lost a qualified claim, tie or offset';
     END IF;
+    IF ARRAY(SELECT id FROM laplace_leaderboard(ARRAY[2],13,5,games,160,NULL,NULL,false)
+               WITH ORDINALITY page WHERE band=2 ORDER BY page.ordinality)
+       IS DISTINCT FROM ARRAY(
+         SELECT blake3_send(c.claim) FROM consensus c WHERE c.claim=ANY(tied)
+         ORDER BY laplace_confidence(c.rating,c.deviation,2::float8) DESC,c.matches DESC,c.claim
+         LIMIT 13 OFFSET 5) THEN
+      RAISE EXCEPTION 'spilled predicate intersection changed confidence order';
+    END IF;
+    PERFORM set_config('work_mem',original_work_mem,true);
   END;
   SELECT count(*) FILTER (WHERE band = 1 AND band_name = 'definition'),
          count(*) FILTER (WHERE band = 2 AND band_name = 'taxonomy')

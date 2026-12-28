@@ -134,6 +134,20 @@ static bool container_endpoint_matches(TupleTableSlot *slot,AttrNumber path,lp_i
  * Endpoint seeks union existing first/last postings into one bounded bitmap;
  * they never acquire all the text parents of a common predicate or word.
  * Array windows are transport bounds; lossy rechecks use the complete set. */
+/* Lower bound on the pages touched by one descent. Count the largest
+ * possible fanout, including every internal page. This is an access cost
+ * only; streamed range and separate seeks both verify the complete set. */
+static bool membership_range_cost(size_t keys,size_t width,BlockNumber pages,BlockNumber pending)
+{
+    uint64 covered=1, level=1, visits=keys;
+    while (covered<pages) {
+        level*=MaxIndexTuplesPerPage;
+        covered+=level;
+        visits+=keys;
+    }
+    return visits+((keys-1)/width)*pending>=pages;
+}
+
 /* One overlap probe per bounded frontier, not one SQL executor per key or
  * partition. Per-part mode preserves request occurrences. A cap classifies
  * each key's claim and observation sets independently: a saturated set emits
@@ -254,8 +268,7 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
                    unique<=(MaxAllocSize-ARR_OVERHEAD_NONULLS(1))/sizeof(lp_id)){
                     GinStatsData stats;ginGetStats(index,&stats);
                     BlockNumber entries=stats.nEntryPages>1?stats.nEntryPages:RelationGetNumberOfBlocks(index);
-                    uint64 repeats=(unique-1)/window;
-                    if(unique + repeats*stats.nPendingPages >= entries){
+                    if(membership_range_cost(unique,window,entries,stats.nPendingPages)){
                         nomination=strategy;
                         window=unique;
                     }
@@ -281,7 +294,7 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
         }else if(!endpoint && strategy==3 && unique>=LP_PG_GIN_RANGE_IDS){
             GinStatsData stats;ginGetStats(index,&stats);
             BlockNumber entry_pages=stats.nEntryPages>1?stats.nEntryPages:RelationGetNumberOfBlocks(index);
-            if(entry_pages>0 && unique<=entry_pages/4)nomination=LP_PG_GIN_EXACT_OVERLAPS;
+            if(!membership_range_cost(unique,window,entry_pages,stats.nPendingPages))nomination=LP_PG_GIN_EXACT_OVERLAPS;
             else window=Max(window,unique);
             if(first_leaf)elog(DEBUG1,"Native containment index: entries " UINT64_FORMAT "; entry_pages %u; strategy %u; window %zu",stats.nEntries,entry_pages,nomination,window);
         }
