@@ -726,6 +726,35 @@ static bool witness_candidate(TupleTableSlot *slot,void *ctx)
     return continue_endpoint_join(j);
 }
 
+/* The endpoint scan has completed. A witness can have more claims than
+ * endpoints and still occupy far fewer heap pages than the scattered
+ * (claim,witness) probes. A complete scan of its postings can prove that
+ * comparison without touching the heap. Use the same MVCC projection as
+ * the preview, and intersect ALL candidates, including the first batch. */
+static const char *witness_intersect(Graph *g,lp_idmap *wanted,lp_idmap *observed)
+{
+    size_t n=lp_idmap_count(wanted);
+    const lp_id *ids=lp_idmap_keys(wanted);
+    if (!n) return "empty";
+    if (g->projected_budget &&
+        lp_pg_testimony_bound(lp_idmap_keys(g->sources),lp_idmap_count(g->sources),
+                              g->projected_budget,n)!=SIZE_MAX) {
+        g->source_claims=lp_idmap_new();
+        lp_pg_testimony_claims(lp_idmap_keys(g->sources),lp_idmap_count(g->sources),
+                               g->source_claims,NULL);
+        g->testimony_bound=lp_idmap_count(g->source_claims);
+        g->next_comparison=SIZE_MAX;
+        for (size_t i=0;i<n;i++)
+            if (lp_idmap_find(g->source_claims,ids+i)>=0) lp_idmap_put(observed,ids+i,NULL);
+        return "page intersection";
+    }
+    PgAttrRows rows={0};
+    lp_pg_read_attestation_pk(ids,(int)n,g->sources,&rows,NULL);
+    for (size_t i=0;i<rows.n;i++) lp_idmap_put(observed,&rows.v[i].claim,NULL);
+    lp_vec_free(&rows);
+    return "endpoint";
+}
+
 /* Project only witnessed claims incident to an endpoint we need. The
  * predicate preview is an admission order, never a pool of peer edges. */
 static void witness_edges(Graph *g,bool induced)
@@ -760,7 +789,9 @@ static void witness_edges(Graph *g,bool induced)
                                       join.bits,false,0,-1,-1,witness_candidate,&join);
         table_close(paths,NoLock);
         lp_idmap_free(join.wanted);
+        const char *plan="membership";
         if (lp_idmap_count(wanted)>=g->testimony_bound) {
+            plan="witness";
             /* Complete witness-side projection also covers future endpoint
              * batches and the induced read. Newly discovered witnesses
              * start their own join. Account for retained projection memory. */
@@ -772,18 +803,11 @@ static void witness_edges(Graph *g,bool induced)
             g->projected_budget-=Min(g->projected_budget,lp_idmap_count(observed));
             lp_idmap_free(g->sources);
             g->sources=lp_idmap_new();
-        } else if (!g->source_claims) {
-            PgAttrRows rows={0};
-            if (lp_idmap_count(wanted))
-                lp_pg_read_attestation_pk(lp_idmap_keys(wanted),(int)lp_idmap_count(wanted),g->sources,&rows,NULL);
-            for(size_t k=0;k<rows.n;k++) lp_idmap_put(observed,&rows.v[k].claim,NULL);
-            lp_vec_free(&rows);
-        }
+        } else if (!g->source_claims) plan=witness_intersect(g,wanted,observed);
         if (lp_idmap_count(observed))
             lp_pg_lookup_paths(lp_idmap_keys(observed),lp_idmap_count(observed),true,branch_tuple,g);
         elog(DEBUG1,"graph scoped endpoints=%d candidates=%zu witnessed=%zu plan=%s",count,
-             lp_idmap_count(wanted),g->source_claims?join.projected:lp_idmap_count(observed),
-             g->source_claims?"membership":lp_idmap_count(wanted)>=g->testimony_bound?"witness":"endpoint");
+             lp_idmap_count(wanted),join.projected+lp_idmap_count(observed),plan);
         lp_idmap_free(wanted);
         lp_idmap_free(observed);
     }

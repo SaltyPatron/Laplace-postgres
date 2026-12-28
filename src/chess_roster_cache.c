@@ -5,6 +5,7 @@
 #include "access/parallel.h"
 #include "access/gin.h"
 #include "catalog/pg_proc_d.h"
+#include "miscadmin.h"
 #include "storage/dsm.h"
 #include "storage/dsm_registry.h"
 #include "storage/lmgr.h"
@@ -12,12 +13,21 @@
 #include "utils/snapmgr.h"
 
 typedef struct {
-    LWLock guard;
-    int tranche;
     RosterKey key;
     size_t count, nfiles;
     dsm_handle handle;
-    bool valid;
+    Size bytes;
+} RosterEntry;
+
+/* One projection per authorization scope. Keep the newest complete
+ * projections within work_mem, always admitting the current projection.
+ * Even empty entries are bounded by the cluster's backend capacity. */
+typedef struct {
+    LWLock guard;
+    int tranche;
+    int n;
+    Size bytes;
+    RosterEntry entries[FLEXIBLE_ARRAY_MEMBER];
 } RosterDirectory;
 
 static void roster_directory_init(void *ptr)
@@ -33,7 +43,8 @@ static RosterDirectory *roster_directory(void)
     static RosterDirectory *dir;
     if (!dir) {
         bool found;
-        dir = GetNamedDSMSegment("laplace.chess.roster.v3",sizeof(*dir),roster_directory_init,&found);
+        Size bytes = add_size(offsetof(RosterDirectory,entries),mul_size(MaxBackends,sizeof(RosterEntry)));
+        dir = GetNamedDSMSegment("laplace.chess.roster.v4",bytes,roster_directory_init,&found);
         LWLockRegisterTranche(dir->tranche,"Laplace roster");
     }
     return dir;
@@ -53,14 +64,19 @@ static bool roster_read(const RosterKey *key, RosterPlayerVec *players,
 {
     RosterDirectory *dir = roster_directory();
     LWLockAcquire(&dir->guard,LW_SHARED);
-    if (!dir->valid || !roster_same_scope(key,&dir->key) ||
-        (!renew && !roster_same_key(key,&dir->key))) {
+    const RosterEntry *entry = NULL;
+    for (int i=dir->n; i>0; i--)
+        if (roster_same_scope(key,&dir->entries[i-1].key)) {
+            entry=&dir->entries[i-1];
+            break;
+        }
+    if (!entry || (!renew && !roster_same_key(key,&entry->key))) {
         LWLockRelease(&dir->guard);
         return false;
     }
-    bool changed = !roster_same_key(key,&dir->key);
-    size_t count = dir->count, previous = dir->key.count, nfiles = dir->nfiles;
-    dsm_segment *seg = dir->handle ? dsm_attach(dir->handle) : NULL;
+    bool changed = !roster_same_key(key,&entry->key);
+    size_t count = entry->count, previous = entry->key.count, nfiles = entry->nfiles;
+    dsm_segment *seg = entry->handle ? dsm_attach(entry->handle) : NULL;
     LWLockRelease(&dir->guard);
     if ((count || previous) && !seg)
         ereport(ERROR,(errmsg("Laplace roster projection was detached during access")));
@@ -105,6 +121,9 @@ void roster_publish(const RosterKey *key, const RosterPlayerVec *players, lp_idm
 {
     RosterDirectory *dir = roster_directory();
     dsm_handle next = 0;
+    dsm_handle *retired = palloc_array(dsm_handle,MaxBackends);
+    int nretired=0;
+    Size total=0;
     size_t nfiles = 0;
     if (key->count != lp_idmap_count(roots)) ereport(ERROR,(errmsg("inconsistent roster witness set")));
     if (players->n || key->count) {
@@ -112,7 +131,7 @@ void roster_publish(const RosterKey *key, const RosterPlayerVec *players, lp_idm
         lp_idmap *files = roster_file_containers(roots);
         nfiles = lp_idmap_count(files);
         Size file_bytes = mul_size(nfiles,sizeof(lp_id));
-        Size total = add_size(add_size(bytes, mul_size(key->count,sizeof(RosterRoot))),file_bytes);
+        total = add_size(add_size(bytes, mul_size(key->count,sizeof(RosterRoot))),file_bytes);
         dsm_segment *seg = dsm_create(total,0);
         char *data = dsm_segment_address(seg);
         if (bytes) memcpy(data,players->v,bytes);
@@ -131,15 +150,35 @@ void roster_publish(const RosterKey *key, const RosterPlayerVec *players, lp_idm
         dsm_pin_segment(seg);
         dsm_detach(seg);
     }
+    Size budget = (Size)work_mem * 1024;
+    Size spare = budget - Min(total,budget);
     LWLockAcquire(&dir->guard,LW_EXCLUSIVE);
-    dsm_handle old = dir->handle;
-    bool release = dir->valid && old != 0;
-    dir->key = *key;
-    dir->handle = next;
-    dir->count = players->n;
-    dir->nfiles = nfiles;
-    dir->valid = true;
+    /* Remove the prior generation before computing space for eviction.
+     * Readers attach under the same lock, so they retain their snapshot
+     * even after the directory releases its pin. */
+    for (int i=0;i<dir->n;i++) {
+        RosterEntry *e=dir->entries+i;
+        if (!roster_same_scope(key,&e->key)) continue;
+        if (e->handle) retired[nretired++]=e->handle;
+        dir->bytes-=e->bytes;
+        dir->n--;
+        memmove(e,e+1,(dir->n-i)*sizeof(*e));
+        break;
+    }
+    int drop=0;
+    while (dir->n-drop>=MaxBackends || dir->bytes>spare) {
+        RosterEntry *e=dir->entries+drop++;
+        if (e->handle) retired[nretired++]=e->handle;
+        dir->bytes-=e->bytes;
+    }
+    if (drop) {
+        dir->n-=drop;
+        memmove(dir->entries,dir->entries+drop,dir->n*sizeof(RosterEntry));
+    }
+    dir->entries[dir->n++]=(RosterEntry){*key,players->n,nfiles,next,total};
+    dir->bytes+=total;
     LWLockRelease(&dir->guard);
-    if (release) dsm_unpin_segment(old);
+    for (int i=0;i<nretired;i++) dsm_unpin_segment(retired[i]);
+    pfree(retired);
     UnlockDatabaseObject(ProcedureRelationId,key->function,0,ShareUpdateExclusiveLock);
 }

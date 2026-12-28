@@ -40,6 +40,20 @@ SELECT pg_temp.check_played(0);
 INSERT INTO attestation(claim,witness,lineage,games,tokens,score,"position",trust)
   SELECT played,played,NULL,0,0,0,NULL,0.90 FROM pg_temp.roster_roots;
 SELECT pg_temp.check_played(1);
+-- Pass -v roster_reader=<existing read-only role> to alternate scopes.
+-- Each switch invalidates the backend-local projection. DEBUG1 reports
+-- a separate initial fill and shared reuse for both populated scopes.
+\if :{?roster_reader}
+GRANT SELECT ON pg_temp.roster_roots TO :"roster_reader";
+SET ROLE :"roster_reader";
+SELECT pg_temp.check_played(1);
+RESET ROLE;
+SELECT pg_temp.check_played(1);
+SET ROLE :"roster_reader";
+SELECT pg_temp.check_played(1);
+RESET ROLE;
+SELECT pg_temp.check_played(1);
+\endif
 INSERT INTO attestation(claim,witness,lineage,games,tokens,score,"position",trust)
   SELECT original,original,NULL,0,0,0,NULL,0.90 FROM pg_temp.roster_roots;
 SELECT pg_temp.check_played(1);
