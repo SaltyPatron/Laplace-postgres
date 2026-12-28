@@ -12,7 +12,7 @@ typedef struct {
     const lp_tier0_record *atoms;
     size_t remaining;
     bool abandon;
-    bool testimony_only;
+    bool testimony_only, index_only;
     lp_pg_testimony_batch visit;
 } ScopeProbe;
 
@@ -89,6 +89,19 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
                                idx->rd_indcollation[0],get_opcode(eq),PointerGetDatum(wanted));
         IndexScanDesc scan=index_beginscan(tab,idx,GetActiveSnapshot(),NULL,1,0);
         index_rescan(scan,&sk,1,NULL,0);
+        if (p->index_only) {
+            /* Index entries include dead versions. Count only for planning,
+             * never as evidence. Do not touch heap pages for the estimate. */
+            while (index_getnext_tid(scan,ForwardScanDirection)) {
+                CHECK_FOR_INTERRUPTS();
+                if (!p->remaining) { p->abandon=true; break; }
+                p->remaining--;
+            }
+            index_endscan(scan);
+            index_close(idx,NoLock);
+            table_close(tab,NoLock);
+            continue;
+        }
         TupleTableSlot *slot=table_slot_create(tab,NULL);
         bool filter_registration=p->testimony_only && RelationGetIndexPredicate(idx)==NIL;
         lp_vec(ItemPointerData) tids={0};
@@ -121,6 +134,15 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
     pfree(wanted);
     table_close(parent,NoLock);
     return !p->abandon;
+}
+
+/* SIZE_MAX asks the caller to keep its original join. The exact scan
+ * uses the same witness keys and snapshot, including its MVCC recheck. */
+size_t lp_pg_testimony_bound(const lp_id *scope,size_t count,size_t budget){
+    ScopeProbe p={.remaining=budget,.index_only=true};
+    if (!count || count>(MaxAllocSize-ARR_OVERHEAD_NONULLS(1))/sizeof(lp_id) ||
+        !direct_claims(&p,scope,(int)count)) return SIZE_MAX;
+    return budget-p.remaining;
 }
 
 /* Registration is deleted separately by the (claim,witness) primary key.
