@@ -520,6 +520,29 @@ BEGIN
        LIMIT 7 OFFSET 3) THEN
     RAISE EXCEPTION 'match-count page lost a tie, order or visible row';
   END IF;
+  -- The same match count spans multiple partitions and the requested
+  -- page boundary. Restrict the oracle to this transaction's claims.
+  DECLARE
+    games bigint := 1 + coalesce((SELECT matches FROM consensus ORDER BY matches DESC LIMIT 1),0);
+    tied blake3[];
+    band_source blake3 := pg_temp.put_text(tag || 'bandtie');
+  BEGIN
+    WITH inserted AS (
+      INSERT INTO consensus(claim,rating,deviation,volatility,matches)
+      SELECT pg_temp.put_node(ARRAY[band_source,w_hyp,laplace_cp_id(12500+j)],c_mask),
+             1750+(j%3)*20,40,0.06,games FROM generate_series(1,17) j
+      RETURNING claim
+    )
+    SELECT array_agg(claim) INTO tied FROM inserted;
+    IF ARRAY(SELECT id FROM laplace_leaderboard(ARRAY[2],4,2,games,160,NULL,NULL,true)
+               WITH ORDINALITY page WHERE band=2 ORDER BY page.ordinality)
+       IS DISTINCT FROM ARRAY(
+         SELECT blake3_send(c.claim) FROM consensus c WHERE c.claim=ANY(tied)
+         ORDER BY c.matches DESC,laplace_confidence(c.rating,c.deviation,2::float8) DESC,c.claim
+         LIMIT 4 OFFSET 2) THEN
+      RAISE EXCEPTION 'banded match-count page lost a qualified claim, tie or offset';
+    END IF;
+  END;
   SELECT count(*) FILTER (WHERE band = 1 AND band_name = 'definition'),
          count(*) FILTER (WHERE band = 2 AND band_name = 'taxonomy')
     INTO n_band1, n_band2

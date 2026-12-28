@@ -323,6 +323,56 @@ static int cmp_standing_row_matches_desc(const void *a, const void *b)
     return memcmp(x->claim.b, y->claim.b, sizeof(lp_id));
 }
 
+/* Match ordering is partial. A page can't close until the next visible
+ * match count is strictly lower, across all partitions. Resolve every
+ * equal-count claim by confidence and ID, even across memory windows.
+ * If the ordered walk has already cost as many rows as the qualified
+ * set, finish unresolved bands via their remaining primary keys. */
+static uint32 lb_match_bands(StandingMerge *merge,LbQualified *q,int64 minimum,
+                             uint32 remaining,StandingRowVec *rows,size_t need)
+{
+    if (!remaining) return 0;
+    size_t scanned=0, total=lp_idmap_count(q->claims);
+    size_t window=Min(frontier_window_ids(),Max((size_t)1,
+        (size_t)work_mem*1024/sizeof(StandingRow)));
+    lp_pg_ro_matches_merge_open(merge,minimum);
+    while (remaining && scanned<total) {
+        StandingRow sr;
+        if (!lp_pg_ro_standing_merge_next(merge,&sr)) {
+            remaining=0;
+            break;
+        }
+        scanned++;
+        uint32 *member=lp_idmap_lookup(q->claims,&sr.claim);
+        for (uint32 pending=remaining;pending;pending&=pending-1) {
+            int bi=pg_rightmost_one_pos32(pending);
+            uint32 bit=1u<<bi;
+            StandingRowVec *v=&rows[bi];
+            if (v->n>=need && sr.matches<v->v[need-1].matches) {
+                remaining &= ~bit;
+                continue;
+            }
+            if (!member || !(*member & bit)) continue;
+            *member &= ~bit;
+            lp_push(v,sr);
+            if (v->n>=need && v->n-need>=window) {
+                lp_sort(v->v,v->n,sizeof(StandingRow),cmp_standing_row_matches_desc);
+                v->n=need;
+            }
+        }
+    }
+    lp_pg_ro_standing_merge_close(merge);
+    /* A boundary tie may end in the last partial window. */
+    for (size_t i=0;i<lengthof(governed_bands);i++) {
+        if (rows[i].n<=need) continue;
+        lp_sort(rows[i].v,rows[i].n,sizeof(StandingRow),cmp_standing_row_matches_desc);
+        rows[i].n=need;
+    }
+    elog(DEBUG1,"Laplace match bands: %zu qualified, %zu ordered, remaining mask %u",
+         total,scanned,remaining);
+    return remaining;
+}
+
 PG_FUNCTION_INFO_V1(laplace_leaderboard);
 Datum laplace_leaderboard(PG_FUNCTION_ARGS)
 {
@@ -487,7 +537,7 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
             /* Resolve governed predicate IDs for each requested band. */
             lp_text *tx = lp_pg_text_context();
             lp_idmap *pred_to_mask = lp_idmap_sized(sizeof(uint32));
-            StandingRowVec band_rows[5] = { { 0 } };
+            StandingRowVec band_rows[lengthof(governed_bands)] = { { 0 } };
 
             for (int bi = 0; bi < n_bands; bi++) {
                 const GovernedBandDef *def = &governed_bands[want_bands[bi] - 1];
@@ -510,32 +560,35 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
                 n_bands,pred_to_mask,q.tier,min_matches,sort_by_matches,need);
             lb_collect_bands(&q,frontier);
             size_t total = lp_idmap_count(q.claims), window = frontier_window_ids();
-            /* Within a standing-ordered scan the first complete page for
-             * each band is final. A small set, a different sort order or
-             * nonpositive matches still uses the complete PK intersection. */
-            if (q.populated && !sort_by_matches && min_matches>=1 && total>window && need<total) {
+            /* A complete standing prefix closes directly. A match-count
+             * prefix must also resolve every tie at its lower boundary. */
+            if (q.populated && need<total && (sort_by_matches || (min_matches>=1 && total>window))) {
                 /* A sparse band must never hold the ranked cursor open
                  * after every other page is full. Intersect all its IDs
                  * with the primary key, including absent/low-match rows. */
                 uint32 direct=0;
                 for (int bi=0;bi<n_bands;bi++)
-                    if (q.members[bi]<=Max(need,BLCKSZ/sizeof(StandingRow)))
+                    if (q.members[bi]<=(sort_by_matches ? need : Max(need,BLCKSZ/sizeof(StandingRow))))
                         direct |= q.populated & (1u<<bi);
                 uint32 remaining=q.populated & ~direct;
-                if (remaining) lp_pg_ro_band_merge_open(&merge,min_matches,q.claims,&remaining);
-                StandingRow sr;
-                while (remaining && lp_pg_ro_standing_merge_next(&merge,&sr)) {
-                    const uint32 *mask=lp_idmap_lookup(q.claims,&sr.claim);
-                    for (int bi=0;bi<n_bands;bi++) {
-                        uint32 bit=1u<<bi;
-                        if (!(remaining & *mask & bit)) continue;
-                        lp_push(&band_rows[bi],sr);
-                        if (band_rows[bi].n==need) remaining &= ~bit;
+                if (sort_by_matches) {
+                    direct |= lb_match_bands(&merge,&q,min_matches,remaining,band_rows,need);
+                } else {
+                    if (remaining) lp_pg_ro_band_merge_open(&merge,min_matches,q.claims,&remaining);
+                    StandingRow sr;
+                    while (remaining && lp_pg_ro_standing_merge_next(&merge,&sr)) {
+                        const uint32 *mask=lp_idmap_lookup(q.claims,&sr.claim);
+                        for (int bi=0;bi<n_bands;bi++) {
+                            uint32 bit=1u<<bi;
+                            if (!(remaining & *mask & bit)) continue;
+                            lp_push(&band_rows[bi],sr);
+                            if (band_rows[bi].n==need) remaining &= ~bit;
+                        }
                     }
+                    lp_pg_ro_standing_merge_close(&merge);
                 }
-                lp_pg_ro_standing_merge_close(&merge);
                 if (!direct) total=0;
-                else if (direct!=q.populated) {
+                else if (sort_by_matches || direct!=q.populated) {
                     lp_idmap *subset=lp_idmap_sized(sizeof(uint32));
                     for (size_t j=0;j<total;j++) {
                         CHECK_FOR_INTERRUPTS();
