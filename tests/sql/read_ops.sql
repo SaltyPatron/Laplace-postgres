@@ -149,6 +149,33 @@ BEGIN
     END IF;
   END;
 
+  -- Fan is per eligible destination. Predicate-only occurrences, a
+  -- self-loop and a return to the seed all outrank the desired path.
+  DECLARE
+    a blake3 := pg_temp.put_text(tag || 'entry');
+    b blake3 := pg_temp.put_text(tag || 'step');
+    z blake3 := pg_temp.put_text(tag || 'exit');
+    loops blake3 := pg_temp.put_node(ARRAY[a,w_hyp,a],c_mask);
+    ab blake3 := pg_temp.put_node(ARRAY[a,w_hyp,b],c_mask);
+    bz blake3 := pg_temp.put_node(ARRAY[b,w_hyp,z],c_mask);
+  BEGIN
+    INSERT INTO consensus(claim,rating,deviation,volatility,matches)
+      VALUES (loops,2400,40,0.06,9),(ab,2100,40,0.06,6),(bz,1900,40,0.06,3);
+    FOR j IN 1..8 LOOP
+      INSERT INTO consensus(claim,rating,deviation,volatility,matches)
+        VALUES (pg_temp.put_node(ARRAY[w_a,a,pg_temp.put_text(tag || 'other' || j::text)],c_mask),
+                2300,40,0.06,7);
+    END LOOP;
+    IF NOT EXISTS (SELECT FROM laplace_walk_trace(NULL,encode(a::bytea,'hex'),'hypernym',2,1,3)
+                   WHERE hops=2 AND entity_id=z::bytea)
+       OR NOT EXISTS (SELECT FROM laplace_entity_web(a::bytea,2,1,3)
+                      WHERE hop=2 AND source_id=b::bytea AND object_id=z::bytea)
+       OR EXISTS (SELECT FROM laplace_entity_web(a::bytea,1,1,3)
+                  WHERE object_id<>b::bytea) THEN
+      RAISE EXCEPTION 'a non-traversable claim took the eligible edge slot';
+    END IF;
+  END;
+
   -- The less highly rated bridge claim is the only eligible one. Require
   -- more than 32 bits, including bit 143 and a bit in the last word.
   DECLARE

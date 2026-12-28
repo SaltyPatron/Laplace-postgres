@@ -447,77 +447,104 @@ Datum laplace_entity_containers(PG_FUNCTION_ARGS)
 /* ---------------------------------------------------------------- 3. laplace_entity_web & laplace_induced_edges */
 
 typedef struct {
-    int64 i;
-    lp_id claim;
-    size_t nparts;
-    lp_id p0, p1, p_last;
-    lp_rating r;
-    int64 matches;
-} WebClaim;
-
-typedef struct {
-    lp_vec(WebClaim) rows;
-} WebClaimCollect;
-
-static void web_claim_visit(const PgClaimHit *hit, void *ctx)
-{
-    WebClaimCollect *c = (WebClaimCollect *)ctx;
-    if (!hit->path) return;
-    Geo g = geo_of(hit->path);
-    size_t plen = lp_path_len(g.p);
-    if (plen < 2) return;
-    WebClaim wc = { 0 };
-    wc.i = hit->i;
-    wc.claim = hit->entity;
-    wc.nparts = plen;
-    wc.r = (lp_rating){ hit->rating, hit->deviation, hit->volatility };
-    wc.matches = hit->matches;
-
-    if (plen <= 3) {
-        lp_id part[4];
-        if (lp_path_expand(g.p, part, 4) == plen) {
-            wc.p0 = part[0];
-            wc.p1 = (plen == 3) ? part[1] : part[0];
-            wc.p_last = part[plen - 1];
-        } else {
-            return;
-        }
-    } else {
-        /* Attested N-part trajectory (e.g. [P0..P_k..Pn] chess game or frame claim) */
-        wc.p0 = lp_path_id(g.p, 0);
-        wc.p_last = lp_path_id(g.p, g.p.n - 1);
-    }
-    lp_push(&c->rows, wc);
-}
-
-static int cmp_web_claim(const void *a, const void *b)
-{
-    const WebClaim *x = (const WebClaim *)a, *y = (const WebClaim *)b;
-    if (x->i != y->i) return x->i < y->i ? -1 : 1;
-    double a_conf=lp_confidence(&x->r,LP_QUERY_CONFIDENCE_K), b_conf=lp_confidence(&y->r,LP_QUERY_CONFIDENCE_K);
-    if (a_conf != b_conf) return a_conf > b_conf ? -1 : 1;
-    return memcmp(x->claim.b, y->claim.b, sizeof(lp_id));
-}
-
-typedef struct {
     lp_id from, rel;
     double rating, deviation, volatility;
     int64 matches;
-    int64 df;
-    bool is_bank_type;
 } WebNodeInfo;
 
 typedef struct {
-    int64 df;
-    bool is_bank_type;
-} WebDfCache;
+    int source;
+    lp_id target, rel, claim;
+    lp_rating rating;
+    int64 matches;
+    double cost;
+} WebEdge;
 
 typedef struct {
-    const lp_reached *at;
-    const WebClaim *cl;
-    lp_id target;
-    lp_id rel;
-} WebCandidate;
+    lp_frontier *frontier;
+    lp_vec(lp_id) sources;
+    lp_vec(WebEdge) edges;
+    lp_idmap *targets;
+    lp_id member, trajectory;
+    size_t fan, scored, window;
+    double tax;
+} WebRead;
+
+static int web_order(const void *a, const void *b)
+{
+    const WebEdge *x=a, *y=b;
+    if (x->source!=y->source) return x->source<y->source ? -1 : 1;
+    if (x->cost!=y->cost) return x->cost<y->cost ? -1 : 1;
+    return memcmp(x->claim.b,y->claim.b,sizeof(lp_id));
+}
+
+/* A window is a memory boundary. Merge its fully scored destinations with
+ * earlier winners in the same total order. A discarded destination already
+ * has fan distinct, cheaper (or tie-preferred) alternatives from its source. */
+static void web_reduce(WebRead *w)
+{
+    if (w->edges.n==w->scored) return;
+    lp_idmap_clear(w->targets);
+    for (size_t i=w->scored;i<w->edges.n;i++)
+        lp_idmap_put(w->targets,&w->edges.v[i].target,NULL);
+    size_t n=lp_idmap_count(w->targets);
+    PgSalience *stats=palloc_array(PgSalience,n);
+    lp_pg_posting_counts(lp_idmap_keys(w->targets),(int)n,stats);
+    size_t kept=w->scored;
+    for (size_t i=w->scored;i<w->edges.n;i++) {
+        WebEdge e=w->edges.v[i];
+        const lp_reached *prev=lp_frontier_find(w->frontier,&e.target);
+        const lp_reached *at=lp_frontier_find(w->frontier,w->sources.v+e.source);
+        int64 df=stats[lp_idmap_find(w->targets,&e.target)].df;
+        e.cost=at->cost+lp_cost(&e.rating,LP_QUERY_CONFIDENCE_K,w->tax)+log2((double)df+2.0);
+        if (!isfinite(e.cost)) ereport(ERROR,(errmsg("Non-finite graph edge cost")));
+        if (prev && (prev->cost<e.cost || (prev->cost==e.cost && prev->hops<=at->hops+1))) continue;
+        w->edges.v[kept++]=e;
+    }
+    pfree(stats);
+    if (kept>1) lp_sort(w->edges.v,kept,sizeof(WebEdge),web_order);
+    size_t out=0;
+    int source=-1;
+    for (size_t i=0;i<kept;i++) {
+        WebEdge *e=w->edges.v+i;
+        if (source!=e->source) {
+            source=e->source;
+            lp_idmap_clear(w->targets);
+        }
+        if (lp_idmap_count(w->targets)>=w->fan) continue;
+        bool fresh;
+        lp_idmap_put(w->targets,&e->target,&fresh);
+        if (fresh) w->edges.v[out++]=*e;
+    }
+    w->edges.n=w->scored=out;
+}
+
+static void web_claim_visit(const PgClaimHit *hit, void *ctx)
+{
+    WebRead *w=ctx;
+    const lp_id *source=w->sources.v+hit->i-1;
+    Geo g=geo_of(hit->path);
+    lp_claim_parts claim;
+    bool decoded=lp_claim_decode(g.p,&claim);
+    geo_free(&g);
+    if (!decoded) return;
+    WebEdge e={.source=(int)hit->i-1,.claim=hit->entity,
+        .rating={hit->rating,hit->deviation,hit->volatility},.matches=hit->matches};
+    if (claim.arity>3) {
+        /* The standing belongs to the entire observed trajectory. */
+        e.target=hit->entity;
+        e.rel=w->trajectory;
+    } else {
+        if (lp_id_eq(source,&claim.subj)) e.target=claim.obj;
+        else if (lp_id_eq(source,&claim.obj)) e.target=claim.subj;
+        else return;
+        e.rel=claim.has_relation ? claim.rel : w->member;
+    }
+    const lp_reached *prev=lp_frontier_find(w->frontier,&e.target);
+    if (prev && prev->closed) return;
+    lp_push(&w->edges,e);
+    if (w->edges.n-w->scored>=w->window) web_reduce(w);
+}
 
 PG_FUNCTION_INFO_V1(laplace_entity_web);
 Datum laplace_entity_web(PG_FUNCTION_ARGS)
@@ -541,140 +568,47 @@ Datum laplace_entity_web(PG_FUNCTION_ARGS)
                        errmsg("laplace_entity_web: invalid hops, fanout or node budget")));
     if (!maxhops || !fan || max_nodes <= 1) PG_RETURN_NULL();
 
-    const lp_highway *hw = lp_pg_highway();
-    lp_id id_member = { { 0 } }, id_traj = { { 0 } };
-    lp_text_id(lp_pg_text_context(), "member", 6, &id_member);
-    lp_text_id(lp_pg_text_context(), "trajectory", 10, &id_traj);
-    const int64 total_df_budget = 262144;
-    int64 df_spent = 0;
-    int64 df_expand_cap = Max((int64)4096, total_df_budget / Max((int64)4, max_nodes / 4));
-
-    lp_frontier *f = lp_frontier_new();
-    lp_idmap *info = lp_idmap_sized(sizeof(WebNodeInfo));
-    lp_idmap *df_cache = lp_idmap_sized(sizeof(WebDfCache));
-    lp_id *closed = (lp_id *)palloc(sizeof(lp_id) * (Size)(max_nodes + 4));
-    int64 nclosed = 0;
-
+    lp_frontier *f=lp_frontier_new();
+    WebRead w={.frontier=f,.fan=(size_t)fan,.tax=0.25,.targets=lp_idmap_new(),
+        .window=Max((size_t)1,Min(frontier_window_ids(),
+            (size_t)work_mem*1024/(sizeof(WebEdge)+sizeof(PgSalience))))};
+    lp_text_id(lp_pg_text_context(), "member", 6, &w.member);
+    lp_text_id(lp_pg_text_context(), "trajectory", 10, &w.trajectory);
+    lp_idmap *info=lp_idmap_sized(sizeof(WebNodeInfo));
+    lp_vec(lp_id) closed={0};
     PG_TRY();
     {
-        lp_frontier_reach(f, &seed, NULL, NULL, 0, 0, 0);
-        while (nclosed < max_nodes) {
+        lp_frontier_reach(f,&seed,NULL,NULL,0,0,0);
+        while (closed.n<(size_t)max_nodes) {
             CHECK_FOR_INTERRUPTS();
-            lp_reached batch[64];
-            int nb = 0;
-            const lp_reached *x;
-            /* Only settle a node after relaxing every cheaper predecessor.
-             * Closing a whole prefetch batch here consumes the node budget
-             * with superseded paths before their descendants can compete. */
-            if ((x = lp_frontier_next(f)) != NULL) {
-                batch[nb++] = *x;
-                closed[nclosed++] = x->id;
+            double least=lp_frontier_least(f);
+            if (!isfinite(least)) break;
+            /* df is nonnegative. log2(df+2) adds at least one to every
+             * crossing, so no descendant can precede this whole band. */
+            double boundary=least+w.tax+log2(2.0);
+            w.sources.n=w.edges.n=w.scored=0;
+            do {
+                const lp_reached *x=lp_frontier_next(f);
+                if (!x) break;
+                lp_push(&closed,x->id);
+                if ((int32)x->hops<maxhops) lp_push(&w.sources,x->id);
+            } while (closed.n<(size_t)max_nodes && lp_frontier_least(f)<boundary);
+            if (closed.n==(size_t)max_nodes || !w.sources.n) continue;
+            lp_pg_claim_windows(w.sources.v,(int)w.sources.n,web_claim_visit,&w);
+            web_reduce(&w);
+            for (size_t i=0;i<w.edges.n;i++) {
+                const WebEdge *e=w.edges.v+i;
+                lp_id from=w.sources.v[e->source];
+                uint32 hops=lp_frontier_find(f,&from)->hops+1;
+                if (!lp_frontier_reach(f,&e->target,&from,&e->claim,e->cost,0,hops)) continue;
+                WebNodeInfo *ni=lp_idmap_get(info,&e->target,NULL);
+                *ni=(WebNodeInfo){from,e->rel,e->rating.rating,e->rating.deviation,
+                                  e->rating.volatility,e->matches};
             }
-            if (!nb) break;
-
-            lp_id ids[64];
-            int who[64], m = 0;
-            for (int i = 0; i < nb; i++) {
-                if ((int32)batch[i].hops < maxhops) {
-                    if (batch[i].hops >= 1) {
-                        const WebNodeInfo *ni = (const WebNodeInfo *)lp_idmap_lookup(info, &batch[i].id);
-                        if (ni && (ni->is_bank_type || ni->df > df_expand_cap || df_spent + ni->df > total_df_budget)) continue;
-                        if (ni) df_spent += ni->df;
-                    }
-                    ids[m] = batch[i].id;
-                    who[m++] = i;
-                }
-            }
-            if (!m) continue;
-
-            WebClaimCollect col = { { 0 } };
-            lp_pg_claims_each_direct(ids, m, fan * 2 + 4, UINT64_C(1),
-                                     NULL, 0, 0, NULL, 0, 0, NULL, 0,
-                                     web_claim_visit, &col);
-            if (col.rows.n > 1)
-                lp_sort(col.rows.v, col.rows.n, sizeof(WebClaim), cmp_web_claim);
-
-            lp_vec(WebCandidate) cands = { 0 };
-            lp_vec(lp_id) uncached = { 0 };
-            lp_idmap *uncached_set = lp_idmap_new();
-            int64 used[64] = { 0 };
-            for (size_t j = 0; j < col.rows.n; j++) {
-                const WebClaim *cl = &col.rows.v[j];
-                int e = (int)cl->i - 1;
-                if (e < 0 || e >= m || used[e] >= fan) continue;
-                const lp_reached *at = &batch[who[e]];
-
-                lp_id target, rel;
-                if (cl->nparts == 3) {
-                    lp_id part[3] = { cl->p0, cl->p1, cl->p_last };
-                    int other = lp_tuple_other(part, 3, &at->id);
-                    if (other < 0) continue;
-                    target = part[other];
-                    rel = cl->p1;
-                } else if (cl->nparts == 2) {
-                    if (lp_id_eq(&cl->p0, &at->id)) target = cl->p_last;
-                    else if (lp_id_eq(&cl->p_last, &at->id)) target = cl->p0;
-                    else continue;
-                    rel = id_member;
-                } else {
-                    /* Attested N-part trajectory holding at->id (e.g. played chess game [P0..P_k..Pn]) */
-                    target = cl->claim;
-                    rel = id_traj;
-                }
-
-                if (lp_id_eq(&target, &at->id)) continue;
-                const lp_reached *prev = lp_frontier_find(f, &target);
-                if (prev && prev->closed && prev->cost <= at->cost) continue;
-
-                used[e]++;
-                WebCandidate cand = { at, cl, target, rel };
-                lp_push(&cands, cand);
-                if (!lp_idmap_lookup(df_cache, &target)) {
-                    bool fresh = false;
-                    lp_idmap_put(uncached_set, &target, &fresh);
-                    if (fresh) lp_push(&uncached, target);
-                }
-            }
-            lp_idmap_free(uncached_set);
-
-            if (uncached.n > 0) {
-                PgSalience *sal = (PgSalience *)palloc0(sizeof(PgSalience) * uncached.n);
-                lp_pg_salience_df(uncached.v, (int)uncached.n, sal);
-                for (size_t k = 0; k < uncached.n; k++) {
-                    int32_t bit = -1;
-                    WebDfCache *dc = (WebDfCache *)lp_idmap_get(df_cache, &uncached.v[k], NULL);
-                    dc->df = sal[k].df;
-                    dc->is_bank_type = (hw != NULL && lp_highway_bank_of(hw, &uncached.v[k], &bit) != NULL);
-                }
-                pfree(sal);
-            }
-            lp_vec_free(&uncached);
-
-            for (size_t k = 0; k < cands.n; k++) {
-                const WebCandidate *cand = &cands.v[k];
-                const WebDfCache *dc = (const WebDfCache *)lp_idmap_lookup(df_cache, &cand->target);
-                int64 target_df = dc ? dc->df : 0;
-                bool is_bank = dc ? dc->is_bank_type : false;
-                double step_bits = log2((double)(target_df + 2));
-                double cost = cand->at->cost + lp_cost(&cand->cl->r, LP_QUERY_CONFIDENCE_K, 0.25) + step_bits;
-                if (lp_frontier_reach(f, &cand->target, &cand->at->id, &cand->cl->claim, cost, 0, cand->at->hops + 1)) {
-                    WebNodeInfo *ni = (WebNodeInfo *)lp_idmap_get(info, &cand->target, NULL);
-                    ni->from = cand->at->id;
-                    ni->rel = cand->rel;
-                    ni->rating = cand->cl->r.rating;
-                    ni->deviation = cand->cl->r.deviation;
-                    ni->volatility = cand->cl->r.volatility;
-                    ni->matches = cand->cl->matches > 0 ? cand->cl->matches : 1;
-                    ni->df = target_df;
-                    ni->is_bank_type = is_bank;
-                }
-            }
-            lp_vec_free(&cands);
-            lp_vec_free(&col.rows);
         }
 
-        for (int64 c = 0; c < nclosed; c++) {
-            const lp_reached *r = lp_frontier_find(f, &closed[c]);
+        for (size_t c=0;c<closed.n;c++) {
+            const lp_reached *r=lp_frontier_find(f,closed.v+c);
             if (!r || r->hops == 0) continue;
             const WebNodeInfo *ni = (const WebNodeInfo *)lp_idmap_lookup(info, &r->id);
             if (!ni) continue;
@@ -703,10 +637,12 @@ Datum laplace_entity_web(PG_FUNCTION_ARGS)
     }
     PG_FINALLY();
     {
-        lp_idmap_free(df_cache);
+        lp_vec_free(&w.sources);
+        lp_vec_free(&w.edges);
+        lp_vec_free(&closed);
+        lp_idmap_free(w.targets);
         lp_idmap_free(info);
         lp_frontier_free(f);
-        pfree(closed);
     }
     PG_END_TRY();
     PG_RETURN_NULL();

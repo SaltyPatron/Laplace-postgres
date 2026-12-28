@@ -1,5 +1,6 @@
 /* Shared zero-SPI Native C query kernels and UAX #29 prompt language tally. */
 #include "query_ops_internal.h"
+#include <math.h>
 
 static const char *const Q_SENSE_RELS[] = {
     "lexical sense",
@@ -339,43 +340,27 @@ int lp_pg_q_reconstruct_chain(const lp_frontier *f, lp_idmap *meta_map, const lp
     return n_nd;
 }
 
-/* Cost determines settlement, not the set of keys in a database read.
- * Read all pending open endpoints together. Scatter each ranked list
- * once and consume it only when the original frontier settles its key. */
-static void pull_pending(lp_idmap *pending,lp_idmap *edges,PgRoutes *routes,lp_idmap *meta,
-                         const lp_frontier *f,int max_hops,
-                         const lp_id *member,int64 fan,lp_mask bits,
-                         const lp_id *middles,int nmiddles,bool directed)
+/* Only settled sources participate. The ranker checks both endpoints
+ * against the same frontier and resolves route exclusions before fan. */
+static QClaimVec *pull_settled(const lp_id *ids,int count,PgRoutes *routes,
+                               const lp_frontier *f,int64 fan,const lp_id *middles,
+                               int nmiddles,bool directed,double tax)
 {
-    size_t n=lp_idmap_count(pending),count=0;
-    if (!n) return;
-    if (n>MaxAllocSize/sizeof(lp_id)) ereport(ERROR,(errmsg("pull frontier exceeds ordinal range")));
-    lp_id *ids=palloc_array(lp_id,n);
-    for (size_t i=0;i<n;i++) {
-        const lp_id *id=lp_idmap_key(pending,i);
-        const QPullMeta *arrival=lp_idmap_lookup(meta,id);
-        const lp_reached *state=lp_frontier_find(f,id);
-        if (state && state->hops<(uint32)max_hops && (!arrival || !arrival->terminal))
-            ids[count++]=*id;
-    }
-    QClaimCollect col={.id_member=*member,.routes=routes,.anchors=ids};
+    QClaimCollect col={.routes=routes,.anchors=ids};
     lp_id *refused=NULL;
     int nrefused=routes ? lp_pg_route_refusals(routes,&refused) : 0;
-    lp_pg_claims_each_direct(ids,(int)count,fan,bits,refused,nrefused,directed ? 1 : 3,
-                             middles,nmiddles,3,NULL,0,lp_pg_q_claim_hit,&col);
-    if (refused) pfree(refused);
-    if (routes) lp_pg_routes_resolve(routes);
-    for (size_t i=0;i<count;i++)
-        *(QClaimVec *)lp_idmap_get(edges,ids+i,NULL)=(QClaimVec){0};
-    for (size_t i=0;i<col.rows.n;i++) {
+    PgEdgeQuery query={.directed=directed,.middle=middles,.nmiddle=nmiddles,
+        .refuse=refused,.nrefuse=nrefused,.emit_routes=routes,.frontier=f,
+        .k=LP_QUERY_CONFIDENCE_K,.per_hop=tax};
+    lp_pg_ranked_edges(ids,count,fan,&query,lp_pg_q_claim_hit,&col);
+    if(refused)pfree(refused);
+    QClaimVec *lists=palloc0_array(QClaimVec,count);
+    for(size_t i=0;i<col.rows.n;i++){
         QClaimRow row=col.rows.v[i];
-        if (routes && lp_pg_internal_head(routes,&row.rel)) continue;
-        QClaimVec *v=lp_idmap_lookup(edges,ids+row.src_idx);
-        lp_push(v,row);
+        lp_push(lists+row.src_idx,row);
     }
     lp_vec_free(&col.rows);
-    pfree(ids);
-    lp_idmap_clear(pending);
+    return lists;
 }
 
 static void run_frontier(const lp_id *seeds, int nseeds, const lp_id *goals, int ngoals,
@@ -399,26 +384,28 @@ static void run_frontier(const lp_id *seeds, int nseeds, const lp_id *goals, int
     lp_idmap *meta = lp_idmap_sized(sizeof(QPullMeta));
     /* A named relation is an explicit traversal instruction. */
     PgRoutes *routes=nmiddles ? NULL : lp_pg_routes();
-    lp_idmap *pending=lp_idmap_new(),*edges=lp_idmap_sized(sizeof(QClaimVec));
-    for (int i=0;i<nseeds;i++) lp_idmap_put(pending,seeds+i,NULL);
+    lp_vec(lp_id) sources={0};
     /* A result count cannot bound the number of intermediate vertices. */
     Size capacity = Max(nseeds, 1);
     lp_id *closed = palloc_array(lp_id, capacity);
     int64 nclosed = 0;
-    lp_mask claim_bits = lp_pg_kind_mask(LP_KIND_CLAIM);
-    lp_id id_member = { { 0 } };
-    lp_text_id(lp_pg_text_context(), "member", 6, &id_member);
+    const double tax = 0.25;
 
     while ((!goal_set || goals_left > 0)) {
         CHECK_FOR_INTERRUPTS();
-        lp_reached batch[64];
-        int nb = 0;
+        /* The next edge costs at least tax. No relaxation from this
+         * band can displace an entry strictly inside it. */
+        sources.n=0;
         const lp_reached *x;
-        /* Only settle equal-cost entries together. A cheaper pending vertex
-         * can otherwise relax a more expensive entry in the same batch. */
-        double least = lp_frontier_least(f);
-        while (nb < (int)lengthof(batch) && lp_frontier_least(f) == least && (!goal_set || goals_left > 0) && (x = lp_frontier_next(f))) {
-            batch[nb++] = *x;
+        double least=lp_frontier_least(f);
+        if(!isfinite(least))break;
+        double boundary=least+tax;
+        do {
+            x=lp_frontier_next(f);
+            if(!x)break;
+            const QPullMeta *prior=lp_idmap_lookup(meta,&x->id);
+            if((int)x->hops<max_hops && (!prior || !prior->terminal))
+                lp_push(&sources,x->id);
             if ((Size)nclosed == capacity) {
                 capacity = Min(capacity * 2, MaxAllocSize / sizeof(lp_id));
                 if ((Size)nclosed == capacity)
@@ -428,32 +415,17 @@ static void run_frontier(const lp_id *seeds, int nseeds, const lp_id *goals, int
             closed[nclosed++] = x->id;
             if (goal_set && lp_idmap_find(goal_set, &x->id) >= 0 && goals_left > 0)
                 goals_left--;
-        }
-        if (nb == 0) break;
-
-        lp_id exp[lengthof(batch)];
-        int nexp = 0;
-        for (int k = 0; k < nb; k++) {
-            const QPullMeta *prior=lp_idmap_lookup(meta,&batch[k].id);
-            if ((int)batch[k].hops < max_hops && (!prior || !prior->terminal))
-                exp[nexp++] = batch[k].id;
-        }
-        if (nexp == 0) continue;
-
-        for (int k=0;k<nexp;k++) {
-            if (lp_idmap_find(edges,exp+k)<0) {
-                pull_pending(pending,edges,routes,meta,f,max_hops,&id_member,fan,claim_bits,middles,nmiddles,require_directed);
-                break;
-            }
-        }
-        for (int k=0;k<nexp;k++) {
-          QClaimVec *list=lp_idmap_lookup(edges,exp+k);
-          if (!list) ereport(ERROR,(errmsg("missing settled pull frontier")));
-          int64 used=0;
-          for (size_t i=0;i<list->n && (fan < 0 || used < fan);i++) {
+        } while ((!goal_set || goals_left>0) && lp_frontier_least(f)<boundary);
+        if (!sources.n || (goal_set && !goals_left)) continue;
+        if(sources.n>INT_MAX)ereport(ERROR,(errmsg("settled pull frontier exceeds ordinal range")));
+        QClaimVec *lists=pull_settled(sources.v,(int)sources.n,routes,f,fan,middles,
+                                       nmiddles,require_directed,tax);
+        for (size_t k=0;k<sources.n;k++) {
+          QClaimVec *list=lists+k;
+          const lp_reached origin=*lp_frontier_find(f,sources.v+k);
+          const lp_reached *at=&origin;
+          for (size_t i=0;i<list->n;i++) {
             const QClaimRow *cr=&list->v[i];
-            const lp_reached *at = lp_frontier_find(f, &exp[k]);
-            if (!at) continue;
             bool is_fwd = lp_id_eq(&cr->subj, &at->id);
             if (require_directed && !is_fwd) continue;
             lp_id target = is_fwd ? cr->obj : cr->subj;
@@ -461,9 +433,8 @@ static void run_frontier(const lp_id *seeds, int nseeds, const lp_id *goals, int
             const lp_reached *prev = lp_frontier_find(f, &target);
             if (prev && prev->closed && prev->cost <= at->cost) continue;
 
-            used++;
             lp_rating gr = { cr->rating, cr->deviation, cr->volatility };
-            double step_cost = lp_cost(&gr, LP_QUERY_CONFIDENCE_K, 0.25);
+            double step_cost = lp_cost(&gr, LP_QUERY_CONFIDENCE_K, tax);
             /* Insertion may relocate the frontier storage. */
             lp_id from = at->id;
             if (lp_frontier_reach(f, &target, &from, &cr->claim, at->cost + step_cost, 0, at->hops + 1)) {
@@ -476,20 +447,13 @@ static void run_frontier(const lp_id *seeds, int nseeds, const lp_id *goals, int
                 pm->matches = cr->matches;
                 pm->forward_edge = is_fwd;
                 pm->terminal = cr->local;
-                if (!cr->local && (int)lp_frontier_find(f,&target)->hops<max_hops &&
-                    lp_idmap_find(edges,&target)<0)
-                    lp_idmap_put(pending,&target,NULL);
             }
           }
           lp_vec_free(list);
         }
+        pfree(lists);
     }
-    for (size_t i=0;i<lp_idmap_count(edges);i++) {
-        QClaimVec *list=lp_idmap_at(edges,i);
-        lp_vec_free(list);
-    }
-    lp_idmap_free(edges);
-    lp_idmap_free(pending);
+    lp_vec_free(&sources);
     lp_pg_routes_free(routes);
     if (goal_set) lp_idmap_free(goal_set);
 
