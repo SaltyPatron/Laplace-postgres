@@ -2,55 +2,6 @@
  * stored row readers (laplace_entities, laplace_physicalities, laplace_standings,
  * laplace_standings_scoped), and path frontier lookup (lp_pg_lookup_paths). */
 #include "frontier_index_internal.h"
-#include "nodes/tidbitmap.h"
-
-/* Consensus and attestation readers restore canonical order. Collect
- * matching PK locations before fetching tuples so that PG18 can schedule
- * heap reads in block order. Recheck every ID (including lossy pages) and
- * scatter all duplicate ordinals. The snapshot and array are the same as
- * for the ordered index path. */
-void lp_pg_fi_claim_bitmap(Relation table,Relation index,Snapshot snap,ScanKey key,
-                            AttrNumber attr,PresenceKey *keys,size_t begin,size_t end,
-                            TupleConversionMap *conversion,TupleTableSlot *projected,
-                            TupleTableSlot *slot,NativeKeyVisit visit,void *context)
-{
-    TIDBitmap *pages=tbm_create((size_t)work_mem*1024,NULL);
-    IndexScanDesc scan=index_beginscan_bitmap(index,snap,NULL,1);
-    index_rescan(scan,key,1,NULL,0);
-    index_getbitmap(scan,pages);
-    index_endscan(scan);
-    if(!tbm_is_empty(pages)){
-        TableScanDesc heap=table_beginscan_bm(table,snap,0,NULL);
-        heap->st.rs_tbmiterator=tbm_begin_iterate(pages,NULL,InvalidDsaPointer);
-        bool recheck;
-        uint64 lossy=0,exact=0;
-        while(table_scan_bitmap_next_tuple(heap,slot,&recheck,&lossy,&exact)){
-            CHECK_FOR_INTERRUPTS();
-            bool missing;
-            Datum found=slot_getattr(slot,attr,&missing);
-            if(missing)ereport(ERROR,(errmsg("Native bitmap reader: null claim ID")));
-            const lp_id *id=(const lp_id *)DatumGetPointer(found);
-            size_t lo=begin,hi=end;
-            while(lo<hi){
-                size_t mid=lo+(hi-lo)/2;
-                if(memcmp(keys[mid].id.b,id->b,sizeof(lp_id))<0)lo=mid+1;
-                else hi=mid;
-            }
-            if(lo<end && lp_id_eq(&keys[lo].id,id)){
-                TupleTableSlot *row=conversion?execute_attr_map_slot(conversion->attrMap,slot,projected):slot;
-                do{visit(row,keys+lo,context);lo++;}while(lo<end && lp_id_eq(&keys[lo].id,id));
-                if(projected)ExecClearTuple(projected);
-            }
-            ExecClearTuple(slot);
-        }
-        tbm_end_iterate(&heap->st.rs_tbmiterator);
-        table_endscan(heap);
-        elog(DEBUG1,"Laplace %s bitmap keys=%zu exact_pages=" UINT64_FORMAT " lossy_pages=" UINT64_FORMAT,
-             RelationGetRelationName(table),end-begin,exact,lossy);
-    }
-    tbm_free(pages);
-}
-
 typedef struct {
     const char *name;
     Oid parent;
@@ -273,11 +224,10 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
         || key->partattrs[0] != attribute)) || (!key && parent->rd_rel->relkind != RELKIND_RELATION))
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("Native presence requires canonical ID range partitions")));
     Oid native_id = get_atttype(target, attribute);
-    size_t array_ids = Min((MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id), (size_t)65536u);
+    size_t array_ids = lp_pg_fi_array_ids();
 
     if (by_tier) {
         lp_sort(keys, (size_t)count, sizeof(*keys), lp_pg_fi_presence_order);
-        typedef struct { size_t begin, end; } UniqueSpan;
         UniqueSpan *spans = palloc_extended(count * sizeof(*spans), MCXT_ALLOC_HUGE);
         lp_id *rem_ids = palloc_extended(count * sizeof(lp_id), MCXT_ALLOC_HUGE);
         size_t *rem_u = palloc_extended(count * sizeof(size_t), MCXT_ALLOC_HUGE);
@@ -393,7 +343,14 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
                 IndexScanDesc scan = index_beginscan(table, index, snap, NULL, 1, 0);
                 if (index_only) scan->xs_want_itup = true;
 
-                for (size_t c0 = 0; c0 < remaining && (!done || !*done);) {
+                bool bitmap = unordered_standings && !index_only && !done && remaining > 1;
+                if (bitmap) {
+                    PgTierScatter tiers = {rem_ids, rem_u, spans, matched,
+                        need_tier_recheck ? part_tier_att : InvalidAttrNumber, eff_min, eff_max};
+                    lp_pg_fi_batch_bitmap(table, index, snap, native_id, stored_attribute,
+                                          keys, remaining, &tiers, conversion, projected, slot, visit, context);
+                }
+                for (size_t c0 = 0; !bitmap && c0 < remaining && (!done || !*done);) {
                     size_t c1 = Min(remaining, c0 + array_ids);
                     Datum *values = palloc((Size)(c1 - c0) * sizeof(Datum));
                     for (size_t i = c0; i < c1; i++) values[i - c0] = PointerGetDatum(&rem_ids[i]);
@@ -402,53 +359,6 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
                     ScanKeyData scan_key;
                     ScanKeyEntryInitialize(&scan_key, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
                         index->rd_indcollation[0], get_opcode(equality), PointerGetDatum(wanted));
-                    if (unordered_standings && !index_only && !done && (c1 - c0) > 1) {
-                        TIDBitmap *pages = tbm_create((size_t)work_mem * 1024, NULL);
-                        IndexScanDesc bscan = index_beginscan_bitmap(index, snap, NULL, 1);
-                        index_rescan(bscan, &scan_key, 1, NULL, 0);
-                        index_getbitmap(bscan, pages);
-                        index_endscan(bscan);
-                        if (!tbm_is_empty(pages)) {
-                            TableScanDesc heap = table_beginscan_bm(table, snap, 0, NULL);
-                            heap->st.rs_tbmiterator = tbm_begin_iterate(pages, NULL, InvalidDsaPointer);
-                            bool recheck;
-                            uint64 lossy = 0, exact = 0;
-                            while (table_scan_bitmap_next_tuple(heap, slot, &recheck, &lossy, &exact)) {
-                                CHECK_FOR_INTERRUPTS();
-                                bool missing;
-                                if (need_tier_recheck && part_tier_att != InvalidAttrNumber) {
-                                    Datum td = slot_getattr(slot, part_tier_att, &missing);
-                                    if (missing) { ExecClearTuple(slot); continue; }
-                                    int16 tv = DatumGetInt16(td);
-                                    if (tv < eff_min || tv > eff_max) { ExecClearTuple(slot); continue; }
-                                }
-                                Datum found = slot_getattr(slot, stored_attribute, &missing);
-                                if (missing) ereport(ERROR, (errmsg("Native ID reader: null primary ID")));
-                                const lp_id *id = (const lp_id *)DatumGetPointer(found);
-                                size_t lo = c0, hi = c1;
-                                while (lo < hi) {
-                                    size_t mid = lo + (hi - lo) / 2;
-                                    if (memcmp(rem_ids[mid].b, id->b, sizeof(lp_id)) < 0) lo = mid + 1;
-                                    else hi = mid;
-                                }
-                                if (lo < c1 && lp_id_eq(&rem_ids[lo], id)) {
-                                    size_t ui = rem_u[lo];
-                                    matched[ui] = true;
-                                    TupleTableSlot *row = conversion ? execute_attr_map_slot(conversion->attrMap, slot, projected) : slot;
-                                    for (size_t k = spans[ui].begin; k < spans[ui].end; k++)
-                                        visit(row, &keys[k], context);
-                                    if (projected) ExecClearTuple(projected);
-                                }
-                                ExecClearTuple(slot);
-                            }
-                            tbm_end_iterate(&heap->st.rs_tbmiterator);
-                            table_endscan(heap);
-                        }
-                        tbm_free(pages);
-                        pfree(wanted);
-                        c0 = c1;
-                        continue;
-                    }
                     index_rescan(scan, &scan_key, 1, NULL, 0);
                     size_t at = c0;
                     if (index_only) {
@@ -586,9 +496,11 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
         TupleTableSlot *slot = table_slot_create(table, NULL);
         TupleTableSlot *vslot = covering_index ? MakeSingleTupleTableSlot(tdesc, &TTSOpsVirtual) : NULL;
         Buffer vmbuffer = InvalidBuffer;
-        /* The PostgreSQL array representation bounds one index search, not
-         * the admitted frontier. Rescan the open partition handle in chunks. */
-        for (size_t begin = p_begin; begin < p_end && (!done || !*done);) {
+        bool bitmap = unordered_standings && !index_only && !covering_index && !done && p_end - p_begin > 1;
+        if (bitmap)
+            lp_pg_fi_batch_bitmap(table, index, snap, native_id, stored_attribute, keys + p_begin,
+                                  p_end - p_begin, NULL, conversion, projected, slot, visit, context);
+        for (size_t begin = p_begin; !bitmap && begin < p_end && (!done || !*done);) {
             CHECK_FOR_INTERRUPTS();
             size_t end = Min(p_end, begin + array_ids);
             Datum *values = palloc((Size)(end - begin) * sizeof(Datum));
@@ -602,13 +514,6 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
             ScanKeyData scan_key;
             ScanKeyEntryInitialize(&scan_key, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
                 index->rd_indcollation[0], get_opcode(equality), PointerGetDatum(wanted));
-            if(unordered_standings && !covering_index && nvals>1){
-                lp_pg_fi_claim_bitmap(table,index,snap,&scan_key,stored_attribute,keys,begin,end,
-                                conversion,projected,slot,visit,context);
-                pfree(wanted);
-                begin=end;
-                continue;
-            }
             index_rescan(scan, &scan_key, 1, NULL, 0);
             size_t at = begin;
             if (index_only) {

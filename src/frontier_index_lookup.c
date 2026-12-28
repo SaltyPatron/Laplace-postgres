@@ -1008,8 +1008,6 @@ void lp_pg_read_attestation_pk_present(const lp_id *claims, int n, const lp_idma
     const Oid *parts = NULL, *pks = NULL;
     int nparts = lp_pg_canonical_partitions("attestation", &parts, &pks, NULL, NULL);
     Snapshot snap = GetActiveSnapshot();
-    size_t array_ids = Min((MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id), (size_t)65536u);
-
     size_t start_n = out->n;
     lp_idmap *seen_wits = lp_idmap_new();
 
@@ -1018,8 +1016,6 @@ void lp_pg_read_attestation_pk_present(const lp_id *claims, int n, const lp_idma
             CHECK_FOR_INTERRUPTS();
             size_t end = begin + 1;
             while (end < nuniq && keys[end].partition == keys[begin].partition) end++;
-            if (end - begin > array_ids) end = begin + array_ids;
-
             Oid partOid = keys[begin].partition;
             Relation part = table_open(partOid, AccessShareLock);
             Oid pkOid = InvalidOid;
@@ -1028,15 +1024,6 @@ void lp_pg_read_attestation_pk_present(const lp_id *claims, int n, const lp_idma
             if (!OidIsValid(pkOid)) ereport(ERROR, (errmsg("Native attestation reader: partition has no primary index")));
             Relation idx = index_open(pkOid, AccessShareLock);
 
-            Datum *vals = palloc((Size)(end - begin) * sizeof(Datum));
-            for (size_t i = begin; i < end; i++) vals[i - begin] = PointerGetDatum(&keys[i].id);
-            ArrayType *wanted = construct_array(vals, (int)(end - begin), native_id, sizeof(lp_id), false, TYPALIGN_CHAR);
-            pfree(vals);
-
-            Oid eq_op = get_opfamily_member(idx->rd_opfamily[0], native_id, native_id, BTEqualStrategyNumber);
-            ScanKeyData sk;
-            ScanKeyEntryInitialize(&sk, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
-                idx->rd_indcollation[0], get_opcode(eq_op), PointerGetDatum(wanted));
             AttestationScan reader = {
                 .roots = roots, .published = published, .seen_wits = seen_wits, .out = out,
                 .ac = get_attnum(partOid, "claim"), .aw = get_attnum(partOid, "witness"),
@@ -1047,11 +1034,15 @@ void lp_pg_read_attestation_pk_present(const lp_id *claims, int n, const lp_idma
             TupleTableSlot *slot = table_slot_create(part, NULL);
             if (end - begin > 1) {
                 size_t before = out->n;
-                lp_pg_fi_claim_bitmap(part, idx, snap, &sk, reader.ac, keys, begin, end,
-                                      NULL, NULL, slot, read_attestation_row, &reader);
+                lp_pg_fi_batch_bitmap(part, idx, snap, native_id, reader.ac, keys + begin,
+                                      end - begin, NULL, NULL, NULL, slot, read_attestation_row, &reader);
                 if (out->n - before > 1)
                     lp_sort(out->v + before, out->n - before, sizeof(PgAttrRow), attestation_key_order);
             } else {
+                Oid eq_op = get_opfamily_member(idx->rd_opfamily[0], native_id, native_id, BTEqualStrategyNumber);
+                ScanKeyData sk;
+                ScanKeyEntryInitialize(&sk, 0, 1, BTEqualStrategyNumber, native_id, idx->rd_indcollation[0],
+                                       get_opcode(eq_op), PointerGetDatum(&keys[begin].id));
                 IndexScanDesc scan = index_beginscan(part, idx, snap, NULL, 1, 0);
                 index_rescan(scan, &sk, 1, NULL, 0);
                 while (index_getnext_slot(scan, ForwardScanDirection, slot)) {
@@ -1061,7 +1052,6 @@ void lp_pg_read_attestation_pk_present(const lp_id *claims, int n, const lp_idma
                 index_endscan(scan);
             }
             ExecDropSingleTupleTableSlot(slot);
-            pfree(wanted);
             index_close(idx, NoLock); table_close(part, NoLock);
             begin = end;
         }
