@@ -225,10 +225,15 @@ static void standing_merge_begin(StandingMerge *m,int64 min_matches,lp_idmap *ba
                     !(pc->idx->rd_indoption[0] & INDOPTION_DESC))
                     ereport(ERROR,(errmsg("invalid consensus_matches index on %s",RelationGetRelationName(pc->part))));
                 ScanKeyInit(&key,1,BTGreaterEqualStrategyNumber,F_INT8GE,Int64GetDatum(min_matches));
+            } else if (min_matches>1) {
+                /* consensus_standing is partial on matches>0. PostgreSQL 18
+                 * can skip whole losing runs within each confidence key. */
+                ScanKeyInit(&key,2,BTGreaterEqualStrategyNumber,F_INT8GE,Int64GetDatum(min_matches));
             }
-            pc->iscan = index_beginscan(pc->part, pc->idx, snap, NULL, by_matches ? 1 : 0, 0);
+            bool keyed=by_matches || min_matches>1;
+            pc->iscan = index_beginscan(pc->part, pc->idx, snap, NULL, keyed ? 1 : 0, 0);
             pc->iscan->xs_want_itup=bands!=NULL;
-            index_rescan(pc->iscan, by_matches ? &key : NULL, by_matches ? 1 : 0, NULL, 0);
+            index_rescan(pc->iscan, keyed ? &key : NULL, keyed ? 1 : 0, NULL, 0);
             (void)standing_part_advance(pc, min_matches);
         } else {
             if (bands) ereport(ERROR,(errmsg("banded reads require a valid consensus_standing index")));
