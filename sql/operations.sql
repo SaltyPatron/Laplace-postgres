@@ -291,10 +291,8 @@ BEGIN
   ) THEN
     DROP INDEX @extschema@.physicality_paths;
   END IF;
-  -- Leave gin_pending_list_limit unset on GIN leaf indexes so serving sessions
-  -- inherit PostgreSQL's small default while bulk ingest lanes raise their
-  -- session GUC proportionally to maintenance_work_mem and drain pending lists
-  -- in parallel per index at publication (eliminating mid-wave barrier stalls).
+  -- Serving and ingest sessions inherit the same server policy. The Engine
+  -- drains pending postings across indexes after each publication wave.
   IF NOT EXISTS (
     SELECT 1 FROM pg_catalog.pg_index
     WHERE indexrelid = pg_catalog.to_regclass('@extschema@.physicality_paths')
@@ -336,7 +334,7 @@ BEGIN
     END IF;
   END LOOP;
   -- Only leaf indexes store postings and support ALTER INDEX RESET.
-  -- Clear legacy hardcoded reloption overrides so session gin_pending_list_limit applies.
+  -- Reconcile the setting by name regardless of the value a prior installation used.
   FOR path_index IN
     SELECT ix.indexrelid
     FROM pg_catalog.pg_inherits h
@@ -345,9 +343,8 @@ BEGIN
     JOIN pg_catalog.pg_am am ON am.oid = c.relam
     WHERE h.inhparent IN ('@extschema@.entity'::regclass, '@extschema@.physicality'::regclass)
       AND am.amname = 'gin'
-      AND (c.reloptions @> ARRAY['gin_pending_list_limit=262144']
-        OR c.reloptions @> ARRAY['gin_pending_list_limit=32768']
-        OR c.reloptions @> ARRAY['gin_pending_list_limit=4096'])
+      AND EXISTS (SELECT 1 FROM pg_catalog.pg_options_to_table(c.reloptions) opt
+                  WHERE opt.option_name = 'gin_pending_list_limit')
     ORDER BY ix.indexrelid
   LOOP
     EXECUTE pg_catalog.format('ALTER INDEX %s RESET (gin_pending_list_limit)', path_index);
