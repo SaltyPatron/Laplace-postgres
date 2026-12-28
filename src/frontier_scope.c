@@ -10,7 +10,7 @@
 typedef struct {
     lp_idmap *nodes, *claims;
     const lp_tier0_record *atoms;
-    size_t remaining;
+    size_t remaining, pages;
     bool abandon;
     bool testimony_only, index_only;
     lp_pg_testimony_batch visit;
@@ -92,8 +92,19 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
         if (p->index_only) {
             /* Index entries include dead versions. Count only for planning,
              * never as evidence. Do not touch heap pages for the estimate. */
-            while (index_getnext_tid(scan,ForwardScanDirection)) {
+            /* A leading-witness index can put thousands of claims on a
+             * few adjacent heap pages. Charge every block transition,
+             * including revisits, and restart the count for each table. */
+            BlockNumber previous=InvalidBlockNumber;
+            ItemPointer tid;
+            while ((tid=index_getnext_tid(scan,ForwardScanDirection))!=NULL) {
                 CHECK_FOR_INTERRUPTS();
+                BlockNumber block=ItemPointerGetBlockNumber(tid);
+                if (block!=previous) {
+                    if (!p->pages) { p->abandon=true; break; }
+                    p->pages--;
+                    previous=block;
+                }
                 if (!p->remaining) { p->abandon=true; break; }
                 p->remaining--;
             }
@@ -138,8 +149,8 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
 
 /* SIZE_MAX asks the caller to keep its original join. The exact scan
  * uses the same witness keys and snapshot, including its MVCC recheck. */
-size_t lp_pg_testimony_bound(const lp_id *scope,size_t count,size_t budget){
-    ScopeProbe p={.remaining=budget,.index_only=true};
+size_t lp_pg_testimony_bound(const lp_id *scope,size_t count,size_t budget,size_t pages){
+    ScopeProbe p={.remaining=budget,.pages=pages,.index_only=true};
     if (!count || count>(MaxAllocSize-ARR_OVERHEAD_NONULLS(1))/sizeof(lp_id) ||
         !direct_claims(&p,scope,(int)count)) return SIZE_MAX;
     return budget-p.remaining;
