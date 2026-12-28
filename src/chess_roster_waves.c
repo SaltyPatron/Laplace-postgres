@@ -10,17 +10,24 @@ typedef struct {
 } RosterMetas;
 typedef struct { int16 tier; lp_id pair; } RosterEntry;
 
+bool roster_meta_pair(lp_path path, const RosterConsts *rc, lp_id *pair)
+{
+    lp_id ids[10]; uint32 roles[10];
+    if (roster_expand_small(path,ids,roles,lengthof(ids)) != lengthof(ids) ||
+        roles[0] != LP_SAID_TUPLE || !is_result_id(ids+1,rc) || lp_id_eq(ids,&rc->dash))
+        return false;
+    *pair = ids[0];
+    return true;
+}
+
 static void collect_meta(const PgHolderHit *hit, void *ctx)
 {
     RosterMetas *m = ctx;
     if (!hit->path || hit->kind != 0 || hit->hub) return;
     Geo g = geo_of(hit->path);
-    lp_id ids[10]; uint32 roles[10];
-    if (roster_expand_small(g.p, ids, roles, lengthof(ids)) == lengthof(ids) &&
-        roles[0] == LP_SAID_TUPLE && is_result_id(ids+1, m->rc) &&
-        !lp_id_eq(ids, &m->rc->dash)) {
-        *(RosterEntry *)lp_idmap_get(m->pairs,&hit->entity,NULL) = (RosterEntry){hit->tier,ids[0]};
-    }
+    lp_id pair;
+    if (roster_meta_pair(g.p,m->rc,&pair))
+        *(RosterEntry *)lp_idmap_get(m->pairs,&hit->entity,NULL) = (RosterEntry){hit->tier,pair};
     geo_free(&g);
 }
 
@@ -35,7 +42,7 @@ typedef struct {
     RosterLinks links;
     lp_vec(size_t) roots;
     lp_vec(RosterNode) states;
-    const lp_idmap *witnesses;
+    lp_idmap *witnesses;
 } RosterTrace;
 
 /* Group by the actual physicality partitions. A single shallow item must
@@ -63,20 +70,37 @@ static void roster_parents(lp_idmap *children, lp_pg_holder_visit visit, void *c
     pfree(keys);
 }
 
+/* Both traversals admit exactly the same occurrence shapes, including
+ * [metadata, raw] when a move sequence has no board replay. */
+size_t roster_game_metas(lp_path path, lp_id *metas)
+{
+    lp_id ids[4]; uint32 roles[4];
+    size_t n = roster_expand_small(path,ids,roles,lengthof(ids)), found = 0;
+    if (n < 2 || n > lengthof(ids)) return 0;
+    if (n == 2 && roles[0] == LP_SAID_TUPLE) metas[found++] = ids[0];
+    if (roles[1] == LP_SAID_TUPLE) metas[found++] = ids[1];
+    return found;
+}
+
+bool roster_wrapper(lp_path path)
+{
+    for (size_t i=1; i<path.n; i++)
+        if (lp_path_said(path,i)==LP_SAID_CLAIM) return true;
+    return false;
+}
+
 static void roster_game(const PgHolderHit *hit, void *context)
 {
     RosterMetas *m = context;
     if (!hit->path) return;
     Geo g = geo_of(hit->path);
-    lp_id ids[4]; uint32 roles[4];
-    size_t n = roster_expand_small(g.p,ids,roles,lengthof(ids));
-    if (n >= 2 && n <= lengthof(ids)) {
-        const RosterEntry *pair = n == 2 && roles[0] == LP_SAID_TUPLE
-            ? lp_idmap_lookup(m->pairs,ids) : NULL;
-        if (!pair && roles[1] == LP_SAID_TUPLE) pair = lp_idmap_lookup(m->pairs,ids+1);
-        if (pair) {
-            *(RosterEntry *)lp_idmap_get(m->games,&hit->entity,NULL) = (RosterEntry){hit->tier,pair->pair};
-        }
+    lp_id metas[2];
+    size_t n = roster_game_metas(g.p,metas);
+    for (size_t i=0; i<n; i++) {
+        const RosterEntry *pair = lp_idmap_lookup(m->pairs,metas+i);
+        if (!pair) continue;
+        *(RosterEntry *)lp_idmap_get(m->games,&hit->entity,NULL) = (RosterEntry){hit->tier,pair->pair};
+        break;
     }
     geo_free(&g);
 }
@@ -106,9 +130,7 @@ static void trace_parent(const PgHolderHit *hit, void *context)
     if (!hit->path) return;
     const lp_id *id = &hit->entity;
     Geo g = geo_of(hit->path);
-    bool wrapper = false;
-    for (size_t i=1; i<g.p.n; i++)
-        if (lp_path_said(g.p,i) == LP_SAID_CLAIM) { wrapper = true; break; }
+    bool wrapper = roster_wrapper(g.p);
     for (size_t i=0; i<g.p.n; i++) {
         lp_id child = lp_path_id(g.p,i);
         const RosterSlots *s = lp_idmap_lookup(t->current,&child);
@@ -128,9 +150,11 @@ static void trace_parent(const PgHolderHit *hit, void *context)
             lp_push(&t->links,link);
             p->head = t->links.n;
             if (!fresh) continue;
-            if (parent==ROSTER_CONTAINER && lp_idmap_find(t->witnesses,id)>=0)
+            bool *root = parent==ROSTER_CONTAINER ? lp_idmap_lookup(t->witnesses,id) : NULL;
+            if (root) {
+                *root = true;
                 lp_push(&t->roots,slot);
-            else {
+            } else {
                 RosterSlots *slots = lp_idmap_get(t->next,id,NULL);
                 slots->slot[parent] = slot+1;
                 slots->tier = hit->tier;
@@ -140,7 +164,7 @@ static void trace_parent(const PgHolderHit *hit, void *context)
     geo_free(&g);
 }
 
-static void active_games(lp_idmap *games, const lp_idmap *witnesses, lp_idmap *pair_counts)
+static void active_games(lp_idmap *games, lp_idmap *witnesses, lp_idmap *pair_counts)
 {
     RosterTrace t = {.witnesses=witnesses,.nodes=lp_idmap_sized(sizeof(RosterSlots)),
                      .current=lp_idmap_sized(sizeof(RosterSlots))};
@@ -180,7 +204,7 @@ static void active_games(lp_idmap *games, const lp_idmap *witnesses, lp_idmap *p
     lp_vec_free(&t.links);
 }
 
-void roster_played_pairs(const RosterConsts *rc, const lp_idmap *witnesses, lp_idmap *pair_counts)
+void roster_played_pairs(const RosterConsts *rc, lp_idmap *witnesses, lp_idmap *pair_counts)
 {
     const lp_id results[] = {rc->one,rc->zero,rc->eq,rc->star};
     RosterMetas m = {rc,lp_idmap_sized(sizeof(RosterEntry)),lp_idmap_sized(sizeof(RosterEntry))};

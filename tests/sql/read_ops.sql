@@ -850,6 +850,8 @@ BEGIN
                      WHERE p->>'name'=tag || 'bob' AND (p->>'games')::int=1) THEN
         RAISE EXCEPTION 'missed late raw record or counted unwitnessed replay: %',roster;
       END IF;
+      CREATE TEMP TABLE roster_roots AS
+        SELECT node_id AS played, children[1] AS unrelated, tag || 'bob' AS player;
       DELETE FROM attestation WHERE claim=node_id AND witness=node_id;
       roster := public.laplace_chess_players(NULL,25,0)::jsonb;
       IF EXISTS (SELECT FROM jsonb_array_elements(roster->'players') p
@@ -1513,5 +1515,9 @@ BEGIN
   END IF;
 END $$;
 
+\if :{?roster_cache_check}
+\ir ../roster-cache.sql
+\else
 ROLLBACK;
+\endif
 SELECT 'read_ops: laplace_response_field, laplace_leaderboard, laplace_browse_entities, laplace_lexical_resolve, laplace_taxonomy_tree, and laplace_chess_player verified';
