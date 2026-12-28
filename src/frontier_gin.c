@@ -207,7 +207,13 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
                        ((nrequired>merge_width && nrequired>unique) || (endpoint==2 && unique>merge_width));
     bool intersect=anchors_first || (required_keys && strategy==3 && !nom_cap &&
                    unique>merge_width && (visit==holder_row || required_any));
-    bool chunked_or=((!required_keys || intersect) &&
+    /* With both endpoint sets in hand use one conjunctive scan. Unioning
+     * each side separately materializes unrelated holders of common tokens
+     * before applying either the mask or the opposite endpoint. */
+    bool paired=nopposite && (endpoint==1 || endpoint==2) && !nom_cap &&
+                !required_keys && unique<=budget && nopposite<=budget;
+    ArrayType *partners_key=paired ? id_array_of(element,lp_idmap_keys(opposite),(int)nopposite) : NULL;
+    bool chunked_or=!paired && ((!required_keys || intersect) &&
                      (endpoint!=0 || strategy==3) && unique>merge_width);
     lp_id *sorted_wanted=NULL;
     if(chunked_or && !nom_cap){
@@ -318,6 +324,12 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             if(required_any)selection=LP_PG_GIN_EXACT_OVERLAPS;
             ScanKeyEntryInitialize(key+1,0,index_column,selection,array_type,index->rd_indcollation[index_column-1],get_opcode(operation),PointerGetDatum(required_keys));
         }
+        StrategyNumber opp_strat=endpoint==1?LP_PG_GIN_LAST_ANY:endpoint==2?LP_PG_GIN_FIRST_ANY:LP_PG_GIN_BOTH_ANY;
+        if (paired) {
+            ScanKeyEntryInitialize(key+nkeys,0,index_column,opp_strat,array_type,
+                                  index->rd_indcollation[index_column-1],operation,PointerGetDatum(partners_key));
+            nkeys++;
+        }
         int mask_key=-1;
         if(mask_keys){
             AttrNumber mask=get_attnum(relation_id,"mask");
@@ -346,7 +358,6 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
         int scan_keys=separate ? 1 : nkeys;
         IndexScanDesc scan=index_beginscan_bitmap(index,snapshot,NULL,scan_keys);
         StrategyNumber end_strat=endpoint==1?LP_PG_GIN_FIRST_ANY:endpoint==2?LP_PG_GIN_LAST_ANY:LP_PG_GIN_BOTH_ANY;
-        StrategyNumber opp_strat=endpoint==1?LP_PG_GIN_LAST_ANY:endpoint==2?LP_PG_GIN_FIRST_ANY:LP_PG_GIN_BOTH_ANY;
         const HolderRead *tracked=(visit==holder_row && h_kinds && nom_buf)?context:NULL;
         uint64 next_check=0;
         bool retry;
@@ -423,8 +434,8 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             /* Each role key costs at least one lookup. With fewer
              * candidate TIDs, the full opposite map is already available
              * for direct recheck without another tree traversal. */
-            bool partners_scanned=false;
-            if(nopposite && nominated>nopposite && !tbm_is_empty(bitmap)){
+            bool partners_scanned=paired;
+            if(!paired && nopposite && nominated>nopposite && !tbm_is_empty(bitmap)){
                 partners_scanned=true;
                 TIDBitmap *partners=tbm_create(bm_mem,NULL);
                 IndexScanDesc gate=index_beginscan_bitmap(index,snapshot,NULL,1);
@@ -508,6 +519,7 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
         if(!proceed)break;
     }
     tbm_free(bitmap);if(sorted_wanted)pfree(sorted_wanted);if(single_keys)pfree(single_keys);if(nom_buf)pfree(nom_buf);
+    if(partners_key)pfree(partners_key);
     if(parent_predicate)list_free_deep(parent_predicate);
     if(required_keys)pfree(required_keys);if(mask_keys)pfree(mask_keys);MemoryContextDelete(scratch);
 }

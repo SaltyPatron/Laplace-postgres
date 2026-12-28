@@ -62,7 +62,8 @@ static inline size_t lp_pg_fi_array_ids(void)
 void lp_pg_fi_batch_bitmap(Relation table, Relation index, Snapshot snap, Oid native_id,
                            AttrNumber attr, PresenceKey *keys, size_t count, PgTierScatter *tiers,
                            TupleConversionMap *conversion, TupleTableSlot *projected,
-                           TupleTableSlot *slot, NativeKeyVisit visit, void *context);
+                           TupleTableSlot *slot, NativeKeyVisit visit, void *context, const bool *done,
+                           const ScanKeyData *second);
 int lp_pg_fi_presence_order(const void *a, const void *b);
 int lp_pg_fi_cmp_lp_id(const void *a, const void *b);
 void lp_pg_fi_indexed_keys_until(Relation parent, const char *column, PresenceKey *keys, size_t count,

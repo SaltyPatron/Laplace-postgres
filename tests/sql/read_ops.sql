@@ -1204,6 +1204,20 @@ BEGIN
           RAISE EXCEPTION 'laplace_graph_walk missed LP_SAID_RECORD witness attestations/consensus (att=%, cons=%)', n_trunk_att, n_trunk_cons;
         END IF;
 
+        -- Repeated storage paths to the same two claims do not count twice.
+        -- One allowed choice must report a real omission. With two choices
+        -- the testimony-only walk is exhaustive, including through HOLDs.
+        IF (SELECT count(*) FROM public.laplace_graph_walk(
+              w_trunk,1,1,32,ARRAY['attestation'],NULL,NULL,0::bigint)
+            WHERE source_id=w_trunk AND target_id=cl_r1 AND truncated) <> 1 THEN
+          RAISE EXCEPTION 'testimony preview lost the first qualified record or its omission flag';
+        END IF;
+        IF (SELECT count(DISTINCT target_id) FROM public.laplace_graph_walk(
+              w_trunk,1,2,32,ARRAY['attestation'],NULL,NULL,0::bigint)
+            WHERE source_id=w_trunk AND target_id IN (cl_r1,cl_r2) AND NOT truncated) <> 2 THEN
+          RAISE EXCEPTION 'testimony preview counted repeated storage paths as new claims';
+        END IF;
+
         -- O(1) laplace_preview_labels must cleanly label witness trunk, file, holds body, chunk, collection, and Tier-0 space
         prev_arr := public.laplace_preview_labels(ARRAY[
           blake3_send(w_trunk), blake3_send(w_cfile), blake3_send(w_chunk),

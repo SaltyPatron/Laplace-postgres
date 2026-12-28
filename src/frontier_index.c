@@ -343,12 +343,12 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
                 IndexScanDesc scan = index_beginscan(table, index, snap, NULL, 1, 0);
                 if (index_only) scan->xs_want_itup = true;
 
-                bool bitmap = unordered_standings && !index_only && !done && remaining > 1;
+                bool bitmap = unordered_standings && !index_only && remaining > 1;
                 if (bitmap) {
                     PgTierScatter tiers = {rem_ids, rem_u, spans, matched,
                         need_tier_recheck ? part_tier_att : InvalidAttrNumber, eff_min, eff_max};
                     lp_pg_fi_batch_bitmap(table, index, snap, native_id, stored_attribute,
-                                          keys, remaining, &tiers, conversion, projected, slot, visit, context);
+                                          keys, remaining, &tiers, conversion, projected, slot, visit, context, done, NULL);
                 }
                 for (size_t c0 = 0; !bitmap && c0 < remaining && (!done || !*done);) {
                     size_t c1 = Min(remaining, c0 + array_ids);
@@ -496,10 +496,10 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
         TupleTableSlot *slot = table_slot_create(table, NULL);
         TupleTableSlot *vslot = covering_index ? MakeSingleTupleTableSlot(tdesc, &TTSOpsVirtual) : NULL;
         Buffer vmbuffer = InvalidBuffer;
-        bool bitmap = unordered_standings && !index_only && !covering_index && !done && p_end - p_begin > 1;
+        bool bitmap = unordered_standings && !index_only && !covering_index && p_end - p_begin > 1;
         if (bitmap)
             lp_pg_fi_batch_bitmap(table, index, snap, native_id, stored_attribute, keys + p_begin,
-                                  p_end - p_begin, NULL, conversion, projected, slot, visit, context);
+                                  p_end - p_begin, NULL, conversion, projected, slot, visit, context, done, NULL);
         for (size_t begin = p_begin; !bitmap && begin < p_end && (!done || !*done);) {
             CHECK_FOR_INTERRUPTS();
             size_t end = Min(p_end, begin + array_ids);
@@ -821,6 +821,7 @@ Datum laplace_standings_scoped(PG_FUNCTION_ARGS)
 
 typedef struct {
     lp_pg_path_visit visit; void *context; AttrNumber path, mask; MemoryContext tuple_context;
+    AttrNumber tier; lp_idmap *tiers;
 } PathFrontier;
 
 static void path_frontier_visit(TupleTableSlot *slot, const PresenceKey *key, void *context)
@@ -829,12 +830,18 @@ static void path_frontier_visit(TupleTableSlot *slot, const PresenceKey *key, vo
     Datum path = slot_getattr(slot, front->path, &path_null), mask = (Datum)0;
     mask_null = false; if (front->mask > 0) mask = slot_getattr(slot, front->mask, &mask_null);
     if (path_null || mask_null) ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION), errmsg("Native path frontier: null carrier")));
+    if (front->tiers) {
+        bool missing;
+        Datum value=slot_getattr(slot,front->tier,&missing);
+        if (missing) ereport(ERROR,(errmsg("Native path frontier: null tier")));
+        *(int16 *)lp_idmap_get(front->tiers,&key->id,NULL)=DatumGetInt16(value);
+    }
     MemoryContext previous = MemoryContextSwitchTo(front->tuple_context);
     front->visit(&key->id, path, mask, front->context);
     MemoryContextSwitchTo(previous); MemoryContextReset(front->tuple_context);
 }
 
-void lp_pg_lookup_paths_tiers(const lp_id *ids, size_t count, bool masks, int16 min_tier, int16 max_tier,
+static void lookup_paths_until(const bool *done, lp_idmap *tiers, const lp_id *ids, size_t count, bool masks, int16 min_tier, int16 max_tier,
                               lp_pg_path_visit visit, void *context)
 {
     if (!count) return;
@@ -845,9 +852,22 @@ void lp_pg_lookup_paths_tiers(const lp_id *ids, size_t count, bool masks, int16 
     PresenceKey *keys = palloc_extended(count * sizeof(*keys), MCXT_ALLOC_HUGE);
     for (size_t i = 0; i < count; i++) keys[i] = (PresenceKey){.id = ids[i], .ordinal = (int64)i + 1};
     PathFrontier front = {visit, context, get_attnum(target, "path"), masks ? get_attnum(target, "mask") : InvalidAttrNumber,
-        AllocSetContextCreate(CurrentMemoryContext, "Native path frontier tuple", ALLOCSET_DEFAULT_SIZES)};
-    indexed_keys_until(parent, column, keys, count, path_frontier_visit, &front, NULL, false, true, min_tier, max_tier,NULL);
+        AllocSetContextCreate(CurrentMemoryContext, "Native path frontier tuple", ALLOCSET_DEFAULT_SIZES),
+        tiers ? get_attnum(target,"tier") : InvalidAttrNumber,tiers};
+    indexed_keys_until(parent, column, keys, count, path_frontier_visit, &front, done, false, true, min_tier, max_tier,NULL);
     MemoryContextDelete(front.tuple_context); pfree(keys); table_close(parent, NoLock);
+}
+
+void lp_pg_lookup_paths_tiers(const lp_id *ids, size_t count, bool masks, int16 min_tier, int16 max_tier,
+                              lp_pg_path_visit visit, void *context)
+{
+    lookup_paths_until(NULL,NULL,ids,count,masks,min_tier,max_tier,visit,context);
+}
+
+void lp_pg_lookup_paths_until(const lp_id *ids, size_t count, bool masks, lp_pg_path_visit visit,
+                              void *context, const bool *done, lp_idmap *tiers)
+{
+    lookup_paths_until(done,tiers,ids,count,masks,-1,-1,visit,context);
 }
 
 void lp_pg_lookup_paths(const lp_id *ids, size_t count, bool masks, lp_pg_path_visit visit, void *context)
