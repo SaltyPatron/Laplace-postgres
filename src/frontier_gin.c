@@ -374,17 +374,24 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             if(profiling)INSTR_TIME_SET_CURRENT(start);
             TIDBitmap *qualifier=NULL;
             bool anchor_side_first=anchors_first || !required_keys;
-            if(separate && !anchor_side_first){
+            /* A materialized qualifier walks the predicate's entire posting
+             * tree even when almost no endpoints share its TIDs. Join both
+             * unions against the same mask leaves while all fit in work_mem.
+             * Required-ALL sets still use the access method's conjunction. */
+            bool members=endpoint && required_keys && required_any;
+            lp_idmap *partners=members ? required : paired ? opposite : NULL;
+            uint8 partner_role=members ? PATH_MEMBER : endpoint==PATH_FIRST ? PATH_LAST : PATH_FIRST;
+            bool streamed = !nom_buf && (endpoint || (!separate && nomination==3 && unique<=window)) &&
+                (!required_keys || members) && nkeys==(partners?3:2) && mask_key==nkeys-1 && nbits==1 &&
+                lp_pg_gin_masked_paths(index,index_column,key[mask_key].sk_attno,mask_values[0],
+                                       endpoint,wanted,partners,partner_role,bitmap,&nominated);
+            if(!streamed && separate && !anchor_side_first){
                 qualifier=qualifying_postings(index,snapshot,key+1,nkeys-1,bm_mem);
                 bitmap_scans++;
             }
             const lp_id *scan_ids=sorted_wanted?sorted_wanted:lp_idmap_keys(wanted);
-            size_t probe_count=qualifier && tbm_is_empty(qualifier)?0:unique;
-            bool streamed = !separate && !nom_buf && (endpoint || (nomination==3 && probe_count<=window)) &&
-                nkeys==(paired?3:2) && mask_key==nkeys-1 && nbits==1 && probe_count>0 &&
-                lp_pg_gin_masked_paths(index,index_column,key[mask_key].sk_attno,mask_values[0],
-                                       endpoint,wanted,paired?opposite:NULL,bitmap,&nominated);
-            if(streamed){probe_count=0;bitmap_scans++;}
+            size_t probe_count=streamed || (qualifier && tbm_is_empty(qualifier)) ? 0 : unique;
+            if(streamed)bitmap_scans++;
             /* Route independent entry reads in batches before GIN resolves
              * exact postings. A partial-range scan already walks the leaves. */
             size_t ready=0;
@@ -444,7 +451,7 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             }
             /* For an anchor-first join an empty anchor set needs no
              * qualifier. Otherwise apply the requested role and mask together. */
-            if(separate && anchor_side_first && !tbm_is_empty(bitmap)){
+            if(!streamed && separate && anchor_side_first && !tbm_is_empty(bitmap)){
                 qualifier=qualifying_postings(index,snapshot,key+1,nkeys-1,bm_mem);
                 bitmap_scans++;
             }

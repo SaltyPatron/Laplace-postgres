@@ -52,7 +52,8 @@ typedef struct {
     OffsetNumber column;
     int16 bit;
     int endpoint;
-    lp_idmap *opposite;
+    lp_idmap *partners;
+    uint8 partner_role;
     Pending tids;
 } PendingMask;
 
@@ -89,14 +90,15 @@ static bool pending_members(GinState *gin, int col, lp_idmap *wanted, Pending *e
             if (cat!=GIN_CAT_NORM_KEY || VARSIZE_ANY_EXHDR(key)!=1+sizeof(lp_id)) continue;
             const uint8 *b=(const uint8 *)VARDATA_ANY(key);
             int endpoint=mask ? mask->endpoint : 0;
-            bool other=mask && mask->opposite && b[0]!=endpoint;
-            if (endpoint ? (b[0]!=PATH_FIRST && b[0]!=PATH_LAST) || (!other && !(endpoint & b[0]))
-                         : b[0]!=PATH_MEMBER) continue;
+            bool other=mask && mask->partners && b[0]==mask->partner_role;
+            if (!other && (endpoint ? (b[0]!=PATH_FIRST && b[0]!=PATH_LAST) || !(endpoint & b[0])
+                                    : b[0]!=PATH_MEMBER)) continue;
             lp_id id;
             memcpy(&id,b+1,sizeof(id));
-            int64 at=lp_idmap_find(other?mask->opposite:wanted,&id);
+            int64 at=lp_idmap_find(other?mask->partners:wanted,&id);
             if (at<0) continue;
-            if (other || (endpoint==3 && b[0]==PATH_LAST)) at+=lp_idmap_count(wanted);
+            if (other) at+=lp_idmap_count(wanted)*(endpoint==3 ? 2 : 1);
+            else if (endpoint==3 && b[0]==PATH_LAST) at+=lp_idmap_count(wanted);
             if (out) {
                 tbm_add_tuples(out->bitmap,&t->t_tid,1,false);
                 out->nominated++;
@@ -701,16 +703,19 @@ static ItemPointer next_overlap(binaryheap *active,binaryheap *other)
     return tid_u64(&a->cur)>tid_u64(&b->cur) ? &a->cur : &b->cur;
 }
 
-/* Share the intrinsic mask cursor across both endpoint groups. Keep one
- * leaf per posting. The normal bitmap heap reader handles visibility,
- * HOT chains and lossy-page rechecks. */
+/* Share a mask cursor across the endpoint union and a second union of
+ * opposite endpoints or required members. A member posting proves no
+ * position: the packed path still has to pass the caller's role checks.
+ * Pending entries and main-tree entries use the same stream layout. */
 bool lp_pg_gin_masked_paths(Relation index, int path_col, int mask_col, Datum mask_key,
-                            int endpoint, lp_idmap *wanted, lp_idmap *opposite,
+                            int endpoint, lp_idmap *wanted, lp_idmap *partners_map, uint8 partner_role,
                             TIDBitmap *bitmap, uint64 *nominated)
 {
     size_t count = lp_idmap_count(wanted);
-    size_t partners=opposite ? lp_idmap_count(opposite) : 0;
-    size_t n = count * (endpoint==3 ? 2 : 1) + partners;
+    size_t primary=count * (endpoint==3 ? 2 : 1);
+    size_t partners=partners_map ? lp_idmap_count(partners_map) : 0;
+    size_t n = primary + partners;
+    Assert(!partners || (endpoint && !(partner_role & endpoint)));
     const lp_id *ids = lp_idmap_keys(wanted);
     /* Use the access method for serializable predicate locks.
      * A posting leaf can encode at most one TID per payload byte. */
@@ -721,7 +726,7 @@ bool lp_pg_gin_masked_paths(Relation index, int path_col, int mask_col, Datum ma
     initGinState(&gin, index);
     Pending *entries = palloc0_array(Pending, n);
     PendingMask mask = {.column = (OffsetNumber)mask_col, .bit = DatumGetInt16(mask_key),
-                        .endpoint=endpoint, .opposite=opposite};
+                        .endpoint=endpoint, .partners=partners_map, .partner_role=partner_role};
     if (!pending_members(&gin, path_col, wanted, entries, &mask, NULL)) {
         for (size_t k = 0; k < n; k++) lp_vec_free(entries + k);
         lp_vec_free(&mask.tids);
@@ -730,14 +735,14 @@ bool lp_pg_gin_masked_paths(Relation index, int path_col, int mask_col, Datum ma
     }
     PostingStream *paths = palloc_array(PostingStream, n);
     PostingStream gate;
-    binaryheap *active=binaryheap_allocate((int)(n-partners),earlier_posting,NULL);
+    binaryheap *active=binaryheap_allocate((int)primary,earlier_posting,NULL);
     binaryheap *other=partners ? binaryheap_allocate((int)partners,earlier_posting,NULL) : NULL;
     for (size_t k = 0; k < n; k++) {
         sort_pending(entries + k);
         uint8 role=endpoint==3 ? (k<count ? PATH_FIRST : PATH_LAST) : (uint8)endpoint;
-        bool partner=other && k>=count;
-        if (partner) role=endpoint==PATH_FIRST ? PATH_LAST : PATH_FIRST;
-        Datum key=lp_pg_gin_path_key(partner ? lp_idmap_key(opposite,k-count) : ids+(k%count),role);
+        bool partner=k>=primary;
+        if (partner) role=partner_role;
+        Datum key=lp_pg_gin_path_key(partner ? lp_idmap_key(partners_map,k-primary) : ids+(k%count),role);
         posting_stream_key(paths + k, &gin, path_col, NULL, key, entries + k);
         pfree(DatumGetPointer(key));
         if (!paths[k].done) binaryheap_add_unordered(partner?other:active,PointerGetDatum(paths+k));

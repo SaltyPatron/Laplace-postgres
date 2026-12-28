@@ -281,6 +281,18 @@ BEGIN
     left_keys blake3[] := ARRAY[w_a] || distractors || ARRAY[w_b,w_a];
     right_keys blake3[] := distractors || ARRAY[w_bridge];
   BEGIN
+    -- Both directional banks and the member bank share the mask cursor.
+    -- Repeated anchors retain their ordinals. A hit on an endpoint alone
+    -- does not satisfy the predicate even if it is also in the member bank.
+    IF (SELECT array_agg(i ORDER BY i) FROM laplace_claims_each(
+          left_keys || ARRAY[w_bridge],NULL,'{0}','{}',3::smallint,
+          ARRAY[w_hyp,w_def],0,NULL) WHERE entity=cl_hyp)
+          IS DISTINCT FROM ARRAY[1,140,141]::bigint[]
+       OR EXISTS (SELECT FROM laplace_claims_each(
+          left_keys || ARRAY[w_bridge],NULL,'{0}','{}',3::smallint,
+          ARRAY[w_bridge],0,NULL) WHERE entity=cl_hyp) THEN
+      RAISE EXCEPTION 'endpoint/member/mask intersection lost a role or skipped the packed recheck';
+    END IF;
     IF (SELECT array_agg(i ORDER BY i) FROM laplace_claims_each(left_keys,NULL,'{0}','{}',
           1::smallint,ARRAY[w_hyp],3,right_keys) WHERE entity=cl_hyp)
           IS DISTINCT FROM ARRAY[1,140]::bigint[]
