@@ -1470,5 +1470,48 @@ BEGIN
   IF n <> 1 THEN RAISE EXCEPTION 'reason lost direct one-hop evidence'; END IF;
 END $$;
 
+-- The complete first hop has more IDs than a small page can hold. Two
+-- different rows share a source beyond four parents. An unconnected row
+-- must never inherit that source from another member of the batch.
+DO $$
+DECLARE
+  seed blake3 := pg_temp.put_text('container-page-seed');
+  root_label blake3 := pg_temp.put_text('container-root');
+  p blake3;
+  parents blake3[] := '{}';
+  node blake3;
+  witness_id blake3;
+  seen integer;
+  delta integer;
+BEGIN
+  FOR i IN 1..140 LOOP
+    p := pg_temp.put_node(ARRAY[seed,laplace_cp_id(1024+i)]);
+    parents := array_append(parents,p);
+  END LOOP;
+  node := pg_temp.put_node(ARRAY[parents[1],parents[2]]);
+  FOR i IN 1..6 LOOP
+    node := pg_temp.put_node(ARRAY[node,laplace_cp_id(2048+i)]);
+  END LOOP;
+  witness_id := pg_temp.put_node(ARRAY[root_label,node]);
+  INSERT INTO attestation(claim,witness,games,tokens,score,trust)
+    VALUES(witness_id,witness_id,0,0,0,1);
+  WITH actual AS MATERIALIZED (
+    SELECT entity_id,source_id,total_count FROM laplace_entity_containers(blake3_send(seed),1,140,0,160)
+  ), expected AS (
+    SELECT blake3_send(x) AS entity_id,
+           CASE WHEN x=parents[1] OR x=parents[2] THEN blake3_send(witness_id) END AS source_id,
+           140::bigint AS total_count FROM unnest(parents) x
+  ), diff AS (
+    (TABLE actual EXCEPT ALL TABLE expected) UNION ALL (TABLE expected EXCEPT ALL TABLE actual)
+  ) SELECT (SELECT count(*) FROM actual),count(*) INTO seen,delta FROM diff;
+  IF seen<>140 OR delta<>0 THEN
+    RAISE EXCEPTION 'container origins crossed rows or stopped early: % rows, % differences',seen,delta;
+  END IF;
+  IF NOT EXISTS (SELECT FROM laplace_entity_containers(blake3_send(seed),1,1,0,160)
+                 WHERE total_count=140 AND entity_id=(SELECT blake3_send(x) FROM unnest(parents) x ORDER BY x LIMIT 1)) THEN
+    RAISE EXCEPTION 'page selected before ordering all container IDs';
+  END IF;
+END $$;
+
 ROLLBACK;
 SELECT 'read_ops: laplace_response_field, laplace_leaderboard, laplace_browse_entities, laplace_lexical_resolve, laplace_taxonomy_tree, and laplace_chess_player verified';

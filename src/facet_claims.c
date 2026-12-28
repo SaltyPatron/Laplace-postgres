@@ -167,7 +167,6 @@ Datum laplace_entity_claims(PG_FUNCTION_ARGS)
             lp_idmap *src_csv_map = lp_idmap_sized(sizeof(char *));
             lp_idmap *wit_cnt_map = lp_idmap_sized(sizeof(int64));
             if (with_sources && kept.n > 0) {
-                lp_pg_load_witness_names(cctx, wmap, NULL);
                 lp_idmap *cset = lp_idmap_new();
                 for (size_t i = 0; i < kept.n; i++) lp_idmap_put(cset, &kept.v[i].claim, NULL);
                 PgAttrRows att = { 0 };
@@ -175,9 +174,15 @@ Datum laplace_entity_claims(PG_FUNCTION_ARGS)
                 lp_idmap_free(cset);
 
                 if (att.n > 0) {
-                    FacetAttPair *pairs = (FacetAttPair *)palloc(sizeof(FacetAttPair) * att.n);
-                    for (size_t i = 0; i < att.n; i++)
+                    FacetAttPair *pairs = palloc_array(FacetAttPair, att.n);
+                    lp_idmap *sources = lp_idmap_new();
+                    for (size_t i = 0; i < att.n; i++) {
                         pairs[i] = (FacetAttPair){ att.v[i].claim, att.v[i].trunk };
+                        lp_idmap_put(sources, &att.v[i].trunk, NULL);
+                    }
+                    lp_pg_witness_entries(sources, wmap, NULL);
+                    lp_pg_witness_labels(cctx, sources, wmap);
+                    lp_idmap_free(sources);
                     if (att.n > 1) lp_sort(pairs, att.n, sizeof(FacetAttPair), cmp_facet_att_pair);
                     size_t i = 0;
                     while (i < att.n) {
@@ -387,7 +392,6 @@ Datum laplace_claim_testimony_labeled(PG_FUNCTION_ARGS)
         }
         if (lp_idmap_count(claim_meta)>0) {
             if (lp_idmap_count(claim_meta)>INT_MAX) elog(ERROR,"testimony claim count exceeds native ordinal range");
-            lp_pg_load_witness_names(tctx, wmap, NULL);
             lp_pg_read_attestation_rows(lp_idmap_keys(claim_meta),(int)lp_idmap_count(claim_meta),
                                         NULL,&att,NULL);
             for (size_t i=0;i<att.n;i++) {
@@ -412,6 +416,7 @@ Datum laplace_claim_testimony_labeled(PG_FUNCTION_ARGS)
             typedef struct { size_t start, count; } Interval;
             Interval *groups=palloc_extended((Size)ninputs*sizeof *groups,MCXT_ALLOC_HUGE|MCXT_ALLOC_ZERO);
             lp_idmap *req = lp_idmap_new();
+            lp_idmap *sources = lp_idmap_new();
             for (size_t i=0;i<n_order;i++){
                 Interval *g=groups+order[i].ord-1;
                 if (!g->count) g->start=i;
@@ -422,8 +427,16 @@ Datum laplace_claim_testimony_labeled(PG_FUNCTION_ARGS)
                 lp_idmap_put(req, &cr->subj, NULL);
                 lp_idmap_put(req, &cr->rel, NULL);
                 lp_idmap_put(req, &cr->obj, NULL);
-                lp_idmap_put(req, &ar->trunk, NULL);
+                lp_idmap_put(sources, &ar->trunk, NULL);
             }
+            lp_pg_witness_entries(sources, wmap, NULL);
+            lp_pg_witness_labels(tctx, sources, wmap);
+            /* Unregistered testimony retains its previous handle-label fallback. */
+            for (size_t i = 0; i < lp_idmap_count(sources); i++) {
+                const lp_id *id = lp_idmap_key(sources, i);
+                if (lp_idmap_find(wmap, id) < 0) lp_idmap_put(req, id, NULL);
+            }
+            lp_idmap_free(sources);
             if (max_text > 0 && lp_idmap_count(req) > 0)
                 lp_pg_realize_labels_map(lp_idmap_keys(req), lp_idmap_count(req), max_text, false, tctx, lmap);
             lp_idmap_free(req);

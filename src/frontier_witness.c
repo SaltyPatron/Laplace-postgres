@@ -23,7 +23,7 @@ static size_t proof_node(WitnessProof *wf, const lp_id *id)
     size_t at = lp_idmap_put(wf->nodes, id, &fresh);
     if (fresh) {
         ProofNode *n = lp_idmap_at(wf->nodes, at);
-        *n = (ProofNode){ .first = SIZE_MAX, .allowed = lp_idmap_find(wf->scope, id) >= 0 };
+        *n = (ProofNode){ .first = SIZE_MAX, .allowed = wf->scope && lp_idmap_find(wf->scope, id) >= 0 };
     }
     return at;
 }
@@ -33,14 +33,16 @@ static void witness_filter_visit(const lp_id *parent, Datum path, Datum mask, vo
     WitnessProof *wf = context;
     (void)mask;
     Geo g = geo_of(path);
-    if (!g.p.n) return;
+    if (!g.p.n) { geo_free(&g); return; }
     lp_vec_reserve(&wf->vertices, g.p.n);
     if (lp_path_decode(g.p, wf->vertices.v, g.p.n) != g.p.n)
         ereport(ERROR, (errmsg("Witness path decode failed")));
     size_t p = SIZE_MAX;
     for (size_t k = 0; k < g.p.n; k++) {
         const lp_vertex *v = &wf->vertices.v[k];
-        if (v->said == LP_SAID_METADATA || v->said == LP_SAID_DEPENDENCE) continue;
+        /* Scope proofs exclude metadata. The container inspector also follows
+         * structural links to registered record IDs. */
+        if (wf->scope && (v->said == LP_SAID_METADATA || v->said == LP_SAID_DEPENDENCE)) continue;
         const size_t *child = lp_idmap_lookup(wf->front, &v->id);
         if (!child) continue;
         if (p == SIZE_MAX) p = proof_node(wf, parent);
@@ -49,6 +51,7 @@ static void witness_filter_visit(const lp_id *parent, Datum path, Datum mask, vo
         node->first = wf->links.n;
         lp_push(&wf->links, link);
     }
+    geo_free(&g);
 }
 
 static void proof_unresolved(WitnessProof *wf, size_t begin, size_t end)
@@ -137,6 +140,128 @@ static void prove_witness_scope(const lp_id *entities, size_t count, const lp_id
         lp_vec_free(&wf->vertices);
         MemoryContextSwitchTo(caller);
         MemoryContextDelete(work);
+    } PG_END_TRY();
+}
+
+/* Direct registration wins over inherited testimony. Within a class keep
+ * higher trust, the nearest occurrence and finally the stable witness ID. */
+static void prefer_source(PgSourcePick *dst, PgSourcePick src)
+{
+    if (!src.found) return;
+    if (!dst->found || src.trust > dst->trust ||
+        (src.trust == dst->trust && (src.distance < dst->distance ||
+         (src.distance == dst->distance && memcmp(src.witness.b, dst->witness.b, sizeof(lp_id)) < 0))))
+        *dst = src;
+}
+
+/* Complete each shared parent once before sending its evidence down. A
+ * parent can be reachable at different depths from different page rows. */
+static void propagate_sources(WitnessProof *wf, PgSourcePick *best, size_t n)
+{
+    size_t *pending = palloc0_array(size_t, n);
+    wf->queue.n = 0;
+    for (size_t i = 0; i < wf->links.n; i++) pending[wf->links.v[i].child]++;
+    for (size_t i = 0; i < n; i++) if (!pending[i]) lp_push(&wf->queue, i);
+    for (size_t k = 0; k < wf->queue.n; k++) {
+        CHECK_FOR_INTERRUPTS();
+        size_t p = wf->queue.v[k];
+        ProofNode *node = lp_idmap_at(wf->nodes, p);
+        PgSourcePick src = best[p];
+        src.distance++;
+        for (size_t j = node->first; j != SIZE_MAX; j = wf->links.v[j].next) {
+            size_t child = wf->links.v[j].child;
+            prefer_source(best + child, src);
+            if (!--pending[child]) lp_push(&wf->queue, child);
+        }
+    }
+    if (wf->queue.n != n) ereport(ERROR, (errmsg("cycle in container source paths")));
+    pfree(pending);
+}
+
+void lp_pg_container_sources(const lp_id *ids, size_t count, PgSourcePick *picks,
+                             lp_idmap *by_witness)
+{
+    if (!count) return;
+    WitnessProof *wf = palloc0_object(WitnessProof);
+    wf->nodes = lp_idmap_sized(sizeof(ProofNode));
+    wf->front = lp_idmap_sized(sizeof(size_t));
+    lp_idmap *records = lp_idmap_sized(sizeof(PgWitnessNameEntry));
+    lp_idmap *wanted = lp_idmap_new();
+    PG_TRY(); {
+        for (size_t i = 0; i < count; i++) proof_node(wf, ids + i);
+        size_t waves = 0;
+        for (size_t begin = 0; begin < lp_idmap_count(wf->nodes); ) {
+            CHECK_FOR_INTERRUPTS();
+            size_t end = lp_idmap_count(wf->nodes);
+            proof_unresolved(wf, begin, end);
+            lp_pg_lookup_containers(lp_idmap_keys(wf->front), lp_idmap_count(wf->front),
+                                    false, false, witness_filter_visit, wf);
+            begin = end;
+            waves++;
+        }
+        size_t n = lp_idmap_count(wf->nodes);
+        lp_pg_witness_entries(NULL, by_witness, records);
+        PgSourcePick *best = palloc0_array(PgSourcePick, n);
+        for (size_t i = 0; i < n; i++) {
+            const lp_id *id = lp_idmap_key(wf->nodes, i);
+            const PgWitnessNameEntry *w = lp_idmap_lookup(by_witness, id);
+            if (!w) w = lp_idmap_lookup(records, id);
+            if (w) best[i] = (PgSourcePick){w->witness, w->trust, 0, true};
+        }
+        propagate_sources(wf, best, n);
+        /* The reverse topological order lets us mark only ancestors of
+         * unresolved results. No witnessed item pays for a fallback scan. */
+        bool *need = palloc0_array(bool, n);
+        for (size_t i = 0; i < count; i++) {
+            size_t at = lp_idmap_find(wf->nodes, ids + i);
+            picks[i] = best[at];
+            if (!best[at].found) need[at] = true;
+        }
+        lp_idmap_clear(wf->front);
+        for (size_t k = n; k > 0; k--) {
+            size_t p = wf->queue.v[k - 1];
+            ProofNode *node = lp_idmap_at(wf->nodes, p);
+            for (size_t j = node->first; j != SIZE_MAX && !need[p]; j = wf->links.v[j].next)
+                need[p] = need[wf->links.v[j].child];
+            if (need[p]) lp_idmap_put(wf->front, lp_idmap_key(wf->nodes, p), NULL);
+        }
+        pfree(need);
+        size_t unresolved = lp_idmap_count(wf->front);
+        if (unresolved) {
+            for (size_t base = 0; base < unresolved; ) {
+                int batch = (int)Min((size_t)INT_MAX, unresolved - base);
+                wf->att.n = 0;
+                lp_pg_read_attestation_pk(lp_idmap_keys(wf->front) + base, batch, NULL, &wf->att, NULL);
+                for (size_t i = 0; i < wf->att.n; i++) {
+                    const PgAttrRow *a = wf->att.v + i;
+                    const PgWitnessNameEntry *w = lp_idmap_lookup(by_witness, &a->trunk);
+                    int64 at = lp_idmap_find(wf->nodes, &a->claim);
+                    if (at < 0) ereport(ERROR, (errmsg("unexpected source claim outside frontier")));
+                    prefer_source(best + at, (PgSourcePick){a->trunk, w ? w->trust : a->trust, 0, true});
+                }
+                base += batch;
+            }
+            propagate_sources(wf, best, n);
+        }
+        for (size_t i = 0; i < count; i++) {
+            if (!picks[i].found)
+                picks[i] = best[lp_idmap_find(wf->nodes, ids + i)];
+            if (picks[i].found) lp_idmap_put(wanted, &picks[i].witness, NULL);
+        }
+        lp_pg_witness_labels(CurrentMemoryContext, wanted, by_witness);
+        elog(DEBUG1, "Laplace container provenance: %zu inputs, %zu nodes, %zu GIN waves, %zu testimony keys",
+             count, n, waves, unresolved);
+        pfree(best);
+    } PG_FINALLY(); {
+        lp_idmap_free(records);
+        lp_idmap_free(wanted);
+        lp_idmap_free(wf->nodes);
+        lp_idmap_free(wf->front);
+        lp_vec_free(&wf->att);
+        lp_vec_free(&wf->links);
+        lp_vec_free(&wf->queue);
+        lp_vec_free(&wf->vertices);
+        pfree(wf);
     } PG_END_TRY();
 }
 
