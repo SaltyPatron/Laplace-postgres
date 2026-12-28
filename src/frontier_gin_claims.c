@@ -18,7 +18,7 @@ typedef struct {
     PgRoutes *emit_routes;
     const lp_id *exclude_target;
     double k, per_hop;
-    int floor,single_floor,endpoint;int64 arity;lp_mask256 bits,forbid_bits;
+    int floor,endpoint;int64 arity;lp_mask256 bits,forbid_bits;
     bool has_forbid_mask,has_min_tier,has_max_tier;int16 min_tier,max_tier;
     AttrNumber id,path,tier,mask,standing[4];MemoryContext tuple_context;
     lp_pg_claim_visit visit;void *visit_context;
@@ -83,7 +83,7 @@ static bool claim_nominate(TupleTableSlot *slot,void *context)
     int tier=DatumGetInt16(value);
     if((read->has_min_tier && tier<read->min_tier) || (read->has_max_tier && tier>read->max_tier))return true;
     if(read->defer_path){
-        if(tier<=read->single_floor)return true;
+        if(tier<=read->floor)return true;
         value=slot_getattr(slot,read->id,&missing);
         if(missing)ereport(ERROR,(errmsg("Native claim identity is null")));
         bool fresh;size_t at=lp_idmap_put(read->parents,(const lp_id *)DatumGetPointer(value),&fresh);
@@ -446,7 +446,6 @@ static void run_claims_query(ClaimRead *read,const lp_id *ids,int count,const lp
             rank_claim_window(read,false);
         }else if(can_defer && (!read->each || n==1)){
             read->defer_path=true;
-            read->single_floor=read->floor;
             lp_pg_gin_scan_container_rows(paths,column,read->wanted,7,read->required,true,
                 0,NULL,read->bits,false,0,gin_min_floor,gin_max_ceil,claim_nominate,read);
             table_close(paths,NoLock);
@@ -456,51 +455,6 @@ static void run_claims_query(ClaimRead *read,const lp_id *ids,int count,const lp
                 lp_pg_lookup_paths(lp_idmap_keys(read->parents),nwin,false,claim_fill_path,read);
             read->defer_path=false;
             rank_claim_window(read,false);
-        }else if(can_defer && read->each && n>1 && n<=64){
-            /* Defer path detoast/copy per distinct input key: each key retains
-             * only its top-fan standing winners before fetching paths once for
-             * the union, preserving exact multi-key membership and row order. */
-            lp_idmap *union_winners=lp_idmap_sized(sizeof(ClaimStanding));
-            PG_TRY();{
-                for(size_t u=0;u<n;u++){
-                    CHECK_FOR_INTERRUPTS();
-                    const lp_id *ukey=lp_idmap_key(read->wanted,u);
-                    const ClaimKey *part=lp_idmap_at(read->wanted,u);
-                    lp_idmap *single=lp_idmap_new();
-                    lp_idmap_put(single,ukey,NULL);
-                    read->defer_path=true;
-                    read->single_floor=part->floor;
-                    int16 u_floor=(int16)part->floor;
-                    if(read->has_min_tier && read->min_tier > 0 && (int16)(read->min_tier - 1) > u_floor)
-                        u_floor=(int16)(read->min_tier - 1);
-                    lp_pg_gin_scan_container_rows(paths,column,single,7,read->required,true,
-                        0,NULL,read->bits,false,0,u_floor,gin_max_ceil,claim_nominate,read);
-                    lp_idmap_free(single);
-                    rank_claim_window(read,true);
-                    size_t nw=lp_idmap_count(read->parents);
-                    for(size_t w=0;w<nw;w++){
-                        const lp_id *cid=lp_idmap_key(read->parents,w);
-                        const ClaimStanding *cs=lp_idmap_at(read->parents,w);
-                        bool fresh=false;
-                        ClaimStanding *dst=lp_idmap_get(union_winners,cid,&fresh);
-                        if(fresh) *dst=*cs;
-                    }
-                    lp_idmap_free(read->parents);
-                    read->parents=lp_idmap_sized(sizeof(ClaimStanding));
-                }
-                table_close(paths,NoLock);
-                lp_idmap_free(read->parents);
-                read->parents=union_winners;
-                union_winners=NULL;
-                size_t nwin=lp_idmap_count(read->parents);
-                if(nwin>0)
-                    lp_pg_lookup_paths(lp_idmap_keys(read->parents),nwin,false,claim_fill_path,read);
-                read->defer_path=false;
-                rank_claim_window(read,false);
-            }PG_CATCH();{
-                if(union_winners) lp_idmap_free(union_winners);
-                PG_RE_THROW();
-            }PG_END_TRY();
         }else{
             /* Endpoints also occur on non-claim paths. Intersect the mask
              * before heap access and recheck the visible carrier below. */
