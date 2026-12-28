@@ -365,6 +365,11 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             }
             const lp_id *scan_ids=sorted_wanted?sorted_wanted:lp_idmap_keys(wanted);
             size_t probe_count=qualifier && tbm_is_empty(qualifier)?0:unique;
+            bool streamed = !separate && !endpoint && nomination==3 && !nom_buf &&
+                nkeys==2 && mask_key==1 && nbits==1 && probe_count>0 && probe_count<=window &&
+                lp_pg_gin_masked_members(index,index_column,key[mask_key].sk_attno,mask_values[0],
+                                         scan_ids,probe_count,bitmap,&nominated);
+            if(streamed){probe_count=0;bitmap_scans++;}
             /* Route independent entry reads in batches before GIN resolves
              * exact postings. A partial-range scan already walks the leaves. */
             size_t ready=0;
@@ -490,7 +495,8 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
                 INSTR_TIME_SUBTRACT(acquired,start);
                 elog(DEBUG1,"Laplace GIN join %s endpoint=%d required=%zu mask_bits=%d mode=%s opposite=%zu/%zu nominations=" UINT64_FORMAT,
                      RelationGetRelationName(index),endpoint,nrequired,nbits,
-                     separate?"intersect":nkeys>1?"combined":"path",partners_scanned?nopposite:(size_t)0,nopposite,nominated);
+                     streamed?"posting_merge":separate?"intersect":nkeys>1?"combined":"path",
+                     partners_scanned?nopposite:(size_t)0,nopposite,nominated);
                 elog(DEBUG1,"Laplace bitmap %s strategy=%u keys=%zu scans=%zu visited=" UINT64_FORMAT
                      " exact_pages=" UINT64_FORMAT " lossy_pages=" UINT64_FORMAT
                      " gin_ms=%.3f heap_ms=%.3f",RelationGetRelationName(table),nomination,unique,bitmap_scans,visited,exact,lossy,

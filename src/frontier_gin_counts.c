@@ -4,6 +4,7 @@
  * TIDs. Page predictions and planner row counts are not evidence. */
 #include "frontier_gin_internal.h"
 #include "access/visibilitymap.h"
+#include "access/xact.h"
 
 /* A single posting list is already ordered by heap TID. Avoid building a
  * large bitmap just to count it. Collect pending TIDs first, then merge
@@ -331,7 +332,7 @@ static void posting_stream_end(PostingStream *s)
 
 static void posting_stream_check_vm(PostingStream *s, PostingVis *vis)
 {
-    if (s->nitems <= 0) { s->leaf_all_vis = false; return; }
+    if (!vis || s->nitems <= 0) { s->leaf_all_vis = false; return; }
     BlockNumber lo = ItemPointerGetBlockNumber(&s->items[0]);
     BlockNumber hi = ItemPointerGetBlockNumber(&s->items[s->nitems - 1]);
     s->leaf_all_vis = (hi != InvalidBlockNumber && vm_range_all_visible(vis, lo, hi));
@@ -456,8 +457,8 @@ static void posting_stream_advance(PostingStream *s, PostingVis *vis, const Item
     }
 }
 
-static void posting_stream_begin(PostingStream *s, GinState *gin, int col, PostingVis *vis,
-                                 const lp_id *id, Pending *pending)
+static void posting_stream_key(PostingStream *s, GinState *gin, int col, PostingVis *vis,
+                               Datum key, Pending *pending)
 {
     memset(s, 0, sizeof(*s));
     s->index = gin->index;
@@ -465,7 +466,6 @@ static void posting_stream_begin(PostingStream *s, GinState *gin, int col, Posti
     s->buf = InvalidBuffer;
     ItemPointerSetMin(&s->last_leaf);
 
-    Datum key = lp_pg_gin_path_member_key(id);
     GinBtreeData entry;
     ginPrepareEntryScan(&entry, (OffsetNumber)col, key, GIN_CAT_NORM_KEY, gin);
     GinBtreeStack *es = ginFindLeafPage(&entry, true, false);
@@ -478,8 +478,6 @@ static void posting_stream_begin(PostingStream *s, GinState *gin, int col, Posti
     }
     LockBuffer(es->buffer, GIN_UNLOCK);
     freeGinBtreeStack(es);
-    pfree(DatumGetPointer(key));
-
     if (s->items && s->nitems > 0) {
         s->rightmost = true;
         posting_stream_check_vm(s, vis);
@@ -496,10 +494,109 @@ static void posting_stream_begin(PostingStream *s, GinState *gin, int col, Posti
     posting_stream_advance(s, vis, NULL);
 }
 
+static void posting_stream_begin(PostingStream *s, GinState *gin, int col, PostingVis *vis,
+                                 const lp_id *id, Pending *pending)
+{
+    Datum key = lp_pg_gin_path_member_key(id);
+    posting_stream_key(s, gin, col, vis, key, pending);
+    pfree(DatumGetPointer(key));
+}
+
 static inline uint64 tid_u64(const ItemPointerData *t)
 {
     return ((uint64)GinItemPointerGetBlockNumber(t) << 16) |
            (uint64)GinItemPointerGetOffsetNumber(t);
+}
+
+/* Seek within a decoded posting leaf. Adjacent TIDs are common, and a
+ * selective conjunct can skip most of a dense leaf in one search. */
+static inline int leaf_seek(const ItemPointerData *items, int i, int end, uint64 target)
+{
+    int step = 1;
+    while (i + step < end && tid_u64(items + i + step) < target) {
+        i += step;
+        step *= 2;
+    }
+    int hi = Min(end, i + step);
+    for (i++; i < hi;) {
+        int mid = i + (hi - i) / 2;
+        if (tid_u64(items + mid) < target) i = mid + 1;
+        else hi = mid;
+    }
+    return i;
+}
+
+/* (member_1 OR ... OR member_n) AND one intrinsic mask bit. Share the
+ * mask cursor across the complete union. Only a single leaf of each
+ * posting is resident. The normal bitmap heap reader retains responsibility
+ * for MVCC, HOT chains and rechecks on any lossy pages. */
+bool lp_pg_gin_masked_members(Relation index, int path_col, int mask_col, Datum mask_key,
+                              const lp_id *ids, size_t n, TIDBitmap *bitmap, uint64 *nominated)
+{
+    /* Native GIN owns predicate locks and the merge with pending lists.
+     * A posting leaf can encode at most one TID per payload byte. */
+    if (IsolationIsSerializable() ||
+        n + 1 > (Size)work_mem * 1024 / (sizeof(PostingStream) + BLCKSZ * sizeof(ItemPointerData)))
+        return false;
+    Buffer meta = ReadBuffer(index, GIN_METAPAGE_BLKNO);
+    LockBuffer(meta, GIN_SHARE);
+    bool pending = BlockNumberIsValid(GinPageGetMeta(BufferGetPage(meta))->head);
+    UnlockReleaseBuffer(meta);
+    if (pending) return false;
+
+    GinState gin;
+    initGinState(&gin, index);
+    Pending empty = {0};
+    PostingStream *paths = palloc_array(PostingStream, n);
+    PostingStream gate;
+    for (size_t k = 0; k < n; k++)
+        posting_stream_begin(paths + k, &gin, path_col, NULL, ids + k, &empty);
+    posting_stream_key(&gate, &gin, mask_col, NULL, mask_key, &empty);
+    bool *seen = NULL;
+    int capacity = 0;
+    while (!gate.done) {
+        CHECK_FOR_INTERRUPTS();
+        if (gate.nitems > capacity) {
+            if (seen) pfree(seen);
+            capacity = gate.nitems;
+            seen = palloc_array(bool, capacity);
+        }
+        memset(seen, 0, gate.nitems * sizeof(bool));
+        uint64 last = tid_u64(gate.items + gate.nitems - 1);
+        ItemPointer earliest = NULL;
+        for (size_t k = 0; k < n; k++) {
+            PostingStream *s = paths + k;
+            int j = gate.idx - 1;
+            while (!s->done && tid_u64(&s->cur) <= last) {
+                int i = s->idx - 1;
+                while (i < s->nitems && j < gate.nitems) {
+                    uint64 a = tid_u64(s->items + i), b = tid_u64(gate.items + j);
+                    if (a < b) i = leaf_seek(s->items, i, s->nitems, b);
+                    else if (b < a) j = leaf_seek(gate.items, j, gate.nitems, a);
+                    else {
+                        if (!seen[j]) {
+                            tbm_add_tuples(bitmap, gate.items + j, 1, false);
+                            seen[j] = true;
+                            (*nominated)++;
+                        }
+                        i++; j++;
+                    }
+                }
+                s->idx = i;
+                posting_stream_advance(s, NULL, &gate.cur);
+            }
+            if (!s->done && (!earliest || tid_u64(&s->cur) < tid_u64(earliest)))
+                earliest = &s->cur;
+        }
+        if (!earliest) break;
+        gate.idx = gate.nitems;
+        posting_stream_advance(&gate, NULL, earliest);
+    }
+    if (seen) pfree(seen);
+    posting_stream_end(&gate);
+    for (size_t k = 0; k < n; k++) posting_stream_end(paths + k);
+    pfree(paths);
+    return true;
 }
 
 static int64 count_pair_postings(GinState *gin, int col, PostingVis *vis,
@@ -544,47 +641,11 @@ static int64 count_pair_postings(GinState *gin, int col, PostingVis *vis,
                         do { ia++; } while (ia < na && (a_val = tid_u64(&pa[ia])) == pv);
                         do { ib++; } while (ib < nb && (b_val = tid_u64(&pb[ib])) == pv);
                     } else if (a_val < b_val) {
-                        ia++;
-                        if (ia < na && (a_val = tid_u64(&pa[ia])) < b_val) {
-                            ia++;
-                            if (ia < na && (a_val = tid_u64(&pa[ia])) < b_val) {
-                                int step = 2;
-                                while (ia + step < na && tid_u64(&pa[ia + step]) < b_val) {
-                                    ia += step;
-                                    step <<= 1;
-                                }
-                                int lo = ia + 1;
-                                int hi = (ia + step < na) ? (ia + step) : (na - 1);
-                                while (lo < hi) {
-                                    int mid = lo + ((hi - lo) >> 1);
-                                    if (tid_u64(&pa[mid]) < b_val) lo = mid + 1;
-                                    else hi = mid;
-                                }
-                                ia = (lo < na && tid_u64(&pa[lo]) >= b_val) ? lo : na;
-                                if (ia < na) a_val = tid_u64(&pa[ia]);
-                            }
-                        }
+                        ia = leaf_seek(pa, ia, na, b_val);
+                        if (ia < na) a_val = tid_u64(pa + ia);
                     } else {
-                        ib++;
-                        if (ib < nb && (b_val = tid_u64(&pb[ib])) < a_val) {
-                            ib++;
-                            if (ib < nb && (b_val = tid_u64(&pb[ib])) < a_val) {
-                                int step = 2;
-                                while (ib + step < nb && tid_u64(&pb[ib + step]) < a_val) {
-                                    ib += step;
-                                    step <<= 1;
-                                }
-                                int lo = ib + 1;
-                                int hi = (ib + step < nb) ? (ib + step) : (nb - 1);
-                                while (lo < hi) {
-                                    int mid = lo + ((hi - lo) >> 1);
-                                    if (tid_u64(&pb[mid]) < a_val) lo = mid + 1;
-                                    else hi = mid;
-                                }
-                                ib = (lo < nb && tid_u64(&pb[lo]) >= a_val) ? lo : nb;
-                                if (ib < nb) b_val = tid_u64(&pb[ib]);
-                            }
-                        }
+                        ib = leaf_seek(pb, ib, nb, a_val);
+                        if (ib < nb) b_val = tid_u64(pb + ib);
                     }
                 }
             }
