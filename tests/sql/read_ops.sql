@@ -429,6 +429,32 @@ BEGIN
       RAISE EXCEPTION 'unrestricted typed peer read lost a competing strand';
     END IF;
 
+    -- Two stronger claims about the same peer must not displace a
+    -- different peer. Check both orientations and repeated occurrences.
+    DECLARE
+      seed blake3 := pg_temp.put_text(tag || 'peer-origin');
+      peer1 blake3 := pg_temp.put_text(tag || 'peer-one');
+      peer2 blake3 := pg_temp.put_text(tag || 'peer-two');
+      strongest blake3 := pg_temp.put_node(ARRAY[peer1,w_hyp,seed],c_mask);
+      duplicate blake3 := pg_temp.put_node(ARRAY[seed,w_def,peer1],c_mask);
+      other_claim blake3 := pg_temp.put_node(ARRAY[seed,w_hyp,peer2],c_mask);
+      hits integer;
+    BEGIN
+      INSERT INTO consensus(claim,rating,deviation,volatility,matches)
+        VALUES (strongest,2200,45,0.06,4),(duplicate,2100,45,0.06,4),(other_claim,1900,45,0.06,4);
+      SELECT count(*) INTO hits FROM (
+        SELECT occ FROM laplace_strand_peers(ARRAY[seed,seed],2,'{}',NULL,2,NULL,NULL,NULL,NULL,NULL)
+        GROUP BY occ HAVING count(*)=2 AND count(*) FILTER (WHERE entity=peer1 AND claim=strongest)=1
+          AND count(*) FILTER (WHERE entity=peer2 AND claim=other_claim)=1
+      ) qualified;
+      IF hits<>2 THEN RAISE EXCEPTION 'ranked peer prefix lost an endpoint or occurrence'; END IF;
+      IF (SELECT array_agg(entity) FROM laplace_strand_peers(ARRAY[seed],1,'{}',NULL,2,peer1,NULL,NULL,NULL,NULL))
+          IS DISTINCT FROM ARRAY[peer2] THEN RAISE EXCEPTION 'excluded peer consumed the prefix'; END IF;
+      IF EXISTS (SELECT FROM laplace_strand_peers(ARRAY[seed],-1,'{}','{}',2,NULL,NULL,NULL,NULL,NULL))
+          OR EXISTS (SELECT FROM laplace_strand_peers(ARRAY[seed],-1,'{}',NULL,2,NULL,NULL,NULL,ARRAY[255]::smallint[],NULL))
+          THEN RAISE EXCEPTION 'peer projection lost witness or upper-mask scope'; END IF;
+    END;
+
     -- A common holder with many unrelated paths has one rated outgoing
     -- edge. The path count cannot prove absence of that edge. Unrated
     -- containers and the edge back to the input must not become replies.

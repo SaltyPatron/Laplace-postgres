@@ -134,7 +134,7 @@ static void consider_shape(ShapeSelection *s,const lp_id *id,Datum path){
     MemoryContextSwitchTo(old);
 }
 
-typedef struct { Field *f; const lp_id *occ; int nocc; } StrandCollect;
+typedef struct { Field *f; const lp_id *occ; int nocc; bool peers; double k; } StrandCollect;
 static void couple_strand_hit(const PgClaimHit *hit, void *context){
     StrandCollect *c=context;
     int idx=(int)hit->i-1;
@@ -147,6 +147,16 @@ static void couple_strand_hit(const PgClaimHit *hit, void *context){
     int other=lp_tuple_other(ends,lengthof(ends),&c->occ[idx]);
     if (other<0) elog(ERROR,"laplace_couple: ranked strand has no other endpoint");
     lp_rating rt={hit->rating,hit->deviation,hit->volatility};
+    if (c->peers) {
+        Datum row[]={id_datum(&ends[other]),Int32GetDatum(idx+1),
+                     Float8GetDatum(lp_confidence(&rt,c->k)),id_datum(&hit->entity)};
+        bool nulls[lengthof(row)]={false};
+        set_put(c->f->fcinfo,c->f->ts,c->f->td,row,nulls);
+        pfree(DatumGetPointer(row[0]));
+        pfree(DatumGetPointer(row[3]));
+        geo_free(&g);
+        return;
+    }
     emit(c->f,&ends[other],idx+1,ROUTE_STRAND,&rt,&c->occ[idx],
          claim.has_relation ? &claim.rel : &c->occ[idx],0,0.0,NULL,0);
     geo_free(&g);
@@ -231,51 +241,62 @@ static void couple_knn_path(const lp_id *id, Datum path, Datum mask, void *conte
     (void)mask;
     if (path) consider_shape(context,id,path);
 }
+static Datum read_coupling(FunctionCallInfo fcinfo, bool peers);
 PG_FUNCTION_INFO_V1(laplace_couple);
-Datum laplace_couple(PG_FUNCTION_ARGS){
-    Field f = { fcinfo, NULL, NULL, InvalidOid }; f.ts = set_begin(fcinfo, "laplace_couple", &f.td);
-    for (int a = 0; a <= 5; a++) if (PG_ARGISNULL(a)) PG_RETURN_NULL();
-    bool has_scope = PG_NARGS() > 6 && !PG_ARGISNULL(6);
+Datum laplace_couple(PG_FUNCTION_ARGS){ return read_coupling(fcinfo,false); }
+PG_FUNCTION_INFO_V1(laplace_strand_peers);
+Datum laplace_strand_peers(PG_FUNCTION_ARGS){ return read_coupling(fcinfo,true); }
+
+static Datum read_coupling(FunctionCallInfo fcinfo, bool peers){
+    const char *name = peers ? "laplace_strand_peers" : "laplace_couple";
+    Field f = { fcinfo, NULL, NULL, InvalidOid }; f.ts = set_begin(fcinfo, name, &f.td);
+    /* Both projections share the same eligibility and scoring arguments.
+     * Only full coupling accepts the three geometry arguments. */
+    int scope = peers ? 3 : 6;
+    for (int a = 0; a < scope; a++) if (PG_ARGISNULL(a)) PG_RETURN_NULL();
+    bool has_scope = PG_NARGS() > scope && !PG_ARGISNULL(scope);
     lp_id *witnesses = NULL; int nwitnesses = 0;
     if (has_scope) {
-        witnesses = ids_of(PG_GETARG_ARRAYTYPE_P(6), &nwitnesses);
+        witnesses = ids_of(PG_GETARG_ARRAYTYPE_P(scope), &nwitnesses);
         if (!nwitnesses) { pfree(witnesses); PG_RETURN_NULL(); }
     }
     Oid idarr = get_fn_expr_argtype(fcinfo->flinfo, 0); f.el = get_element_type(idarr);
     int nocc; lp_id *occ = ids_of(PG_GETARG_ARRAYTYPE_P(0), &nocc);
     int64 fan = PG_GETARG_INT64(1);
     int nrefuse; lp_id *refuse = ids_of(PG_GETARG_ARRAYTYPE_P(2), &nrefuse);
-    int16 shape = PG_GETARG_INT16(3); double shape_n = PG_GETARG_FLOAT8(4); int32 keep = PG_GETARG_INT32(5);
+    int16 shape = peers ? -1 : PG_GETARG_INT16(3);
+    double shape_n = peers ? 0 : PG_GETARG_FLOAT8(4);
+    int32 keep = peers ? 0 : PG_GETARG_INT32(5);
     /* -1 is the explicit unrestricted peer read. Shape nomination needs
      * an actual width and must never allocate using the sentinel. */
-    bool all_peers = PG_NARGS()==13 && fan==-1 && keep==0;
+    bool all_peers = (peers || PG_NARGS()==13) && fan==-1 && keep==0;
     if ((fan<0 && !all_peers) || keep<0 || shape < -1 || shape > 4)
-        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_couple: invalid fan, keep or shape")));
-    if (PG_NARGS()>7 && PG_ARGISNULL(7))
-        ereport(ERROR,(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),errmsg("laplace_couple: k is required")));
-    double k=PG_NARGS()>7 ? PG_GETARG_FLOAT8(7) : 2.0;
-    if (!isfinite(k)) ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_couple: nonfinite k")));
-    const lp_id *exclude=PG_NARGS()>8 && !PG_ARGISNULL(8) ? (const lp_id *)PG_GETARG_POINTER(8) : NULL;
-    bool has_min_tier = (PG_NARGS() > 9 && !PG_ARGISNULL(9));
-    int16 req_min_tier = has_min_tier ? PG_GETARG_INT16(9) : 0;
-    bool has_max_tier = (PG_NARGS() > 10 && !PG_ARGISNULL(10));
-    int16 req_max_tier = has_max_tier ? PG_GETARG_INT16(10) : 0;
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("%s: invalid fan, keep or shape",name)));
+    if (PG_NARGS() > scope+1 && PG_ARGISNULL(scope+1))
+        ereport(ERROR,(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),errmsg("%s: k is required",name)));
+    double k=PG_NARGS() > scope+1 ? PG_GETARG_FLOAT8(scope+1) : 2.0;
+    if (!isfinite(k)) ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("%s: nonfinite k",name)));
+    const lp_id *exclude=PG_NARGS() > scope+2 && !PG_ARGISNULL(scope+2) ? (const lp_id *)PG_GETARG_POINTER(scope+2) : NULL;
+    bool has_min_tier = (PG_NARGS() > scope+3 && !PG_ARGISNULL(scope+3));
+    int16 req_min_tier = has_min_tier ? PG_GETARG_INT16(scope+3) : 0;
+    bool has_max_tier = (PG_NARGS() > scope+4 && !PG_ARGISNULL(scope+4));
+    int16 req_max_tier = has_max_tier ? PG_GETARG_INT16(scope+4) : 0;
     if ((has_min_tier && req_min_tier < 0) || (has_max_tier && req_max_tier < 0) ||
         (has_min_tier && has_max_tier && req_min_tier > req_max_tier))
-        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_couple: invalid tier range")));
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("%s: invalid tier range",name)));
     lp_mask256 req_mask, forbid_mask;
     lp_mask256_zero(&req_mask);
     lp_mask256_zero(&forbid_mask);
-    bool has_req_mask = (PG_NARGS() > 11 && !PG_ARGISNULL(11)) ? lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(11), &req_mask) : false;
-    bool has_forbid_mask = (PG_NARGS() > 12 && !PG_ARGISNULL(12)) ? lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(12), &forbid_mask) : false;
+    bool has_req_mask = (PG_NARGS() > scope+5 && !PG_ARGISNULL(scope+5)) ? lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(scope+5), &req_mask) : false;
+    bool has_forbid_mask = (PG_NARGS() > scope+6 && !PG_ARGISNULL(scope+6)) ? lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(scope+6), &forbid_mask) : false;
     bool has_mask_filter = has_req_mask || has_forbid_mask;
     if (!fan) PG_RETURN_NULL();
     /* Web 15.5: shared endpoint rank across directions. A higher degree
      * cannot invalidate already qualified strands. The legacy overloads
      * use the same confidence as claims_each. Engine provides firmware k. */
     if (nocc>0) {
-        StrandCollect sc={&f,occ,nocc};
-        PgEdgeQuery q={.strand=true,.k=k,.exclude_target=exclude,.refuse=refuse,.nrefuse=nrefuse,
+        StrandCollect sc={&f,occ,nocc,peers,k};
+        PgEdgeQuery q={.strand=true,.distinct_peers=peers,.k=k,.exclude_target=exclude,.refuse=refuse,.nrefuse=nrefuse,
             .has_req_mask=has_req_mask,.req_mask=req_mask,
             .has_forbid_mask=has_forbid_mask,.forbid_mask=forbid_mask,
             .has_min_tier=has_min_tier,.min_tier=req_min_tier,
@@ -284,6 +305,11 @@ Datum laplace_couple(PG_FUNCTION_ARGS){
         lp_pg_ranked_edges(occ,nocc,fan,&q,couple_strand_hit,&sc);
     }
     pfree(refuse);
+    if (peers) {
+        if (witnesses) pfree(witnesses);
+        pfree(occ);
+        PG_RETURN_NULL();
+    }
     /* containment: what holds each occurrence, the paths kept as the shape's GIN nominations */
     ShapeSelection selection={.shape=shape,.shape_n=shape_n,.keep=(size_t)keep,.owner=CurrentMemoryContext};
     double cen[4]={0};

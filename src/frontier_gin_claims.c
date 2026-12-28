@@ -14,7 +14,8 @@ typedef struct {
     bool each,done,has_scope;const lp_id *witnesses;int nwitnesses;Oid idarr;
     uint64 limit,sent,saturated,epoch;
     size_t window,pending,bytes_pending;
-    bool selecting,defer_path,rank_edges,strand;
+    bool selecting,defer_path,rank_edges,strand,distinct_peers;
+    lp_strmap *peer_pairs;
     PgRoutes *emit_routes;
     const lp_id *exclude_target;
     const lp_frontier *frontier;
@@ -234,6 +235,14 @@ static void claim_emit_cached(ClaimRead *read,const PresenceKey *key)
             }
             ClaimKey *part=lp_idmap_at(read->wanted,(size_t)at);int dir=(read->endpoint==3 && !read->rank_edges && i>0)?1:0;
             if(part->epoch[dir]==read->epoch || part->sent[dir]>=read->limit || standing->tier<=part->floor)continue;
+            if (read->peer_pairs) {
+                /* Rows are qualified and in descending rank. Only the best
+                 * strand for an ordered endpoint pair consumes a peer slot. */
+                lp_id pair[2]={id,lp_path_id(geometry.p,i==0?geometry.p.n-1:0)};
+                bool fresh;
+                lp_strmap_put(read->peer_pairs,pair,sizeof(pair),&fresh);
+                if (!fresh) continue;
+            }
             part->epoch[dir]=read->epoch;
             if(read->selecting)standing->selected=true;
             else if(part->epoch[1-dir]!=read->epoch){
@@ -344,7 +353,14 @@ static void rank_claim_window(ClaimRead *read,bool selecting)
         ranked[eligible++]=(RankedClaimKey){.key={.id=*lp_idmap_key(read->parents,i),.ordinal=(int64)i+1},.conf=score};
     }
     if(!read->stream && eligible>1)lp_sort(ranked,eligible,sizeof(*ranked),cmp_ranked_claim_key);
+    /* Rebuild for every retained union. A later batch can improve the
+     * winning claim for a peer, including at a window boundary. */
+    if (read->distinct_peers) read->peer_pairs=lp_strmap_sized(1);
     for(size_t i=0;i<eligible && !read->done;i++)claim_emit_cached(read,&ranked[i].key);
+    if (read->peer_pairs) {
+        lp_strmap_free(read->peer_pairs);
+        read->peer_pairs=NULL;
+    }
     pfree(ranked);
     if(!selecting)return;
 
@@ -505,7 +521,7 @@ void lp_pg_ranked_edges(const lp_id *ids, int count, int64 prefix, const PgEdgeQ
         .bits=bits,.forbid_bits=q->forbid_mask,.has_forbid_mask=q->has_forbid_mask,
         .has_min_tier=q->has_min_tier,.min_tier=q->min_tier,
         .has_max_tier=q->has_max_tier,.max_tier=q->max_tier,
-        .rank_edges=true,.k=q->k,.per_hop=q->per_hop,
+        .rank_edges=true,.distinct_peers=q->distinct_peers,.k=q->k,.per_hop=q->per_hop,
         .has_scope=q->scoped,.witnesses=q->witnesses,.nwitnesses=q->nwitnesses,.idarr=q->idarr,
         .refuse=(lp_id *)q->refuse,.nrefuse=q->nrefuse,.include=(lp_id *)q->middle,.ninclude=q->nmiddle,
         .visit=visit,.visit_context=ctx

@@ -507,6 +507,17 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_couple(occ @extschema@.blake3[], 
     LANGUAGE c STABLE ROWS 4096 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_couple';
 
+-- Project the same ranked strands onto distinct endpoints per occurrence.
+-- No containment or shape output is requested by this reader.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_strand_peers(occ @extschema@.blake3[], fan bigint,
+    refuse @extschema@.blake3[], witnesses @extschema@.blake3[], k double precision,
+    exclude_target @extschema@.blake3, min_tier smallint, max_tier smallint,
+    required_mask smallint[], forbidden_mask smallint[],
+    OUT entity @extschema@.blake3, OUT occ integer, OUT confidence double precision,
+    OUT claim @extschema@.blake3) RETURNS SETOF record
+    LANGUAGE c STABLE SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_strand_peers';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_forward(ids @extschema@.blake3[], fan bigint,
     witnesses @extschema@.blake3[],
     OUT i integer, OUT j integer, OUT paths bigint, OUT runs bigint,
