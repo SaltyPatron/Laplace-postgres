@@ -221,6 +221,28 @@ BEGIN
     RAISE EXCEPTION 'causal loss_contrast failed (bad=%, fny=%, good=%)', lc_bad, lc_fny, lc_good;
   END IF;
 
+  -- No policy is exactly the raw projection, including positional duplicates.
+  IF EXISTS (
+    SELECT * FROM laplace_salience(ARRAY[w_fn_y,w_bad,w_good,w_bad], ARRAY[w_tc])
+    EXCEPT ALL
+    SELECT * FROM laplace_prompt_salience(ARRAY[w_fn_y,w_bad,w_good,w_bad], ARRAY[w_tc], '{}'::blake3[])
+  ) THEN RAISE EXCEPTION 'empty predicate set changed scoped salience'; END IF;
+  -- Refusing an ordinary predicate leaves its posting counts intact.
+  -- Explicit outcomes on the other predicate still count.
+  IF NOT EXISTS (
+    SELECT 1 FROM laplace_prompt_salience(ARRAY[w_bad,w_good], ARRAY[w_tc], ARRAY[w_bad,w_good])
+    HAVING count(*) = 2 AND max(loss_contrast) FILTER (WHERE id=w_bad) = lc_bad
+      AND max(loss_contrast) FILTER (WHERE id=w_good) = 0 AND min(df)>0
+  ) THEN RAISE EXCEPTION 'predicate filtering lost an explicit outcome or included refused testimony'; END IF;
+  IF EXISTS (
+    SELECT 1 FROM laplace_prompt_salience(ARRAY[w_bad,w_good], '{}'::blake3[], ARRAY[w_good])
+    WHERE loss_contrast <> 0
+  ) THEN RAISE EXCEPTION 'prompt policy leaked testimony across an empty scope'; END IF;
+  IF EXISTS (
+    SELECT 1 FROM laplace_prompt_salience(ARRAY[w_bad,w_good], NULL, ARRAY[w_fn_y])
+    WHERE id = w_good AND loss_contrast >= 0
+  ) THEN RAISE EXCEPTION 'subject matched as a predicate'; END IF;
+
   SELECT loss_contrast INTO lc_iso FROM laplace_salience(ARRAY[w_fn_y, w_bad], ARRAY[w_empty]) WHERE id = w_bad;
   IF lc_iso <> 0.0 THEN
     RAISE EXCEPTION 'empty witness scope leaked loss_contrast=%', lc_iso;
