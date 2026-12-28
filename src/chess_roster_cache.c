@@ -15,7 +15,7 @@ typedef struct {
     LWLock guard;
     int tranche;
     RosterKey key;
-    size_t count;
+    size_t count, nfiles;
     dsm_handle handle;
     bool valid;
 } RosterDirectory;
@@ -33,7 +33,7 @@ static RosterDirectory *roster_directory(void)
     static RosterDirectory *dir;
     if (!dir) {
         bool found;
-        dir = GetNamedDSMSegment("laplace.chess.roster.v2",sizeof(*dir),roster_directory_init,&found);
+        dir = GetNamedDSMSegment("laplace.chess.roster.v3",sizeof(*dir),roster_directory_init,&found);
         LWLockRegisterTranche(dir->tranche,"Laplace roster");
     }
     return dir;
@@ -59,7 +59,7 @@ static bool roster_read(const RosterKey *key, RosterPlayerVec *players,
         return false;
     }
     bool changed = !roster_same_key(key,&dir->key);
-    size_t count = dir->count, previous = dir->key.count;
+    size_t count = dir->count, previous = dir->key.count, nfiles = dir->nfiles;
     dsm_segment *seg = dir->handle ? dsm_attach(dir->handle) : NULL;
     LWLockRelease(&dir->guard);
     if ((count || previous) && !seg)
@@ -69,7 +69,8 @@ static bool roster_read(const RosterKey *key, RosterPlayerVec *players,
     const char *data = seg ? dsm_segment_address(seg) : NULL;
     if (changed) {
         const RosterRoot *old = previous ? (const RosterRoot *)(data + bytes) : NULL;
-        if (!roster_roots_compatible(old, previous, roots, rc)) {
+        const lp_id *files = nfiles ? (const lp_id *)(old + previous) : NULL;
+        if (!roster_roots_compatible(old, previous, files, nfiles, roots, rc)) {
             if (seg) dsm_detach(seg);
             return false;
         }
@@ -104,10 +105,14 @@ void roster_publish(const RosterKey *key, const RosterPlayerVec *players, lp_idm
 {
     RosterDirectory *dir = roster_directory();
     dsm_handle next = 0;
+    size_t nfiles = 0;
     if (key->count != lp_idmap_count(roots)) ereport(ERROR,(errmsg("inconsistent roster witness set")));
     if (players->n || key->count) {
         Size bytes = mul_size(players->n,sizeof(*players->v));
-        Size total = add_size(bytes, mul_size(key->count,sizeof(RosterRoot)));
+        lp_idmap *files = roster_file_containers(roots);
+        nfiles = lp_idmap_count(files);
+        Size file_bytes = mul_size(nfiles,sizeof(lp_id));
+        Size total = add_size(add_size(bytes, mul_size(key->count,sizeof(RosterRoot))),file_bytes);
         dsm_segment *seg = dsm_create(total,0);
         char *data = dsm_segment_address(seg);
         if (bytes) memcpy(data,players->v,bytes);
@@ -118,7 +123,10 @@ void roster_publish(const RosterKey *key, const RosterPlayerVec *players, lp_idm
             origins[i].supplies_games = *(const bool *)lp_idmap_at(roots,i);
             contributors += origins[i].supplies_games;
         }
-        elog(DEBUG1,"Laplace roster: %zu of %zu roots supply played records",contributors,key->count);
+        if (nfiles) memcpy(origins + key->count,lp_idmap_keys(files),file_bytes);
+        lp_idmap_free(files);
+        elog(DEBUG1,"Laplace roster: %zu of %zu roots supply played records, %zu file containers",
+             contributors,key->count,nfiles);
         next = dsm_segment_handle(seg);
         dsm_pin_segment(seg);
         dsm_detach(seg);
@@ -129,6 +137,7 @@ void roster_publish(const RosterKey *key, const RosterPlayerVec *players, lp_idm
     dir->key = *key;
     dir->handle = next;
     dir->count = players->n;
+    dir->nfiles = nfiles;
     dir->valid = true;
     LWLockRelease(&dir->guard);
     if (release) dsm_unpin_segment(old);
