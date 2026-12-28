@@ -27,6 +27,27 @@ BEGIN
     ARRAY(SELECT md5(i::text)::blake3 FROM generate_series(100001,220000) i));
   IF found <> 0 THEN RAISE EXCEPTION 'missing frontier acquired witness evidence'; END IF;
 END $$;
+-- Mix true and absent IDs across several index arrays. Duplicate requests
+-- return a single path per identity. Exclude a portion of each heap page to
+-- exercise the identity recheck when work_mem forces lossy bitmaps.
+SET LOCAL work_mem='64kB';
+DO $$
+DECLARE delta bigint;
+BEGIN
+ WITH expected AS MATERIALIZED (
+   SELECT id,ST_AsEWKB(path) AS bytes FROM frontier_words
+   WHERE get_byte(decode(id::text,'hex'),0) % 2 = 0
+ ), actual AS MATERIALIZED (
+   SELECT entity,ST_AsEWKB(path) AS bytes FROM laplace_paths(
+     ARRAY(SELECT id FROM expected UNION ALL SELECT id FROM expected
+           UNION ALL SELECT md5(i::text)::blake3 FROM generate_series(100001,235000) i))
+ ), diff AS (
+   (TABLE actual EXCEPT ALL TABLE expected) UNION ALL
+   (TABLE expected EXCEPT ALL TABLE actual)
+ )
+ SELECT count(*) INTO delta FROM diff;
+ IF delta <> 0 THEN RAISE EXCEPTION 'multi-array path set differs by % rows',delta; END IF;
+END $$;
 -- A dense frontier must also retain genuine matches across multiple transfer
 -- windows. Annotate each fixture word's first leaf as an assertion.
 UPDATE public.physicality p SET path=ST_SetPoint(p.path,0,ST_MakePoint(

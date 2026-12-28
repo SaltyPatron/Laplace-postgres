@@ -80,6 +80,7 @@ add_library(laplace_pg MODULE
   src/attribution_forget.c
   src/pg_threads.c
   src/frontier_index.c
+  src/frontier_index_bitmap.c
   src/frontier_index_lookup.c
   src/frontier_index_catalog.c
   src/witness_inventory.c
