@@ -263,6 +263,17 @@ BEGIN
     RAISE EXCEPTION 'predicate index and directed claim selection disagree';
   END IF;
 
+  IF NOT EXISTS (SELECT FROM laplace_entity_claims(ARRAY[blake3_send(w_bridge)],
+        2::smallint,1,false,false,160,ARRAY[blake3_send(w_def)],'{}')
+        WHERE claim_id=blake3_send(cl_def))
+     OR EXISTS (SELECT FROM laplace_entity_claims(ARRAY[blake3_send(w_b)],
+        1::smallint,1,false,false,160,ARRAY[blake3_send(w_def)],ARRAY[blake3_send(w_bridge)])
+        WHERE claim_id=blake3_send(cl_def))
+     OR EXISTS (SELECT FROM laplace_entity_claims(ARRAY[blake3_send(w_a)],
+        1::smallint,1,false,false,160,'{}','{}')) THEN
+    RAISE EXCEPTION 'claim eligibility must precede per-ordinal ranking and rendering';
+  END IF;
+
   -- An opposite-role set can span several index windows. The same
   -- directed bindings must survive either input order and duplicate keys.
   DECLARE

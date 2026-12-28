@@ -1078,6 +1078,18 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_claims(
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_entity_claims';
 
+-- Both forms share one collector. NULL relations admits every predicate,
+-- an empty array admits none. Exclusions are exact object identities.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_claims(
+    ids bytea[], direction smallint, lim integer, filter_meta boolean,
+    with_sources boolean, max_text integer, relations bytea[], excluded_objects bytea[],
+    OUT ordinal bigint, OUT claim_id bytea, OUT subject_id bytea, OUT subject_label text,
+    OUT relation_id bytea, OUT relation_label text, OUT object_id bytea, OUT object_label text,
+    OUT confidence double precision, OUT rating double precision, OUT deviation double precision,
+    OUT matches bigint, OUT witnesses bigint, OUT sources_csv text) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_entity_claims';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_claim_testimony_labeled(
     ids bytea[],
     direction smallint DEFAULT 1,

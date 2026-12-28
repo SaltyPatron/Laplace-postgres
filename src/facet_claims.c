@@ -17,6 +17,7 @@ typedef struct {
     PgRoutes *routes;
     const lp_highway *hw;
     bool filter_meta;
+    lp_idmap *relations, *excluded_objects;
     lp_vec(ParsedClaimRow) rows;
 } ParsedClaimCollect;
 
@@ -27,7 +28,11 @@ static void parsed_claim_hit(const PgClaimHit *hit, void *ctx)
     Geo g = geo_of(hit->path);
     lp_claim_parts claim;
     bool decoded = lp_claim_decode(g.p, &claim);
-    if (!decoded) {
+    /* GIN can nominate a qualifier in a longer tuple. Only the decoded
+     * predicate can satisfy a relation selector. Never compare labels. */
+    if (!decoded ||
+        (c->relations && (!claim.has_relation || lp_idmap_find(c->relations, &claim.rel) < 0)) ||
+        (c->excluded_objects && lp_idmap_find(c->excluded_objects, &claim.obj) >= 0)) {
         geo_free(&g);
         return;
     }
@@ -91,6 +96,14 @@ Datum laplace_entity_claims(PG_FUNCTION_ARGS)
     bool unbounded = (lim < 0);
     if (lim == 0) { pfree(ids); PG_RETURN_NULL(); }
 
+    int nrel = 0, nexcl = 0;
+    lp_id *rel = NULL, *excl = NULL;
+    if (PG_NARGS() > 6 && !PG_ARGISNULL(6)) {
+        rel = lp_pg_parse_bytea_ids(PG_GETARG_ARRAYTYPE_P(6), &nrel, "claim relations", true, false);
+        if (!nrel) { if (rel) pfree(rel); pfree(ids); PG_RETURN_NULL(); }
+    }
+    if (PG_NARGS() > 7 && !PG_ARGISNULL(7))
+        excl = lp_pg_parse_bytea_ids(PG_GETARG_ARRAYTYPE_P(7), &nexcl, "excluded objects", true, false);
     MemoryContext cctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_entity_claims", ALLOCSET_DEFAULT_SIZES);
     PgRoutes *routes = filter_meta ? lp_pg_routes_optional() : NULL;
     ParsedClaimCollect col = {
@@ -106,10 +119,18 @@ Datum laplace_entity_claims(PG_FUNCTION_ARGS)
 
     PG_TRY();
     {
+        if (nrel) {
+            col.relations = lp_idmap_new();
+            for (int i = 0; i < nrel; i++) lp_idmap_put(col.relations, rel+i, NULL);
+        }
+        if (nexcl) {
+            col.excluded_objects = lp_idmap_new();
+            for (int i = 0; i < nexcl; i++) lp_idmap_put(col.excluded_objects, excl+i, NULL);
+        }
         lp_id *refuse_ids = NULL;
         int nrefuse = (filter_meta && routes) ? lp_pg_route_refusals(routes, &refuse_ids) : 0;
         lp_pg_claims_each_direct(ids, n_ids, -1, lp_pg_kind_mask(LP_KIND_CLAIM),
-                                 refuse_ids, nrefuse, direction, NULL, 0, 0, NULL, 0,
+                                 refuse_ids, nrefuse, direction, rel, nrel, 0, NULL, 0,
                                  parsed_claim_hit, &col);
         if (refuse_ids) pfree(refuse_ids);
 
@@ -268,6 +289,10 @@ Datum laplace_entity_claims(PG_FUNCTION_ARGS)
     }
     PG_FINALLY();
     {
+        if (col.relations) lp_idmap_free(col.relations);
+        if (col.excluded_objects) lp_idmap_free(col.excluded_objects);
+        if (rel) pfree(rel);
+        if (excl) pfree(excl);
         if (routes) lp_pg_routes_free(routes);
         lp_idmap_free(wmap);
         lp_idmap_free(lmap);
