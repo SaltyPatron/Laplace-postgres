@@ -17,6 +17,11 @@ BEGIN
  SELECT 'game' label,array_agg(meta_id) ids,5::smallint floor,ARRAY[laplace_bank_bit('chess_game','decisive'),laplace_bank_bit('chess_game','white_win')]::smallint[] bits
  FROM games
  UNION ALL
+ -- The ordinary unmasked union shares entry leaves across the operand
+ -- set. A repeated operand must neither hide nor duplicate a parent.
+ SELECT 'member union',array_agg(meta_id) || (array_agg(meta_id))[1],5::smallint,'{}'::smallint[]
+ FROM games
+ UNION ALL
  -- The same parent qualifies on either child, and one input repeats.
  -- A shared single-bit posting must yield that parent exactly once.
  SELECT 'shared mask',ARRAY[line_id,meta_id,line_id],5::smallint,
@@ -31,7 +36,7 @@ BEGIN
 ), ordered AS MATERIALIZED (
  SELECT label,h.entity,h.tier FROM args a
  CROSS JOIN LATERAL (SELECT entity,tier FROM physicality
- WHERE tier>a.floor AND path && a.ids AND mask ?& a.bits OFFSET 0) h
+ WHERE tier>a.floor AND path && a.ids AND (cardinality(a.bits)=0 OR mask ?& a.bits) OFFSET 0) h
 ), diff AS (
  (TABLE actual EXCEPT ALL TABLE ordered) UNION ALL (TABLE ordered EXCEPT ALL TABLE actual)
 ) SELECT label,cardinality(ids) AS inputs,(select count(*) from actual x where x.label=a.label) AS got,
