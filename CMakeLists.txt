@@ -104,6 +104,7 @@ add_library(laplace_pg MODULE
   src/read_ops_browse.c
   src/read_ops_leaderboard.c
   src/read_ops_band_frontier.c
+  src/read_ops_band_postings.c
   src/lexical_ops.c
   src/lexical_taxonomy.c
   src/lexical_senses.c

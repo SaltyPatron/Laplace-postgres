@@ -688,7 +688,7 @@ static void emit_entity_batch(EntityBatch *batch)
     PresenceKey *lookup = palloc(batch->count * sizeof(*lookup));
     memcpy(lookup, batch->hits, batch->count * sizeof(*lookup));
     TierOut out = {get_attnum(target, "tier"), batch->tiers};
-    lp_pg_indexed_keys(paths, col, lookup, batch->count, entity_tier_visit, &out);
+    lp_pg_fi_indexed_tiers(paths, col, lookup, batch->count, entity_tier_visit, &out, batch->tiers);
     table_close(paths, NoLock);
     pfree(lookup);
     for (size_t i = 0; i < batch->count; i++) {
@@ -751,7 +751,7 @@ void lp_pg_lookup_entity_tiers(const lp_id *ids, size_t count, int16 *tiers)
     PresenceKey *keys = palloc_extended(count * sizeof(*keys), MCXT_ALLOC_HUGE);
     for (size_t i = 0; i < count; i++) keys[i] = (PresenceKey){.id = ids[i], .ordinal = (int64)i + 1};
     TierOut out = {get_attnum(target, "tier"), tiers};
-    lp_pg_indexed_keys(parent, column, keys, count, entity_tier_visit, &out);
+    lp_pg_fi_indexed_tiers(parent, column, keys, count, entity_tier_visit, &out, tiers);
     pfree(keys); table_close(parent, NoLock);
     if (!has_ent_tier) {
         const lp_tier0_record *t0 = lp_pg_tier0();

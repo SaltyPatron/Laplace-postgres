@@ -57,9 +57,7 @@ typedef struct {
     size_t fallback_n;
     size_t fallback_pos;
     bool use_fallback;
-    lp_idmap *bands;
-    const uint8 *prefix;
-    uint32 prefix_mask;
+    struct PgBandPostings *bands;
     const uint32 *remaining;
     StandingRow cur;
     bool active;
@@ -128,7 +126,14 @@ void lp_pg_ro_json_append_escaped(StringInfo out, const char *s, int len);
 int lp_pg_ro_cmp_standing_row_desc(const void *a, const void *b);
 void lp_pg_ro_standing_merge_open(StandingMerge *m, int64 min_matches);
 void lp_pg_ro_matches_merge_open(StandingMerge *m, int64 min_matches);
-void lp_pg_ro_band_merge_open(StandingMerge *m,int64 min_matches,lp_idmap *bands,const uint32 *remaining);
+typedef struct PgBandPostings PgBandPostings;
+PgBandPostings *lp_pg_band_postings(void);
+void lp_pg_band_append(PgBandPostings *set, const lp_id *id, uint32 mask);
+uint32 lp_pg_band_member(PgBandPostings *set, const lp_id *id, uint32 wanted);
+void lp_pg_band_consume(PgBandPostings *set, const lp_id *id, uint32 mask);
+void lp_pg_band_finish(PgBandPostings *set);
+void lp_pg_band_close(PgBandPostings *set);
+void lp_pg_ro_band_merge_open(StandingMerge *m,int64 min_matches,PgBandPostings *bands,const uint32 *remaining);
 bool lp_pg_ro_standing_merge_next(StandingMerge *m, StandingRow *out);
 void lp_pg_ro_standing_merge_close(StandingMerge *m);
 

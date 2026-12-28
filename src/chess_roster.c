@@ -271,12 +271,12 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
                 if (rc.has_fide_lex) {
                     const lp_id rels[3] = { rc.fide_name, rc.chesscom_user, rc.lichess_user };
                     int base_n = (int)values.n;
-                    for (int r = 0; r < 3; r++) {
-                        FideReverseCollect frc = { values.v, base_n, rels[r], cand_seen, &cand_fnodes };
-                        lp_pg_claims_each_direct(values.v, base_n, -1, claim_bits,
-                                                 NULL, 0, 2, &rels[r], 1, 3, NULL, 0,
-                                                 fide_reverse_hit, &frc);
-                    }
+                    /* One endpoint union. The arity-three reader verifies the
+                     * logical middle against the entire relation set. */
+                    FideReverseCollect frc = { values.v, base_n, cand_seen, &cand_fnodes };
+                    lp_pg_claims_each_direct(values.v, base_n, -1, claim_bits,
+                                             NULL, 0, 2, rels, lengthof(rels), 3, NULL, 0,
+                                             fide_reverse_hit, &frc);
                 }
                 lp_idmap_free(cand_seen);
 

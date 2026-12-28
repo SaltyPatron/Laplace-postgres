@@ -97,13 +97,6 @@ static bool standing_read_slot(TupleTableSlot *slot, AttrNumber ac, AttrNumber a
     return true;
 }
 
-static uint32 claim_prefix(const lp_id *id,uint32 mask)
-{
-    uint32 bits;
-    memcpy(&bits,id->b,sizeof bits);
-    return bits & mask;
-}
-
 static bool standing_part_advance(StandingPartCursor *pc, int64 min_matches)
 {
     if (pc->use_fallback) {
@@ -126,9 +119,7 @@ static bool standing_part_advance(StandingPartCursor *pc, int64 min_matches)
             Datum claim=index_getattr(pc->iscan->xs_itup,3,pc->iscan->xs_itupdesc,&missing);
             if (missing) ereport(ERROR,(errmsg("null claim in consensus_standing")));
             const lp_id *id=(const lp_id *)DatumGetPointer(claim);
-            if (!(pc->prefix[claim_prefix(id,pc->prefix_mask)] & *pc->remaining)) continue;
-            const uint32 *mask=lp_idmap_lookup(pc->bands,id);
-            if (!mask || !(*mask & *pc->remaining)) continue;
+            if (!lp_pg_band_member(pc->bands,id,*pc->remaining)) continue;
             if (!index_fetch_heap(pc->iscan,pc->slot)) continue;
         }
         bool ok = standing_read_slot(pc->slot, pc->a_claim, pc->a_rating, pc->a_dev,
@@ -148,7 +139,7 @@ void lp_pg_ro_standing_merge_open(StandingMerge *m, int64 min_matches)
     lp_pg_ro_band_merge_open(m,min_matches,NULL,NULL);
 }
 
-static void standing_merge_begin(StandingMerge *m, int64 min_matches, lp_idmap *bands,
+static void standing_merge_begin(StandingMerge *m, int64 min_matches, PgBandPostings *bands,
                                  const uint32 *remaining, bool by_matches);
 
 void lp_pg_ro_matches_merge_open(StandingMerge *m,int64 min_matches)
@@ -156,12 +147,12 @@ void lp_pg_ro_matches_merge_open(StandingMerge *m,int64 min_matches)
     standing_merge_begin(m,min_matches,NULL,NULL,true);
 }
 
-void lp_pg_ro_band_merge_open(StandingMerge *m,int64 min_matches,lp_idmap *bands,const uint32 *remaining)
+void lp_pg_ro_band_merge_open(StandingMerge *m,int64 min_matches,PgBandPostings *bands,const uint32 *remaining)
 {
     standing_merge_begin(m,min_matches,bands,remaining,false);
 }
 
-static void standing_merge_begin(StandingMerge *m,int64 min_matches,lp_idmap *bands,
+static void standing_merge_begin(StandingMerge *m,int64 min_matches,PgBandPostings *bands,
                                  const uint32 *remaining,bool by_matches)
 {
     memset(m, 0, sizeof(*m));
@@ -184,18 +175,6 @@ static void standing_merge_begin(StandingMerge *m,int64 min_matches,lp_idmap *ba
     m->nparts = nparts;
     m->parts = MemoryContextAllocZero(m->ctx, (Size)Max(nparts, 1) * sizeof(StandingPartCursor));
     Snapshot snap = GetActiveSnapshot();
-    /* One byte of band membership per hash prefix. Collisions can only
-     * request the full 128-bit comparison. All partitions share it. */
-    uint8 *prefix=NULL;
-    uint32 size=1;
-    if (bands) {
-        size_t bytes=Min((size_t)work_mem*1024,Min(MaxAllocSize,lp_idmap_count(bands)*sizeof(lp_id)));
-        while (size<=bytes/2) size*=2;
-        prefix=MemoryContextAllocZero(m->ctx,size);
-        for (size_t i=0;i<lp_idmap_count(bands);i++)
-            prefix[claim_prefix(lp_idmap_key(bands,i),size-1)]|=*(const uint32 *)lp_idmap_at(bands,i);
-    }
-
     for (int p = 0; p < nparts; p++) {
         CHECK_FOR_INTERRUPTS();
         StandingPartCursor *pc = &m->parts[p];
@@ -212,8 +191,6 @@ static void standing_merge_begin(StandingMerge *m,int64 min_matches,lp_idmap *ba
             ereport(ERROR,(errmsg("missing consensus_matches partition for %s",RelationGetRelationName(pc->part))));
         if (OidIsValid(idx_oid)) {
             pc->bands=bands;
-            pc->prefix=prefix;
-            pc->prefix_mask=size-1;
             pc->remaining=remaining;
             pc->idx = index_open(idx_oid, AccessShareLock);
             pc->slot = table_slot_create(pc->part, NULL);
