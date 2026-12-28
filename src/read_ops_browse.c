@@ -883,7 +883,8 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
     }
     PG_FINALLY();
     {
-        lp_pg_ro_standing_merge_close(&merge);
+        /* The successful merge closes above. On ERROR the resource owner
+         * owns any partial index scan, including its buffer pins. */
         lp_idmap_free(label_map);
         lp_idmap_free(st_map);
         lp_idmap_free(meta_map);
