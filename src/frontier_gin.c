@@ -134,20 +134,6 @@ static bool container_endpoint_matches(TupleTableSlot *slot,AttrNumber path,lp_i
  * Endpoint seeks union existing first/last postings into one bounded bitmap;
  * they never acquire all the text parents of a common predicate or word.
  * Array windows are transport bounds; lossy rechecks use the complete set. */
-/* Lower bound on the pages touched by one descent. Count the largest
- * possible fanout, including every internal page. This is an access cost
- * only; streamed range and separate seeks both verify the complete set. */
-static bool membership_range_cost(size_t keys,size_t width,BlockNumber pages,BlockNumber pending)
-{
-    uint64 covered=1, level=1, visits=keys;
-    while (covered<pages) {
-        level*=MaxIndexTuplesPerPage;
-        covered+=level;
-        visits+=keys;
-    }
-    return visits+((keys-1)/width)*pending>=pages;
-}
-
 /* One overlap probe per bounded frontier, not one SQL executor per key or
  * partition. Per-part mode preserves request occurrences. A cap classifies
  * each key's claim and observation sets independently: a saturated set emits
@@ -261,14 +247,16 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             window=Min(budget,merge_width);
             if(!endpoint && strategy==3){
                 nomination=LP_PG_GIN_EXACT_OVERLAPS;
-                /* A membership range visits at most the entry tree.
-                 * Compare with separate seeks plus pending list rescans.
-                 * Even after a drain the exact key union can be dense. */
+                /* Each bitmap rescan also searches the unsorted pending list.
+                 * When those repeated visits alone cost at least one pass over
+                 * the entry pages, use the existing exact membership range.
+                 * Never turn endpoint keys into ordinary member keys. */
                 if(!nom_cap && unique>=LP_PG_GIN_RANGE_IDS &&
                    unique<=(MaxAllocSize-ARR_OVERHEAD_NONULLS(1))/sizeof(lp_id)){
                     GinStatsData stats;ginGetStats(index,&stats);
                     BlockNumber entries=stats.nEntryPages>1?stats.nEntryPages:RelationGetNumberOfBlocks(index);
-                    if(membership_range_cost(unique,window,entries,stats.nPendingPages)){
+                    uint64 repeats=(unique-1)/window;
+                    if(stats.nPendingPages && repeats*stats.nPendingPages>=entries){
                         nomination=strategy;
                         window=unique;
                     }
@@ -294,7 +282,7 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
         }else if(!endpoint && strategy==3 && unique>=LP_PG_GIN_RANGE_IDS){
             GinStatsData stats;ginGetStats(index,&stats);
             BlockNumber entry_pages=stats.nEntryPages>1?stats.nEntryPages:RelationGetNumberOfBlocks(index);
-            if(!membership_range_cost(unique,window,entry_pages,stats.nPendingPages))nomination=LP_PG_GIN_EXACT_OVERLAPS;
+            if(entry_pages>0 && unique<=entry_pages/4)nomination=LP_PG_GIN_EXACT_OVERLAPS;
             else window=Max(window,unique);
             if(first_leaf)elog(DEBUG1,"Native containment index: entries " UINT64_FORMAT "; entry_pages %u; strategy %u; window %zu",stats.nEntries,entry_pages,nomination,window);
         }
@@ -359,8 +347,21 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             }
             const lp_id *scan_ids=sorted_wanted?sorted_wanted:lp_idmap_keys(wanted);
             size_t probe_count=qualifier && tbm_is_empty(qualifier)?0:unique;
+            /* Route independent entry reads in batches before GIN resolves
+             * exact postings. A partial-range scan already walks the leaves. */
+            size_t ready=0;
+            bool exact_set=sorted_wanted && !nom_buf && probe_count>window &&
+                ((!endpoint && nomination==LP_PG_GIN_EXACT_OVERLAPS) ||
+                 (endpoint && window<LP_PG_GIN_RANGE_IDS));
             for(size_t begin=0;begin<probe_count;begin+=window){
                 CHECK_FOR_INTERRUPTS();
+                if(exact_set && begin>=ready){
+                    size_t width=Min((size_t)NBuffers,frontier_window_ids());
+                    width=Max(window,(width/window)*window);
+                    size_t take=Min(width,probe_count-begin);
+                    lp_pg_gin_read_entries(index,index_column,scan_ids+begin,take,endpoint);
+                    ready=begin+take;
+                }
                 size_t amount=Min(window,unique-begin);
                 ArrayType *keys=NULL;
                 if(nom_buf){

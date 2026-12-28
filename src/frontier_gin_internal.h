@@ -39,12 +39,21 @@ typedef bool (*ContainerVisit)(TupleTableSlot *slot, void *context);
 void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
                          const lp_id *scope, int nscope, double *contrast);
 
+void lp_pg_gin_read_entries(Relation index,int column,const lp_id *ids,size_t count,int endpoint);
+
+enum { PATH_MEMBER, PATH_FIRST, PATH_LAST };
+
+static inline Datum lp_pg_gin_path_key(const lp_id *id, uint8 role)
+{
+    uint8 bytes[1+sizeof(lp_id)];
+    bytes[0] = role;
+    memcpy(bytes+1, id->b, sizeof(lp_id));
+    return PointerGetDatum(bytes_datum(bytes, sizeof bytes));
+}
+
 static inline Datum lp_pg_gin_path_member_key(const lp_id *id)
 {
-    uint8 bytes[17];
-    bytes[0] = 0;
-    memcpy(bytes + 1, id->b, 16);
-    return PointerGetDatum(bytes_datum(bytes, sizeof bytes));
+    return lp_pg_gin_path_key(id,PATH_MEMBER);
 }
 
 Relation lp_pg_gin_container_index(Relation table, AttrNumber path, Oid array_type,
