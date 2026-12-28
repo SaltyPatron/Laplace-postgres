@@ -323,54 +323,54 @@ static int cmp_standing_row_matches_desc(const void *a, const void *b)
     return memcmp(x->claim.b, y->claim.b, sizeof(lp_id));
 }
 
-/* Match ordering is partial. A page can't close until the next visible
- * match count is strictly lower, across all partitions. Resolve every
- * equal-count claim by confidence and ID, even across memory windows.
- * If the ordered walk has already cost as many rows as the qualified
- * set, finish unresolved bands via their remaining primary keys. */
-static uint32 lb_match_bands(StandingMerge *merge,LbQualified *q,int64 minimum,
-                             uint32 remaining,StandingRowVec *rows,size_t need)
+/* The standing index orders by confidence, then matches, then claim.
+ * Within one match count this is exactly the requested tie order. After
+ * seeing a page of visible eligible rows, an unread claim can only enter
+ * by beating the last retained match count. Seek that strictly stronger
+ * range on the second index column. Bands with different thresholds
+ * separate, and all partitions participate in every ordered merge. */
+static void lb_match_bands(StandingMerge *merge,LbQualified *q,int64 minimum,
+                           uint32 pending,StandingRowVec *rows,size_t need)
 {
-    if (!remaining) return 0;
-    size_t scanned=0, total=lp_idmap_count(q->claims);
-    size_t window=Min(frontier_window_ids(),Max((size_t)1,
-        (size_t)work_mem*1024/sizeof(StandingRow)));
-    lp_pg_ro_matches_merge_open(merge,minimum);
-    while (remaining && scanned<total) {
+    int64 floor[lengthof(governed_bands)];
+    for (size_t i=0;i<lengthof(floor);i++) floor[i]=minimum;
+    while (pending) {
+        CHECK_FOR_INTERRUPTS();
+        int64 lower=floor[pg_rightmost_one_pos32(pending)];
+        uint32 group=0;
+        size_t added[lengthof(floor)]={0};
+        for (uint32 r=pending;r;r&=r-1) {
+            int bi=pg_rightmost_one_pos32(r);
+            if (floor[bi]==lower) group|=1u<<bi;
+        }
+        pending &= ~group;
+        uint32 remaining=group;
+        lp_pg_ro_band_merge_open(merge,lower,q->claims,&remaining);
         StandingRow sr;
-        if (!lp_pg_ro_standing_merge_next(merge,&sr)) {
-            remaining=0;
-            break;
-        }
-        scanned++;
-        uint32 *member=lp_idmap_lookup(q->claims,&sr.claim);
-        for (uint32 pending=remaining;pending;pending&=pending-1) {
-            int bi=pg_rightmost_one_pos32(pending);
-            uint32 bit=1u<<bi;
-            StandingRowVec *v=&rows[bi];
-            if (v->n>=need && sr.matches<v->v[need-1].matches) {
-                remaining &= ~bit;
-                continue;
-            }
-            if (!member || !(*member & bit)) continue;
-            *member &= ~bit;
-            lp_push(v,sr);
-            if (v->n>=need && v->n-need>=window) {
-                lp_sort(v->v,v->n,sizeof(StandingRow),cmp_standing_row_matches_desc);
-                v->n=need;
+        while (remaining && lp_pg_ro_standing_merge_next(merge,&sr)) {
+            uint32 *member=lp_idmap_lookup(q->claims,&sr.claim);
+            if (!member) ereport(ERROR,(errmsg("Unqualified claim in band merge")));
+            for (uint32 r=*member & remaining;r;r&=r-1) {
+                int bi=pg_rightmost_one_pos32(r);
+                uint32 bit=1u<<bi;
+                lp_push(&rows[bi],sr);
+                *member &= ~bit;
+                if (++added[bi]==need) remaining &= ~bit;
             }
         }
+        lp_pg_ro_standing_merge_close(merge);
+        for (uint32 r=group;r;r&=r-1) {
+            int bi=pg_rightmost_one_pos32(r);
+            StandingRowVec *v=rows+bi;
+            if (v->n>1) lp_sort(v->v,v->n,sizeof(StandingRow),cmp_standing_row_matches_desc);
+            v->n=Min(v->n,need);
+            elog(DEBUG1,"Laplace match band %d: minimum " INT64_FORMAT ", new %zu, retained %zu",
+                 bi,lower,added[bi],v->n);
+            if (added[bi]<need || v->v[need-1].matches==PG_INT64_MAX) continue;
+            floor[bi]=v->v[need-1].matches+1;
+            pending |= 1u<<bi;
+        }
     }
-    lp_pg_ro_standing_merge_close(merge);
-    /* A boundary tie may end in the last partial window. */
-    for (size_t i=0;i<lengthof(governed_bands);i++) {
-        if (rows[i].n<=need) continue;
-        lp_sort(rows[i].v,rows[i].n,sizeof(StandingRow),cmp_standing_row_matches_desc);
-        rows[i].n=need;
-    }
-    elog(DEBUG1,"Laplace match bands: %zu qualified, %zu ordered, remaining mask %u",
-         total,scanned,remaining);
-    return remaining;
 }
 
 PG_FUNCTION_INFO_V1(laplace_leaderboard);
@@ -560,9 +560,8 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
                 n_bands,pred_to_mask,q.tier,min_matches,sort_by_matches,need);
             lb_collect_bands(&q,frontier);
             size_t total = lp_idmap_count(q.claims), window = frontier_window_ids();
-            /* A complete standing prefix closes directly. A match-count
-             * prefix must also resolve every tie at its lower boundary. */
-            if (q.populated && need<total && (sort_by_matches || (min_matches>=1 && total>window))) {
+            /* Small sets use the covering primary key directly. */
+            if (q.populated && min_matches>=1 && need<total && (sort_by_matches || total>window)) {
                 /* A sparse band must never hold the ranked cursor open
                  * after every other page is full. Intersect all its IDs
                  * with the primary key, including absent/low-match rows. */
@@ -572,7 +571,7 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
                         direct |= q.populated & (1u<<bi);
                 uint32 remaining=q.populated & ~direct;
                 if (sort_by_matches) {
-                    direct |= lb_match_bands(&merge,&q,min_matches,remaining,band_rows,need);
+                    lb_match_bands(&merge,&q,min_matches,remaining,band_rows,need);
                 } else {
                     if (remaining) lp_pg_ro_band_merge_open(&merge,min_matches,q.claims,&remaining);
                     StandingRow sr;
@@ -588,7 +587,7 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
                     lp_pg_ro_standing_merge_close(&merge);
                 }
                 if (!direct) total=0;
-                else if (sort_by_matches || direct!=q.populated) {
+                else if (direct!=q.populated) {
                     lp_idmap *subset=lp_idmap_sized(sizeof(uint32));
                     for (size_t j=0;j<total;j++) {
                         CHECK_FOR_INTERRUPTS();
