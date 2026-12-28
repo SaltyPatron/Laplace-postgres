@@ -36,7 +36,7 @@ typedef struct {
 } RelationParts;
 typedef struct {
     lp_idmap *nodes, *projections, *standing, *counts, *retired, *expanded;
-    lp_idmap *assignments, *sources, *scoped, *branch_tiers;
+    lp_idmap *assignments, *sources, *scoped, *branch_tiers, *source_claims;
     size_t testimony_bound, projected_budget;
     size_t next_comparison;
     PgRoutes *properties;
@@ -384,9 +384,9 @@ static void parents(const PgHolderHit *hit,void *ctx)
 typedef struct {
     Graph *g;
     int index;
-    lp_idmap *next, *visited, *claims, *roots, *predicates, *fallback;
+    lp_idmap *next, *visited, *claims, *roots, *predicates, *fallback, *membership;
     const lp_id *root;
-    size_t offset, window, slots, verified, exclusive, all_slots;
+    size_t offset, window, slots, verified, exclusive, all_slots, compared;
     bool spare, collection_children;
     bool done;
 } Seek;
@@ -414,27 +414,44 @@ static void verify_candidates(Seek *s)
     const lp_id *ids=lp_idmap_keys(s->claims)+s->offset;
     size_t count=lp_idmap_count(s->claims)-s->offset;
     if (!count) return;
-    PgAttrRows rows={0};
-    lp_pg_read_attestation_pk(ids,(int)count,s->roots,&rows,NULL);
     lp_idmap *verified=lp_idmap_new();
-    for (size_t k=0;k<rows.n;k++) lp_idmap_put(verified,&rows.v[k].claim,NULL);
-    lp_vec_free(&rows);
+    /* Compare scattered claim probes with the witness's actual heap-page
+     * runs, without fetching any pages during the estimate. Only a complete
+     * MVCC-visible set may replace the composite-key join. The set serves
+     * this one witness and is never itself an admission order. */
+    if (!s->membership && count>s->compared && g->projected_budget) {
+        s->compared=count;
+        size_t bound=lp_pg_testimony_bound(s->root,1,g->projected_budget,count);
+        if (bound!=SIZE_MAX) {
+            s->membership=lp_idmap_new();
+            lp_pg_testimony_claims(s->root,1,s->membership,NULL);
+            elog(DEBUG1,"graph testimony witness_set=%zu page_budget=%zu prior_probes=%zu",
+                 lp_idmap_count(s->membership),count,s->offset);
+        }
+    }
+    if (s->membership) {
+        for (size_t k=0;k<count;k++)
+            if (lp_idmap_find(s->membership,ids+k)>=0) lp_idmap_put(verified,ids+k,NULL);
+    } else {
+        PgAttrRows rows={0};
+        lp_pg_read_attestation_pk(ids,(int)count,s->roots,&rows,NULL);
+        for (size_t k=0;k<rows.n;k++) lp_idmap_put(verified,&rows.v[k].claim,NULL);
+        lp_vec_free(&rows);
+    }
     size_t n=lp_idmap_count(verified);
     s->verified+=n;
     Graph batch={.projections=lp_idmap_sized(sizeof(RelationParts)),.claim_bit=g->claim_bit};
-    if (n) lp_pg_lookup_paths(lp_idmap_keys(verified),n,true,branch_tuple,&batch);
-    int16 *tiers=NULL;
-    if (g->has_min_tier || g->has_max_tier) {
-        tiers=palloc_array(int16,count);
-        graph_tiers(g,ids,count,tiers);
-    }
+    if (n) lp_pg_lookup_paths_until(lp_idmap_keys(verified),n,true,branch_tuple,&batch,NULL,g->branch_tiers);
     static const lp_id bin_key={{0}};
     for (size_t k=0;k<count && !s->done;k++) {
         const lp_id *cid=ids+k;
         if (lp_idmap_find(verified,cid)<0) continue;
         if (lp_idmap_find(g->nodes,cid)>=0) continue;
-        if (tiers && (tiers[k]<0 || (g->has_min_tier && tiers[k]<g->min_tier) ||
-                      (g->has_max_tier && tiers[k]>g->max_tier))) continue;
+        if (g->has_min_tier || g->has_max_tier) {
+            const int16 *tier=lp_idmap_lookup(g->branch_tiers,cid);
+            if (!tier || *tier<0 || (g->has_min_tier && *tier<g->min_tier) ||
+                (g->has_max_tier && *tier>g->max_tier)) continue;
+        }
         const RelationParts *p=lp_idmap_lookup(batch.projections,cid);
         bool first=false;
         if (p) lp_idmap_put(s->predicates,p->binary ? &bin_key : &p->predicate,&first);
@@ -450,7 +467,6 @@ static void verify_candidates(Seek *s)
         s->done=s->exclusive>s->slots || (s->exclusive==s->slots && s->spare) ||
                 (g->next[s->index].lane[TESTIMONY] && lp_idmap_count(g->next[s->index].lane[TESTIMONY])>s->all_slots);
     }
-    if (tiers) pfree(tiers);
     lp_idmap_free(batch.projections);
     lp_idmap_free(verified);
     s->offset+=count;
@@ -499,6 +515,8 @@ static void seek_witness(const lp_id *id,const lp_id *lineage,double trust,void 
     (void)lineage; (void)trust;
     if (i<0 || g->next[i].step.provenance) return;
     g->next[i].witness=true;
+    lp_idmap_free(g->source_claims);
+    g->source_claims=NULL;
     lp_idmap_put(g->sources,id,NULL);
     g->testimony_bound=SIZE_MAX;
     g->next_comparison=BLCKSZ/sizeof(ItemPointerData);
@@ -543,6 +561,16 @@ static void seek_testimony(Graph *g,int i)
     lp_idmap_free(s.visited);
     lp_idmap_free(s.claims);
     lp_idmap_free(s.roots);
+    /* This membership set is exact only for its own source. Reuse it
+     * while the active scope is identical, never for a wider scope. */
+    if (s.membership && lp_idmap_count(g->sources)==1 && lp_idmap_find(g->sources,id)>=0) {
+        lp_idmap_free(g->source_claims);
+        g->source_claims=s.membership;
+        s.membership=NULL;
+        g->testimony_bound=lp_idmap_count(g->source_claims);
+        g->next_comparison=SIZE_MAX;
+    }
+    lp_idmap_free(s.membership);
     lp_idmap_free(s.predicates);
     lp_idmap_free(s.fallback);
 }
@@ -645,6 +673,7 @@ static void missing_standings(Graph *g,lp_idmap *claims)
 
 typedef struct {
     lp_idmap *wanted, *candidates;
+    size_t projected;
     AttrNumber entity, path, mask;
     lp_mask256 bits;
     bool both;
@@ -661,7 +690,7 @@ static bool continue_endpoint_join(WitnessJoin *j)
     if (size>=g->next_comparison) {
         size_t budget=Min(g->projected_budget,size*2);
         g->testimony_bound=lp_pg_testimony_bound(lp_idmap_keys(g->sources),
-                                                 lp_idmap_count(g->sources),budget);
+                                                 lp_idmap_count(g->sources),budget,SIZE_MAX);
         g->next_comparison=(budget==g->projected_budget || g->testimony_bound!=SIZE_MAX)
                            ? SIZE_MAX : budget+1;
     }
@@ -684,7 +713,13 @@ static bool witness_candidate(TupleTableSlot *slot,void *ctx)
         if (j->both ? a && b : a || b) {
             Datum id=slot_getattr(slot,j->entity,&missing);
             if (missing) ereport(ERROR,(errmsg("null claim identity in graph witness join")));
-            lp_idmap_put(j->candidates,(const lp_id *)DatumGetPointer(id),NULL);
+            const lp_id *claim=(const lp_id *)DatumGetPointer(id);
+            bool fresh;
+            lp_idmap_put(j->candidates,claim,&fresh);
+            if (fresh && j->graph->source_claims && lp_idmap_find(j->graph->source_claims,claim)>=0) {
+                project_tuple(j->graph,claim,geo.p,lp_pg_phys_mask_w0(mask));
+                j->projected++;
+            }
         }
     }
     geo_free(&geo);
@@ -729,11 +764,15 @@ static void witness_edges(Graph *g,bool induced)
             /* Complete witness-side projection also covers future endpoint
              * batches and the induced read. Newly discovered witnesses
              * start their own join. Account for retained projection memory. */
-            lp_pg_testimony_claims(lp_idmap_keys(g->sources),lp_idmap_count(g->sources),observed,NULL);
+            if (g->source_claims) {
+                lp_idmap_free(observed);
+                observed=g->source_claims;
+                g->source_claims=NULL;
+            } else lp_pg_testimony_claims(lp_idmap_keys(g->sources),lp_idmap_count(g->sources),observed,NULL);
             g->projected_budget-=Min(g->projected_budget,lp_idmap_count(observed));
             lp_idmap_free(g->sources);
             g->sources=lp_idmap_new();
-        } else {
+        } else if (!g->source_claims) {
             PgAttrRows rows={0};
             if (lp_idmap_count(wanted))
                 lp_pg_read_attestation_pk(lp_idmap_keys(wanted),(int)lp_idmap_count(wanted),g->sources,&rows,NULL);
@@ -743,8 +782,8 @@ static void witness_edges(Graph *g,bool induced)
         if (lp_idmap_count(observed))
             lp_pg_lookup_paths(lp_idmap_keys(observed),lp_idmap_count(observed),true,branch_tuple,g);
         elog(DEBUG1,"graph scoped endpoints=%d candidates=%zu witnessed=%zu plan=%s",count,
-             lp_idmap_count(wanted),lp_idmap_count(observed),
-             lp_idmap_count(wanted)>=g->testimony_bound?"witness":"endpoint");
+             lp_idmap_count(wanted),g->source_claims?join.projected:lp_idmap_count(observed),
+             g->source_claims?"membership":lp_idmap_count(wanted)>=g->testimony_bound?"witness":"endpoint");
         lp_idmap_free(wanted);
         lp_idmap_free(observed);
     }
@@ -1284,6 +1323,7 @@ Datum laplace_graph_walk(PG_FUNCTION_ARGS)
     induced(&g);
     lp_pg_routes_free(g.properties);
     lp_idmap_free(g.branch_tiers);
+    lp_idmap_free(g.source_claims);
     lp_idmap_free(g.sources);lp_idmap_free(g.scoped);
     lp_idmap_free(g.retired);
     lp_idmap_free(g.expanded);
