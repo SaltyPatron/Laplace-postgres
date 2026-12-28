@@ -354,7 +354,11 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
         /* A multi-window union must not reacquire the same qualifying
          * postings per window. Intersect complete TID sets once per tier.
          * A single window passes all conjuncts in one multicolumn scan. */
-        bool separate=nkeys>1 && (intersect || (chunked_or && unique>window));
+        /* For endpoint-only unions a standalone mask can visit every
+         * claim in the partition. Let GIN skip unrelated mask postings
+         * inside each endpoint scan and union only qualifying TIDs. */
+        bool masked_endpoints=endpoint && mask_keys && !required_keys;
+        bool separate=nkeys>1 && !masked_endpoints && (intersect || (chunked_or && unique>window));
         int scan_keys=separate ? 1 : nkeys;
         IndexScanDesc scan=index_beginscan_bitmap(index,snapshot,NULL,scan_keys);
         StrategyNumber end_strat=endpoint==1?LP_PG_GIN_FIRST_ANY:endpoint==2?LP_PG_GIN_LAST_ANY:LP_PG_GIN_BOTH_ANY;

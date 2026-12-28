@@ -32,11 +32,13 @@ typedef struct {
 } Neighbors;
 typedef struct {
     lp_id subject, predicate, object;
-    bool binary;
+    bool binary, local_out, local_in;
 } RelationParts;
 typedef struct {
     lp_idmap *nodes, *projections, *standing, *counts, *retired, *expanded;
     lp_idmap *assignments, *sources, *scoped, *branch_tiers;
+    size_t testimony_bound, projected_budget;
+    size_t next_comparison;
     PgRoutes *properties;
     lp_id *front;
     int n, fan, limit;
@@ -103,15 +105,40 @@ static int front_index(Graph *g, const lp_id *id)
     return i >= 0 && i < g->n ? i : -1;
 }
 
-static void project_tuple(Graph *g, const lp_id *id, lp_path path)
+/* Direct hits, projected testimony and structural tuples must retain the
+ * same directional property policy. Resolve typed predicate heads in
+ * batches after collecting each frontier. */
+static bool relation_parts(Graph *g,lp_path path,lp_mask mask,RelationParts *parts)
 {
-    uint64 len = lp_path_len(path);
-    if (len != 2 && len != 3) return;
-    RelationParts *p = lp_idmap_get(g->projections, id, NULL);
-    p->subject = lp_path_id(path, 0);
-    p->object = lp_path_id(path, path.n - 1);
-    p->binary = len == 2;
-    if (len == 3) p->predicate = lp_path_id(path, lp_path_run(path,0) > 1 ? 0 : 1);
+    lp_claim_parts c;
+    if (!lp_claim_decode(path,&c) || c.arity>3) return false;
+    *parts=(RelationParts){.subject=c.subj,.predicate=c.rel,.object=c.obj,.binary=!c.has_relation};
+    if (g->properties) {
+        parts->local_out=lp_pg_local_step(g->properties,&c,mask,path,true);
+        parts->local_in=lp_pg_local_step(g->properties,&c,mask,path,false);
+    }
+    return true;
+}
+
+static void project_tuple(Graph *g,const lp_id *id,lp_path path,lp_mask mask)
+{
+    RelationParts parts;
+    if (relation_parts(g,path,mask,&parts))
+        *(RelationParts *)lp_idmap_get(g->projections,id,NULL)=parts;
+}
+
+static bool local_route(Graph *g,const RelationParts *p,bool outbound)
+{
+    return (outbound ? p->local_out : p->local_in) ||
+           (!p->binary && lp_pg_internal_head(g->properties,&p->predicate));
+}
+
+/* An independently witnessed relational route to an assigned value still
+ * allows expansion. A duplicate offer must not cancel that route. */
+static void peer_route(Graph *g,const lp_id *peer,bool local)
+{
+    bool *linked=lp_idmap_get(g->assignments,peer,NULL);
+    if (!local) *linked=true;
 }
 
 typedef struct { size_t index; int16 tier; } Branch;
@@ -157,7 +184,7 @@ static bool semantic_walk(const Graph *g)
 static void branch_tuple(const lp_id *id,Datum path,Datum mask,void *ctx)
 {
     Graph *g=ctx;
-    if (lp_pg_phys_mask_w0(mask)&g->claim_bit) project_tuple(g,id,geo_of(path).p);
+    if (lp_pg_phys_mask_w0(mask)&g->claim_bit) project_tuple(g,id,geo_of(path).p,lp_pg_phys_mask_w0(mask));
 }
 
 /* Rank the complete set of marked records. Unmarked details retain their
@@ -229,7 +256,7 @@ static void children(const lp_id *id, Datum path, Datum mask, void *ctx)
     Geo geo = geo_of(path);
     Neighbors *n=g->next+i;
     bool claim=(lp_pg_phys_mask_w0(mask) & g->claim_bit)!=0;
-    if (claim) project_tuple(g,id,geo.p);
+    if (claim) project_tuple(g,id,geo.p,lp_pg_phys_mask_w0(mask));
     size_t width=geo.p.n;
     bool sem = semantic_walk(g);
     /* Storage buckets retain detail priority, including the last member. */
@@ -286,7 +313,7 @@ static void parents(const PgHolderHit *hit,void *ctx)
             /* Claims are discovered directly via lp_pg_claims_each_direct (GF_CONSENSUS);
              * never add reified [subject · relation · object] tuple hubs into UP. */
             if ((g->family_mask & GF_CONSENSUS) && g->min_witnesses == 0)
-                project_tuple(g,&hit->entity,p);
+                project_tuple(g,&hit->entity,p,hit->form.w[0]);
             return;
         }
         if (semantic_walk(g)) {
@@ -419,6 +446,8 @@ static void seek_witness(const lp_id *id,const lp_id *lineage,double trust,void 
     if (i<0 || g->next[i].step.provenance) return;
     g->next[i].witness=true;
     lp_idmap_put(g->sources,id,NULL);
+    g->testimony_bound=SIZE_MAX;
+    g->next_comparison=BLCKSZ/sizeof(ItemPointerData);
     /* Previous endpoint scans did not include this source. Recheck the
      * corresponding induced pairs under the enlarged witness set. */
     if (lp_idmap_count(g->scoped)) {
@@ -469,7 +498,6 @@ typedef struct {
     lp_id claim;
     lp_id peer;
     RelationParts parts;
-    bool assignment;
     double confidence;
     int64 matches;
     PgStandingEntry standing;
@@ -491,27 +519,23 @@ static void claim_peer_hit(const PgClaimHit *hit, void *context)
     int i = pc->map[k];
     if (i < 0 || i >= pc->g->n) return;
     lp_path p = geo_of(hit->path).p;
-    lp_claim_parts claim;
-    if (!lp_claim_decode(p, &claim) || claim.arity > 3) return;
-    lp_id subject = claim.subj, object = claim.obj;
+    RelationParts parts;
+    if (!relation_parts(pc->g,p,hit->mask,&parts)) return;
+    lp_id subject = parts.subject, object = parts.object;
     const lp_id *anchor = &pc->g->front[i];
     lp_id peer;
     if (lp_id_eq(&subject, anchor) && !lp_id_eq(&object, anchor)) peer = object;
     else if (lp_id_eq(&object, anchor) && !lp_id_eq(&subject, anchor)) peer = subject;
     else {
         if ((pc->g->family_mask & GF_PATH) && !pc->g->min_witnesses)
-            project_tuple(pc->g,&hit->entity,p);
+            *(RelationParts *)lp_idmap_get(pc->g->projections,&hit->entity,NULL)=parts;
         return;
     }
     PeerHit *ph = lp_vec_add(&pc->hits);
     ph->front_idx = i;
     ph->claim = hit->entity;
     ph->peer = peer;
-    ph->parts.subject = subject;
-    ph->parts.object = object;
-    ph->parts.binary = !claim.has_relation;
-    ph->assignment = lp_pg_local_step(pc->g->properties, &claim, hit->mask, p, lp_id_eq(&subject, anchor));
-    ph->parts.predicate = claim.rel;
+    ph->parts = parts;
     lp_rating r = { hit->rating, hit->deviation, hit->volatility };
     ph->confidence = lp_confidence(&r, 2.0);
     ph->matches = hit->matches;
@@ -570,7 +594,25 @@ typedef struct {
     AttrNumber entity, path, mask;
     lp_mask256 bits;
     bool both;
+    Graph *graph;
 } WitnessJoin;
+
+/* Compare costs only as a new endpoint union grows. Testing the entire
+ * testimony index for every tiny endpoint set is itself a large scan.
+ * Failed estimates can be reused across frontiers under this snapshot. */
+static bool continue_endpoint_join(WitnessJoin *j)
+{
+    Graph *g=j->graph;
+    size_t size=lp_idmap_count(j->candidates);
+    if (size>=g->next_comparison) {
+        size_t budget=Min(g->projected_budget,size*2);
+        g->testimony_bound=lp_pg_testimony_bound(lp_idmap_keys(g->sources),
+                                                 lp_idmap_count(g->sources),budget);
+        g->next_comparison=(budget==g->projected_budget || g->testimony_bound!=SIZE_MAX)
+                           ? SIZE_MAX : budget+1;
+    }
+    return size<g->testimony_bound;
+}
 
 static bool witness_candidate(TupleTableSlot *slot,void *ctx)
 {
@@ -592,7 +634,7 @@ static bool witness_candidate(TupleTableSlot *slot,void *ctx)
         }
     }
     geo_free(&geo);
-    return true;
+    return continue_endpoint_join(j);
 }
 
 /* Project only witnessed claims incident to an endpoint we need. The
@@ -619,19 +661,36 @@ static void witness_edges(Graph *g,bool induced)
                          .entity=get_attnum(target,"entity"),.path=get_attnum(target,"path"),
                          .mask=get_attnum(target,"mask"),.bits=lp_pg_gin_low_mask(g->claim_bit)};
         for (int k=0;k<count;k++) lp_idmap_put(join.wanted,rest+k,NULL);
+        /* Compare actual endpoint candidates with an index-only upper
+         * bound for the other side. A tiny witness on a common glyph can
+         * be exhausted long before its endpoint bitmap. Use the same
+         * snapshot for both sides. Never retain a prefix as evidence. */
+        join.graph=g;
         lp_pg_gin_scan_container_rows(paths,column,join.wanted,3,NULL,false,
                                       induced ? 1 : 3,induced ? join.wanted : NULL,
                                       join.bits,false,0,-1,-1,witness_candidate,&join);
         table_close(paths,NoLock);
         lp_idmap_free(join.wanted);
-        PgAttrRows rows={0};
-        if (lp_idmap_count(wanted))
-            lp_pg_read_attestation_pk(lp_idmap_keys(wanted),(int)lp_idmap_count(wanted),g->sources,&rows,NULL);
-        for(size_t k=0;k<rows.n;k++) lp_idmap_put(observed,&rows.v[k].claim,NULL);
-        lp_vec_free(&rows);
+        if (lp_idmap_count(wanted)>=g->testimony_bound) {
+            /* Complete witness-side projection also covers future endpoint
+             * batches and the induced read. Newly discovered witnesses
+             * start their own join. Account for retained projection memory. */
+            lp_pg_testimony_claims(lp_idmap_keys(g->sources),lp_idmap_count(g->sources),observed,NULL);
+            g->projected_budget-=Min(g->projected_budget,lp_idmap_count(observed));
+            lp_idmap_free(g->sources);
+            g->sources=lp_idmap_new();
+        } else {
+            PgAttrRows rows={0};
+            if (lp_idmap_count(wanted))
+                lp_pg_read_attestation_pk(lp_idmap_keys(wanted),(int)lp_idmap_count(wanted),g->sources,&rows,NULL);
+            for(size_t k=0;k<rows.n;k++) lp_idmap_put(observed,&rows.v[k].claim,NULL);
+            lp_vec_free(&rows);
+        }
         if (lp_idmap_count(observed))
             lp_pg_lookup_paths(lp_idmap_keys(observed),lp_idmap_count(observed),true,branch_tuple,g);
-        elog(DEBUG1,"graph scoped endpoints=%d candidates=%zu witnessed=%zu",count,lp_idmap_count(wanted),lp_idmap_count(observed));
+        elog(DEBUG1,"graph scoped endpoints=%d candidates=%zu witnessed=%zu plan=%s",count,
+             lp_idmap_count(wanted),lp_idmap_count(observed),
+             lp_idmap_count(wanted)>=g->testimony_bound?"witness":"endpoint");
         lp_idmap_free(wanted);
         lp_idmap_free(observed);
     }
@@ -674,6 +733,19 @@ static void discover(Graph *g)
                                  NULL, 0, 3, NULL, 0, 0, NULL, 0,
                                  claim_peer_hit, &pc);
         for(int k=0;k<n_up;k++)lp_idmap_put(g->expanded,&up_ids[k],NULL);
+        if (pc.hits.n && message_level_is_interesting(DEBUG1)) {
+            size_t *by_front=palloc0_array(size_t,g->n);
+            size_t largest=0;
+            int item=0;
+            for (size_t k=0;k<pc.hits.n;k++) {
+                int pos=pc.hits.v[k].front_idx;
+                if (++by_front[pos]>largest) { largest=by_front[pos]; item=pos; }
+            }
+            char hex[33];
+            lp_id_hex(g->front+item,hex);
+            elog(DEBUG1,"graph direct peers=%zu largest=%zu anchor=%s",pc.hits.n,largest,hex);
+            pfree(by_front);
+        }
         if (pc.hits.n > 1)
             lp_sort(pc.hits.v, pc.hits.n, sizeof(PeerHit), peer_hit_order);
         lp_idmap *wit_counts = NULL;
@@ -702,15 +774,13 @@ static void discover(Graph *g)
         lp_pg_routes_resolve(g->properties);
         for (size_t k = 0; k < pc.hits.n; k++) {
             PeerHit *ph = &pc.hits.v[k];
-            if (!ph->parts.binary && lp_pg_internal_head(g->properties,&ph->parts.predicate))
-                ph->assignment=true;
             if (g->min_witnesses > 0) {
                 const int64 *wc = wit_counts ? lp_idmap_lookup(wit_counts, &ph->claim) : NULL;
                 if (!wc || *wc < g->min_witnesses) continue;
             }
             *(RelationParts *)lp_idmap_get(g->projections, &ph->claim, NULL) = ph->parts;
             *(PgStandingEntry *)lp_idmap_get(g->standing, &ph->claim, NULL) = ph->standing;
-            if (ph->assignment) *(bool *)lp_idmap_get(g->assignments,&ph->peer,NULL) = false;
+            peer_route(g,&ph->peer,local_route(g,&ph->parts,lp_id_eq(&ph->peer,&ph->parts.object)));
             eligible[k] = true;
         }
         if (pc.hits.n > 0) {
@@ -720,12 +790,6 @@ static void discover(Graph *g)
                 for (size_t k = 0; k < pc.hits.n; k++) {
                     if (!eligible[k]) continue;
                     const PeerHit *ph = &pc.hits.v[k];
-                    /* Preserve a genuinely relational route to a value that
-                     * is also assigned as a property by a different claim. */
-                    if(!ph->assignment){
-                        bool *linked=lp_idmap_lookup(g->assignments,&ph->peer);
-                        if(linked)*linked=true;
-                    }
                     if (round < 3) {
                         if (!pred_seen[ph->front_idx])
                             pred_seen[ph->front_idx] = lp_idmap_sized(sizeof(int));
@@ -763,6 +827,7 @@ static void discover(Graph *g)
         lp_vec_free(&a);
     }
     if ((g->family_mask & GF_CONSENSUS) && g->min_witnesses == 0 && lp_idmap_count(g->projections) > 0) {
+        lp_pg_routes_resolve(g->properties);
         missing_standings(g,g->projections);
         /* A bitmap is visited by heap location and its partition order is
          * adaptive. Rank projected claims by the same evidence and identity
@@ -778,10 +843,12 @@ static void discover(Graph *g)
             lp_rating rating={st->rating,st->deviation,st->volatility};
             double confidence=lp_confidence(&rating,2.0);
             if (i>=0) {
+                peer_route(g,&p->object,local_route(g,p,true));
                 PeerHit *hit=lp_vec_add(&projected);
                 *hit=(PeerHit){.claim=*id,.peer=p->object,.front_idx=i,.confidence=confidence,.matches=st->matches};
             }
             if (j>=0) {
+                peer_route(g,&p->subject,local_route(g,p,false));
                 PeerHit *hit=lp_vec_add(&projected);
                 *hit=(PeerHit){.claim=*id,.peer=p->subject,.front_idx=j,.confidence=confidence,.matches=st->matches};
             }
@@ -864,14 +931,20 @@ static bool advance(Graph *g, Neighbors *n, int hop, int descents)
                 if (n->used >= g->fan || lp_idmap_count(g->nodes) >= (size_t)g->limit) { g->partial = true; return false; }
                 /* Keep a mask-confirmed property and its edge. The reverse
                  * set of all bearers does not follow from that assignment. */
-                const bool *linked=lane==PEER ? lp_idmap_lookup(g->assignments,id) : NULL;
+                const bool *linked=lp_idmap_lookup(g->assignments,id);
+                bool terminal=lane==PEER && linked && !*linked;
+                if (lane==DOWN && g->properties && (!linked || !*linked)) {
+                    const RelationParts *p=lp_idmap_lookup(g->projections,g->front+(n-g->next));
+                    if (p && lp_id_eq(&p->object,id) && !lp_id_eq(&p->subject,id))
+                        terminal=local_route(g,p,true);
+                }
                 /* An inverse testimony supplies provenance. Enumerating
                  * the entire source would join unrelated claims through
                  * a common witness. Explicit witness roots and dedicated
                  * testimony walks still enumerate the verified record DAG. */
                 bool provenance=lane==TESTIMONY && !n->witness && (g->family_mask & GF_CONSENSUS);
                 *(Step *)lp_idmap_get(g->nodes, id, NULL) = (Step){
-                    .hop = hop, .descents = descents+(linked && !*linked),
+                    .hop = hop, .descents = descents+terminal,
                     .collection = n->witness && lane == DOWN, .provenance = provenance
                 };
                 n->used++;
@@ -905,7 +978,10 @@ static void walk(Graph *g,int hops)
         int end=(int)lp_idmap_count(g->nodes);
         if (end==start) break;
         g->n=end-start;
-        g->front=(lp_id *)lp_idmap_keys(g->nodes)+start;
+        /* Admission can relocate nodes. Keep the current parents stable
+         * while consulting the claim that owns a DOWN occurrence. */
+        g->front=palloc_array(lp_id,g->n);
+        memcpy(g->front,lp_idmap_keys(g->nodes)+start,g->n*sizeof(lp_id));
         g->next=palloc0_array(Neighbors,g->n);
         int16 *tiers=palloc_array(int16,g->n);
         lp_pg_lookup_entity_tiers(g->front,g->n,tiers);
@@ -940,7 +1016,7 @@ static void walk(Graph *g,int hops)
         for (int i=0; i<g->n; i++)
             for (int j=0; j<LANES; j++) lp_idmap_free(g->next[i].lane[j]);
         lp_idmap_free(g->assignments);
-        pfree(order);pfree(g->next);
+        pfree(order);pfree(g->next);pfree(g->front);
         if (g->partial && lp_idmap_count(g->nodes)>=(size_t)g->limit) break;
         start=end;
     }
@@ -980,7 +1056,7 @@ static void placements(const lp_id *id,Datum path,Datum mask,void *ctx)
 {
     Graph *g=ctx;
     Geo geo=geo_of(path);
-    if (lp_pg_phys_mask_w0(mask)&g->claim_bit) project_tuple(g,id,geo.p);
+    if (lp_pg_phys_mask_w0(mask)&g->claim_bit) project_tuple(g,id,geo.p,lp_pg_phys_mask_w0(mask));
     for (size_t k=0;k<geo.p.n;k++) {
         lp_id child=lp_path_id(geo.p,k);
         emit(g,id,&child,"path",k+1,lp_path_run(geo.p,k),lp_path_said(geo.p,k),NULL,NULL);
@@ -994,7 +1070,7 @@ static int pair_order(const void *a,const void *b)
 }
 static void induced_claim(const PgClaimHit *hit,void *context)
 {
-    project_tuple(context,&hit->entity,geo_of(hit->path).p);
+    project_tuple(context,&hit->entity,geo_of(hit->path).p,hit->mask);
 }
 
 static void induced(Graph *g)
@@ -1146,6 +1222,8 @@ Datum laplace_graph_walk(PG_FUNCTION_ARGS)
     *(Step *)lp_idmap_get(g.nodes,(const lp_id *)PG_GETARG_POINTER(0),NULL)=(Step){0};
     g.branch_tiers=lp_idmap_sized(sizeof(int16));
     g.sources=lp_idmap_new();g.scoped=lp_idmap_new();
+    g.projected_budget=Min((size_t)work_mem*1024/(sizeof(RelationParts)+sizeof(PresenceKey)+
+                            2*sizeof(lp_id)),MaxAllocSize/sizeof(PresenceKey));
     walk(&g,hops);
     induced(&g);
     lp_pg_routes_free(g.properties);

@@ -29,6 +29,7 @@
 
 typedef struct { uint64 epoch, held[2]; int head; } HolderKey;
 typedef struct { uint64 epoch[2], sent[2], nom_epoch[2], nominated[2]; int head, floor; } ClaimKey;
+size_t lp_pg_testimony_bound(const lp_id *scope,size_t count,size_t budget);
 bool lp_pg_scope_candidates(Relation paths,const lp_id *operands,int count,
                             const lp_id *scope,int nscope,PresenceKey **result,size_t *size);
 bool lp_pg_scope_subgraph(const lp_id *scope,int nscope,size_t budget,
