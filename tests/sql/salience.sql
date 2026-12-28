@@ -245,14 +245,19 @@ BEGIN
 
   -- The outcome is on the last child, outside the prompt. Its said field
   -- is zero. A predicate-only shortcut or a role-only check would lose it.
-  w_f := pg_temp.make_word('sallatemark');
-  claim_id := pg_temp.put_node(ARRAY[w_f, w_good, w_bad], ARRAY[1,1,(2::bigint << 33) | 1], c_mask);
-  INSERT INTO attestation(claim, witness, lineage, games, tokens, score, "position", trust)
-    VALUES (claim_id, w_tc, NULL, 1, 1, 1.0, 0, 0.90);
-  IF NOT EXISTS (
-    SELECT 1 FROM laplace_prompt_salience(ARRAY[w_f,w_f], NULL, ARRAY[w_good])
-    HAVING count(*) = 2 AND min(loss_contrast) > 0 AND min(loss_contrast) = max(loss_contrast)
-  ) THEN RAISE EXCEPTION 'predicate filtering lost an outcome on a different vertex'; END IF;
+  DECLARE
+    anchor blake3 := pg_temp.make_word('sallatemark');
+    predicate_id blake3 := pg_temp.make_word('sallaterel');
+    tail blake3 := pg_temp.make_word('sallatetail');
+  BEGIN
+    claim_id := pg_temp.put_node(ARRAY[anchor, predicate_id, tail], ARRAY[1,1,(2::bigint << 33) | 1], c_mask);
+    INSERT INTO attestation(claim, witness, lineage, games, tokens, score, "position", trust)
+      VALUES (claim_id, w_tc, NULL, 1, 1, 1.0, 0, 0.90);
+    IF NOT EXISTS (
+      SELECT 1 FROM laplace_prompt_salience(ARRAY[anchor,anchor], NULL, ARRAY[predicate_id])
+      HAVING count(*) = 2 AND min(loss_contrast) > 0 AND min(loss_contrast) = max(loss_contrast)
+    ) THEN RAISE EXCEPTION 'predicate filtering lost an outcome on a different vertex'; END IF;
+  END;
 
   SELECT loss_contrast INTO lc_iso FROM laplace_salience(ARRAY[w_fn_y, w_bad], ARRAY[w_empty]) WHERE id = w_bad;
   IF lc_iso <> 0.0 THEN
