@@ -410,9 +410,9 @@ Datum laplace_matchup_contrast(PG_FUNCTION_ARGS)
         lp_id id_mem = { { 0 } };
         lp_text_id(lp_pg_text_context(), "member", 6, &id_mem);
         ContrastCollect col = { id_mem, by_key, &items };
-        lp_pg_claims_each_direct(pair, 2, (int64)lim * 2, lp_pg_kind_mask(LP_KIND_CLAIM),
-                                 NULL, 0, 1, NULL, 0, 0, NULL, 0,
-                                 contrast_claim_hit, &col);
+        /* Shared (relation, object) pairs outrank one-sided pairs. Even
+         * a low-standing row on the other side can change the winner. */
+        lp_pg_claim_windows(pair,2,1,NULL,0,0,contrast_claim_hit,&col);
         if (items.n > 0) {
             if (items.n > 1)
                 lp_sort(items.v, items.n, sizeof(ContrastItem), cmp_contrast_item);

@@ -513,10 +513,15 @@ void lp_pg_ranked_edges(const lp_id *ids, int count, int64 prefix, const PgEdgeQ
     run_claims_query(&read,ids,count,NULL,0);
 }
 
-void lp_pg_claim_windows(const lp_id *ids,int count,lp_pg_claim_visit visit,void *ctx)
+void lp_pg_claim_windows(const lp_id *ids,int count,int16 endpoint,
+                         const lp_id *middle,int nmiddle,int64 arity,
+                         lp_pg_claim_visit visit,void *ctx)
 {
-    if(count<=0)return;
+    if(count<=0 || (middle && !nmiddle))return;
+    if(endpoint<0 || endpoint>3 || arity<0 || nmiddle<0 || (!middle && nmiddle))
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("Invalid claim window selector")));
     ClaimRead read={.each=true,.stream=true,.limit=UINT64_MAX,
+        .endpoint=endpoint,.arity=arity,.include=(lp_id *)middle,.ninclude=nmiddle,
         .bits=lp_pg_gin_low_mask(lp_pg_kind_mask(LP_KIND_CLAIM)),
         .visit=visit,.visit_context=ctx};
     run_claims_query(&read,ids,count,NULL,0);
