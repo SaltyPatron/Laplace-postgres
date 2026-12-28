@@ -137,16 +137,8 @@ typedef struct {
 } LbFinalRow;
 
 typedef struct {
-    bool has_lemma;
-    lp_id lemma_id;
-    int16 lemma_tier;
-    double lemma_conf;
-    int64 lemma_matches;
-    bool has_gloss;
-    lp_id gloss_id;
-    int16 gloss_tier;
-    double gloss_conf;
-    int64 gloss_matches;
+    const RfRawStrand *lemma, *gloss;
+    lp_id lemma_id, gloss_id;
 } LbIliBest;
 
 static void lb_resolve_ili_labels(const lp_id *ili_ids, size_t n_ili,
@@ -159,8 +151,6 @@ static void lb_resolve_ili_labels(const lp_id *ili_ids, size_t n_ili,
     if (!ili_ids || n_ili == 0) return;
 
     lp_text *tx = lp_pg_text_context();
-    lp_mask claim_mask = lp_pg_kind_mask(LP_KIND_CLAIM);
-
     /* When no caller language preference is provided, leave language neutral
      * so all attested languages compete solely on Glicko-2 standing and match count. */
     const RfPrefLang *pl = (caller_pl && caller_pl->active) ? caller_pl : NULL;
@@ -190,9 +180,10 @@ static void lb_resolve_ili_labels(const lp_id *ili_ids, size_t n_ili,
 
     if (n_ili_rels > 0) {
         RfStrandCollect sc = { .anchors = ili_ids, .nanchors = (int)n_ili };
-        lp_pg_claims_each_direct(ili_ids, (int)n_ili, 48, claim_mask,
-                                 NULL, 0, 0, ili_rels, n_ili_rels, 3, NULL, 0,
-                                 lp_pg_ro_strand_hit, &sc);
+        /* A standing by itself cannot bound the language tier of an
+         * unread label. Qualify the entire endpoint/predicate intersection. */
+        lp_pg_claim_windows(ili_ids,(int)n_ili,3,ili_rels,n_ili_rels,3,
+                            lp_pg_ro_strand_hit,&sc);
         if (sc.hits.n > 0) {
             lp_idmap *tpaths = lp_idmap_sized(sizeof(lp_claim_parts));
             lp_pg_ro_score_strand_langs(sc.hits.v, sc.hits.n, pl, desc_rels, lex_rels,
@@ -202,6 +193,7 @@ static void lb_resolve_ili_labels(const lp_id *ili_ids, size_t n_ili,
             for (size_t i = 0; i < sc.hits.n; i++) {
                 const RfRawStrand *s = &sc.hits.v[i];
                 if (s->seed_idx < 0 || (size_t)s->seed_idx >= n_ili) continue;
+                if (pl && s->lang_tier == 0) continue;
                 const lp_id *ili = &ili_ids[s->seed_idx];
                 bool fresh = false;
                 LbIliBest *b = lp_idmap_get(best_map, ili, &fresh);
@@ -214,29 +206,17 @@ static void lb_resolve_ili_labels(const lp_id *ili_ids, size_t n_ili,
                     const lp_claim_parts *tp = lp_idmap_lookup(tpaths, &s->target);
                     if (tp && tp->arity == 3 && lp_id_eq(&tp->obj, ili))
                         lem_id = tp->subj;
-                    if (!b->has_lemma ||
-                        s->lang_tier > b->lemma_tier ||
-                        (s->lang_tier == b->lemma_tier && s->confidence > b->lemma_conf) ||
-                        (s->lang_tier == b->lemma_tier && s->confidence == b->lemma_conf && s->matches > b->lemma_matches)) {
-                        b->has_lemma = true;
-                        b->lemma_id = lem_id;
-                        b->lemma_tier = s->lang_tier;
-                        b->lemma_conf = s->confidence;
-                        b->lemma_matches = s->matches;
+                    if (!b->lemma || lp_pg_ro_cmp_raw_strand(s,b->lemma)<0) {
+                        b->lemma=s;
+                        b->lemma_id=lem_id;
                     }
                 } else if (lp_idmap_find(desc_rels, &s->relation) >= 0) {
                     lp_id gloss_id = s->target;
                     const lp_claim_parts *tp = lp_idmap_lookup(tpaths, &s->target);
                     if (tp && tp->arity == 2) gloss_id = tp->subj;
-                    if (!b->has_gloss ||
-                        s->lang_tier > b->gloss_tier ||
-                        (s->lang_tier == b->gloss_tier && s->confidence > b->gloss_conf) ||
-                        (s->lang_tier == b->gloss_tier && s->confidence == b->gloss_conf && s->matches > b->gloss_matches)) {
-                        b->has_gloss = true;
-                        b->gloss_id = gloss_id;
-                        b->gloss_tier = s->lang_tier;
-                        b->gloss_conf = s->confidence;
-                        b->gloss_matches = s->matches;
+                    if (!b->gloss || lp_pg_ro_cmp_raw_strand(s,b->gloss)<0) {
+                        b->gloss=s;
+                        b->gloss_id=gloss_id;
                     }
                 }
             }
@@ -246,8 +226,8 @@ static void lb_resolve_ili_labels(const lp_id *ili_ids, size_t n_ili,
             lp_idmap *real_set = lp_idmap_new();
             for (size_t i = 0; i < lp_idmap_count(best_map); i++) {
                 const LbIliBest *b = lp_idmap_at(best_map, i);
-                if (b->has_lemma) lp_idmap_put(real_set, &b->lemma_id, NULL);
-                if (b->has_gloss) lp_idmap_put(real_set, &b->gloss_id, NULL);
+                if (b->lemma) lp_idmap_put(real_set, &b->lemma_id, NULL);
+                if (b->gloss) lp_idmap_put(real_set, &b->gloss_id, NULL);
             }
             if (lp_idmap_count(real_set) > 0) {
                 lp_idmap *rtxt = lp_idmap_sized(sizeof(PgLabelEntry));
@@ -256,8 +236,8 @@ static void lb_resolve_ili_labels(const lp_id *ili_ids, size_t n_ili,
                 for (size_t i = 0; i < lp_idmap_count(best_map); i++) {
                     const lp_id *ili = lp_idmap_key(best_map, i);
                     const LbIliBest *b = lp_idmap_at(best_map, i);
-                    const PgLabelEntry *lem = b->has_lemma ? lp_idmap_lookup(rtxt, &b->lemma_id) : NULL;
-                    const PgLabelEntry *glo = b->has_gloss ? lp_idmap_lookup(rtxt, &b->gloss_id) : NULL;
+                    const PgLabelEntry *lem = b->lemma ? lp_idmap_lookup(rtxt, &b->lemma_id) : NULL;
+                    const PgLabelEntry *glo = b->gloss ? lp_idmap_lookup(rtxt, &b->gloss_id) : NULL;
                     const PgLabelEntry *raw_code = lp_idmap_lookup(part_text_map, ili);
                     bool have_lem = (lem && !lem->is_hex && lem->text && lem->len > 0);
                     bool have_glo = (glo && !glo->is_hex && glo->text && glo->len > 0);

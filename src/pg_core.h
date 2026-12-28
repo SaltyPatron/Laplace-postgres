@@ -370,7 +370,9 @@ typedef struct {
 void lp_pg_ranked_edges(const lp_id *ids, int count, int64 prefix, const PgEdgeQuery *q,
                         lp_pg_claim_visit visit, void *ctx);
 /* Unordered, complete claim stream for a consumer with its own ranking. */
-void lp_pg_claim_windows(const lp_id *ids, int count, lp_pg_claim_visit visit, void *ctx);
+void lp_pg_claim_windows(const lp_id *ids,int count,int16 endpoint,
+                         const lp_id *middle,int nmiddle,int64 arity,
+                         lp_pg_claim_visit visit,void *ctx);
 void lp_pg_claims_each_direct(const lp_id *ids, int count, int64 fan, lp_mask bits,
                               const lp_id *refuse, int nrefuse, int16 endpoint,
                               const lp_id *include, int ninclude, int64 arity,

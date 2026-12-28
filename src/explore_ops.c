@@ -594,7 +594,7 @@ Datum laplace_entity_web(PG_FUNCTION_ARGS)
                 if ((int32)x->hops<maxhops) lp_push(&w.sources,x->id);
             } while (closed.n<(size_t)max_nodes && lp_frontier_least(f)<boundary);
             if (closed.n==(size_t)max_nodes || !w.sources.n) continue;
-            lp_pg_claim_windows(w.sources.v,(int)w.sources.n,web_claim_visit,&w);
+            lp_pg_claim_windows(w.sources.v,(int)w.sources.n,0,NULL,0,0,web_claim_visit,&w);
             web_reduce(&w);
             for (size_t i=0;i<w.edges.n;i++) {
                 const WebEdge *e=w.edges.v+i;

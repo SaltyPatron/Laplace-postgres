@@ -181,6 +181,27 @@ BEGIN
     END IF;
   END;
 
+  -- Neither subject's top two claims contain their common object.
+  DECLARE
+    x blake3 := pg_temp.put_text(tag || 'contrastx');
+    y blake3 := pg_temp.put_text(tag || 'contrasty');
+    shared blake3 := pg_temp.put_text(tag || 'contrastshared');
+    origin blake3;
+  BEGIN
+    FOREACH origin IN ARRAY ARRAY[x,y] LOOP
+      FOR j IN 1..3 LOOP
+        INSERT INTO consensus VALUES
+          (pg_temp.put_node(ARRAY[origin,w_hyp,pg_temp.put_node(ARRAY[origin,laplace_cp_id(48+j)])],c_mask),
+           2000,40,0.06,2);
+      END LOOP;
+      INSERT INTO consensus VALUES (pg_temp.put_node(ARRAY[origin,w_hyp,shared],c_mask),1750,40,0.06,2);
+    END LOOP;
+    IF (SELECT holder FROM laplace_matchup_contrast(x::bytea,y::bytea,1,160)
+        WHERE fact_label=tag || 'contrastshared') IS DISTINCT FROM 'both' THEN
+      RAISE EXCEPTION 'contrast ranked a side before establishing shared membership';
+    END IF;
+  END;
+
   -- The less highly rated bridge claim is the only eligible one. Require
   -- more than 32 bits, including bit 143 and a bit in the last word.
   DECLARE
@@ -447,6 +468,14 @@ BEGIN
         RAISE EXCEPTION 'frequent endpoint lost its sole continuation or emitted unrelated evidence';
       END IF;
     END;
+
+    -- The preferred lemma and gloss must remain visible behind an entire
+    -- higher-rated set of lexicalizations from a different language.
+    FOR j IN 1..49 LOOP
+      cl_tmp := pg_temp.put_node(ARRAY[w_syn,w_words_in_syn,
+        pg_temp.put_node(ARRAY[pg_temp.put_text(tag || 'frenchlabel' || j::text),w_fra,w_syn],t_mask_l)],c_mask);
+      INSERT INTO consensus VALUES (cl_tmp,2020,40,0.06,2);
+    END LOOP;
 
     -- Verify laplace_leaderboard 6-arg: exact-text '112' (never [1 x 2 . 2]), true distinct witnesses, & CILI ILI resolution
     cl_112 := pg_temp.put_node(ARRAY[w_syn, w_ex_rel, w_112], c_mask);
