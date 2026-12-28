@@ -819,9 +819,11 @@ Datum laplace_standings_scoped(PG_FUNCTION_ARGS)
     return (Datum)0;
 }
 
+typedef struct { struct varlena *path; lp_mask256 mask; } OrderedPath;
 typedef struct {
     lp_pg_path_visit visit; void *context; AttrNumber path, mask; MemoryContext tuple_context;
     AttrNumber tier; lp_idmap *tiers;
+    OrderedPath *ordered;
 } PathFrontier;
 
 static void path_frontier_visit(TupleTableSlot *slot, const PresenceKey *key, void *context)
@@ -836,6 +838,18 @@ static void path_frontier_visit(TupleTableSlot *slot, const PresenceKey *key, vo
         if (missing) ereport(ERROR,(errmsg("Native path frontier: null tier")));
         *(int16 *)lp_idmap_get(front->tiers,&key->id,NULL)=DatumGetInt16(value);
     }
+    if (front->ordered) {
+        /* A bitmap enumerates heap TIDs, and partitions can be probed in
+         * sampled cost order. Neither is trajectory order. Keep the on-disk
+         * representation (including TOAST pointers) until its ordinal wins. */
+        OrderedPath *row=front->ordered+key->ordinal-1;
+        struct varlena *raw=(struct varlena *)DatumGetPointer(path);
+        Size bytes=VARSIZE_ANY(raw);
+        row->path=palloc(bytes);
+        memcpy(row->path,raw,bytes);
+        if (mask) row->mask=lp_pg_phys_mask256(mask);
+        return;
+    }
     MemoryContext previous = MemoryContextSwitchTo(front->tuple_context);
     front->visit(&key->id, path, mask, front->context);
     MemoryContextSwitchTo(previous); MemoryContextReset(front->tuple_context);
@@ -849,13 +863,48 @@ static void lookup_paths_until(const bool *done, lp_idmap *tiers, const lp_id *i
     Relation parent = lp_pg_presence_parent(target, &column, masks ? 3 : 2);
     if (count > MaxAllocHugeSize / sizeof(PresenceKey))
         ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("Native path frontier exceeds addressable memory")));
-    PresenceKey *keys = palloc_extended(count * sizeof(*keys), MCXT_ALLOC_HUGE);
-    for (size_t i = 0; i < count; i++) keys[i] = (PresenceKey){.id = ids[i], .ordinal = (int64)i + 1};
     PathFrontier front = {visit, context, get_attnum(target, "path"), masks ? get_attnum(target, "mask") : InvalidAttrNumber,
         AllocSetContextCreate(CurrentMemoryContext, "Native path frontier tuple", ALLOCSET_DEFAULT_SIZES),
-        tiers ? get_attnum(target,"tier") : InvalidAttrNumber,tiers};
-    indexed_keys_until(parent, column, keys, count, path_frontier_visit, &front, done, false, true, min_tier, max_tier,NULL);
-    MemoryContextDelete(front.tuple_context); pfree(keys); table_close(parent, NoLock);
+        tiers ? get_attnum(target,"tier") : InvalidAttrNumber,tiers,NULL};
+    /* Only a consumer with an explicit proof of completion can skip a
+     * suffix. Start with a page of keys, grow on misses, and scatter back
+     * to caller order before offering anything to a stopping consumer. */
+    size_t width=count, capacity=count;
+    if (done) {
+        /* A collection's complete tier vector feeds the next structural
+         * ranking. Share the lookup rather than rescanning all its files.
+         * Allow up to one heap page of undetoasted data per result. */
+        capacity=Max((size_t)1,Min((size_t)work_mem*1024/(BLCKSZ+sizeof(OrderedPath)),
+                                   MaxAllocSize/sizeof(OrderedPath)));
+        width=tiers ? capacity : Min(capacity,(size_t)BLCKSZ/sizeof(PresenceKey));
+    }
+    size_t consumed=0;
+    while (consumed<count && (!done || !*done)) {
+        size_t n=Min(width,count-consumed);
+        PresenceKey *keys=palloc_extended(n*sizeof(*keys),MCXT_ALLOC_HUGE);
+        for (size_t k=0;k<n;k++) keys[k]=(PresenceKey){.id=ids[consumed+k],.ordinal=(int64)k+1};
+        if (done) front.ordered=palloc0_array(OrderedPath,n);
+        indexed_keys_until(parent,column,keys,n,path_frontier_visit,&front,NULL,false,true,min_tier,max_tier,NULL);
+        pfree(keys);
+        if (done) {
+            for (size_t k=0;k<n;k++) {
+                OrderedPath *row=front.ordered+k;
+                if (!row->path) continue;
+                if (!*done) {
+                    MemoryContext previous=MemoryContextSwitchTo(front.tuple_context);
+                    visit(ids+consumed+k,PointerGetDatum(row->path),masks?PointerGetDatum(&row->mask):0,context);
+                    MemoryContextSwitchTo(previous);
+                    MemoryContextReset(front.tuple_context);
+                }
+                pfree(row->path);
+            }
+            pfree(front.ordered);
+            width=Min(capacity,width*2);
+        }
+        consumed+=n;
+    }
+    if (done) elog(DEBUG1,"Laplace ordered paths requested=%zu probed=%zu complete=%d",count,consumed,*done);
+    MemoryContextDelete(front.tuple_context); table_close(parent, NoLock);
 }
 
 void lp_pg_lookup_paths_tiers(const lp_id *ids, size_t count, bool masks, int16 min_tier, int16 max_tier,

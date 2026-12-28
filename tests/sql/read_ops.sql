@@ -1139,6 +1139,7 @@ BEGIN
         w_fmeta blake3;
         w_cfile blake3;
         w_trunk blake3;
+        w_reverse blake3;
         w_coll blake3;
         g_tmp geometry;
         n_trunk_att int;
@@ -1194,6 +1195,20 @@ BEGIN
           VALUES (cl_r1, 1950.0, 45.0, 0.06, 2),
                  (cl_r2, 1940.0, 45.0, 0.06, 2) ON CONFLICT DO NOTHING;
 
+        -- Both endpoints and the mask must match the same physical row.
+        -- The newly inserted paths may still be in the GIN pending list.
+        IF (SELECT array_agg(entity) FROM laplace_claims_each(
+              ARRAY[w_s1,w_s2],NULL,ARRAY[0::smallint],'{}',1::smallint,
+              NULL,3,ARRAY[w_o2])) IS DISTINCT FROM ARRAY[cl_r2]
+           OR (SELECT array_agg(entity) FROM laplace_claims_each(
+              ARRAY[w_o1,w_o2],NULL,ARRAY[0::smallint],'{}',2::smallint,
+              NULL,3,ARRAY[w_s1])) IS DISTINCT FROM ARRAY[cl_r1]
+           OR EXISTS (SELECT FROM laplace_claims_each(
+              ARRAY[w_s1],NULL,ARRAY[0::smallint],'{}',1::smallint,
+              NULL,3,ARRAY[w_o2])) THEN
+          RAISE EXCEPTION 'masked endpoint intersection crossed records or lost direction';
+        END IF;
+
         -- Walking witness trunk MUST discover LP_SAID_RECORD attestations & project consensus claims!
         SELECT count(*) FILTER (WHERE kind = 'attestation' AND source_id = w_trunk),
                count(*) FILTER (WHERE kind = 'consensus' AND claim_id IN (cl_r1, cl_r2)),
@@ -1216,6 +1231,20 @@ BEGIN
               w_trunk,1,2,32,ARRAY['attestation'],NULL,NULL,0::bigint)
             WHERE source_id=w_trunk AND target_id IN (cl_r1,cl_r2) AND NOT truncated) <> 2 THEN
           RAISE EXCEPTION 'testimony preview counted repeated storage paths as new claims';
+        END IF;
+
+        -- Store the two existing claim children in the opposite order to
+        -- their heap insertion. Neither child is role-marked on this parent,
+        -- so the next frontier must scatter the claim rows by parent ordinal.
+        w_reverse := pg_temp.put_node(ARRAY[cl_r2,cl_r1]);
+        INSERT INTO attestation(claim,witness,lineage,games,tokens,score,"position",trust)
+          VALUES (w_reverse,w_reverse,NULL,0,0,0,NULL,0.80),
+                 (cl_r2,w_reverse,NULL,1,1,1,1,NULL),
+                 (cl_r1,w_reverse,NULL,1,1,1,2,NULL);
+        IF (SELECT count(*) FROM public.laplace_graph_walk(
+              w_reverse,1,1,32,ARRAY['attestation'],NULL,NULL,0::bigint)
+            WHERE source_id=w_reverse AND target_id=cl_r2 AND truncated) <> 1 THEN
+          RAISE EXCEPTION 'testimony was chosen by heap order rather than stored occurrence order';
         END IF;
 
         -- O(1) laplace_preview_labels must cleanly label witness trunk, file, holds body, chunk, collection, and Tier-0 space

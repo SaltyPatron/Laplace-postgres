@@ -3,6 +3,7 @@
  * method merge pending, inline and posting-tree entries and deduplicate
  * TIDs. Page predictions and planner row counts are not evidence. */
 #include "frontier_gin_internal.h"
+#include "lib/binaryheap.h"
 #include "access/visibilitymap.h"
 #include "access/xact.h"
 
@@ -50,6 +51,8 @@ static int tid_order(const void *a, const void *b)
 typedef struct {
     OffsetNumber column;
     int16 bit;
+    int endpoint;
+    lp_idmap *opposite;
     Pending tids;
 } PendingMask;
 
@@ -85,11 +88,15 @@ static bool pending_members(GinState *gin, int col, lp_idmap *wanted, Pending *e
             }
             if (cat!=GIN_CAT_NORM_KEY || VARSIZE_ANY_EXHDR(key)!=1+sizeof(lp_id)) continue;
             const uint8 *b=(const uint8 *)VARDATA_ANY(key);
-            if (b[0]) continue;
+            int endpoint=mask ? mask->endpoint : 0;
+            bool other=mask && mask->opposite && b[0]!=endpoint;
+            if (endpoint ? (b[0]!=PATH_FIRST && b[0]!=PATH_LAST) || (!other && !(endpoint & b[0]))
+                         : b[0]!=PATH_MEMBER) continue;
             lp_id id;
             memcpy(&id,b+1,sizeof(id));
-            int64 at=lp_idmap_find(wanted,&id);
+            int64 at=lp_idmap_find(other?mask->opposite:wanted,&id);
             if (at<0) continue;
+            if (other || (endpoint==3 && b[0]==PATH_LAST)) at+=lp_idmap_count(wanted);
             if (out) {
                 tbm_add_tuples(out->bitmap,&t->t_tid,1,false);
                 out->nominated++;
@@ -328,6 +335,8 @@ static int64 count_postings(GinState *gin, int col, PostingVis *vis,
  * GIN buffer lock. */
 typedef struct {
     Relation        index;
+    GinBtreeData    tree;
+    uint64          seeks, steps;
     Pending        *pending;
     size_t          pnext;
     Buffer          buf;
@@ -367,14 +376,31 @@ static void posting_stream_load_tree(PostingStream *s, PostingVis *vis,
     if (s->items) { pfree(s->items); s->items = NULL; s->nitems = 0; s->idx = 0; }
     if (!BufferIsValid(s->buf)) { s->tree_done = true; return; }
     if (!already_locked) {
+        CHECK_FOR_INTERRUPTS();
         if (s->rightmost) {
             ReleaseBuffer(s->buf);
             s->buf = InvalidBuffer;
             s->tree_done = true;
             return;
         }
-        LockBuffer(s->buf, GIN_SHARE);
-        s->buf = ginStepRight(s->buf, s->index, GIN_SHARE);
+        /* The other posting supplies an inclusive lower bound, unlike
+         * ginget.c's exclusive advancePast. A sparse intersection must
+         * not walk the intervening leaves of a dense mask. The pending
+         * cursor stays independent and is merged by posting_stream_advance. */
+        if (seek_target && ginCompareItemPointers((ItemPointer)seek_target,&s->last_leaf)>0) {
+            ReleaseBuffer(s->buf);
+            s->tree.fullScan=false;
+            s->tree.itemptr=*seek_target;
+            GinBtreeStack *stack=ginFindLeafPage(&s->tree,true,false);
+            s->buf=stack->buffer;
+            IncrBufferRefCount(s->buf);
+            freeGinBtreeStack(stack);
+            s->seeks++;
+        } else {
+            LockBuffer(s->buf, GIN_SHARE);
+            s->buf = ginStepRight(s->buf, s->index, GIN_SHARE);
+            s->steps++;
+        }
     }
     for (;;) {
         CHECK_FOR_INTERRUPTS();
@@ -385,13 +411,22 @@ static void posting_stream_load_tree(PostingStream *s, PostingVis *vis,
             if (ginCompareItemPointers(rb, (ItemPointer)seek_target) < 0) {
                 s->last_leaf = *rb;
                 s->buf = ginStepRight(s->buf, s->index, GIN_SHARE);
+                s->steps++;
                 continue;
             }
         }
         int n = 0;
         ItemPointer items = GinPageIsDeleted(page) ? NULL : GinDataLeafPageGetItems(page, &n, s->last_leaf);
         LockBuffer(s->buf, GIN_UNLOCK);
-        if (items && n > 0) {
+        /* A GIN fence key need not be live. A seek into the gap between
+         * the last item and the page's upper bound can return the page
+         * just consumed. The decoder also returns an overlapping prefix
+         * of the last compressed segment. In both cases keep stepping
+         * right under this cursor instead of descending to that gap again. */
+        if (items && n>0 &&
+            (!ItemPointerIsValid(&s->last_leaf) ||
+             ginCompareItemPointers(items+n-1,&s->last_leaf)>0) &&
+            (!seek_target || ginCompareItemPointers(items+n-1,(ItemPointer)seek_target)>=0)) {
             s->items = items;
             s->nitems = n;
             s->idx = 0;
@@ -409,14 +444,17 @@ static void posting_stream_load_tree(PostingStream *s, PostingVis *vis,
             s->tree_done = true;
             return;
         }
+        CHECK_FOR_INTERRUPTS();
         LockBuffer(s->buf, GIN_SHARE);
         s->buf = ginStepRight(s->buf, s->index, GIN_SHARE);
+        s->steps++;
     }
 }
 
 static void posting_stream_advance(PostingStream *s, PostingVis *vis, const ItemPointerData *seek_target)
 {
     for (;;) {
+        CHECK_FOR_INTERRUPTS();
         if (seek_target) {
             while (s->pnext < s->pending->n &&
                    ginCompareItemPointers(s->pending->v + s->pnext, (ItemPointer)seek_target) < 0)
@@ -504,8 +542,7 @@ static void posting_stream_key(PostingStream *s, GinState *gin, int col, Posting
         s->rightmost = true;
         posting_stream_check_vm(s, vis);
     } else if (BlockNumberIsValid(root)) {
-        GinBtreeData tree;
-        GinBtreeStack *stack = ginScanBeginPostingTree(&tree, gin->index, root);
+        GinBtreeStack *stack = ginScanBeginPostingTree(&s->tree, gin->index, root);
         s->buf = stack->buffer;
         IncrBufferRefCount(s->buf);
         freeGinBtreeStack(stack);
@@ -611,24 +648,80 @@ bool lp_pg_gin_union_members(Relation index,int column,const lp_id *sorted,lp_id
     return true;
 }
 
-/* (member_1 OR ... OR member_n) AND one intrinsic mask bit. Share the
- * mask cursor across the complete union. Only a single leaf of each
- * posting is resident. The normal bitmap heap reader retains responsibility
- * for MVCC, HOT chains and rechecks on any lossy pages. */
-bool lp_pg_gin_masked_members(Relation index, int path_col, int mask_col, Datum mask_key,
-                              lp_idmap *wanted, TIDBitmap *bitmap, uint64 *nominated)
+static int earlier_posting(bh_node_type a, bh_node_type b, void *arg)
 {
-    size_t n = lp_idmap_count(wanted);
+    PostingStream *x=(PostingStream *)DatumGetPointer(a);
+    PostingStream *y=(PostingStream *)DatumGetPointer(b);
+    return ginCompareItemPointers(&y->cur,&x->cur);
+}
+
+/* Intersect a union of role postings with a mask leaf. A paired
+ * operation requires both sides on the same TID before nomination. */
+static void intersect_leaf(binaryheap *active,PostingSpan bits,uint8 *seen,uint8 side,
+                           uint8 needed,TIDBitmap *bitmap,uint64 *nominated)
+{
+    uint64 last = tid_u64(bits.items + bits.count - 1);
+    /* Only streams that overlap this mask leaf can contribute. */
+    while (!binaryheap_empty(active)) {
+        PostingStream *s=(PostingStream *)DatumGetPointer(binaryheap_first(active));
+        if (tid_u64(&s->cur)>last) break;
+        int j = 0;
+        while (!s->done && tid_u64(&s->cur) <= last) {
+            PostingSpan members = posting_span(s);
+            int i = 0;
+            while (i < members.count && j < bits.count) {
+                uint64 a = tid_u64(members.items + i), b = tid_u64(bits.items + j);
+                if (a < b) i = leaf_seek(members.items, i, members.count, b);
+                else if (b < a) j = leaf_seek(bits.items, j, bits.count, a);
+                else {
+                    uint8 prior=seen[j];
+                    seen[j]|=side;
+                    if (prior!=needed && seen[j]==needed) {
+                        tbm_add_tuples(bitmap, bits.items + j, 1, false);
+                        (*nominated)++;
+                    }
+                    i++; j++;
+                }
+            }
+            posting_consume(s, members, i, bits.items);
+        }
+        if (s->done) binaryheap_remove_first(active);
+        else binaryheap_replace_first(active,PointerGetDatum(s));
+    }
+}
+
+/* The later of the two union minima is the first possible shared TID. */
+static ItemPointer next_overlap(binaryheap *active,binaryheap *other)
+{
+    if (binaryheap_empty(active)) return NULL;
+    PostingStream *a=(PostingStream *)DatumGetPointer(binaryheap_first(active));
+    if (!other) return &a->cur;
+    if (binaryheap_empty(other)) return NULL;
+    PostingStream *b=(PostingStream *)DatumGetPointer(binaryheap_first(other));
+    return tid_u64(&a->cur)>tid_u64(&b->cur) ? &a->cur : &b->cur;
+}
+
+/* Share the intrinsic mask cursor across both endpoint groups. Keep one
+ * leaf per posting. The normal bitmap heap reader handles visibility,
+ * HOT chains and lossy-page rechecks. */
+bool lp_pg_gin_masked_paths(Relation index, int path_col, int mask_col, Datum mask_key,
+                            int endpoint, lp_idmap *wanted, lp_idmap *opposite,
+                            TIDBitmap *bitmap, uint64 *nominated)
+{
+    size_t count = lp_idmap_count(wanted);
+    size_t partners=opposite ? lp_idmap_count(opposite) : 0;
+    size_t n = count * (endpoint==3 ? 2 : 1) + partners;
     const lp_id *ids = lp_idmap_keys(wanted);
     /* Use the access method for serializable predicate locks.
      * A posting leaf can encode at most one TID per payload byte. */
-    if (IsolationIsSerializable() ||
+    if (IsolationIsSerializable() || !n || n>MaxAllocSize/sizeof(PostingStream) ||
         n + 1 > (Size)work_mem * 1024 / (sizeof(PostingStream) + BLCKSZ * sizeof(ItemPointerData)))
         return false;
     GinState gin;
     initGinState(&gin, index);
     Pending *entries = palloc0_array(Pending, n);
-    PendingMask mask = {.column = (OffsetNumber)mask_col, .bit = DatumGetInt16(mask_key)};
+    PendingMask mask = {.column = (OffsetNumber)mask_col, .bit = DatumGetInt16(mask_key),
+                        .endpoint=endpoint, .opposite=opposite};
     if (!pending_members(&gin, path_col, wanted, entries, &mask, NULL)) {
         for (size_t k = 0; k < n; k++) lp_vec_free(entries + k);
         lp_vec_free(&mask.tids);
@@ -637,54 +730,56 @@ bool lp_pg_gin_masked_members(Relation index, int path_col, int mask_col, Datum 
     }
     PostingStream *paths = palloc_array(PostingStream, n);
     PostingStream gate;
+    binaryheap *active=binaryheap_allocate((int)(n-partners),earlier_posting,NULL);
+    binaryheap *other=partners ? binaryheap_allocate((int)partners,earlier_posting,NULL) : NULL;
     for (size_t k = 0; k < n; k++) {
         sort_pending(entries + k);
-        posting_stream_begin(paths + k, &gin, path_col, NULL, ids + k, entries + k);
+        uint8 role=endpoint==3 ? (k<count ? PATH_FIRST : PATH_LAST) : (uint8)endpoint;
+        bool partner=other && k>=count;
+        if (partner) role=endpoint==PATH_FIRST ? PATH_LAST : PATH_FIRST;
+        Datum key=lp_pg_gin_path_key(partner ? lp_idmap_key(opposite,k-count) : ids+(k%count),role);
+        posting_stream_key(paths + k, &gin, path_col, NULL, key, entries + k);
+        pfree(DatumGetPointer(key));
+        if (!paths[k].done) binaryheap_add_unordered(partner?other:active,PointerGetDatum(paths+k));
     }
+    binaryheap_build(active);
+    if (other) binaryheap_build(other);
     sort_pending(&mask.tids);
-    posting_stream_key(&gate, &gin, mask_col, NULL, mask_key, &mask.tids);
-    bool *seen = NULL;
+    bool opened=next_overlap(active,other)!=NULL;
+    if (opened)
+        posting_stream_key(&gate, &gin, mask_col, NULL, mask_key, &mask.tids);
+    uint8 *seen = NULL;
     int capacity = 0;
-    while (!gate.done) {
+    while (opened && !gate.done) {
         CHECK_FOR_INTERRUPTS();
         PostingSpan bits = posting_span(&gate);
         if (bits.count > capacity) {
             if (seen) pfree(seen);
             capacity = bits.count;
-            seen = palloc_array(bool, capacity);
+            seen = palloc_array(uint8, capacity);
         }
-        memset(seen, 0, bits.count * sizeof(bool));
-        uint64 last = tid_u64(bits.items + bits.count - 1);
-        ItemPointer earliest = NULL;
-        for (size_t k = 0; k < n; k++) {
-            PostingStream *s = paths + k;
-            int j = 0;
-            while (!s->done && tid_u64(&s->cur) <= last) {
-                PostingSpan members = posting_span(s);
-                int i = 0;
-                while (i < members.count && j < bits.count) {
-                    uint64 a = tid_u64(members.items + i), b = tid_u64(bits.items + j);
-                    if (a < b) i = leaf_seek(members.items, i, members.count, b);
-                    else if (b < a) j = leaf_seek(bits.items, j, bits.count, a);
-                    else {
-                        if (!seen[j]) {
-                            tbm_add_tuples(bitmap, bits.items + j, 1, false);
-                            seen[j] = true;
-                            (*nominated)++;
-                        }
-                        i++; j++;
-                    }
-                }
-                posting_consume(s, members, i, &gate.cur);
-            }
-            if (!s->done && (!earliest || tid_u64(&s->cur) < tid_u64(earliest)))
-                earliest = &s->cur;
-        }
-        if (!earliest) break;
-        posting_consume(&gate, bits, bits.count, earliest);
+        memset(seen, 0, bits.count);
+        intersect_leaf(active,bits,seen,1,other?3:1,bitmap,nominated);
+        if (other) intersect_leaf(other,bits,seen,2,3,bitmap,nominated);
+        ItemPointer next=next_overlap(active,other);
+        if (!next) break;
+        posting_consume(&gate,bits,bits.count,next);
     }
     if (seen) pfree(seen);
-    posting_stream_end(&gate);
+    if (message_level_is_interesting(DEBUG1)) {
+        uint64 steps=0,seeks=0;
+        for(size_t k=0;k<n;k++) {
+            steps+=paths[k].steps;
+            seeks+=paths[k].seeks;
+        }
+        elog(DEBUG1,"Laplace masked %s endpoint=%d streams=%zu steps=" UINT64_FORMAT
+             " seeks=" UINT64_FORMAT " mask_steps=" UINT64_FORMAT " mask_seeks=" UINT64_FORMAT,
+             RelationGetRelationName(index),endpoint,n,steps,seeks,
+             opened?gate.steps:(uint64)0,opened?gate.seeks:(uint64)0);
+    }
+    if (opened) posting_stream_end(&gate);
+    binaryheap_free(active);
+    if (other) binaryheap_free(other);
     lp_vec_free(&mask.tids);
     for (size_t k = 0; k < n; k++) {
         posting_stream_end(paths + k);
