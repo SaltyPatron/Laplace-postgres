@@ -320,7 +320,7 @@ BEGIN
   distract_t3 := pg_temp.put_node(ARRAY[d_a, w_how, d_b, w_does]);
 
   SELECT c.entity, c.route INTO STRICT picked, picked_route
-    FROM laplace_couple(q_full, 1::bigint, '{}'::blake3[], 0::smallint, 0.0::double precision, 1) c
+    FROM laplace_couple(q_full, 1::bigint, '{}'::blake3[], 0::smallint, 0.0::double precision, 1,NULL,2.0,NULL,NULL,NULL,NULL,NULL) c
    WHERE c.route = 2 AND c.distance=0;
   IF picked IS DISTINCT FROM laplace_compose(q_full) THEN
     RAISE EXCEPTION 'COUPLE lost the exact directed curve at fan=1';
@@ -330,7 +330,7 @@ BEGIN
   -- Independent of the final keep, every layout occurrence in the stored
   -- prompt must project back to its original ordinal, including repeats.
   CREATE TEMP TABLE sal_field ON COMMIT DROP AS
-    SELECT * FROM laplace_couple(q_full,1,'{}',0::smallint,0,2147483647);
+    SELECT * FROM laplace_couple(q_full,1,'{}',0::smallint,0,2147483647,NULL,2.0,NULL,NULL,NULL,NULL,NULL);
   IF (SELECT array_agg(occ ORDER BY occ) FROM sal_field WHERE route=1 AND entity=laplace_compose(q_full))
       IS DISTINCT FROM ARRAY[1,2,3,4,5,6,7,8]
      OR NOT EXISTS(SELECT FROM sal_field WHERE route=2 AND entity=distract_t3)

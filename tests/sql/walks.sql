@@ -98,17 +98,17 @@ BEGIN
     PERFORM pg_temp.hold(cid,parts,2::smallint,true);
     INSERT INTO consensus VALUES(cid,row_data.r,row_data.d,0.06,10);
  END LOOP;
- IF (SELECT array_agg(entity ORDER BY occ) FROM laplace_couple(ARRAY[x,x],1,'{}',-1::smallint,0,0)
+ IF (SELECT array_agg(entity ORDER BY occ) FROM laplace_couple(ARRAY[x,x],1,'{}',-1::smallint,0,0,NULL,2.0,NULL,NULL,NULL,NULL,NULL)
      WHERE route=0) IS DISTINCT FROM ARRAY[y,y]
- OR (SELECT entity FROM laplace_couple(ARRAY[x],1,'{}',-1::smallint,0,0,NULL,0,NULL) WHERE route=0)
+ OR (SELECT entity FROM laplace_couple(ARRAY[x],1,'{}',-1::smallint,0,0,NULL,0,NULL,NULL,NULL,NULL,NULL) WHERE route=0)
      IS DISTINCT FROM c
- OR (SELECT entity FROM laplace_couple(ARRAY[x],1,'{}',-1::smallint,0,0,NULL,0,c) WHERE route=0)
+ OR (SELECT entity FROM laplace_couple(ARRAY[x],1,'{}',-1::smallint,0,0,NULL,0,c,NULL,NULL,NULL,NULL) WHERE route=0)
      IS DISTINCT FROM y
- OR (SELECT count(*) FROM laplace_couple(ARRAY[x],1,'{}',-1::smallint,0,0)
+ OR (SELECT count(*) FROM laplace_couple(ARRAY[x],1,'{}',-1::smallint,0,0,NULL,2.0,NULL,NULL,NULL,NULL,NULL)
      WHERE route=1 AND entity IN(h1,h2))<>2
- OR EXISTS(SELECT FROM laplace_couple(ARRAY[x],1,ARRAY[p],-1::smallint,0,0) WHERE route=0)
- OR EXISTS(SELECT FROM laplace_couple(ARRAY[x],0,'{}',-1::smallint,0,0))
- OR (SELECT count(*) FROM laplace_couple(ARRAY[x],9223372036854775807,'{}',-1::smallint,0,0) WHERE route=0)<>2 THEN
+ OR EXISTS(SELECT FROM laplace_couple(ARRAY[x],1,ARRAY[p],-1::smallint,0,0,NULL,2.0,NULL,NULL,NULL,NULL,NULL) WHERE route=0)
+ OR EXISTS(SELECT FROM laplace_couple(ARRAY[x],0,'{}',-1::smallint,0,0,NULL,2.0,NULL,NULL,NULL,NULL,NULL))
+ OR (SELECT count(*) FROM laplace_couple(ARRAY[x],9223372036854775807,'{}',-1::smallint,0,0,NULL,2.0,NULL,NULL,NULL,NULL,NULL) WHERE route=0)<>2 THEN
     RAISE EXCEPTION 'COUPLE lost scoped ranking, prompt exclusion, occurrence multiplicity or complete containment';
  END IF;
 END $$;

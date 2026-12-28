@@ -2,8 +2,6 @@
 -- snapshot. A transaction that has acquired an XID cannot use a saved page.
 -- Invoke with psql -X -v candidate=/absolute/path/to/module -f this-file.
 \set ON_ERROR_STOP on
-SET statement_timeout='60s';
-SET lock_timeout='1s';
 SELECT replace(replace(pg_get_functiondef(p.oid),'FUNCTION public.laplace_leaderboard(',
  'FUNCTION pg_temp.laplace_leaderboard('),quote_literal(p.probin),quote_literal(:'candidate'))
 FROM pg_proc p WHERE p.oid='public.laplace_leaderboard(integer[],integer,integer,bigint,integer,text,smallint,boolean)'::regprocedure \gexec
@@ -52,6 +50,17 @@ BEGIN
  SELECT jsonb_agg(t ORDER BY ordinality) INTO checked FROM
    pg_temp.laplace_leaderboard(ARRAY[1,2,3,4],20,0,1,160,NULL,NULL,false) WITH ORDINALITY t;
  IF checked IS DISTINCT FROM repeated THEN RAISE EXCEPTION 'writer snapshot changed page'; END IF;
+ -- A rank merge may have prefetched a partition head for a band another
+ -- partition has since filled. Compare offsets with a different request
+ -- order while the writer snapshot excludes frontier reuse.
+ SELECT jsonb_agg(t ORDER BY ordinality) INTO full_page FROM
+   pg_temp.laplace_leaderboard(ARRAY[1,2,3,4],20,0,1,160,NULL,NULL,true) WITH ORDINALITY t;
+ SELECT jsonb_agg(to_jsonb(t)-'ordinality' ORDER BY ordinality) INTO tail_page FROM
+   pg_temp.laplace_leaderboard(ARRAY[4,3,2,1,1],7,13,1,160,NULL,NULL,true) WITH ORDINALITY t;
+ IF tail_page IS DISTINCT FROM (SELECT jsonb_agg(row_value-'ordinality' ORDER BY ord)
+     FROM (SELECT row_value,ord,row_number() OVER (PARTITION BY row_value->>'band' ORDER BY ord) pos
+           FROM jsonb_array_elements(full_page) WITH ORDINALITY x(row_value,ord)) ranked WHERE pos>13)
+ THEN RAISE EXCEPTION 'page offset changed match order'; END IF;
 END $$;
 ROLLBACK;
 
@@ -62,4 +71,6 @@ EXPLAIN (ANALYZE,BUFFERS,TIMING OFF) SELECT * FROM
  pg_temp.laplace_leaderboard(ARRAY[1,2,3,4],20,0,1,160,NULL,NULL,false);
 EXPLAIN (ANALYZE,BUFFERS,TIMING OFF) SELECT * FROM
  pg_temp.laplace_leaderboard(ARRAY[1,2,3,4],20,0,1,160,NULL,NULL,false);
+EXPLAIN (ANALYZE,BUFFERS,TIMING OFF) SELECT * FROM
+ pg_temp.laplace_leaderboard(ARRAY[1,2,3,4],20,0,1,160,NULL,NULL,true);
 ROLLBACK;

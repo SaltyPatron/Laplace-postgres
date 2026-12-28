@@ -35,12 +35,12 @@ CROSS JOIN LATERAL (
 ) holders
 CROSS JOIN LATERAL (
  SELECT count(*) FILTER(WHERE route=0) AS old_strands
- FROM public.laplace_couple(ARRAY[s],1,'{}',-1::smallint,0,0)
+ FROM public.laplace_couple(ARRAY[s],1,'{}',-1::smallint,0,0,NULL,2.0,NULL,NULL,NULL,NULL,NULL)
 ) old_read
 CROSS JOIN LATERAL (
  SELECT count(*) FILTER(WHERE route=0) strands,count(*) FILTER(WHERE route=1) containers,
         max(laplace_confidence(rating,deviation,2)) FILTER(WHERE route=0) AS confidence
- FROM :"candidate_schema".laplace_couple(ARRAY[s],1,'{}',-1::smallint,0,0)
+ FROM :"candidate_schema".laplace_couple(ARRAY[s],1,'{}',-1::smallint,0,0,NULL,2.0,NULL,NULL,NULL,NULL,NULL)
 ) new_read
 CROSS JOIN LATERAL (
  SELECT count(*) claims,max(laplace_confidence(rating,deviation,2)) best

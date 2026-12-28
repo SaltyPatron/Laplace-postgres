@@ -611,6 +611,32 @@ BEGIN
          LIMIT 13 OFFSET 5) THEN
       RAISE EXCEPTION 'spilled predicate intersection changed confidence order';
     END IF;
+    -- The definition page closes before any taxonomy winner. Other
+    -- partitions already hold definition heads when that happens.
+    WITH inserted AS (
+      INSERT INTO consensus(claim,rating,deviation,volatility,matches)
+      SELECT pg_temp.put_node(ARRAY[band_source,w_def,laplace_cp_id(12500+j)],c_mask),
+             CASE WHEN j%5=0 THEN 1600 ELSE 2100 END,40,0.06,
+             games+CASE WHEN j%5=0 THEN 2 ELSE 0 END FROM generate_series(1,513) j
+      RETURNING claim
+    )
+    SELECT array_agg(claim) INTO tied FROM inserted;
+    IF EXISTS (
+      WITH actual AS (
+        SELECT band,id,row_number() OVER (PARTITION BY band ORDER BY ordinality) pos
+        FROM laplace_leaderboard(ARRAY[1,2],4,2,games,160,NULL,NULL,true) WITH ORDINALITY
+      ), expected AS (
+        SELECT CASE WHEN c.claim=ANY(tied) THEN 1 ELSE 2 END band,
+               blake3_send(c.claim) id,
+               row_number() OVER (PARTITION BY c.claim=ANY(tied)
+                 ORDER BY c.matches DESC,laplace_confidence(c.rating,c.deviation,2::float8) DESC,c.claim)-2 pos
+        FROM consensus c WHERE c.matches>=games
+      )
+      SELECT FROM actual a FULL JOIN (SELECT * FROM expected WHERE pos BETWEEN 1 AND 4) b
+        USING (band,pos) WHERE a.id IS DISTINCT FROM b.id
+    ) THEN
+      RAISE EXCEPTION 'partition heads kept a closed band or skipped a visible winner';
+    END IF;
     PERFORM set_config('work_mem',original_work_mem,true);
   END;
   SELECT count(*) FILTER (WHERE band = 1 AND band_name = 'definition'),

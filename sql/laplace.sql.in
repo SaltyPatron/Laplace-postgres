@@ -319,10 +319,6 @@ CREATE FUNCTION @extschema@.laplace_coord(text) RETURNS @extschema:postgis@.geom
  SELECT @extschema:postgis@.st_geomfromewkb(@extschema@.laplace_coord_ewkb($1)) AS st_geomfromewkb;
 END;
 
-CREATE FUNCTION @extschema@.laplace_couple(occ @extschema@.blake3[], fan bigint, refuse @extschema@.blake3[], shape smallint, shape_n double precision, keep integer, OUT entity @extschema@.blake3, OUT occ integer, OUT route smallint, OUT rating double precision, OUT deviation double precision, OUT volatility double precision, OUT via @extschema@.blake3, OUT rel @extschema@.blake3, OUT tier smallint, OUT distance double precision, OUT vertices @extschema@.blake3[]) RETURNS SETOF record
-    LANGUAGE c STABLE STRICT ROWS 4096 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
-
-    AS 'MODULE_PATHNAME', 'laplace_couple';
 
 CREATE FUNCTION @extschema@.laplace_curves(ids @extschema@.blake3[], OUT i bigint, OUT entity @extschema@.blake3, OUT curve_ewkb bytea) RETURNS SETOF record
     LANGUAGE c STABLE STRICT ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE

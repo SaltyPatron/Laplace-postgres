@@ -466,34 +466,11 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_forward_holders(parts @extschema@
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_forward_holders';
 
-CREATE OR REPLACE FUNCTION @extschema@.laplace_couple(occ @extschema@.blake3[], fan bigint,
-    refuse @extschema@.blake3[], shape smallint, shape_n double precision, keep integer,
-    witnesses @extschema@.blake3[],
-    OUT entity @extschema@.blake3, OUT occ integer, OUT route smallint,
-    OUT rating double precision, OUT deviation double precision, OUT volatility double precision,
-    OUT via @extschema@.blake3, OUT rel @extschema@.blake3, OUT tier smallint,
-    OUT distance double precision, OUT vertices @extschema@.blake3[]) RETURNS SETOF record
-    LANGUAGE c STABLE ROWS 4096 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
-    AS 'MODULE_PATHNAME', 'laplace_couple';
-
--- Web 15.5 and Pull 19.3. One strand fan per occurrence across both
--- directions after witness, refusal and target checks. The shorter SQL
--- forms use the same k=2 as claims_each and exclude no prompt. Engine
--- supplies its firmware k and the prompt it would otherwise discard.
--- Raw containment returns every scoped holder. In weighted shape queries
--- with content, layout remains in the curve and is projected from each
--- nominated observation. Layout alone does not nominate a content match.
--- GiST fan bounds centroid nominations, keep selects by measured distance
--- then ID over their union with GIN. Neither proves global curve optimality.
-CREATE OR REPLACE FUNCTION @extschema@.laplace_couple(occ @extschema@.blake3[], fan bigint,
-    refuse @extschema@.blake3[], shape smallint, shape_n double precision, keep integer,
-    witnesses @extschema@.blake3[], k double precision, exclude_target @extschema@.blake3,
-    OUT entity @extschema@.blake3, OUT occ integer, OUT route smallint,
-    OUT rating double precision, OUT deviation double precision, OUT volatility double precision,
-    OUT via @extschema@.blake3, OUT rel @extschema@.blake3, OUT tier smallint,
-    OUT distance double precision, OUT vertices @extschema@.blake3[]) RETURNS SETOF record
-    LANGUAGE c STABLE ROWS 4096 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
-    AS 'MODULE_PATHNAME', 'laplace_couple';
+-- One coupling contract. Set k explicitly and pass NULL for unrestricted
+-- witness, target, tier and mask filters. Raw containment returns every
+-- scoped holder. Shape nominations retain layout in the curve, while
+-- layout alone does not nominate content. GiST and GIN supply candidates
+-- for distance ranking, without proving global curve optimality.
 
 CREATE OR REPLACE FUNCTION @extschema@.laplace_couple(occ @extschema@.blake3[], fan bigint,
     refuse @extschema@.blake3[], shape smallint, shape_n double precision, keep integer,

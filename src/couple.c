@@ -2,7 +2,7 @@
 #include "frontier_gin_internal.h"
 
 /* ---------------------------------------------------------------- COUPLE, one coarse native operator
- * laplace_couple(occ, fan, refuse, shape, shape_n, keep): the coupling field of an admitted observation
+ * laplace_couple: the coupling field of an admitted observation
  * (Sequence 20.2), in one call: bounded direct-AM indexed set access, zero SQL/SPI.
  *   strand       every claim holding an occurrence, refusals out before the fan (15.5): the claim's other end
  *   containment  every in-scope observation holding an occurrence (19.3)
@@ -253,8 +253,11 @@ static Datum read_coupling(FunctionCallInfo fcinfo, bool peers){
     /* Both projections share the same eligibility and scoring arguments.
      * Only full coupling accepts the three geometry arguments. */
     int scope = peers ? 3 : 6;
+    if (PG_NARGS() != scope+7)
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                       errmsg("%s: invalid operator signature, reconcile the extension",name)));
     for (int a = 0; a < scope; a++) if (PG_ARGISNULL(a)) PG_RETURN_NULL();
-    bool has_scope = PG_NARGS() > scope && !PG_ARGISNULL(scope);
+    bool has_scope = !PG_ARGISNULL(scope);
     lp_id *witnesses = NULL; int nwitnesses = 0;
     if (has_scope) {
         witnesses = ids_of(PG_GETARG_ARRAYTYPE_P(scope), &nwitnesses);
@@ -269,17 +272,17 @@ static Datum read_coupling(FunctionCallInfo fcinfo, bool peers){
     int32 keep = peers ? 0 : PG_GETARG_INT32(5);
     /* -1 is the explicit unrestricted peer read. Shape nomination needs
      * an actual width and must never allocate using the sentinel. */
-    bool all_peers = (peers || PG_NARGS()==13) && fan==-1 && keep==0;
+    bool all_peers = fan==-1 && keep==0;
     if ((fan<0 && !all_peers) || keep<0 || shape < -1 || shape > 4)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("%s: invalid fan, keep or shape",name)));
-    if (PG_NARGS() > scope+1 && PG_ARGISNULL(scope+1))
+    if (PG_ARGISNULL(scope+1))
         ereport(ERROR,(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),errmsg("%s: k is required",name)));
-    double k=PG_NARGS() > scope+1 ? PG_GETARG_FLOAT8(scope+1) : 2.0;
+    double k=PG_GETARG_FLOAT8(scope+1);
     if (!isfinite(k)) ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("%s: nonfinite k",name)));
-    const lp_id *exclude=PG_NARGS() > scope+2 && !PG_ARGISNULL(scope+2) ? (const lp_id *)PG_GETARG_POINTER(scope+2) : NULL;
-    bool has_min_tier = (PG_NARGS() > scope+3 && !PG_ARGISNULL(scope+3));
+    const lp_id *exclude=!PG_ARGISNULL(scope+2) ? (const lp_id *)PG_GETARG_POINTER(scope+2) : NULL;
+    bool has_min_tier = (!PG_ARGISNULL(scope+3));
     int16 req_min_tier = has_min_tier ? PG_GETARG_INT16(scope+3) : 0;
-    bool has_max_tier = (PG_NARGS() > scope+4 && !PG_ARGISNULL(scope+4));
+    bool has_max_tier = (!PG_ARGISNULL(scope+4));
     int16 req_max_tier = has_max_tier ? PG_GETARG_INT16(scope+4) : 0;
     if ((has_min_tier && req_min_tier < 0) || (has_max_tier && req_max_tier < 0) ||
         (has_min_tier && has_max_tier && req_min_tier > req_max_tier))
@@ -287,8 +290,8 @@ static Datum read_coupling(FunctionCallInfo fcinfo, bool peers){
     lp_mask256 req_mask, forbid_mask;
     lp_mask256_zero(&req_mask);
     lp_mask256_zero(&forbid_mask);
-    bool has_req_mask = (PG_NARGS() > scope+5 && !PG_ARGISNULL(scope+5)) ? lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(scope+5), &req_mask) : false;
-    bool has_forbid_mask = (PG_NARGS() > scope+6 && !PG_ARGISNULL(scope+6)) ? lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(scope+6), &forbid_mask) : false;
+    bool has_req_mask = (!PG_ARGISNULL(scope+5)) ? lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(scope+5), &req_mask) : false;
+    bool has_forbid_mask = (!PG_ARGISNULL(scope+6)) ? lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(scope+6), &forbid_mask) : false;
     bool has_mask_filter = has_req_mask || has_forbid_mask;
     if (!fan) PG_RETURN_NULL();
     /* Web 15.5: shared endpoint rank across directions. A higher degree

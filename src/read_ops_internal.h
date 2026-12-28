@@ -59,6 +59,8 @@ typedef struct {
     bool use_fallback;
     struct PgBandPostings *bands;
     const uint32 *remaining;
+    uint32 membership;
+    uint64 visited, qualified, visible;
     StandingRow cur;
     bool active;
 } StandingPartCursor;
@@ -67,6 +69,7 @@ typedef struct {
     StandingPartCursor *parts;
     int nparts;
     int advance;
+    uint32 membership;
     bool by_matches;
     int64 min_matches;
     MemoryContext ctx;
@@ -129,7 +132,8 @@ void lp_pg_ro_matches_merge_open(StandingMerge *m, int64 min_matches);
 typedef struct PgBandPostings PgBandPostings;
 PgBandPostings *lp_pg_band_postings(void);
 void lp_pg_band_append(PgBandPostings *set, const lp_id *id, uint32 mask);
-uint32 lp_pg_band_member(PgBandPostings *set, const lp_id *id, uint32 wanted);
+void lp_pg_band_cutoff(PgBandPostings *set, int band, int64 matches);
+uint32 lp_pg_band_member(PgBandPostings *set, const lp_id *id, uint32 wanted, int64 matches);
 void lp_pg_band_consume(PgBandPostings *set, const lp_id *id, uint32 mask);
 void lp_pg_band_finish(PgBandPostings *set);
 void lp_pg_band_close(PgBandPostings *set);

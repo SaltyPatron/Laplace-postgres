@@ -332,53 +332,66 @@ static int cmp_standing_row_matches_desc(const void *a, const void *b)
     return memcmp(x->claim.b, y->claim.b, sizeof(lp_id));
 }
 
-/* The standing index orders by confidence, then matches, then claim.
- * Within one match count this is exactly the requested tie order. After
- * seeing a page of visible eligible rows, an unread claim can only enter
- * by beating the last retained match count. Seek that strictly stronger
- * range on the second index column. Bands with different thresholds
- * separate, and all partitions participate in every ordered merge. */
-static void lb_match_bands(StandingMerge *merge,LbQualified *q,int64 minimum,
-                           uint32 pending,StandingRowVec *rows,size_t need)
+/* Build the same confidence prefix for both orderings. Reuse the
+ * exact memberships selected in the partition cursors. */
+static void lb_rank_bands(StandingMerge *merge,LbQualified *q,int64 minimum,
+                          uint32 pending,StandingRowVec *rows,size_t need,bool matches)
 {
-    int64 floor[lengthof(governed_bands)];
-    for (size_t i=0;i<lengthof(floor);i++) floor[i]=minimum;
-    while (pending) {
-        CHECK_FOR_INTERRUPTS();
-        int64 lower=floor[pg_rightmost_one_pos32(pending)];
-        uint32 group=0;
-        size_t added[lengthof(floor)]={0};
-        for (uint32 r=pending;r;r&=r-1) {
+    if (!pending) return;
+    uint32 remaining=pending;
+    lp_pg_ro_band_merge_open(merge,minimum,q->postings,&remaining);
+    StandingRow sr;
+    while (remaining && lp_pg_ro_standing_merge_next(merge,&sr)) {
+        if (!merge->membership) ereport(ERROR,(errmsg("Unqualified claim in band merge")));
+        if (matches) lp_pg_band_consume(q->postings,&sr.claim,merge->membership);
+        for (uint32 r=merge->membership;r;r&=r-1) {
             int bi=pg_rightmost_one_pos32(r);
-            if (floor[bi]==lower) group|=1u<<bi;
+            lp_push(&rows[bi],sr);
+            if (rows[bi].n==need) remaining &= ~(1u<<bi);
         }
-        pending &= ~group;
-        uint32 remaining=group;
-        lp_pg_ro_band_merge_open(merge,lower,q->postings,&remaining);
-        StandingRow sr;
-        while (remaining && lp_pg_ro_standing_merge_next(merge,&sr)) {
-            uint32 member=lp_pg_band_member(q->postings,&sr.claim,remaining);
-            if (!member) ereport(ERROR,(errmsg("Unqualified claim in band merge")));
-            for (uint32 r=member;r;r&=r-1) {
-                int bi=pg_rightmost_one_pos32(r);
-                uint32 bit=1u<<bi;
-                lp_push(&rows[bi],sr);
-                lp_pg_band_consume(q->postings,&sr.claim,bit);
-                if (++added[bi]==need) remaining &= ~bit;
-            }
-        }
-        lp_pg_ro_standing_merge_close(merge);
-        for (uint32 r=group;r;r&=r-1) {
+    }
+    lp_pg_ro_standing_merge_close(merge);
+    if (!matches) return;
+
+    /* The covering order is confidence, matches, claim. Within an equal
+     * match count, an unseen row therefore loses to every retained tie.
+     * Seek the union of strictly stronger ranges ONCE. Test each band's
+     * own bound and keep its best prefix across windows. No candidate is
+     * excluded on the basis of another band's cutoff. */
+    int64 lower=PG_INT64_MAX;
+    remaining=0;
+    for (uint32 r=pending;r;r&=r-1) {
+        int bi=pg_rightmost_one_pos32(r);
+        StandingRowVec *v=rows+bi;
+        if (v->n<need) continue;
+        lp_sort(v->v,v->n,sizeof(StandingRow),cmp_standing_row_matches_desc);
+        if (v->v[need-1].matches==PG_INT64_MAX) continue;
+        lp_pg_band_cutoff(q->postings,bi,v->v[need-1].matches);
+        lower=Min(lower,v->v[need-1].matches+1);
+        remaining|=1u<<bi;
+    }
+    if (!remaining) return;
+    size_t window=Min(need,frontier_window_ids());
+    lp_pg_ro_band_merge_open(merge,lower,q->postings,&remaining);
+    while (lp_pg_ro_standing_merge_next(merge,&sr)) {
+        for (uint32 r=merge->membership;r;r&=r-1) {
             int bi=pg_rightmost_one_pos32(r);
             StandingRowVec *v=rows+bi;
-            if (v->n>1) lp_sort(v->v,v->n,sizeof(StandingRow),cmp_standing_row_matches_desc);
-            v->n=Min(v->n,need);
-            elog(DEBUG1,"Laplace match band %d: minimum " INT64_FORMAT ", new %zu, retained %zu",
-                 bi,lower,added[bi],v->n);
-            if (added[bi]<need || v->v[need-1].matches==PG_INT64_MAX) continue;
-            floor[bi]=v->v[need-1].matches+1;
-            pending |= 1u<<bi;
+            if (sr.matches<=v->v[need-1].matches) continue;
+            lp_push(v,sr);
+            if (v->n-need>=window) {
+                lp_sort(v->v,v->n,sizeof(StandingRow),cmp_standing_row_matches_desc);
+                v->n=need;
+                lp_pg_band_cutoff(q->postings,bi,v->v[need-1].matches);
+            }
         }
+    }
+    lp_pg_ro_standing_merge_close(merge);
+    for (uint32 r=remaining;r;r&=r-1) {
+        StandingRowVec *v=rows+pg_rightmost_one_pos32(r);
+        if (v->n<=need) continue;
+        lp_sort(v->v,v->n,sizeof(StandingRow),cmp_standing_row_matches_desc);
+        v->n=need;
     }
 }
 
@@ -580,22 +593,7 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
                     if (q.members[bi]<=q.direct_limit)
                         direct |= q.populated & (1u<<bi);
                 uint32 remaining=q.populated & ~direct;
-                if (sort_by_matches) {
-                    lb_match_bands(&merge,&q,min_matches,remaining,band_rows,need);
-                } else {
-                    if (remaining) lp_pg_ro_band_merge_open(&merge,min_matches,q.postings,&remaining);
-                    StandingRow sr;
-                    while (remaining && lp_pg_ro_standing_merge_next(&merge,&sr)) {
-                        uint32 mask=lp_pg_band_member(q.postings,&sr.claim,remaining);
-                        for (int bi=0;bi<n_bands;bi++) {
-                            uint32 bit=1u<<bi;
-                            if (!(remaining & mask & bit)) continue;
-                            lp_push(&band_rows[bi],sr);
-                            if (band_rows[bi].n==need) remaining &= ~bit;
-                        }
-                    }
-                    lp_pg_ro_standing_merge_close(&merge);
-                }
+                lb_rank_bands(&merge,&q,min_matches,remaining,band_rows,need,sort_by_matches);
                 if (!direct) total=0;
                 else if (direct!=q.populated) {
                     lp_idmap *subset=lp_idmap_sized(sizeof(uint32));

@@ -119,8 +119,14 @@ static bool standing_part_advance(StandingPartCursor *pc, int64 min_matches)
             Datum claim=index_getattr(pc->iscan->xs_itup,3,pc->iscan->xs_itupdesc,&missing);
             if (missing) ereport(ERROR,(errmsg("null claim in consensus_standing")));
             const lp_id *id=(const lp_id *)DatumGetPointer(claim);
-            if (!lp_pg_band_member(pc->bands,id,*pc->remaining)) continue;
+            pc->visited++;
+            Datum matches=index_getattr(pc->iscan->xs_itup,2,pc->iscan->xs_itupdesc,&missing);
+            if (missing) ereport(ERROR,(errmsg("null matches in consensus_standing")));
+            pc->membership=lp_pg_band_member(pc->bands,id,*pc->remaining,DatumGetInt64(matches));
+            if (!pc->membership) continue;
+            pc->qualified++;
             if (!index_fetch_heap(pc->iscan,pc->slot)) continue;
+            pc->visible++;
         }
         bool ok = standing_read_slot(pc->slot, pc->a_claim, pc->a_rating, pc->a_dev,
                                      pc->a_vol, pc->a_matches, min_matches, &pc->cur);
@@ -249,7 +255,14 @@ bool lp_pg_ro_standing_merge_next(StandingMerge *m, StandingRow *out)
     }
     int best = -1;
     for (int p = 0; p < m->nparts; p++) {
-        if (!m->parts[p].active) continue;
+        StandingPartCursor *pc=&m->parts[p];
+        /* Each partition prefetched its head before the previous winner
+         * closed a band. Membership is exact for this snapshot. The set
+         * of open bands can only shrink during a merge. Refill a stale
+         * head before comparing, retaining any still-open memberships. */
+        if (pc->active && pc->bands && !(pc->membership & *pc->remaining))
+            (void)standing_part_advance(pc,m->min_matches);
+        if (!pc->active) continue;
         if (best < 0 || (m->by_matches
             ? m->parts[p].cur.matches > m->parts[best].cur.matches
             : lp_pg_ro_cmp_standing_row_desc(&m->parts[p].cur, &m->parts[best].cur) < 0))
@@ -257,6 +270,8 @@ bool lp_pg_ro_standing_merge_next(StandingMerge *m, StandingRow *out)
     }
     if (best < 0) return false;
     *out = m->parts[best].cur;
+    m->membership=m->parts[best].bands ?
+        m->parts[best].membership & *m->parts[best].remaining : 0;
     m->advance=best;
     return true;
 }
@@ -264,13 +279,20 @@ bool lp_pg_ro_standing_merge_next(StandingMerge *m, StandingRow *out)
 void lp_pg_ro_standing_merge_close(StandingMerge *m)
 {
     if (m->parts) {
+        uint64 visited=0,qualified=0,visible=0;
         for (int p = 0; p < m->nparts; p++) {
             StandingPartCursor *pc = &m->parts[p];
+            visited+=pc->visited;
+            qualified+=pc->qualified;
+            visible+=pc->visible;
             if (pc->iscan) index_endscan(pc->iscan);
             if (pc->slot) ExecDropSingleTupleTableSlot(pc->slot);
             if (pc->idx) index_close(pc->idx, NoLock);
             if (pc->part) table_close(pc->part, NoLock);
         }
+        if (visited)
+            elog(DEBUG1,"Laplace standing intersection: " UINT64_FORMAT " index keys, "
+                 UINT64_FORMAT " qualifying, " UINT64_FORMAT " visible",visited,qualified,visible);
         m->parts = NULL;
     }
     if (m->ctx) {

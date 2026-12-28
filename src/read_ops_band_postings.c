@@ -34,6 +34,7 @@ struct PgBandPostings {
     BandFilter *filter;
     uint32 mask;
     lp_idmap *consumed;
+    int64 cutoff[sizeof(uint32)*CHAR_BIT];
 };
 
 enum { IDS_PER_PAGE = BLCKSZ / sizeof(lp_id) };
@@ -110,10 +111,22 @@ void lp_pg_band_append(PgBandPostings *s,const lp_id *id,uint32 mask)
     p->ids[p->count++]=p->last=*id;
 }
 
-uint32 lp_pg_band_member(PgBandPostings *s,const lp_id *id,uint32 wanted)
+void lp_pg_band_cutoff(PgBandPostings *s,int band,int64 matches)
+{
+    Assert(band>=0 && band<(int)lengthof(s->cutoff) && matches>=s->cutoff[band]);
+    s->cutoff[band]=matches;
+}
+
+uint32 lp_pg_band_member(PgBandPostings *s,const lp_id *id,uint32 wanted,int64 matches)
 {
     for (uint32 r=wanted;r;r&=r-1) {
         uint32 bit=r & -r;
+        /* Only match-count order installs a positive, strict lower
+         * bound. Reject losing keys before spill or heap access. */
+        if (matches<=s->cutoff[pg_rightmost_one_pos32(bit)]) {
+            wanted &= ~bit;
+            continue;
+        }
         const BandFilter *line=band_line(s,id,bit);
         for (size_t j=0;j<lengthof(line->lane);j++) {
             if (!(line->lane[j]&lane_bit(id,j))) {

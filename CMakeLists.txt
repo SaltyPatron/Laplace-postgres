@@ -210,6 +210,8 @@ string(REPLACE "-- @laplace_api@" "${_api}" _sql "${_sql}")
 string(APPEND _sql "\nCOMMENT ON TABLE @extschema@.entity IS 'laplace-storage:${_storage_version}';\n")
 string(SHA256 _current_version "${_sql}")
 string(SUBSTRING "${_current_version}" 0 16 _current_version)
+# Obsolete arities are extension members. Retire them only inside the
+# upgrade script, without cascading through any caller-owned object.
 set(_reconcile_sql
   "-- Reconcile replaceable Laplace objects without touching storage tables.\n${_mask256_reconcile}\n${_path_set_match}\n${_api}\nDO $migrate_phys_mask256$\nDECLARE\n  ext_ns text;\n  stg_rec record;\nBEGIN\n  SELECT n.nspname INTO ext_ns FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'laplace';\n  IF ext_ns IS NULL THEN RETURN; END IF;\n  IF EXISTS (\n    SELECT 1 FROM pg_catalog.pg_attribute a\n    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid\n    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n    WHERE n.nspname = ext_ns AND c.relname = 'physicality' AND a.attname = 'mask' AND NOT a.attisdropped\n      AND a.atttypid = 'pg_catalog.int8'::regtype\n  ) AND EXISTS (\n    SELECT 1 FROM pg_catalog.pg_type t\n    JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace\n    WHERE n.nspname = ext_ns AND t.typname = 'mask256'\n  ) THEN\n    SET LOCAL maintenance_work_mem = '2GB';\n    FOR stg_rec IN\n      SELECT c.relname FROM pg_catalog.pg_class c\n      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\n      JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid\n      WHERE n.nspname = 'stage' AND c.relkind = 'r'\n        AND a.attname = 'mask' AND NOT a.attisdropped\n        AND a.atttypid = 'pg_catalog.int8'::regtype\n        AND (c.relname = 'physicality' OR c.relname LIKE 'lp_p_%')\n    LOOP\n      EXECUTE pg_catalog.format('DROP TABLE IF EXISTS stage.%I', stg_rec.relname);\n    END LOOP;\n    EXECUTE pg_catalog.format('DROP INDEX IF EXISTS %I.physicality_paths', ext_ns);\n    EXECUTE pg_catalog.format('ALTER TABLE %I.physicality DROP CONSTRAINT IF EXISTS physicality_mask_valid', ext_ns);\n    EXECUTE pg_catalog.format('ALTER TABLE %I.physicality ALTER COLUMN mask DROP DEFAULT', ext_ns);\n    EXECUTE pg_catalog.format('ALTER TABLE %I.physicality ALTER COLUMN mask TYPE %I.mask256 USING (mask::%I.mask256)', ext_ns, ext_ns, ext_ns);\n    EXECUTE pg_catalog.format('ALTER TABLE %I.physicality ALTER COLUMN mask SET DEFAULT (0::bigint)::%I.mask256', ext_ns, ext_ns);\n    EXECUTE pg_catalog.format('ALTER TABLE %I.physicality ADD CONSTRAINT physicality_mask_valid CHECK (%I.laplace_mask256_valid(mask))', ext_ns, ext_ns);\n  END IF;\nEND $migrate_phys_mask256$;\n${_operations}\nDO $stamp$\nDECLARE ext_ns text;\nBEGIN\n  SELECT n.nspname INTO ext_ns FROM pg_catalog.pg_extension e JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'laplace';\n  IF ext_ns IS NOT NULL AND (SELECT p.partstrat::text || ':' || (SELECT count(*) FROM pg_catalog.pg_inherits i WHERE i.inhparent = c.oid) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_partitioned_table p ON p.partrelid = c.oid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ext_ns AND c.relname = 'entity') = 'r:16' THEN\n    EXECUTE pg_catalog.format('COMMENT ON TABLE %I.entity IS %L', ext_ns, 'laplace-storage:${_storage_version}');\n  END IF;\nEND $stamp$;\nSELECT @extschema@.laplace_restore_function_bindings();\n")
 string(CONCAT _verify_storage_sql
@@ -267,6 +269,23 @@ function(_laplace_write_if_changed path content)
   endif()
 endfunction()
 set(LAPLACE_EXTENSION_SQL "${_sql_output}/laplace--${_current_version}.sql")
+string(APPEND _reconcile_sql [=[
+DO $retire_couple$
+DECLARE
+  member regprocedure;
+BEGIN
+  FOR member IN
+    SELECT p.oid::regprocedure
+    FROM pg_catalog.pg_proc p
+    JOIN pg_catalog.pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = p.oid
+    JOIN pg_catalog.pg_extension e ON d.refclassid = 'pg_extension'::regclass AND d.refobjid = e.oid
+    WHERE d.deptype = 'e' AND e.extname = 'laplace' AND p.pronamespace = e.extnamespace
+      AND p.proname = 'laplace_couple' AND p.pronargs IN (6,7,9)
+  LOOP
+    EXECUTE format('DROP FUNCTION %s RESTRICT', member);
+  END LOOP;
+END $retire_couple$;
+]=])
 set(LAPLACE_RECONCILE_SQL "${_sql_output}/laplace.reconcile.sql")
 set(LAPLACE_VERIFY_STORAGE_SQL "${_sql_output}/laplace.verify-storage.sql")
 _laplace_write_if_changed("${LAPLACE_EXTENSION_SQL}" "${_sql}")
