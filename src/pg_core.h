@@ -355,6 +355,7 @@ typedef struct {
     bool scoped, directed;
     /* COUPLE accepts any tuple with two distinct ends. PULL uses triples. */
     bool strand;
+    bool distinct_peers;
     bool has_req_mask, has_forbid_mask;
     lp_mask256 req_mask, forbid_mask;
     bool has_min_tier, has_max_tier;
