@@ -24,7 +24,7 @@ typedef struct {
     bool collection, provenance;
 } Step;
 typedef struct {
-    lp_idmap *lane[LANES];
+    lp_idmap *lane[LANES], *branches;
     size_t cursor[LANES];
     int turn, used;
     Step step;
@@ -201,38 +201,48 @@ static void branches(Graph *g,int i,lp_path path,bool collection)
         else
             offer(g,i,DETAIL,child);
     }
+    g->next[i].branches=candidate;
+}
+
+/* A tier is a property of the stored path, valid for this snapshot.
+ * Reuse it wherever the walk has already read that same path. */
+static void load_tiers(Graph *g,lp_idmap *missing)
+{
+    size_t n=lp_idmap_count(missing);
+    if (!n) return;
+    int16 *values=palloc_array(int16,n);
+    lp_pg_lookup_entity_tiers(lp_idmap_keys(missing),n,values);
+    for (size_t k=0;k<n;k++)
+        *(int16 *)lp_idmap_get(g->branch_tiers,lp_idmap_key(missing,k),NULL)=values[k];
+    pfree(values);
+}
+
+static void graph_tiers(Graph *g,const lp_id *ids,size_t n,int16 *out)
+{
+    lp_idmap *missing=lp_idmap_new();
+    for (size_t k=0;k<n;k++)
+        if (!lp_idmap_lookup(g->branch_tiers,ids+k)) lp_idmap_put(missing,ids+k,NULL);
+    load_tiers(g,missing);
+    lp_idmap_free(missing);
+    for (size_t k=0;k<n;k++) out[k]=*(const int16 *)lp_idmap_lookup(g->branch_tiers,ids+k);
+}
+
+static void rank_branches(Graph *g,int i,lp_idmap *candidate)
+{
+    bool sem=semantic_walk(g),collection=g->next[i].step.collection;
     size_t n=lp_idmap_count(candidate);
-    if (!n) {lp_idmap_free(candidate);return;}
-    int16 *tiers=palloc_array(int16,n);
-    /* The witness traversal already read the tier of each visible file
-     * wrapper. Resolve only misses (including a partially consumed level). */
-    if (collection && lp_idmap_count(g->branch_tiers)) {
-        lp_idmap *missing=lp_idmap_new();
-        for (size_t k=0;k<n;k++) {
-            const lp_id *id=lp_idmap_key(candidate,k);
-            const int16 *tier=lp_idmap_lookup(g->branch_tiers,id);
-            if (tier) tiers[k]=*tier;
-            else lp_idmap_put(missing,id,NULL);
-        }
-        size_t nm=lp_idmap_count(missing);
-        if (nm) {
-            int16 *values=palloc_array(int16,nm);
-            lp_pg_lookup_entity_tiers(lp_idmap_keys(missing),nm,values);
-            for (size_t k=0;k<nm;k++)
-                tiers[lp_idmap_find(candidate,lp_idmap_key(missing,k))]=values[k];
-            pfree(values);
-        }
-        lp_idmap_free(missing);
-    } else lp_pg_lookup_entity_tiers(lp_idmap_keys(candidate),n,tiers);
+    if (!n) return;
     Branch *ranked=palloc_array(Branch,n);
-    for (size_t k=0;k<n;k++) ranked[k]=(Branch){k,tiers[k]};
+    for (size_t k=0;k<n;k++) {
+        const int16 *tier=lp_idmap_lookup(g->branch_tiers,lp_idmap_key(candidate,k));
+        ranked[k]=(Branch){k,tier?*tier:-1};
+    }
     lp_sort(ranked,n,sizeof(Branch),branch_order);
     /* A long record can repeat one predicate thousands of times. Give
      * the other observed predicates a first turn, then fill by altitude.
      * No role is identified by spelling. Standing is checked in induced. */
     if (!collection && sem) {
         lp_idmap *predicates=lp_idmap_new();
-        lp_pg_lookup_paths(lp_idmap_keys(candidate),n,true,branch_tuple,g);
         for (size_t k=0;k<n;k++) {
             const lp_id *id=lp_idmap_key(candidate,ranked[k].index);
             const RelationParts *p=lp_idmap_lookup(g->projections,id);
@@ -245,7 +255,51 @@ static void branches(Graph *g,int i,lp_path path,bool collection)
         lp_idmap_free(predicates);
     }
     for (size_t k=0;k<n;k++) offer(g,i,DOWN,*lp_idmap_key(candidate,ranked[k].index));
-    pfree(ranked);pfree(tiers);lp_idmap_free(candidate);
+    pfree(ranked);
+}
+
+/* The callback only records local occurrences. Resolve the union once per
+ * frontier, then scatter by parent. A tuple probe supplies both its tier
+ * and its predicate. Collections only need altitude, not path payloads. */
+static void resolve_branches(Graph *g)
+{
+    lp_idmap *tuples=lp_idmap_new(),*missing=lp_idmap_new();
+    size_t parents=0,occurrences=0;
+    for (int i=0;i<g->n;i++) {
+        Neighbors *parent=g->next+i;
+        size_t n=lp_idmap_count(parent->branches);
+        if (!n) continue;
+        parents++;
+        occurrences+=n;
+        if (!semantic_walk(g) || parent->step.collection) continue;
+        for (size_t k=0;k<n;k++) {
+            const lp_id *child=lp_idmap_key(parent->branches,k);
+            if (!lp_idmap_lookup(g->projections,child)) lp_idmap_put(tuples,child,NULL);
+        }
+    }
+    if (lp_idmap_count(tuples))
+        lp_pg_lookup_paths_until(lp_idmap_keys(tuples),lp_idmap_count(tuples),true,
+                                 branch_tuple,g,NULL,g->branch_tiers);
+    for (int i=0;i<g->n;i++) {
+        lp_idmap *ids=g->next[i].branches;
+        for (size_t k=0;k<lp_idmap_count(ids);k++) {
+            const lp_id *child=lp_idmap_key(ids,k);
+            if (!lp_idmap_lookup(g->branch_tiers,child) && lp_idmap_find(tuples,child)<0)
+                lp_idmap_put(missing,child,NULL);
+        }
+    }
+    load_tiers(g,missing);
+    elog(DEBUG1,"graph branches parents=%zu occurrences=%zu tuples=%zu tier_only=%zu",
+         parents,occurrences,lp_idmap_count(tuples),lp_idmap_count(missing));
+    lp_idmap_free(missing);
+    lp_idmap_free(tuples);
+    for (int i=0;i<g->n;i++) {
+        lp_idmap *ids=g->next[i].branches;
+        if (!ids) continue;
+        rank_branches(g,i,ids);
+        lp_idmap_free(ids);
+        g->next[i].branches=NULL;
+    }
 }
 
 static void children(const lp_id *id, Datum path, Datum mask, void *ctx)
@@ -372,7 +426,7 @@ static void verify_candidates(Seek *s)
     int16 *tiers=NULL;
     if (g->has_min_tier || g->has_max_tier) {
         tiers=palloc_array(int16,count);
-        lp_pg_lookup_entity_tiers(ids,count,tiers);
+        graph_tiers(g,ids,count,tiers);
     }
     static const lp_id bin_key={{0}};
     for (size_t k=0;k<count && !s->done;k++) {
@@ -703,8 +757,10 @@ static void discover(Graph *g)
     if (g->family_mask & GF_ATTESTATION)
         lp_pg_lookup_witnesses(g->front,g->n,false,seek_witness,g);
     graph_phase(&trace,"witnesses",g->n,lp_idmap_count(g->projections));
-    if (g->family_mask & GF_PATH)
-        lp_pg_lookup_paths(g->front,g->n,true,children,g);
+    if (g->family_mask & GF_PATH) {
+        lp_pg_lookup_paths_until(g->front,g->n,true,children,g,NULL,g->branch_tiers);
+        resolve_branches(g);
+    }
     graph_phase(&trace,"children",g->n,lp_idmap_count(g->projections));
 
     lp_id *up_ids=palloc_array(lp_id,g->n);
@@ -887,7 +943,7 @@ static void filter_tiers(Graph *g)
     if (!nc) { lp_idmap_free(cands); return; }
     const lp_id *keys = lp_idmap_keys(cands);
     int16 *tiers = palloc_array(int16, nc);
-    lp_pg_lookup_entity_tiers(keys, nc, tiers);
+    graph_tiers(g,keys,nc,tiers);
     const lp_tier0_record *t0 = lp_pg_tier0();
     for (size_t k = 0; k < nc; k++) {
         if (lp_tier0_codepoint(t0, &keys[k]) >= 0)
@@ -984,7 +1040,7 @@ static void walk(Graph *g,int hops)
         memcpy(g->front,lp_idmap_keys(g->nodes)+start,g->n*sizeof(lp_id));
         g->next=palloc0_array(Neighbors,g->n);
         int16 *tiers=palloc_array(int16,g->n);
-        lp_pg_lookup_entity_tiers(g->front,g->n,tiers);
+        graph_tiers(g,g->front,g->n,tiers);
         Branch *order=palloc_array(Branch,g->n);
         int low=hop,high=0;
         for (int i=0;i<g->n;i++) {

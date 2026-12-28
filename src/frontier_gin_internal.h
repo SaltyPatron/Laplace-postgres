@@ -50,8 +50,9 @@ bool lp_pg_gin_union_leaves(GinState *gin,int column,const lp_id *ids,size_t cou
 bool lp_pg_gin_union_members(Relation index,int column,const lp_id *sorted,lp_idmap *wanted,
                              TIDBitmap *bitmap,uint64 *nominated);
 void lp_pg_gin_read_entries(Relation index,int column,const lp_id *ids,size_t count,int endpoint);
-bool lp_pg_gin_masked_members(Relation index, int path_col, int mask_col, Datum mask_key,
-                              lp_idmap *wanted, TIDBitmap *bitmap, uint64 *nominated);
+bool lp_pg_gin_masked_paths(Relation index, int path_col, int mask_col, Datum mask_key,
+                            int endpoint, lp_idmap *wanted, lp_idmap *opposite,
+                            TIDBitmap *bitmap, uint64 *nominated);
 
 enum { PATH_MEMBER, PATH_FIRST, PATH_LAST };
 
