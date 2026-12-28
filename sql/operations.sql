@@ -184,7 +184,10 @@ BEGIN
   IF pg_catalog.to_regclass('stage.entity') IS NOT NULL
      AND pg_catalog.to_regclass('stage.physicality') IS NOT NULL
      AND pg_catalog.to_regclass('stage.attestation') IS NOT NULL
-     AND pg_catalog.to_regclass('stage.attestation_claim_idx') IS NOT NULL
+     AND EXISTS (SELECT FROM pg_catalog.pg_index
+                 WHERE indexrelid = pg_catalog.to_regclass('stage.attestation_claim_idx')
+                   AND indrelid = pg_catalog.to_regclass('stage.attestation')
+                   AND indisvalid AND indisready AND indislive)
      AND EXISTS (SELECT FROM pg_catalog.pg_attribute WHERE attrelid = pg_catalog.to_regclass('stage.attestation') AND attname = 'tokens' AND NOT attisdropped)
      AND (SELECT atttypid FROM pg_catalog.pg_attribute WHERE attrelid = pg_catalog.to_regclass('stage.physicality') AND attname = 'mask' AND NOT attisdropped)
        = (SELECT atttypid FROM pg_catalog.pg_attribute WHERE attrelid = '@extschema@.physicality'::regclass AND attname = 'mask' AND NOT attisdropped) THEN RETURN; END IF;
@@ -206,7 +209,13 @@ BEGIN
     trust double precision NOT NULL CHECK (trust BETWEEN -1 AND 1)
   );
   -- Only pending observation leaves inherit this non-unique range index.
-  CREATE INDEX IF NOT EXISTS attestation_claim_idx ON stage.attestation (claim);
+  IF NOT EXISTS (
+    SELECT FROM pg_catalog.pg_index
+    WHERE indexrelid = pg_catalog.to_regclass('stage.attestation_claim_idx')
+      AND indrelid = 'stage.attestation'::regclass AND indisvalid AND indisready AND indislive
+  ) THEN
+    CREATE INDEX attestation_claim_idx ON stage.attestation (claim);
+  END IF;
 END $$;
 
 CREATE OR REPLACE FUNCTION @extschema@.laplace_stage_partitions(paths regclass) RETURNS oid[]
@@ -411,13 +420,25 @@ BEGIN
   END IF;
   -- Duplicate match counts can share B-tree posting lists. The operator
   -- resolves the full boundary tie by confidence and canonical claim ID.
-  CREATE INDEX IF NOT EXISTS consensus_matches ON @extschema@.consensus (matches DESC);
+  IF NOT EXISTS (
+    SELECT FROM pg_catalog.pg_index
+    WHERE indexrelid = pg_catalog.to_regclass('@extschema@.consensus_matches')
+      AND indrelid = '@extschema@.consensus'::regclass AND indisvalid AND indisready AND indislive
+  ) THEN
+    CREATE INDEX consensus_matches ON @extschema@.consensus (matches DESC);
+  END IF;
   -- The second logical child is the predicate only for claims of arity >= 3.
   -- Keep the containing ID and tier in the same index for MVCC index-only reads.
-  CREATE INDEX IF NOT EXISTS physicality_predicates ON @extschema@.physicality
-    (@extschema@.laplace_claim_predicate(path), entity, tier)
-    WHERE @extschema@.laplace_mask256_has(mask, 0::smallint)
-      AND @extschema@.laplace_path_length(path) >= 3;
+  IF NOT EXISTS (
+    SELECT FROM pg_catalog.pg_index
+    WHERE indexrelid = pg_catalog.to_regclass('@extschema@.physicality_predicates')
+      AND indrelid = '@extschema@.physicality'::regclass AND indisvalid AND indisready AND indislive
+  ) THEN
+    CREATE INDEX physicality_predicates ON @extschema@.physicality
+      (@extschema@.laplace_claim_predicate(path), entity, tier)
+      WHERE @extschema@.laplace_mask256_has(mask, 0::smallint)
+        AND @extschema@.laplace_path_length(path) >= 3;
+  END IF;
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'laplace_modular_web') THEN
     EXECUTE pg_catalog.format('GRANT CONNECT ON DATABASE %I TO laplace_modular_web', pg_catalog.current_database());
     GRANT USAGE ON SCHEMA @extschema@ TO laplace_modular_web;
