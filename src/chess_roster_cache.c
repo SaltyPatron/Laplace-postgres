@@ -33,7 +33,7 @@ static RosterDirectory *roster_directory(void)
     static RosterDirectory *dir;
     if (!dir) {
         bool found;
-        dir = GetNamedDSMSegment("laplace.chess.roster.v1",sizeof(*dir),roster_directory_init,&found);
+        dir = GetNamedDSMSegment("laplace.chess.roster.v2",sizeof(*dir),roster_directory_init,&found);
         LWLockRegisterTranche(dir->tranche,"Laplace roster");
     }
     return dir;
@@ -46,55 +46,86 @@ bool roster_can_share(void)
            !IsParallelWorker() && !TransactionIdIsValid(GetTopTransactionIdIfAny()) && !GinFuzzySearchLimit;
 }
 
-static bool roster_read(const RosterKey *key, RosterPlayerVec *players)
+/* Read an exact key without a heavyweight lock. Only a serialized publisher
+ * can validate a different registration set and replace the projection. */
+static bool roster_read(const RosterKey *key, RosterPlayerVec *players,
+                        lp_idmap *roots, const RosterConsts *rc, bool *renew)
 {
     RosterDirectory *dir = roster_directory();
     LWLockAcquire(&dir->guard,LW_SHARED);
-    if (!dir->valid || !roster_same_key(key,&dir->key)) {
+    if (!dir->valid || !roster_same_scope(key,&dir->key) ||
+        (!renew && !roster_same_key(key,&dir->key))) {
         LWLockRelease(&dir->guard);
         return false;
     }
-    size_t count = dir->count;
-    dsm_segment *seg = count ? dsm_attach(dir->handle) : NULL;
+    bool changed = !roster_same_key(key,&dir->key);
+    size_t count = dir->count, previous = dir->key.count;
+    dsm_segment *seg = dir->handle ? dsm_attach(dir->handle) : NULL;
     LWLockRelease(&dir->guard);
-    if (count && !seg) ereport(ERROR,(errmsg("Laplace roster projection was detached during access")));
+    if ((count || previous) && !seg)
+        ereport(ERROR,(errmsg("Laplace roster projection was detached during access")));
+
+    Size bytes = mul_size(count,sizeof(*players->v));
+    const char *data = seg ? dsm_segment_address(seg) : NULL;
+    if (changed) {
+        const RosterRoot *old = previous ? (const RosterRoot *)(data + bytes) : NULL;
+        if (!roster_roots_compatible(old, previous, roots, rc)) {
+            if (seg) dsm_detach(seg);
+            return false;
+        }
+        *renew = true;
+    }
     if (count) {
         lp_reserve((void **)&players->v,&players->cap,count,sizeof(*players->v));
-        memcpy(players->v,dsm_segment_address(seg),count*sizeof(*players->v));
-        dsm_detach(seg);
+        memcpy(players->v,data,bytes);
     }
+    if (seg) dsm_detach(seg);
     players->n = count;
     elog(DEBUG1,"Laplace roster: reused %zu ranked players across sessions",count);
     return true;
 }
 
+
 /* Serialize cold readers on the function, not on substrate relations.
  * PostgreSQL releases the transaction lock on cancellation or ERROR.
  * No LWLock is held while probing, ranking or allocating the projection. */
-bool roster_acquire(const RosterKey *key, RosterPlayerVec *players)
+bool roster_acquire(const RosterKey *key, RosterPlayerVec *players, lp_idmap *roots, const RosterConsts *rc)
 {
-    if (roster_read(key,players)) return true;
+    if (roster_read(key,players,roots,rc,NULL)) return true;
     LockDatabaseObject(ProcedureRelationId,key->function,0,ShareUpdateExclusiveLock);
-    if (!roster_read(key,players)) return false;
-    UnlockDatabaseObject(ProcedureRelationId,key->function,0,ShareUpdateExclusiveLock);
+    bool renew = false;
+    if (!roster_read(key,players,roots,rc,&renew)) return false;
+    if (renew) roster_publish(key,players,roots);
+    else UnlockDatabaseObject(ProcedureRelationId,key->function,0,ShareUpdateExclusiveLock);
     return true;
 }
 
-void roster_publish(const RosterKey *key, const RosterPlayerVec *players)
+void roster_publish(const RosterKey *key, const RosterPlayerVec *players, lp_idmap *roots)
 {
     RosterDirectory *dir = roster_directory();
     dsm_handle next = 0;
-    if (players->n) {
+    if (key->count != lp_idmap_count(roots)) ereport(ERROR,(errmsg("inconsistent roster witness set")));
+    if (players->n || key->count) {
         Size bytes = mul_size(players->n,sizeof(*players->v));
-        dsm_segment *seg = dsm_create(bytes,0);
-        memcpy(dsm_segment_address(seg),players->v,bytes);
+        Size total = add_size(bytes, mul_size(key->count,sizeof(RosterRoot)));
+        dsm_segment *seg = dsm_create(total,0);
+        char *data = dsm_segment_address(seg);
+        if (bytes) memcpy(data,players->v,bytes);
+        RosterRoot *origins = (RosterRoot *)(data + bytes);
+        size_t contributors = 0;
+        for (size_t i=0; i<key->count; i++) {
+            origins[i].id = *lp_idmap_key(roots,i);
+            origins[i].supplies_games = *(const bool *)lp_idmap_at(roots,i);
+            contributors += origins[i].supplies_games;
+        }
+        elog(DEBUG1,"Laplace roster: %zu of %zu roots supply played records",contributors,key->count);
         next = dsm_segment_handle(seg);
         dsm_pin_segment(seg);
         dsm_detach(seg);
     }
     LWLockAcquire(&dir->guard,LW_EXCLUSIVE);
     dsm_handle old = dir->handle;
-    bool release = dir->valid && dir->count;
+    bool release = dir->valid && old != 0;
     dir->key = *key;
     dir->handle = next;
     dir->count = players->n;

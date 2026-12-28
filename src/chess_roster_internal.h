@@ -140,15 +140,23 @@ typedef struct {
     size_t count;
     Oid database, role, function, paths, testimony;
 } RosterKey;
+static inline bool roster_same_scope(const RosterKey *a, const RosterKey *b)
+{
+    return a->database==b->database && a->role==b->role && a->function==b->function &&
+           a->paths==b->paths && a->testimony==b->testimony;
+}
 static inline bool roster_same_key(const RosterKey *a, const RosterKey *b)
 {
-    return a->count==b->count && a->database==b->database && a->role==b->role &&
-           a->function==b->function && a->paths==b->paths && a->testimony==b->testimony &&
-           lp_id_eq(&a->signature,&b->signature);
+    return a->count==b->count && roster_same_scope(a,b) && lp_id_eq(&a->signature,&b->signature);
 }
+typedef struct { lp_id id; bool supplies_games; } RosterRoot;
 bool roster_can_share(void);
-bool roster_acquire(const RosterKey *key,RosterPlayerVec *players);
-void roster_publish(const RosterKey *key,const RosterPlayerVec *players);
+bool roster_acquire(const RosterKey *key, RosterPlayerVec *players, lp_idmap *roots, const RosterConsts *rc);
+void roster_publish(const RosterKey *key, const RosterPlayerVec *players, lp_idmap *roots);
+bool roster_roots_compatible(const RosterRoot *previous, size_t count, lp_idmap *roots, const RosterConsts *rc);
+bool roster_meta_pair(lp_path path, const RosterConsts *rc, lp_id *pair);
+size_t roster_game_metas(lp_path path, lp_id *metas);
+bool roster_wrapper(lp_path path);
 
 typedef struct { lp_id s0, s1; int64 count; } RosterPairEntry;
 
@@ -234,7 +242,7 @@ typedef struct {
     RosterPlayerVec *roster;
 } UnfilteredFideCtx;
 
-void roster_played_pairs(const RosterConsts *rc, const lp_idmap *witnesses, lp_idmap *pair_counts);
+void roster_played_pairs(const RosterConsts *rc, lp_idmap *witnesses, lp_idmap *pair_counts);
 void pair_to_seat_visit(const lp_id *id, Datum path, Datum mask, void *ctx);
 void seat_decode_visit(const lp_id *id, Datum path, Datum mask, void *ctx);
 void superstring_holder_hit(const PgHolderHit *hit, void *ctx);

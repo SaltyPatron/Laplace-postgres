@@ -42,12 +42,12 @@ static bool roster_ci_contains(const char *hay, int hlen, const char *ndl, int n
 
 static void collect_witness_root(const lp_id *id, const lp_id *lineage, double trust, void *ctx)
 {
-    lp_idmap_put(ctx,id,NULL);
+    *(bool *)lp_idmap_get(ctx,id,NULL) = false;
 }
 
 static void ensure_trunk_roster_cached(const RosterConsts *rc, Oid function)
 {
-    lp_idmap *witnesses = lp_idmap_new();
+    lp_idmap *witnesses = lp_idmap_sized(sizeof(bool));
     lp_pg_scan_all_witnesses(collect_witness_root,witnesses);
     size_t nw = lp_idmap_count(witnesses);
     const char *fields[] = {"entity","tier","path","mask"};
@@ -75,7 +75,7 @@ static void ensure_trunk_roster_cached(const RosterConsts *rc, Oid function)
     RosterPlayerVec tmp_roster = { 0 };
     lp_idmap *tmp_by_name = lp_idmap_sized(sizeof(int));
 
-    bool reused = share && roster_acquire(&key,&tmp_roster);
+    bool reused = share && roster_acquire(&key, &tmp_roster, witnesses, rc);
     if (!reused && nw > 0) {
         lp_idmap *pair_counts = lp_idmap_sized(sizeof(int64));
         roster_played_pairs(rc,witnesses,pair_counts);
@@ -129,12 +129,12 @@ static void ensure_trunk_roster_cached(const RosterConsts *rc, Oid function)
         }
         lp_idmap_free(pair_counts);
     }
-    lp_idmap_free(witnesses);
 
     if (!reused && tmp_roster.n > 1)
         lp_sort(tmp_roster.v, tmp_roster.n, sizeof(RosterPlayer), cmp_roster_player);
 
-    if (share && !reused) roster_publish(&key,&tmp_roster);
+    if (share && !reused) roster_publish(&key, &tmp_roster, witnesses);
+    lp_idmap_free(witnesses);
     g_roster_cache_ctx = AllocSetContextCreate(TopMemoryContext, "laplace_chess_roster_cache", ALLOCSET_DEFAULT_SIZES);
     if (tmp_roster.n > 0) {
         g_roster_items = (CachedRosterItem *)MemoryContextAllocZero(g_roster_cache_ctx, sizeof(CachedRosterItem) * tmp_roster.n);
