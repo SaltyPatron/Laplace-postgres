@@ -127,6 +127,28 @@ BEGIN
   INSERT INTO consensus(claim, rating, deviation, volatility, matches)
     VALUES (cl_def, 2050.0, 45.0, 0.06, 4) ON CONFLICT DO NOTHING;
 
+  -- With no endpoint or predicate restriction the ranked reader must
+  -- share the same posting union as the full read. The bridge belongs to
+  -- two claims, the highest ranked claim serves three input positions,
+  -- and w_b still needs its own winner.
+  DECLARE
+    inputs blake3[] := ARRAY[w_a,w_bridge,w_a,w_b];
+    full_scans bigint;
+    ranked_scans bigint;
+    winners blake3[];
+  BEGIN
+    PERFORM * FROM laplace_scan_counters(true);
+    PERFORM * FROM laplace_claims_each(inputs,NULL,'{0}','{}');
+    SELECT gin_scans INTO full_scans FROM laplace_scan_counters(true);
+    SELECT array_agg(entity ORDER BY i) INTO winners
+      FROM laplace_claims_each(inputs,1,'{0}','{}');
+    SELECT gin_scans INTO ranked_scans FROM laplace_scan_counters(true);
+    IF winners IS DISTINCT FROM ARRAY[cl_hyp,cl_hyp,cl_hyp,cl_def]
+       OR full_scans = 0 OR ranked_scans <> full_scans THEN
+      RAISE EXCEPTION 'shared claim frontier returned %, scans % vs %', winners, ranked_scans, full_scans;
+    END IF;
+  END;
+
   -- The less highly rated bridge claim is the only eligible one. Require
   -- more than 32 bits, including bit 143 and a bit in the last word.
   DECLARE
