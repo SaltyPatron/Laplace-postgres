@@ -128,55 +128,63 @@ static void witness_load_path(const lp_id *id, Datum path, Datum mask, void *ctx
     const size_t *pidx = (const size_t *)lp_idmap_lookup(c->by_w_idx, id);
     if (!pidx || !path) return;
     Geo g = geo_of(path);
-    if (g.p.n == 0) return;
-    c->rows.v[*pidx].record_id = lp_path_id(g.p, 0);
+    if (g.p.n) c->rows.v[*pidx].record_id = lp_path_id(g.p, 0);
+    geo_free(&g);
 }
 
-void lp_pg_load_witness_names(MemoryContext ctx, lp_idmap *out_by_witness, lp_idmap *out_by_record)
+void lp_pg_witness_entries(const lp_idmap *wanted, lp_idmap *by_witness, lp_idmap *by_record)
 {
-    WitnessLoadCollect c = { .rows = { 0 }, .by_w_idx = lp_idmap_sized(sizeof(size_t)) };
-    lp_pg_scan_all_witnesses(witness_load_visit, &c);
-    if (c.rows.n > 0) {
-        lp_id *wids = (lp_id *)palloc(sizeof(lp_id) * c.rows.n);
-        for (size_t i = 0; i < c.rows.n; i++) wids[i] = c.rows.v[i].witness;
-        lp_pg_lookup_paths(wids, c.rows.n, false, witness_load_path, &c);
-        pfree(wids);
-
-        lp_idmap *rec_set = lp_idmap_new();
-        static const lp_id zero_id = { { 0 } };
-        for (size_t i = 0; i < c.rows.n; i++) {
-            if (!lp_id_eq(&c.rows.v[i].record_id, &zero_id))
-                lp_idmap_put(rec_set, &c.rows.v[i].record_id, NULL);
+    WitnessLoadCollect c = { .by_w_idx = lp_idmap_sized(sizeof(size_t)) };
+    /* The inverse record lookup needs the registry, never every display name. */
+    if (wanted)
+        lp_pg_lookup_witnesses(lp_idmap_keys(wanted), lp_idmap_count(wanted), true, witness_load_visit, &c);
+    else
+        lp_pg_scan_all_witnesses(witness_load_visit, &c);
+    lp_pg_lookup_paths(lp_idmap_keys(c.by_w_idx), lp_idmap_count(c.by_w_idx), false, witness_load_path, &c);
+    static const lp_id zero = {{0}};
+    for (size_t i = 0; i < c.rows.n; i++) {
+        PgWitnessNameEntry *e = &c.rows.v[i];
+        *(PgWitnessNameEntry *)lp_idmap_get(by_witness, &e->witness, NULL) = *e;
+        if (by_record && !lp_id_eq(&e->record_id, &zero)) {
+            bool fresh;
+            PgWitnessNameEntry *prior = lp_idmap_get(by_record, &e->record_id, &fresh);
+            if (fresh || e->trust > prior->trust ||
+                (e->trust == prior->trust && memcmp(e->witness.b, prior->witness.b, sizeof(lp_id)) < 0))
+                *prior = *e;
         }
-        lp_idmap *rec_lbls = lp_idmap_sized(sizeof(PgLabelEntry));
-        if (lp_idmap_count(rec_set) > 0)
-            lp_pg_realize_labels_map(lp_idmap_keys(rec_set), lp_idmap_count(rec_set), 160, false, ctx, rec_lbls);
-        lp_idmap_free(rec_set);
-
-        for (size_t i = 0; i < c.rows.n; i++) {
-            PgWitnessNameEntry e = c.rows.v[i];
-            const PgLabelEntry *le = (const PgLabelEntry *)lp_idmap_lookup(rec_lbls, &e.record_id);
-            if (le && !le->is_hex && le->text && le->len > 0) {
-                e.name = le->text;
-                e.name_len = le->len;
-            } else {
-                char *hx = (char *)MemoryContextAlloc(ctx, 33);
-                lp_id_hex(&e.witness, hx);
-                e.name = hx;
-                e.name_len = 32;
-            }
-            if (out_by_witness)
-                *(PgWitnessNameEntry *)lp_idmap_get(out_by_witness, &e.witness, NULL) = e;
-            if (out_by_record && !lp_id_eq(&e.record_id, &zero_id)) {
-                bool fr = false;
-                PgWitnessNameEntry *re = (PgWitnessNameEntry *)lp_idmap_get(out_by_record, &e.record_id, &fr);
-                if (fr || e.trust > re->trust) *re = e;
-            }
-        }
-        lp_idmap_free(rec_lbls);
     }
     lp_idmap_free(c.by_w_idx);
     lp_vec_free(&c.rows);
+}
+
+void lp_pg_witness_labels(MemoryContext ctx, const lp_idmap *wanted, lp_idmap *by_witness)
+{
+    static const lp_id zero = {{0}};
+    lp_idmap *records = lp_idmap_new();
+    lp_idmap *labels = lp_idmap_sized(sizeof(PgLabelEntry));
+    for (size_t i = 0; i < lp_idmap_count(wanted); i++) {
+        const PgWitnessNameEntry *e = lp_idmap_lookup(by_witness, lp_idmap_key(wanted, i));
+        if (e && !lp_id_eq(&e->record_id, &zero)) lp_idmap_put(records, &e->record_id, NULL);
+    }
+    if (lp_idmap_count(records))
+        lp_pg_realize_labels_map(lp_idmap_keys(records), lp_idmap_count(records), 160, false, ctx, labels);
+    for (size_t i = 0; i < lp_idmap_count(wanted); i++) {
+        PgWitnessNameEntry *e = lp_idmap_lookup(by_witness, lp_idmap_key(wanted, i));
+        if (!e) continue;
+        const PgLabelEntry *label = lp_idmap_lookup(labels, &e->record_id);
+        if (label && !label->is_hex && label->text && label->len > 0) {
+            e->name = label->text;
+            e->name_len = label->len;
+        } else {
+            e->name = MemoryContextAlloc(ctx, 33);
+            lp_id_hex(&e->witness, e->name);
+            e->name_len = 32;
+        }
+    }
+    elog(DEBUG1, "Laplace witness projection: %zu requested, %zu record labels",
+         lp_idmap_count(wanted), lp_idmap_count(records));
+    lp_idmap_free(labels);
+    lp_idmap_free(records);
 }
 
 /* ---------------------------------------------------------------- 1. laplace_entity_facets */

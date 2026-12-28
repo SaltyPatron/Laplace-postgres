@@ -488,7 +488,17 @@ typedef struct {
     char *name;
     int name_len;
 } PgWitnessNameEntry;
-void lp_pg_load_witness_names(MemoryContext ctx, lp_idmap *out_by_witness, lp_idmap *out_by_record);
+/* Register by ID before ranking. Resolve only the chosen source labels. */
+void lp_pg_witness_entries(const lp_idmap *wanted, lp_idmap *by_witness, lp_idmap *by_record);
+void lp_pg_witness_labels(MemoryContext ctx, const lp_idmap *wanted, lp_idmap *by_witness);
+typedef struct {
+    lp_id witness;
+    double trust;
+    size_t distance;
+    bool found;
+} PgSourcePick;
+void lp_pg_container_sources(const lp_id *ids, size_t count, PgSourcePick *picks,
+                             lp_idmap *by_witness);
 
 typedef struct {
     lp_id id;

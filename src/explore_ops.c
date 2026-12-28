@@ -220,36 +220,18 @@ typedef struct {
     ContItemVec *items;
     ExpIdVec *next;
     int32 cur_hop;
-    int64 cap;
 } ContWalkCtx;
 
 static void cont_walk_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
 {
     (void)path;
     ContWalkCtx *c = (ContWalkCtx *)ctx;
-    if ((int64)c->items->n >= c->cap) return;
     bool fresh = false;
     lp_idmap_put(c->seen, id, &fresh);
     if (!fresh) return;
     ContItem ci = { *id, 0, lp_pg_phys_mask_w0(mask), c->cur_hop };
     lp_push(c->items, ci);
     if (c->next) lp_push(c->next, *id);
-}
-
-typedef struct {
-    lp_idmap *seen;
-    ExpIdVec *next;
-    int32 cap;
-} AncWalkCtx;
-
-static void anc_walk_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
-{
-    (void)path; (void)mask;
-    AncWalkCtx *c = (AncWalkCtx *)ctx;
-    if ((int32)lp_idmap_count(c->seen) >= c->cap) return;
-    bool fresh = false;
-    lp_idmap_put(c->seen, id, &fresh);
-    if (fresh) lp_push(c->next, *id);
 }
 
 PG_FUNCTION_INFO_V1(laplace_entity_containers);
@@ -280,45 +262,37 @@ Datum laplace_entity_containers(PG_FUNCTION_ARGS)
     lp_idmap *meta_map = lp_idmap_sized(sizeof(PgEntityMeta));
     lp_idmap *lmap = lp_idmap_sized(sizeof(PgLabelEntry));
     lp_idmap *w_by_wit = lp_idmap_sized(sizeof(PgWitnessNameEntry));
-    lp_idmap *w_by_rec = lp_idmap_sized(sizeof(PgWitnessNameEntry));
 
     PG_TRY();
     {
-        int64 fetch_cap = (int64)off + (int64)lim + 64;
-        if (fetch_cap < 128) fetch_cap = 128;
+        /* A direct posting count cannot represent distinct transitive
+         * containers. Complete each level before ordering and paging. */
 
         lp_idmap_put(seen, &seed, NULL);
         ExpIdVec frontier = { 0 };
         lp_push(&frontier, seed);
 
-        for (int32 h = 1; h <= hops && frontier.n > 0 && (int64)items.n < fetch_cap; h++) {
+        for (int32 h = 1; frontier.n > 0; h++) {
             CHECK_FOR_INTERRUPTS();
             ExpIdVec next = { 0 };
-            ContWalkCtx wctx = { seen, &items, (h < hops) ? &next : NULL, h, fetch_cap };
+            ContWalkCtx wctx = { seen, &items, (h < hops) ? &next : NULL, h };
             lp_pg_lookup_containers(frontier.v, frontier.n, true, false, cont_walk_visit, &wctx);
             lp_vec_free(&frontier);
             frontier = next;
+            if (h == hops) break;
         }
         lp_vec_free(&frontier);
 
         if (items.n > 0) {
-            lp_id *iids = (lp_id *)palloc(sizeof(lp_id) * items.n);
+            lp_id *iids = palloc_array(lp_id, items.n);
+            int16 *tiers = palloc_array(int16, items.n);
             for (size_t i = 0; i < items.n; i++) iids[i] = items.v[i].entity;
-            lp_pg_lookup_entity_meta(iids, items.n, meta_map);
+            lp_pg_lookup_entity_tiers(iids, items.n, tiers);
+            for (size_t i = 0; i < items.n; i++) items.v[i].tier = tiers[i];
+            pfree(tiers);
             pfree(iids);
-
-            for (size_t i = 0; i < items.n; i++) {
-                const PgEntityMeta *em = (const PgEntityMeta *)lp_idmap_lookup(meta_map, &items.v[i].entity);
-                if (em && em->present) items.v[i].tier = em->tier;
-            }
             if (items.n > 1)
                 lp_sort(items.v, items.n, sizeof(ContItem), cmp_cont_item);
-
-            PgSalience sal = { 0 };
-            lp_pg_salience_df(&seed, 1, &sal);
-            int64 total_est = ((int64)items.n < fetch_cap && off == 0)
-                            ? (int64)items.n
-                            : (sal.df > (int64)items.n ? sal.df : (int64)items.n);
 
             size_t from = (size_t)off < items.n ? (size_t)off : items.n;
             size_t to = from + (size_t)lim < items.n ? from + (size_t)lim : items.n;
@@ -326,8 +300,10 @@ Datum laplace_entity_containers(PG_FUNCTION_ARGS)
                 size_t npage = to - from;
                 lp_id *pids = (lp_id *)palloc(sizeof(lp_id) * npage);
                 for (size_t i = 0; i < npage; i++) pids[i] = items.v[from + i].entity;
+                lp_pg_lookup_entity_masks(pids, npage, meta_map);
                 lp_pg_realize_labels_map(pids, npage, max_text, false, cctx, lmap);
-                lp_pg_load_witness_names(cctx, w_by_wit, w_by_rec);
+                PgSourcePick *sources = palloc0_array(PgSourcePick, npage);
+                lp_pg_container_sources(pids, npage, sources, w_by_wit);
                 pfree(pids);
 
                 for (size_t i = from; i < to; i++) {
@@ -338,58 +314,12 @@ Datum laplace_entity_containers(PG_FUNCTION_ARGS)
                     PgEntityClass cls;
                     lp_pg_classify_entity(&ci->entity, emask, ci->pmask, cctx, &cls);
 
-                    /* Resolve witness trunk attribution for this container (self or up to 4 hops above) */
-                    lp_idmap *anc = lp_idmap_new();
-                    lp_idmap_put(anc, &ci->entity, NULL);
-                    ExpIdVec afr = { 0 };
-                    lp_push(&afr, ci->entity);
-                    for (int ah = 0; ah < 4 && afr.n > 0 && lp_idmap_count(anc) < 24; ah++) {
-                        ExpIdVec anext = { 0 };
-                        AncWalkCtx awc = { anc, &anext, 24 };
-                        lp_pg_lookup_containers(afr.v, afr.n, false, false, anc_walk_visit, &awc);
-                        lp_vec_free(&afr);
-                        afr = anext;
-                    }
-                    lp_vec_free(&afr);
-
-                    bool has_src = false;
-                    lp_id best_src = { { 0 } };
-                    const char *best_src_lbl = NULL;
-                    int best_src_len = 0;
-                    double best_trust = -1e9;
-
-                    /* Direct witness/record match among ancestors */
-                    for (size_t ai = 0; ai < lp_idmap_count(anc); ai++) {
-                        const lp_id *aid = lp_idmap_key(anc, ai);
-                        const PgWitnessNameEntry *wn = (const PgWitnessNameEntry *)lp_idmap_lookup(w_by_wit, aid);
-                        if (!wn) wn = (const PgWitnessNameEntry *)lp_idmap_lookup(w_by_rec, aid);
-                        if (wn && wn->trust > best_trust) {
-                            has_src = true;
-                            best_src = wn->witness;
-                            best_src_lbl = wn->name;
-                            best_src_len = wn->name_len;
-                            best_trust = wn->trust;
-                        }
-                    }
-                    if (!has_src) {
-                        PgAttrRows att = { 0 };
-                        lp_pg_read_attestation_rows(lp_idmap_keys(anc), (int)lp_idmap_count(anc), NULL, &att, NULL);
-                        for (size_t ai = 0; ai < att.n; ai++) {
-                            const PgWitnessNameEntry *wn = (const PgWitnessNameEntry *)lp_idmap_lookup(w_by_wit, &att.v[ai].trunk);
-                            double tr = wn ? wn->trust : att.v[ai].trust;
-                            if (!has_src || tr > best_trust) {
-                                has_src = true;
-                                best_src = att.v[ai].trunk;
-                                if (wn && wn->name) {
-                                    best_src_lbl = wn->name;
-                                    best_src_len = wn->name_len;
-                                }
-                                best_trust = tr;
-                            }
-                        }
-                        lp_vec_free(&att);
-                    }
-                    lp_idmap_free(anc);
+                    const PgSourcePick *source = sources + (i - from);
+                    bool has_src = source->found;
+                    lp_id best_src = source->witness;
+                    const PgWitnessNameEntry *wn = has_src ? lp_idmap_lookup(w_by_wit, &best_src) : NULL;
+                    const char *best_src_lbl = wn ? wn->name : NULL;
+                    int best_src_len = wn ? wn->name_len : 0;
 
                     char chx[33];
                     lp_id_hex(&ci->entity, chx);
@@ -416,7 +346,7 @@ Datum laplace_entity_containers(PG_FUNCTION_ARGS)
                         t_cat ? PointerGetDatum(t_cat) : (Datum)0,
                         Int32GetDatum(ci->hops),
                         PointerGetDatum(t_lbl),
-                        Int64GetDatum(total_est),
+                        Int64GetDatum((int64)items.n),
                         b_sid ? PointerGetDatum(b_sid) : (Datum)0,
                         t_slbl ? PointerGetDatum(t_slbl) : (Datum)0
                     };
@@ -427,12 +357,12 @@ Datum laplace_entity_containers(PG_FUNCTION_ARGS)
                     if (b_sid) pfree(b_sid);
                     if (t_slbl) pfree(t_slbl);
                 }
+                pfree(sources);
             }
         }
     }
     PG_FINALLY();
     {
-        lp_idmap_free(w_by_rec);
         lp_idmap_free(w_by_wit);
         lp_idmap_free(lmap);
         lp_idmap_free(meta_map);
