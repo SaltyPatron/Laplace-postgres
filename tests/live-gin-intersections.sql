@@ -17,6 +17,12 @@ BEGIN
  SELECT 'game' label,array_agg(meta_id) ids,5::smallint floor,ARRAY[laplace_bank_bit('chess_game','decisive'),laplace_bank_bit('chess_game','white_win')]::smallint[] bits
  FROM games
  UNION ALL
+ -- The same parent qualifies on either child, and one input repeats.
+ -- A shared single-bit posting must yield that parent exactly once.
+ SELECT 'shared mask',ARRAY[line_id,meta_id,line_id],5::smallint,
+        ARRAY[laplace_bank_bit('chess_game','white_win')]::smallint[]
+ FROM (SELECT line_id,meta_id FROM games ORDER BY line_id,meta_id LIMIT 1) first_game
+ UNION ALL
  SELECT 'tuple',array_agg((laplace_parts(m.path))[1]),4::smallint,ARRAY[laplace_bank_bit('kind','tuple')]::smallint[]
  FROM physicality_t5 m WHERE entity=ANY(ARRAY(SELECT meta_id FROM games)) AND mask ? 2::smallint
 ), actual AS MATERIALIZED (
