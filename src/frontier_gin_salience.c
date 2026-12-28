@@ -25,7 +25,7 @@ bool lp_pg_layout_id(const lp_tier0_record *t0,const lp_layout *flags,const lp_i
  * and no heap/TOAST path detoasting inside lp_pg_salience (Sequence/Pull.md 19.11). */
 
 static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
-                     const lp_id *exclude, int nexclude, PgSalience *out)
+                     const lp_id *exclude, int nexclude, bool claim_endpoints, PgSalience *out)
 {
     if (nocc <= 0 || !out) return;
     memset(out, 0, sizeof(PgSalience) * (size_t)nocc);
@@ -157,7 +157,7 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
     }
 
     if (ng > 0 && (!scope || nscope > 0))
-        lp_pg_salience_loss(phys_oid, u_ids, nu, u_glue, scope, nscope, exclude, nexclude, loss_c);
+        lp_pg_salience_loss(phys_oid, u_ids, nu, u_glue, scope, nscope, exclude, nexclude, claim_endpoints, loss_c);
 
     table_close(phys_parent, NoLock);
 
@@ -252,7 +252,7 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
 
 void lp_pg_salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope, PgSalience *out)
 {
-    salience(occ, nocc, scope, nscope, NULL, 0, out);
+    salience(occ, nocc, scope, nscope, NULL, 0, false, out);
 }
 
 PG_FUNCTION_INFO_V1(laplace_salience);
@@ -279,7 +279,9 @@ Datum laplace_salience(PG_FUNCTION_ARGS)
                             errmsg("prompt salience requires an explicit predicate set")));
         exclude = ids_of(PG_GETARG_ARRAYTYPE_P(2), &nexclude);
     }
-    salience(occ, nocc, scope, nscope, exclude, nexclude, sal);
+    if (PG_NARGS()>3 && PG_ARGISNULL(3))
+        ereport(ERROR,(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),errmsg("prompt salience requires explicit claim positions")));
+    salience(occ, nocc, scope, nscope, exclude, nexclude, PG_NARGS()>3 && PG_GETARG_BOOL(3), sal);
     if (exclude) pfree(exclude);
 
     for (int i = 0; i < nocc; i++) {

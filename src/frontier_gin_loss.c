@@ -23,7 +23,7 @@ typedef struct {
     size_t capacity;
     LossProjection *projection;
     lp_mask bits;
-    bool require_marked;
+    bool require_marked, claim_endpoints;
     AttrNumber id, path, mask;
     bool *seen;
 } LossScan;
@@ -66,11 +66,15 @@ static bool loss_project(TupleTableSlot *slot, void *context)
     LossScan *s = context;
     bool missing;
     bool is_claim = false;
-    if (s->bits || s->require_marked) {
+    if (s->bits || s->require_marked || s->claim_endpoints) {
         Datum m = slot_getattr(slot, s->mask, &missing);
         if (missing) return true;
         is_claim = (lp_pg_phys_mask_w0(m) & lp_pg_kind_mask(LP_KIND_CLAIM)) != 0;
         if (s->bits && (lp_pg_phys_mask_w0(m) & s->bits) != s->bits) return true;
+        /* In the two-scan plan all eligible claims were already read
+         * through the endpoint index. Only non-claim assertions remain.
+         * A witness-scoped walk visits both in a single pass. */
+        if (s->claim_endpoints && is_claim && !s->bits && !s->require_marked) return true;
     }
     Datum id = slot_getattr(slot, s->id, &missing);
     if (missing) ereport(ERROR, (errmsg("Native loss holder is null")));
@@ -106,6 +110,10 @@ static bool loss_project(TupleTableSlot *slot, void *context)
             sum += score * run;
             weight += run;
         }
+        /* Outcome marks on ANY vertex contribute to the score. A
+         * firmware choosing endpoints assigns that score only to the
+         * arguments of a claim, never its interior vocabulary. */
+        if (is_claim && s->claim_endpoints && i && i+1<nv) continue;
         const int *u = lp_idmap_lookup(s->wanted, &v[i].id);
         if (!u || s->seen[*u]) continue;
         s->seen[*u] = true;
@@ -183,7 +191,8 @@ static void loss_reduce(lp_idmap *batch, lp_idmap *roots, const lp_id *scope, in
 }
 
 void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
-                         const lp_id *scope, int nscope, const lp_id *exclude, int nexclude, double *contrast)
+                         const lp_id *scope, int nscope, const lp_id *exclude, int nexclude,
+                         bool claim_endpoints, double *contrast)
 {
     const char *selected[] = {"entity", "path", "mask"}, *column = NULL;
     Relation parent = lp_pg_read_parent(phys, &column, selected, lengthof(selected));
@@ -192,7 +201,7 @@ void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
     MemoryContextSwitchTo(work);
     MemoryContext buf = AllocSetContextCreate(work, "Salience batch", ALLOCSET_DEFAULT_SIZES);
     LossScan s = {
-        .work = work,
+        .work = work, .claim_endpoints = claim_endpoints,
         .sort = tuplesort_begin_datum(BYTEAOID, ByteaLessOperator, InvalidOid, false, work_mem, NULL, TUPLESORT_NONE),
         .excluded = nexclude ? lp_idmap_new() : NULL,
         .wanted = lp_idmap_sized(sizeof(int)), .bits = lp_pg_kind_mask(LP_KIND_CLAIM),
@@ -222,7 +231,7 @@ void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
             pfree(authorized);
             already_scoped = true;
         } else {
-            lp_pg_gin_scan_container_rows(parent, column, s.wanted, 3, NULL, false, 0, NULL,
+            lp_pg_gin_scan_container_rows(parent, column, s.wanted, 3, NULL, false, claim_endpoints ? 3 : 0, NULL,
                                           lp_pg_gin_low_mask(s.bits), false, 0, -1, -1, loss_project, &s);
             s.bits = 0;
             lp_pg_gin_scan_container_rows(parent, column, s.wanted, 3, NULL, false, 0, NULL,

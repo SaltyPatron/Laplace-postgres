@@ -257,6 +257,20 @@ BEGIN
       SELECT 1 FROM laplace_prompt_salience(ARRAY[anchor,anchor], NULL, ARRAY[predicate_id])
       HAVING count(*) = 2 AND min(loss_contrast) > 0 AND min(loss_contrast) = max(loss_contrast)
     ) THEN RAISE EXCEPTION 'predicate filtering lost an outcome on a different vertex'; END IF;
+    -- A claim can score its endpoint arguments without voting on the
+    -- predicate itself. A mark on the opposite end still scores the subject.
+    IF EXISTS (
+      SELECT 1 FROM laplace_prompt_salience(ARRAY[anchor,predicate_id,tail,anchor],NULL,'{}'::blake3[],true) p
+      FULL JOIN laplace_prompt_salience(ARRAY[anchor,predicate_id,tail,anchor],NULL,'{}'::blake3[],false) raw_view USING(ord)
+      WHERE p.id IS DISTINCT FROM raw_view.id OR p.df IS DISTINCT FROM raw_view.df
+         OR p.info_bits IS DISTINCT FROM raw_view.info_bits OR p.span_lift IS DISTINCT FROM raw_view.span_lift
+         OR (p.id=predicate_id AND (p.loss_contrast<>0 OR raw_view.loss_contrast<=0))
+         OR (p.id<>predicate_id AND (p.loss_contrast<=0 OR p.loss_contrast<>raw_view.loss_contrast))
+    ) THEN RAISE EXCEPTION 'endpoint evidence changed a position, an eligible outcome or a structural statistic'; END IF;
+    IF EXISTS (
+      SELECT 1 FROM laplace_prompt_salience(ARRAY[predicate_id,tail],ARRAY[w_tc],'{}'::blake3[],true)
+      WHERE (id=predicate_id AND loss_contrast<>0) OR (id=tail AND loss_contrast<=0)
+    ) THEN RAISE EXCEPTION 'scoped endpoint evidence changed role policy'; END IF;
   END;
 
   SELECT loss_contrast INTO lc_iso FROM laplace_salience(ARRAY[w_fn_y, w_bad], ARRAY[w_empty]) WHERE id = w_bad;
