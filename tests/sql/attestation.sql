@@ -332,6 +332,12 @@ DECLARE a blake3 := (SELECT id FROM series_claims WHERE name='a');
         orphan blake3; before_row record; after_row record;
 BEGIN
   SELECT * INTO before_row FROM laplace_series_snapshot('stage.attestation_test',ARRAY[a]);
+  IF (SELECT count(*) FROM laplace_rivalry_slots(ARRAY[a,a])
+       WHERE claim=a AND (slot_key IS NULL)=(side IS NULL)
+       AND (slot_key IS NULL OR octet_length(slot_key)=33))<>1
+     OR EXISTS (SELECT FROM laplace_rivalry_slots('{}')) THEN
+    RAISE EXCEPTION 'Rivalry projection lost or duplicated a claim';
+  END IF;
   orphan := pg_temp.series_node(ARRAY[a,laplace_id('lpcheckxfile')],'record',ARRAY[1073741824,0]::bigint[]);
   FOR i IN 1..80 LOOP
     orphan := pg_temp.series_node(ARRAY[laplace_id('lpcheckxfile'),orphan],'file',ARRAY[4294967296,0]::bigint[]);

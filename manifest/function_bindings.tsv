@@ -20,6 +20,7 @@ laplace_angular4d_gist_compress	false
 laplace_angular4d_gist_distance	false
 laplace_apply_series	false
 laplace_attest_rivalry_stage	false
+laplace_rivalry_slots	false
 laplace_attest_series	false
 laplace_attest_stage	false
 laplace_attestation_count	false

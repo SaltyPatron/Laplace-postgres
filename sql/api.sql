@@ -324,6 +324,11 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_stage_publish_attestations(pendin
     LANGUAGE c VOLATILE
     AS 'MODULE_PATHNAME', 'laplace_stage_publish_attestations';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_rivalry_slots(ids @extschema@.blake3[],
+    OUT claim @extschema@.blake3, OUT slot_key bytea, OUT side integer)
+    RETURNS SETOF record LANGUAGE c STABLE STRICT PARALLEL SAFE ROWS 256
+    AS 'MODULE_PATHNAME', 'laplace_rivalry_slots';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_attest_rivalry_stage(pending regclass) RETURNS bigint
     LANGUAGE c VOLATILE
     AS 'MODULE_PATHNAME', 'laplace_attest_rivalry_stage';
