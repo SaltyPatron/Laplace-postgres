@@ -45,7 +45,7 @@ def concurrent_postings(psql, env, sql):
         """)
         sql("SELECT pg_current_xact_id();")
         probe = """
-            SELECT pg_snapshot_xmin(s),pg_snapshot_xmax(s),pg_visible_in_snapshot(%s,s),df
+            SELECT pg_snapshot_xmin(s),pg_snapshot_xmax(s),pg_visible_in_snapshot('%s'::xid8,s),df
             FROM pg_current_snapshot() s,laplace_posting_stats(ARRAY[laplace_cp_id(120)],false,true);
         """ % xid
         before = ask(reader, probe).split("|")
