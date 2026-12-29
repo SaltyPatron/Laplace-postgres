@@ -935,25 +935,119 @@ static void read_attestation_row(TupleTableSlot *slot, const PresenceKey *key, v
     lp_push(scan->out, row);
 }
 
-void lp_pg_read_attestation_pk_present(const lp_id *claims, int n, const lp_idmap *roots, PgAttrRows *out, lp_idmap *witnesses, lp_idmap *published)
+static PresenceKey *attestation_keys(const lp_id *claims, int n, Oid *type)
 {
-    if (n <= 0) return;
     Oid target = lp_pg_relation("attestation");
     const char *selected[] = {"claim", "witness", "lineage", "games", "tokens", "score", "position", "trust"};
     const char *column;
     Relation parent = lp_pg_read_parent(target, &column, selected, 8);
-    Oid native_id = get_atttype(target, get_attnum(target, "claim"));
+    *type = get_atttype(target, get_attnum(target, "claim"));
     PartitionKey pkey = RelationGetPartitionKey(parent);
     PartitionDesc pdesc = pkey ? RelationGetPartitionDesc(parent, true) : NULL;
     PresenceKey *keys = palloc_extended((Size)n * sizeof(*keys), MCXT_ALLOC_HUGE);
     for (int i = 0; i < n; i++)
         keys[i] = (PresenceKey){
             .partition = lp_pg_enrichment_partition(target, pkey, pdesc, PointerGetDatum(&claims[i])),
-            .id = claims[i], .ordinal = 0
+            .id = claims[i], .ordinal = i
         };
     table_close(parent, NoLock);
 
     lp_sort(keys, (size_t)n, sizeof(*keys), lp_pg_fi_presence_order);
+    return keys;
+}
+
+/* A scope proof needs just the two leading keys of the canonical unique
+ * index. Registration rows are self-pairs. For a source without a registration
+ * the row must supply its own trust, as in read_attestation_row. */
+void lp_pg_attestation_proofs(const lp_id *claims, int n, const lp_idmap *roots,
+                              const lp_idmap *registered, bool *allowed)
+{
+    if (!n) return;
+    Oid type;
+    PresenceKey *keys = attestation_keys(claims, n, &type);
+    const Oid *parts, *pks;
+    int nparts = lp_pg_canonical_partitions("attestation", &parts, &pks, NULL, NULL);
+    Snapshot snapshot = GetActiveSnapshot();
+    int64 covered = 0, fetched = 0;
+    for (size_t first = 0; first < (size_t)n;) {
+        size_t end = first + 1;
+        while (end < (size_t)n && keys[end].partition == keys[first].partition) end++;
+        Oid oid = keys[first].partition, pk = InvalidOid;
+        for (int p = 0; p < nparts; p++) if (parts[p] == oid) { pk = pks[p]; break; }
+        if (!OidIsValid(pk)) ereport(ERROR, (errmsg("missing attestation proof index")));
+        Relation table = table_open(oid, AccessShareLock);
+        Relation index = index_open(pk, AccessShareLock);
+        if (index->rd_rel->relam != BTREE_AM_OID || index->rd_index->indnkeyatts < 2 ||
+            index->rd_index->indkey.values[0] != get_attnum(oid, "claim") ||
+            index->rd_index->indkey.values[1] != get_attnum(oid, "witness") ||
+            !index_can_return(index, 1) || !index_can_return(index, 2))
+            ereport(ERROR, (errmsg("expected covering attestation claim and witness keys")));
+        AttrNumber trust = get_attnum(oid, "trust");
+        Oid eq = get_opfamily_member(index->rd_opfamily[0],type,type,BTEqualStrategyNumber);
+        TupleTableSlot *slot = table_slot_create(table, NULL);
+        Buffer vm = InvalidBuffer;
+        IndexScanDesc scan = index_beginscan(table, index, snapshot, NULL, 1, 0);
+        scan->xs_want_itup = true;
+        for (size_t base = first; base < end;) {
+            size_t limit = Min(end, base + lp_pg_fi_array_ids());
+            Datum *values = palloc_array(Datum,limit-base);
+            for (size_t i=base; i<limit; i++) values[i-base]=PointerGetDatum(&keys[i].id);
+            ArrayType *ids = construct_array(values,(int)(limit-base),type,sizeof(lp_id),false,TYPALIGN_CHAR);
+            pfree(values);
+            ScanKeyData key;
+            ScanKeyEntryInitialize(&key,SK_SEARCHARRAY,1,BTEqualStrategyNumber,type,
+                                   index->rd_indcollation[0],get_opcode(eq),PointerGetDatum(ids));
+            index_rescan(scan,&key,1,NULL,0);
+            ItemPointer tid;
+            size_t at = base;
+            while ((tid = index_getnext_tid(scan,ForwardScanDirection)) != NULL) {
+                CHECK_FOR_INTERRUPTS();
+                bool nc, nw;
+                Datum c = index_getattr(scan->xs_itup,1,scan->xs_itupdesc,&nc);
+                Datum w = index_getattr(scan->xs_itup,2,scan->xs_itupdesc,&nw);
+                if (nc || nw || scan->xs_recheck)
+                    ereport(ERROR,(errmsg("invalid attestation proof keys")));
+                const lp_id *claim = (const lp_id *)DatumGetPointer(c);
+                const lp_id *witness = (const lp_id *)DatumGetPointer(w);
+                if (lp_id_eq(claim,witness) || lp_idmap_find(roots,witness)<0) continue;
+                while (at < limit && lp_id_cmp(&keys[at].id,claim)<0) at++;
+                if (at == limit || !lp_id_eq(&keys[at].id,claim))
+                    ereport(ERROR,(errmsg("unexpected claim in attestation proof")));
+                bool needs_trust = lp_idmap_find(registered,witness)<0;
+                BlockNumber block = ItemPointerGetBlockNumber(tid);
+                if (!needs_trust && VM_ALL_VISIBLE(table,block,&vm)) {
+                    PredicateLockPage(table,block,snapshot);
+                    covered++;
+                } else {
+                    fetched++;
+                    if (!index_fetch_heap(scan,slot)) continue;
+                    if (needs_trust && slot_attisnull(slot,trust))
+                        ereport(ERROR,(errcode(ERRCODE_DATA_EXCEPTION),
+                                       errmsg("laplace attestation: unregistered witness for NULL-trust row")));
+                    ExecClearTuple(slot);
+                }
+                allowed[keys[at].ordinal] = true;
+            }
+            pfree(ids);
+            base = limit;
+        }
+        if (BufferIsValid(vm)) ReleaseBuffer(vm);
+        index_endscan(scan);
+        ExecDropSingleTupleTableSlot(slot);
+        index_close(index, NoLock);
+        table_close(table, NoLock);
+        first = end;
+    }
+    elog(DEBUG1,"Laplace proof keys: %d candidates, " INT64_FORMAT " covered, " INT64_FORMAT " heap checks",
+         n,covered,fetched);
+    pfree(keys);
+}
+
+void lp_pg_read_attestation_pk_present(const lp_id *claims, int n, const lp_idmap *roots, PgAttrRows *out, lp_idmap *witnesses, lp_idmap *published)
+{
+    if (n <= 0) return;
+    Oid native_id;
+    PresenceKey *keys = attestation_keys(claims, n, &native_id);
     size_t nuniq = 0;
     for (size_t i = 0; i < (size_t)n; i++)
         if (nuniq == 0 || !lp_id_eq(&keys[nuniq - 1].id, &keys[i].id))
