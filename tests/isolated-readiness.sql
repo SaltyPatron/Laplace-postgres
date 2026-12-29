@@ -20,9 +20,13 @@ UPDATE entity SET mask=1 WHERE id=laplace_cp_id(4200);
 SELECT pg_temp.check_presence(true,false,true);
 UPDATE entity SET mask=0 WHERE id=laplace_cp_id(4200);
 SELECT pg_temp.check_presence(true,false,false);
+INSERT INTO entity(id,coord,hilbert)
+SELECT laplace_compose(ARRAY[laplace_cp_id(97),laplace_cp_id(98)]),point,laplace_hilbert4(point)
+FROM (SELECT ST_GeomFromEWKB(laplace_centroid4d_ewkb(coord)) point FROM entity
+      WHERE id IN (laplace_cp_id(97),laplace_cp_id(98))) p;
 INSERT INTO physicality(entity,tier,path,mask)
 SELECT laplace_compose(ids),1,laplace_path(ids),
-       '8000000000000000000000000000000000000000000000000000000000000000'::mask256
+       '1000000000000000000000000000000000000000000000000'::mask256
 FROM (SELECT ARRAY[laplace_cp_id(97),laplace_cp_id(98)] ids) s;
 SELECT pg_temp.check_presence(true,false,true);
 SELECT gin_clean_pending_list(indexrelid::regclass)
