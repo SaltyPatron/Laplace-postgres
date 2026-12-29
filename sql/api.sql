@@ -1344,6 +1344,17 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_graph_walk(
     AS 'MODULE_PATHNAME', 'laplace_graph_walk';
 
 CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_web(
+    seed @extschema@.blake3, hops integer, fanout integer, max_nodes integer,
+    member_relation @extschema@.blake3, trajectory_relation @extschema@.blake3, hop_tax double precision,
+    OUT source_id @extschema@.blake3, OUT type_id @extschema@.blake3, OUT object_id @extschema@.blake3,
+    OUT hop smallint, OUT confidence double precision, OUT witnesses bigint,
+    OUT complete_weight double precision, OUT refuted boolean, OUT claim_id @extschema@.blake3,
+    OUT rating double precision, OUT deviation double precision, OUT volatility double precision, OUT matches bigint,
+    OUT path @extschema:postgis@.geometry, OUT mask @extschema@.mask256, OUT cost double precision, OUT truncated boolean)
+    RETURNS SETOF record LANGUAGE c STABLE STRICT ROWS 128 PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_entity_web';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_web(
     seed bytea,
     hops integer DEFAULT 2,
     fanout integer DEFAULT 16,

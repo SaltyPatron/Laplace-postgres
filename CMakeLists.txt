@@ -132,6 +132,7 @@ add_library(laplace_pg MODULE
   src/facet_claims.c
   src/facet_subjects.c
   src/explore_ops.c
+  src/explore_web.c
   src/explore_curves.c
   src/explore_relations.c
   src/explore_roles.c
