@@ -22,6 +22,7 @@ typedef struct {
     lp_idmap **rated;
     size_t cap, window;
     lp_id *excluded;
+    const lp_id *required;
     int nexcluded;
     AttrNumber a_id, a_path, a_tier, a_mask;
     lp_mask claim_bits;
@@ -70,8 +71,12 @@ static bool chess_cont_gin_visit(TupleTableSlot *slot, void *ctx)
     Datum dp=slot_getattr(slot,c->a_path,&missing);
     if (missing) return true;
     ScopedGeo g=geo_of(dp);
-    if (g.p.n && c->nexcluded) {
+    if (g.p.n && (c->nexcluded || c->required)) {
         lp_id first=lp_path_id(g.p,0);
+        if(c->required && !lp_id_eq(&first,c->required)){
+            geo_free(&g);
+            return true;
+        }
         for (int i=0;i<c->nexcluded;i++) {
             if (lp_id_eq(&first,&c->excluded[i])) {
                 geo_free(&g);
@@ -231,7 +236,20 @@ static Datum read_continuations(FunctionCallInfo fcinfo,bool curves)
     sctx.parent = parent;
     sctx.cap=(size_t)PG_GETARG_INT32(2);
     sctx.window=frontier_window_ids();
-    if (curves) sctx.excluded=ids_of(PG_GETARG_ARRAYTYPE_P(4),&sctx.nexcluded);
+    int tags=curves?4:3;
+    if(PG_NARGS()>tags){
+        if(PG_ARGISNULL(tags))
+            ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                           errmsg("chess continuations require explicit excluded prefixes")));
+        sctx.excluded=ids_of(PG_GETARG_ARRAYTYPE_P(tags),&sctx.nexcluded);
+    }
+    if(PG_NARGS()>tags+1 && !PG_ARGISNULL(tags+1)){
+        sctx.required=(const lp_id *)PG_GETARG_POINTER(tags+1);
+        for(int i=0;i<sctx.nexcluded;i++)
+            if(lp_id_eq(sctx.required,&sctx.excluded[i]))
+                ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                               errmsg("required chess prefix is also excluded")));
+    }
     sctx.owner = CurrentMemoryContext;
     sctx.children=lp_idmap_sized(sizeof(uint64));
     for (int i=0;i<n;i++) *(uint64 *)lp_idmap_get(sctx.children,children+i,NULL)=0;
@@ -245,6 +263,8 @@ static Datum read_continuations(FunctionCallInfo fcinfo,bool curves)
     bool fresh = false;
     *(uint64 *)lp_idmap_at(req_map, lp_idmap_put(req_map, &parent, &fresh)) = 0;
 
+    if(sctx.required)
+        *(uint64 *)lp_idmap_get(req_map,sctx.required,NULL)=0;
     PG_TRY(); {
         /* GIN min_floor is exclusive. A board at t3 is not a game line. */
         lp_pg_gin_scan_container_rows(phys,id_col,sctx.children,3,req_map,false,0,NULL,

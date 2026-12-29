@@ -1131,11 +1131,35 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_chess_continuations(
     OUT confidence double precision) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 32 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_chess_continuations';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_chess_continuations(
+    parent_pos bytea,
+    child_positions bytea[],
+    cap integer, excluded_prefixes @extschema@.blake3[], required_prefix @extschema@.blake3,
+    OUT ordinal integer,
+    OUT child_pos bytea,
+    OUT games bigint,
+    OUT rating double precision,
+    OUT deviation double precision,
+    OUT confidence double precision) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 32 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_chess_continuations';
 COMMENT ON FUNCTION @extschema@.laplace_chess_continuations(bytea,bytea[],integer)
     IS 'Match-weighted standings over distinct rated game trajectories containing the adjacent position pair. Results retain input ordinals. A mandatory positive cap is a checked per-child bound on contributing trajectories. Overflow raises 54000 and never returns a sample.';
 
 CREATE OR REPLACE FUNCTION @extschema@.laplace_chess_continuation_curves(
     parent_pos bytea, child_positions bytea[], cap integer, curve_fan integer, excluded_prefixes @extschema@.blake3[],
+    OUT ordinal integer, OUT child_pos bytea, OUT games bigint, OUT rating double precision,
+    OUT deviation double precision, OUT confidence double precision,
+    OUT trajectory @extschema@.blake3, OUT path @extschema:postgis@.geometry,
+    OUT game_rating double precision, OUT game_deviation double precision,
+    OUT game_volatility double precision, OUT game_matches bigint) RETURNS SETOF record
+    LANGUAGE c STABLE PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_chess_continuation_curves';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_chess_continuation_curves(
+    parent_pos bytea, child_positions bytea[], cap integer, curve_fan integer, excluded_prefixes @extschema@.blake3[],
+    required_prefix @extschema@.blake3,
     OUT ordinal integer, OUT child_pos bytea, OUT games bigint, OUT rating double precision,
     OUT deviation double precision, OUT confidence double precision,
     OUT trajectory @extschema@.blake3, OUT path @extschema:postgis@.geometry,
