@@ -27,6 +27,8 @@ bool lp_pg_layout_id(const lp_tier0_record *t0,const lp_layout *flags,const lp_i
  * Repeated occurrences share lookups but retain their own neighborhoods. */
 static void window_loss(Oid phys,const lp_id *ids,const int64 *df,const int *occ_to_u,
                         const int *pos,int ng,const lp_id *windows,const bool *verified,
+                        const lp_id *occ,const int32 *sentences,const SalPair *pairs,const int *steps,
+                        bool inline_windows,
                         const lp_id *scope,int ns,const lp_id *excluded,int ne,bool endpoints,
                         PgSalience *out)
 {
@@ -40,11 +42,51 @@ static void window_loss(Oid phys,const lp_id *ids,const int64 *df,const int *occ
     int64 *counts=palloc0_array(int64,ng+nw);
     if (nw) lp_pg_member_counts(phys,lp_idmap_keys(keys),nw,counts,NULL,0,NULL,NULL,0);
     for (int j=0;j<ng;j++) if (edges[j]>=0 && !counts[edges[j]]) edges[j]=-1;
+    /* A missing intermediate DAG node does not make its children
+     * independent. Search the flat path for the identical ordered
+     * interval. A zero co-posting count proves its absence. */
+    int *flat=NULL;
+    double *local=NULL;
+    if (inline_windows) {
+        flat=palloc_array(int,ng);
+        PgLossSpan *spans=palloc_array(PgLossSpan,ng);
+        lp_idmap *unique=lp_idmap_new();
+        for (int j=0;j<ng;j++) {
+            CHECK_FOR_INTERRUPTS();
+            flat[j]=-1;
+            if (j+1>=ng || edges[j]>=0 || sentences[pos[j]]!=sentences[pos[j+1]]) continue;
+            if (j && edges[j-1]>=0 && edges[j+1]>=0) continue;
+            int left=pos[j],right=pos[j+1];
+            int a=occ_to_u[left],b=occ_to_u[right];
+            if (!df[a] || !df[b] || (steps[j]>=0 && !pairs[steps[j]].co)) continue;
+            bool fresh;
+            int slot=(int)lp_idmap_put(unique,windows+j,&fresh);
+            if (fresh) spans[slot]=(PgLossSpan){occ+left,right-left+1,df[a]<=df[b]?0:right-left};
+            flat[j]=slot;
+        }
+        int ni=(int)lp_idmap_count(unique);
+        lp_idmap_free(unique);
+        if (ni) {
+            local=palloc0_array(double,ni);
+            lp_pg_loss_spans(phys,spans,ni,scope,ns,excluded,ne,endpoints,local);
+        }
+        elog(DEBUG1,"Laplace inline loss: %d distinct intervals",ni);
+        pfree(spans);
+    }
     int *single=palloc_array(int,ng);
     for (int j=0;j<ng;j++) {
         CHECK_FOR_INTERRUPTS();
         single[j]=-1;
         if (edges[j]>=0 || (j && edges[j-1]>=0)) continue;
+        if (inline_windows &&
+            ((j && sentences[pos[j-1]]==sentences[pos[j]]) ||
+             (j+1<ng && sentences[pos[j]]==sentences[pos[j+1]]))) {
+            int left=j ? flat[j-1] : -1, right=flat[j];
+            if (left>=0 && right>=0 && left!=right)
+                out[pos[j]].loss_contrast=(local[left]+local[right])/2;
+            else if (left>=0 || right>=0) out[pos[j]].loss_contrast=local[Max(left,right)];
+            continue;
+        }
         int u=occ_to_u[pos[j]];
         if (df[u]>0) {
             single[j]=(int)lp_idmap_put(keys,ids+u,NULL);
@@ -62,11 +104,14 @@ static void window_loss(Oid phys,const lp_id *ids,const int64 *df,const int *occ
             if (single[j]>=0) value=contrast[single[j]];
             else if (left>=0 && right>=0 && left!=right) value=(contrast[left]+contrast[right])/2;
             else if (left>=0 || right>=0) value=contrast[Max(left,right)];
+            else continue;
             out[pos[j]].loss_contrast=value;
         }
         pfree(contrast);
     }
     elog(DEBUG1,"Laplace local loss: %d exact windows, %d independent keys",nw,n-nw);
+    if (flat) pfree(flat);
+    if (local) pfree(local);
     pfree(single); pfree(counts); pfree(edges);
     lp_idmap_free(keys);
 }
@@ -76,7 +121,7 @@ static void window_loss(Oid phys,const lp_id *ids,const int64 *df,const int *occ
 
 static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
                      const lp_id *exclude, int nexclude, bool claim_endpoints,
-                     const int32 *sentences, PgSalience *out)
+                     const int32 *sentences, bool inline_windows, PgSalience *out)
 {
     if (nocc <= 0 || !out) return;
     memset(out, 0, sizeof(PgSalience) * (size_t)nocc);
@@ -230,6 +275,7 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
     if (active && (!scope || nscope > 0)) {
         if (windows)
             window_loss(phys_oid,u_ids,df,occ_to_u,ng_pos,ng,windows,verified,
+                        occ,sentences,pairs,step_pair,inline_windows,
                         scope,nscope,exclude,nexclude,claim_endpoints,out);
         else
             lp_pg_salience_loss(phys_oid, u_ids, nu, df, scope, nscope, exclude, nexclude, claim_endpoints, loss_c);
@@ -330,7 +376,7 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
 
 void lp_pg_salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope, PgSalience *out)
 {
-    salience(occ, nocc, scope, nscope, NULL, 0, false, NULL, out);
+    salience(occ, nocc, scope, nscope, NULL, 0, false, NULL, false, out);
 }
 
 PG_FUNCTION_INFO_V1(laplace_salience);
@@ -370,7 +416,10 @@ Datum laplace_salience(PG_FUNCTION_ARGS)
             ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                            errmsg("prompt sentence ordinals must be nondecreasing")));
     }
-    salience(occ,nocc,scope,nscope,exclude,nexclude,PG_NARGS()>3 && PG_GETARG_BOOL(3),sentences,sal);
+    if (PG_NARGS()>5 && PG_ARGISNULL(5))
+        ereport(ERROR,(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),errmsg("prompt salience requires an explicit inline window policy")));
+    salience(occ,nocc,scope,nscope,exclude,nexclude,PG_NARGS()>3 && PG_GETARG_BOOL(3),
+             sentences,PG_NARGS()>5 && PG_GETARG_BOOL(5),sal);
     if (exclude) pfree(exclude);
 
     for (int i = 0; i < nocc; i++) {

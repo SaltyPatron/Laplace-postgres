@@ -25,6 +25,10 @@ typedef struct {
     bool require_marked, claim_endpoints;
     AttrNumber id, path, mask;
     bool *seen;
+    const PgLossSpan *spans;
+    int *next, nspans;
+    uint64 *checked;
+    lp_idmap *partners;
 } LossScan;
 
 static inline bool loss_marked(uint32 said, uint32 outcome)
@@ -55,7 +59,7 @@ static bool loss_has_marks(lp_path path)
  * identities need a slot, even if the path has millions of vertices. */
 static void loss_reserve(LossScan *s, size_t n)
 {
-    n = Min(n, lp_idmap_count(s->wanted));
+    n = s->spans ? (size_t)s->nspans : Min(n, lp_idmap_count(s->wanted));
     if (n <= s->capacity) return;
     if (s->projection) pfree((char *)s->projection - MAXALIGN(VARHDRSZ));
     Size bytes = add_size(offsetof(LossProjection, hits),
@@ -63,6 +67,32 @@ static void loss_reserve(LossScan *s, size_t n)
     char *buffer = MemoryContextAllocZero(s->work, add_size(MAXALIGN(VARHDRSZ), bytes));
     s->projection = (LossProjection *)(buffer + MAXALIGN(VARHDRSZ));
     s->capacity = n;
+}
+
+/* An inline interval has no node of its own on this trajectory. The
+ * intersection only nominates a path. Verify the original vertices in
+ * order, including every separator and repeated position. For endpoint
+ * testimony the entire interval must begin or end at a claim boundary. */
+static void project_intervals(LossScan *s, LossProjection *p, lp_path path,
+                              int head, bool endpoints)
+{
+    for (int at=head;at;at=s->next[at-1]) {
+        CHECK_FOR_INTERRUPTS();
+        int u=at-1;
+        if (s->checked[u]==s->decoded_rows) continue;
+        s->checked[u]=s->decoded_rows;
+        const PgLossSpan *span=s->spans+u;
+        bool end=false, start=false;
+        size_t followed=lp_path_follows_ex(path,span->vertices,span->length,NULL,NULL,NULL,0,&end);
+        if (!followed && !end) continue;
+        if (endpoints && !end) {
+            lp_path_precedes_ex(path,span->vertices,span->length,NULL,NULL,NULL,0,&start);
+            if (!start) continue;
+        }
+        /* A mark on a single letter is not a mark on the entire span.
+         * Use the path's aggregate outcome or the attested standing. */
+        p->hits[p->n++]=(LossHit){u,NAN};
+    }
 }
 
 static bool loss_project(TupleTableSlot *slot, void *context)
@@ -127,9 +157,13 @@ static bool loss_project(TupleTableSlot *slot, void *context)
         /* Outcome marks on ANY vertex contribute to the score. A
          * firmware choosing endpoints assigns that score only to the
          * arguments of a claim, never its interior vocabulary. */
-        if (endpoints && i && i+1<nv) continue;
+        if (!s->spans && endpoints && i && i+1<nv) continue;
         lp_id child = lp_path_id(g.p, i);
         const int *u = lp_idmap_lookup(s->wanted, &child);
+        if (s->spans) {
+            if (u) project_intervals(s,p,g.p,*u,endpoints);
+            continue;
+        }
         if (!u || s->seen[*u]) continue;
         s->seen[*u] = true;
         LossHit *hit = &p->hits[p->n++];
@@ -209,7 +243,7 @@ static void loss_reduce(lp_idmap *batch, lp_idmap *roots, PgWitnessBatch *proofs
     }
 }
 
-void lp_pg_loss_uncached(Oid phys, const lp_id *ids, int n, const int64 *df,
+static void measure_loss(Oid phys, const lp_id *ids, int n, const int64 *df, const PgLossSpan *spans,
                          const lp_id *scope, int nscope, const lp_id *exclude, int nexclude,
                          bool claim_endpoints, double *contrast)
 {
@@ -226,14 +260,25 @@ void lp_pg_loss_uncached(Oid phys, const lp_id *ids, int n, const int64 *df,
         .excluded = nexclude ? lp_idmap_new() : NULL,
         .wanted = lp_idmap_sized(sizeof(int)), .bits = lp_pg_kind_mask(LP_KIND_CLAIM),
         .id = get_attnum(phys, "entity"), .path = get_attnum(phys, "path"), .mask = get_attnum(phys, "mask"),
-        .seen = palloc0_array(bool, n)
+        .seen = palloc0_array(bool, n), .spans=spans, .nspans=n,
+        .next=spans ? palloc_array(int,n) : NULL, .checked=spans ? palloc0_array(uint64,n) : NULL,
+        .partners=spans ? lp_idmap_new() : NULL
     };
     lp_idmap *batch = lp_idmap_sized(sizeof(LossRow));
     lp_idmap *roots = nscope > 0 ? lp_idmap_new() : NULL;
     PG_TRY(); {
         double *win = palloc0_array(double, n), *loss = palloc0_array(double, n);
-        for (int i = 0; i < n; i++)
-            if (df[i] > 0) *(int *)lp_idmap_get(s.wanted, &ids[i], NULL) = i;
+        for (int i = 0; i < n; i++) {
+            CHECK_FOR_INTERRUPTS();
+            if (spans) {
+                const PgLossSpan *a=spans+i;
+                bool fresh;
+                int *head=lp_idmap_get(s.wanted,a->vertices+a->pivot,&fresh);
+                s.next[i]=fresh ? 0 : *head;
+                *head=i+1;
+                lp_idmap_put(s.partners,a->vertices+(a->pivot ? 0 : a->length-1),NULL);
+            } else if (df[i] > 0) *(int *)lp_idmap_get(s.wanted, &ids[i], NULL) = i;
+        }
         for (int i = 0; i < nscope; i++) lp_idmap_put(roots, &scope[i], NULL);
         for (int i = 0; i < nexclude; i++) lp_idmap_put(s.excluded, exclude + i, NULL);
         /* Holder fan bounds apply to observations only. Every visible
@@ -250,10 +295,11 @@ void lp_pg_loss_uncached(Oid phys, const lp_id *ids, int n, const int64 *df,
             pfree(authorized);
             already_scoped = true;
         } else {
-            lp_pg_gin_scan_container_rows(parent, column, s.wanted, 3, NULL, false, claim_endpoints ? 3 : 0, NULL,
+            lp_pg_gin_scan_container_rows(parent, column, s.wanted, 3, s.partners, spans!=NULL,
+                                          !spans && claim_endpoints ? 3 : 0, NULL,
                                           lp_pg_gin_low_mask(s.bits), false, 0, -1, -1, loss_project, &s);
             s.bits = 0;
-            lp_pg_gin_scan_container_rows(parent, column, s.wanted, 3, NULL, false, 0, NULL,
+            lp_pg_gin_scan_container_rows(parent, column, s.wanted, 3, s.partners, spans!=NULL, 0, NULL,
                                           (lp_mask256){0}, true, 0, -1, -1, loss_project, &s);
         }
         elog(DEBUG1, "Laplace salience excluded claim projections=" UINT64_FORMAT
@@ -295,7 +341,22 @@ void lp_pg_loss_uncached(Oid phys, const lp_id *ids, int n, const int64 *df,
         lp_idmap_free(batch);
         lp_idmap_free(s.excluded);
         lp_idmap_free(s.wanted);
+        lp_idmap_free(s.partners);
         MemoryContextDelete(work);
         table_close(parent, NoLock);
     } PG_END_TRY();
+}
+
+void lp_pg_loss_uncached(Oid phys,const lp_id *ids,int n,const int64 *df,
+                         const lp_id *scope,int ns,const lp_id *exclude,int ne,
+                         bool endpoints,double *contrast)
+{
+    measure_loss(phys,ids,n,df,NULL,scope,ns,exclude,ne,endpoints,contrast);
+}
+
+void lp_pg_loss_spans(Oid phys,const PgLossSpan *spans,int n,
+                      const lp_id *scope,int ns,const lp_id *exclude,int ne,
+                      bool endpoints,double *contrast)
+{
+    measure_loss(phys,NULL,n,NULL,spans,scope,ns,exclude,ne,endpoints,contrast);
 }

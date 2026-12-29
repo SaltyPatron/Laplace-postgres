@@ -153,6 +153,13 @@ typedef struct { int ua, ub; int64 co; } SalPair;
 int64 lp_pg_count_members_uncached(Oid phys_oid, const lp_id *ids,
                           int nu, int64 *df, const lp_id *variants, int nv, int64 *variant_df,
                           SalPair *pairs, int npairs);
+typedef struct {
+    const lp_id *vertices;
+    int length, pivot;
+} PgLossSpan;
+void lp_pg_loss_spans(Oid phys, const PgLossSpan *spans, int n,
+                      const lp_id *scope, int nscope, const lp_id *exclude, int nexclude,
+                      bool claim_endpoints, double *contrast);
 void lp_pg_loss_uncached(Oid phys, const lp_id *ids, int n, const int64 *df,
                          const lp_id *scope, int nscope, const lp_id *exclude, int nexclude,
                          bool claim_endpoints, double *contrast);
