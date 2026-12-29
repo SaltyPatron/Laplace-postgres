@@ -490,9 +490,13 @@ BEGIN
              WHERE loss_contrast<>0)
   OR EXISTS (SELECT FROM laplace_prompt_salience(words,NULL,'{}'::blake3[],true) raw
              JOIN laplace_prompt_salience(words,NULL,'{}'::blake3[],true,ARRAY[1,1,1,2]) loc USING(ord)
+             JOIN laplace_prompt_salience(words,NULL,'{}'::blake3[],true,ARRAY[1,1,1,1]) same_sentence USING(ord)
              WHERE (raw.id=a AND raw.loss_contrast<>-0.5)
-                OR (raw.id,raw.df,raw.total,raw.info_bits,raw.span_lift)
-                IS DISTINCT FROM (loc.id,loc.df,loc.total,loc.info_bits,loc.span_lift)) THEN
+                OR (raw.id,raw.df,raw.total,raw.info_bits)
+                IS DISTINCT FROM (loc.id,loc.df,loc.total,loc.info_bits)
+                OR raw.span_lift IS DISTINCT FROM same_sentence.span_lift
+                OR (loc.ord=4 AND loc.span_lift IS DISTINCT FROM 0::float8)
+                OR (loc.ord=1 AND loc.span_lift IS DISTINCT FROM raw.span_lift)) THEN
     RAISE EXCEPTION 'window policy crossed a sentence, reversed direction, bypassed scope or altered DF';
   END IF;
   BEGIN
