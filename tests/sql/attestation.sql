@@ -1302,6 +1302,12 @@ BEGIN
      OR EXISTS (SELECT FROM laplace_forward_batch(ARRAY[w_shared],1,ARRAY[]::blake3[])) THEN
     RAISE EXCEPTION 'batched continuations lost occurrence ordinals or witness restrictions';
   END IF;
+  IF (SELECT count(*) FROM laplace_forward_batch(ARRAY[w_shared,w_shared],1,ARRAY[w1],ARRAY[w_next1])
+      WHERE next=w_next1 AND times=1 AND separator IS NULL AND ordinal IN (1,2)) <> 2
+     OR EXISTS (SELECT FROM laplace_forward_batch(ARRAY[w_shared],1,ARRAY[w1],ARRAY[w_next2]))
+     OR EXISTS (SELECT FROM laplace_forward_batch(ARRAY[w_shared],1,NULL,ARRAY[]::blake3[])) THEN
+    RAISE EXCEPTION 'closed alphabet lost eligible transitions or admitted outside targets';
+  END IF;
   IF (SELECT count(*) FROM laplace_forward_suffix(ARRAY[w_prefix, w_shared], 1)
        WHERE paths=2 AND runs=2 AND times=1 AND next IN (w_next1,w_next2)) <> 4
   OR EXISTS(SELECT FROM laplace_forward_suffix(ARRAY[w_prefix, w_shared], 1) WHERE next=rel)

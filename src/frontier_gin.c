@@ -398,7 +398,22 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             lp_idmap *partners=members ? required : paired ? opposite : NULL;
             uint8 partner_role=members ? PATH_MEMBER : endpoint==PATH_FIRST ? PATH_LAST : PATH_FIRST;
             bool packed_recheck=false;
-            bool streamed = !nom_buf && (endpoint || (!separate && nomination==3 && unique<=window)) &&
+            bool streamed = !nom_buf && !endpoint && nkeys==1 && strategy==3 && visit==holder_row &&
+                ((HolderRead *)context)->min_distinct>=2 &&
+                lp_pg_gin_joint_members(index,index_column,wanted,bitmap,&nominated);
+            if(!streamed && nom_buf && h_kinds==1 && !endpoint && !required_keys &&
+               strategy==3 && mask_key==1 && nbits==1){
+                /* Intersect the active union with the claim mask in GIN.
+                 * Never materialize the full partition mask on every retry. */
+                lp_idmap *active=lp_idmap_new();
+                for(size_t k=0;k<unique;k++)if(key_active(wanted,k,h_kinds,nom_cap,0))
+                    lp_idmap_put(active,lp_idmap_key(wanted,k),NULL);
+                streamed=!lp_idmap_count(active) ||
+                    lp_pg_gin_masked_paths(index,index_column,key[mask_key].sk_attno,mask_values[0],
+                                           0,active,NULL,0,bitmap,&nominated,&packed_recheck);
+                lp_idmap_free(active);
+            }
+            if(!streamed)streamed = !nom_buf && (endpoint || (!separate && nomination==3 && unique<=window)) &&
                 (!required_keys || members) && nkeys==(partners?3:2) && mask_key==nkeys-1 && nbits==1 &&
                 lp_pg_gin_masked_paths(index,index_column,key[mask_key].sk_attno,mask_values[0],
                                        endpoint,wanted,partners,partner_role,bitmap,&nominated,&packed_recheck);
@@ -936,7 +951,7 @@ void lp_pg_gin_run_holders_query(HolderRead *read,const lp_id *ids,int count,con
              * pending rows survive until both passes have finished. */
             read->saturated=read->retired=0;
             if(census)
-                lp_pg_pre_retire_obs_hubs(target,read->wanted,read->cap,!unbounded,&read->saturated,&read->retired);
+                lp_pg_pre_retire_obs_hubs(target,read->wanted,read->cap,!unbounded,false,&read->saturated,&read->retired);
             if(read->retired<lp_idmap_count(read->wanted)){
                 uint64 obs_cap=(UINT64_C(2)<<60)|((uint64)read->cap+1);
                 lp_pg_gin_scan_container_rows(parent,column,read->wanted,3,read->required,read->required_any,
@@ -945,8 +960,11 @@ void lp_pg_gin_run_holders_query(HolderRead *read,const lp_id *ids,int count,con
             read->kinds=3;
             read->claims_unbounded=unbounded;
         }else{
-            lp_pg_gin_scan_container_rows(parent,column,read->wanted,3,read->required,read->required_any,
-                read->endpoint,NULL,bits,false,h_cap,(int16)read->floor,(int16)read->ceil,holder_row,read);
+            if(census && read->kinds==2 && h_cap && !read->preview && !read->complete)
+                lp_pg_pre_retire_obs_hubs(target,read->wanted,read->cap,false,true,&read->saturated,&read->retired);
+            if(read->retired<lp_idmap_count(read->wanted))
+                lp_pg_gin_scan_container_rows(parent,column,read->wanted,3,read->required,read->required_any,
+                    read->endpoint,NULL,bits,false,h_cap,(int16)read->floor,(int16)read->ceil,holder_row,read);
         }
         if(read->count_only && !read->emit_hit){
             for(int i=0;i<count;i++){
@@ -993,6 +1011,14 @@ static void direct_holder_visit(const PgHolderHit *hit,Datum mask,void *ctx)
     typedef struct { lp_pg_holder_visit visit; void *context; } DirectHolderCtx;
     DirectHolderCtx *d=ctx; (void)mask;
     d->visit(hit,d->context);
+}
+void lp_pg_joint_observations(const lp_id *ids,int count,int16 floor,lp_pg_holder_visit visit,void *context)
+{
+    if(count<2)return;
+    struct { lp_pg_holder_visit visit; void *context; } cb={visit,context};
+    HolderRead read={.owner=CurrentMemoryContext,.per_part=false,.floor=floor,.ceil=-1,
+        .cap=-1,.kinds=2,.min_distinct=2,.emit_hit=direct_holder_visit,.emit_ctx=&cb};
+    lp_pg_gin_run_holders_query(&read,ids,count,NULL,0);
 }
 void lp_pg_holders_until(const lp_id *ids,int count,lp_pg_holder_visit visit,
                          lp_pg_holder_complete complete,void *context)

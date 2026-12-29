@@ -90,6 +90,7 @@ void lp_pg_gin_entry_finish(PgGinEntryBatch *batch,bool complete);
 bool lp_pg_gin_union_leaves(GinState *gin,int column,const lp_id *ids,size_t count,PgGinUnion *out);
 bool lp_pg_gin_role_postings(GinState *gin,int column,const lp_id *ids,size_t count,
                              uint8 role,PgGinPosting *postings);
+bool lp_pg_gin_joint_members(Relation index,int column,lp_idmap *wanted,TIDBitmap *bitmap,uint64 *nominated);
 bool lp_pg_gin_union_members(Relation index,int column,const lp_id *sorted,lp_idmap *wanted,
                              TIDBitmap *bitmap,uint64 *nominated);
 void lp_pg_gin_read_entries(Relation index,int column,const lp_id *ids,size_t count,int endpoint);
@@ -167,7 +168,7 @@ void lp_pg_loss_uncached(Oid phys, const lp_id *ids, int n, const int64 *df,
 int64 lp_pg_member_counts(Oid phys_oid, const lp_id *ids,
                           int nu, int64 *df, const lp_id *variants, int nv, int64 *variant_df,
                           SalPair *pairs, int npairs);
-void lp_pg_pre_retire_obs_hubs(Oid phys_oid, lp_idmap *wanted, int64 cap, bool bounded_claims,
+void lp_pg_pre_retire_obs_hubs(Oid phys_oid, lp_idmap *wanted, int64 cap, bool bounded_claims, bool observations_only,
                                uint64 *saturated_out, uint64 *retired_out);
 void lp_pg_preview_fallback(const lp_id *ids,int count,int64 cap,lp_pg_holder_visit visit,void *context);
 

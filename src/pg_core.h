@@ -338,6 +338,8 @@ void lp_pg_holders_until(const lp_id *ids,int count,lp_pg_holder_visit visit,
                          lp_pg_holder_complete complete,void *context);
 void lp_pg_preview_holders(const lp_id *ids,int count,int64 cap,lp_pg_holder_visit visit,void *context);
 void lp_pg_claim_holder_counts(const lp_id *ids, int count, int64 *claims);
+void lp_pg_joint_observations(const lp_id *ids, int count, int16 floor,
+                              lp_pg_holder_visit visit, void *context);
 void lp_pg_holders_direct(const lp_id *ids, int count, const lp_id *required, int nrequired,
                           bool per_part, int16 floor, int64 cap, int16 kinds,
                           lp_mask bits, int16 endpoint, lp_pg_holder_visit visit, void *context);

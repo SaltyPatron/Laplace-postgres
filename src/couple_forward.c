@@ -568,6 +568,14 @@ Datum laplace_forward_batch(PG_FUNCTION_ARGS){
     if(fan< -1)ereport(ERROR,(errmsg("invalid batch suffix fan")));
     lp_id *scope=PG_ARGISNULL(2)?NULL:ids_of(PG_GETARG_ARRAYTYPE_P(2),&ns);
     if(!n || (scope && !ns))PG_RETURN_NULL();
+    lp_idmap *targets=NULL;
+    if(PG_NARGS()>3 && !PG_ARGISNULL(3)){
+        int nt=0;
+        lp_id *allowed=ids_of(PG_GETARG_ARRAYTYPE_P(3),&nt);
+        if(!nt)PG_RETURN_NULL();
+        targets=lp_idmap_new();
+        for(int j=0;j<nt;j++)lp_idmap_put(targets,allowed+j,NULL);
+    }
     LexicalSkip layout={.t0=lp_pg_tier0(),.flags=lp_pg_flags()};
     layout.white=layout.flags?lp_flags_field(layout.flags,"White_Space"):NULL;
     if(!layout.t0 || !layout.white)ereport(ERROR,(errmsg("suffix batch requires Unicode layout ROM")));
@@ -590,7 +598,13 @@ Datum laplace_forward_batch(PG_FUNCTION_ARGS){
         b.scans[i]=(SuffixScan){.tiers=tiers+i,.skip=&layout,
             .suffix=direct+i,.via_layout=lp_idmap_sized(sizeof(SuffixCounts))};
     }
-    if(floor!=PG_INT16_MAX)
+    if(floor!=PG_INT16_MAX && targets){
+        lp_idmap *members=lp_idmap_new();
+        for(size_t j=0;j<lp_idmap_count(targets);j++)lp_idmap_put(members,lp_idmap_key(targets,j),NULL);
+        for(size_t j=0;j<lp_idmap_count(b.heads);j++)lp_idmap_put(members,lp_idmap_key(b.heads,j),NULL);
+        lp_pg_joint_observations(lp_idmap_keys(members),(int)lp_idmap_count(members),floor,batch_observation,&b);
+        lp_idmap_free(members);
+    }else if(floor!=PG_INT16_MAX)
         lp_pg_holders_direct(lp_idmap_keys(b.heads),(int)lp_idmap_count(b.heads),NULL,0,false,
                              floor,-1,2,0,0,batch_observation,&b);
     suffix_batch_flush(&b,false);
@@ -604,6 +618,7 @@ Datum laplace_forward_batch(PG_FUNCTION_ARGS){
         /* Preserve direct frequency order, then separator frequency order,
          * then successor frequency order, including the binary tie breaks. */
         for(size_t j=0;j<first.n;j++){
+            if(targets && (lp_id_eq(ids+i,&first.v[j].next) || lp_idmap_find(targets,&first.v[j].next)<0))continue;
             Datum v[]={Int32GetDatum(i+1),0,PointerGetDatum(&first.v[j].next),Int64GetDatum(first.v[j].times)};
             bool nl[]={false,true,false,false};
             set_put(fcinfo,ts,td,v,nl);
@@ -614,6 +629,7 @@ Datum laplace_forward_batch(PG_FUNCTION_ARGS){
             if(!pair)continue;
             sorted_suffix_rows(pair,&pairs);
             for(size_t k=0;k<pairs.n;k++){
+                if(targets && (lp_id_eq(ids+i,&pairs.v[k].next) || lp_idmap_find(targets,&pairs.v[k].next)<0))continue;
                 Datum v[]={Int32GetDatum(i+1),PointerGetDatum(via),PointerGetDatum(&pairs.v[k].next),Int64GetDatum(pairs.v[k].times)};
                 bool nl[4]={false};
                 set_put(fcinfo,ts,td,v,nl);
@@ -621,6 +637,7 @@ Datum laplace_forward_batch(PG_FUNCTION_ARGS){
         }
         lp_idmap_free(s->via_layout);
     }
+    if(targets)lp_idmap_free(targets);
     lp_idmap_free(b.heads);lp_vec_free(&b.held);pfree(b.links);
     lp_vec_free(&first);lp_vec_free(&pairs);
     PG_RETURN_NULL();

@@ -855,6 +855,54 @@ static int earlier_posting(bh_node_type a, bh_node_type b, void *arg)
     return ginCompareItemPointers(&y->cur,&x->cur);
 }
 
+/* One ordered stream per distinct handle. A singleton can seek straight
+ * to the next stream's current TID. Pending rows are merged with their main
+ * tree before voting, so pending cleanup never supplies a second vote.
+ * A lossy bitmap is still rechecked on the packed trajectory. */
+bool lp_pg_gin_joint_members(Relation index,int column,lp_idmap *wanted,TIDBitmap *bitmap,uint64 *nominated)
+{
+    size_t n=lp_idmap_count(wanted);
+    size_t budget=(Size)work_mem*1024;
+    if(IsolationIsSerializable() || n<2 ||
+       n>Min(budget,MaxAllocSize)/(sizeof(PostingStream)+sizeof(Pending)+BLCKSZ*sizeof(ItemPointerData)))
+        return false;
+    GinState gin;
+    initGinState(&gin,index);
+    Pending *entries=palloc0_array(Pending,n);
+    bool complete=pending_members(&gin,column,wanted,entries,NULL,NULL);
+    if(complete){
+        binaryheap *active=binaryheap_allocate((int)n,earlier_posting,NULL);
+        PostingStream *streams=palloc_array(PostingStream,n);
+        for(size_t k=0;k<n;k++){
+            sort_pending(entries+k);
+            posting_stream_begin(streams+k,&gin,column,NULL,lp_idmap_key(wanted,k),entries+k);
+            if(!streams[k].done)binaryheap_add_unordered(active,PointerGetDatum(streams+k));
+        }
+        binaryheap_build(active);
+        ItemPointerData last;
+        ItemPointerSetInvalid(&last);
+        while(!binaryheap_empty(active)){
+            PostingStream *first=(PostingStream *)DatumGetPointer(binaryheap_remove_first(active));
+            if(binaryheap_empty(active))break;
+            PostingStream *second=(PostingStream *)DatumGetPointer(binaryheap_first(active));
+            if(ItemPointerEquals(&first->cur,&second->cur) &&
+               (!ItemPointerIsValid(&last) || !ItemPointerEquals(&first->cur,&last))){
+                last=first->cur;
+                tbm_add_tuples(bitmap,&last,1,false);
+                (*nominated)++;
+            }
+            posting_stream_advance(first,NULL,&second->cur);
+            if(!first->done)binaryheap_add(active,PointerGetDatum(first));
+        }
+        for(size_t k=0;k<n;k++)posting_stream_end(streams+k);
+        pfree(streams);
+        binaryheap_free(active);
+    }
+    for(size_t k=0;k<n;k++)lp_vec_free(entries+k);
+    pfree(entries);
+    return complete;
+}
+
 /* Intersect a union of role postings with a mask leaf. A paired
  * operation requires both sides on the same TID before nomination. */
 static void intersect_leaf(binaryheap *active,PostingSpan bits,uint8 *seen,uint8 side,
@@ -1409,14 +1457,42 @@ int64 lp_pg_count_members_uncached(Oid phys_oid, const lp_id *ids,
     return total;
 }
 
+/* When the caller did not request claims, there is no complete claim
+ * census to subtract. Merge the exact claim-bit postings with the member
+ * stream and prove cap+1 visible observations before retiring this key. */
+static bool enough_observations(GinState *gin,int col,PostingVis *vis,const lp_id *key,
+                                Pending *pending,PendingMask *claims,int64 target)
+{
+    sort_pending(pending);
+    PostingStream members,mask;
+    posting_stream_begin(&members,gin,col,vis,key,pending);
+    if(members.done || ((members.tree_done || members.rightmost) &&
+       (uint64)members.nitems+pending->n<(uint64)target)){
+        posting_stream_end(&members);
+        return false;
+    }
+    posting_stream_key(&mask,gin,claims->column,NULL,Int16GetDatum(claims->bit),&claims->tids);
+    while(!members.done && target>0){
+        ItemPointerData tid=members.cur;
+        if(!mask.done && ginCompareItemPointers(&mask.cur,&tid)<0)
+            posting_stream_advance(&mask,NULL,&tid);
+        if((mask.done || !ItemPointerEquals(&mask.cur,&tid)) &&
+           (members.cur_all_vis || posting_visible(vis,&tid)))target--;
+        posting_stream_advance(&members,vis,NULL);
+    }
+    posting_stream_end(&mask);
+    posting_stream_end(&members);
+    return !target;
+}
+
 /* Within one single-tier partition each visible posting is a distinct
  * entity. Subtract the complete global claim count as an upper bound.
  * Counts pooled across tiers could count the same holder twice. */
-void lp_pg_pre_retire_obs_hubs(Oid phys_oid, lp_idmap *wanted, int64 cap, bool bounded_claims,
+void lp_pg_pre_retire_obs_hubs(Oid phys_oid, lp_idmap *wanted, int64 cap, bool bounded_claims, bool observations_only,
                                uint64 *saturated_out, uint64 *retired_out)
 {
     size_t nkeys=lp_idmap_count(wanted);
-    if (!nkeys || cap<0 || GinFuzzySearchLimit) return;
+    if (!nkeys || cap<0 || GinFuzzySearchLimit || IsolationIsSerializable()) return;
     Oid element=get_atttype(phys_oid,get_attnum(phys_oid,"entity"));
     Oid array_type=get_array_type(element);
     const Oid *parts=NULL;
@@ -1446,14 +1522,23 @@ void lp_pg_pre_retire_obs_hubs(Oid phys_oid, lp_idmap *wanted, int64 cap, bool b
         GinState gin;
         initGinState(&gin,index);
         Pending *entries=palloc0_array(Pending,nkeys);
-        if (pending_members(&gin,col,wanted,entries,NULL,NULL)) {
+        PendingMask claims={.bit=0};
+        if(observations_only){
+            AttrNumber mask=get_attnum(part,"mask");
+            for(int k=0;k<index->rd_index->indnkeyatts;k++)
+                if(index->rd_index->indkey.values[k]==mask)claims.column=(OffsetNumber)(k+1);
+        }
+        if ((!observations_only || claims.column) &&
+            pending_members(&gin,col,wanted,entries,observations_only?&claims:NULL,NULL)) {
+            sort_pending(&claims.tids);
             PostingVis vis={.table=table,.snap=snap,.vm=lp_pg_vm_pins(table,nkeys>1),.vm_blk=InvalidBlockNumber};
             for (size_t i=0;i<nkeys;i++) {
                 HolderKey *hk=lp_idmap_at(wanted,i);
                 CHECK_FOR_INTERRUPTS();
                 if (hk->held[0]>(uint64)cap || (bounded_claims && hk->held[1]>(uint64)cap)) continue;
                 int64 target=cap+1+(int64)hk->held[1];
-                if (count_postings_capped(&gin,col,&vis,keys+i,entries+i,target)>=target) {
+                if (observations_only ? enough_observations(&gin,col,&vis,keys+i,entries+i,&claims,target)
+                                      : count_postings_capped(&gin,col,&vis,keys+i,entries+i,target)>=target) {
                     hk->held[0]=(uint64)cap+1;
                     (*saturated_out)++;
                     (*retired_out)++;
@@ -1462,6 +1547,7 @@ void lp_pg_pre_retire_obs_hubs(Oid phys_oid, lp_idmap *wanted, int64 cap, bool b
             }
             posting_vis_end(&vis);
         }
+        lp_vec_free(&claims.tids);
         for (size_t i=0;i<nkeys;i++) lp_vec_free(entries+i);
         pfree(entries);
         index_close(index,NoLock);
