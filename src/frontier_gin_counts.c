@@ -1073,8 +1073,14 @@ int64 lp_pg_member_counts(Oid phys_oid, const lp_id *ids,
     int ncanon=lp_pg_canonical_partitions("physicality",&parts,&pks,NULL,NULL);
     Snapshot snap=GetActiveSnapshot();
     lp_idmap *wanted=lp_idmap_new();
-    for (int i=0;i<nu;i++) lp_idmap_put(wanted,ids+i,NULL);
-    for (int i=0;i<nv;i++) lp_idmap_put(wanted,variants+i,NULL);
+    for (int i=0;i<nu;i++) {
+        CHECK_FOR_INTERRUPTS();
+        lp_idmap_put(wanted,ids+i,NULL);
+    }
+    for (int i=0;i<nv;i++) {
+        CHECK_FOR_INTERRUPTS();
+        lp_idmap_put(wanted,variants+i,NULL);
+    }
     int64 total=0;
     for (int p=0;p<(ncanon?ncanon:1);p++) {
         CHECK_FOR_INTERRUPTS();
@@ -1113,16 +1119,20 @@ int64 lp_pg_member_counts(Oid phys_oid, const lp_id *ids,
             int64 *here=palloc0_array(int64,nu ? nu : 1);
             PostingVis vis={.table=table,.snap=snap,.vm=InvalidBuffer,.vm_blk=InvalidBlockNumber};
             for (int i=0;i<nu;i++) {
+                CHECK_FOR_INTERRUPTS();
                 /* Tier belongs to a physicality path. A single observed tier
                  * is not a global bound on other uses of this identity. */
                 here[i]=direct ? count_postings(&gin,col,&vis,ids+i,entries+lp_idmap_find(wanted,ids+i))
                                : count_members(table,path,scan,&key,element,ids+i,1);
                 df[i]+=here[i];
             }
-            for (int i=0;i<nv;i++)
+            for (int i=0;i<nv;i++) {
+                CHECK_FOR_INTERRUPTS();
                 variant_df[i]+=direct ? count_postings(&gin,col,&vis,variants+i,entries+lp_idmap_find(wanted,variants+i))
                                       : count_members(table,path,scan,&key,element,variants+i,1);
+            }
             for (int i=0;i<npairs;i++) {
+                CHECK_FOR_INTERRUPTS();
                 int a=pairs[i].ua,b=pairs[i].ub;
                 if (!here[a] || !here[b]) continue;
                 if (direct) {

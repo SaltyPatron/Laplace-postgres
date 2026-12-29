@@ -3,6 +3,7 @@
 #include "geo.h"
 #include "catalog/pg_type.h"
 #include "lib/stringinfo.h"
+#include "miscadmin.h"
 #include "utils/builtins.h"
 #include <math.h>
 #include <string.h>
@@ -304,10 +305,43 @@ static int cmp_coocc_entry(const void *a, const void *b)
 }
 
 typedef struct {
+    int64 paths;
+    uint64 last_seen;
+} CooccPeer;
+
+typedef struct {
     lp_id target;
     const lp_tier0_record *t0;
     lp_idmap *counts;
+    uint64 generation;
+    uint32 radius;
 } CooccCollect;
+
+/* Scan outwards in both directions, once per direction even for repeated
+ * anchors. A run consumes its full span. A generation clears membership
+ * logically without reallocating or clearing all previously seen peers. */
+static void coocc_side(CooccCollect *c, lp_path path, bool reverse)
+{
+    uint32 left = 0;
+    for (size_t k = 0; k < path.n; k++) {
+        CHECK_FOR_INTERRUPTS();
+        size_t i = reverse ? path.n - 1 - k : k;
+        lp_id id = lp_path_id(path, i);
+        if (lp_id_eq(&id, &c->target)) {
+            left = c->radius;
+            continue;
+        }
+        if (!left) continue;
+        uint32 run = lp_path_run(path, i);
+        left = run >= left ? 0 : left - run;
+        if (c->t0 && lp_tier0_codepoint(c->t0, &id) >= 0) continue;
+        CooccPeer *peer = lp_idmap_get(c->counts, &id, NULL);
+        if (peer->last_seen != c->generation) {
+            peer->last_seen = c->generation;
+            peer->paths++;
+        }
+    }
+}
 
 static void coocc_holder_hit(const PgHolderHit *hit, void *ctx)
 {
@@ -316,16 +350,9 @@ static void coocc_holder_hit(const PgHolderHit *hit, void *ctx)
     ScopedGeo g = geo_of(hit->path);
     if (g.p.n < 2) return;
 
-    lp_idmap *path_seen = lp_idmap_new();
-    for (size_t i = 0; i < g.p.n; i++) {
-        lp_id cid = lp_path_id(g.p, i);
-        if (lp_id_eq(&cid, &c->target) || is_sep_entity(&cid, c->t0)) continue;
-        if (c->t0 && lp_tier0_codepoint(c->t0, &cid) >= 0) continue;
-        bool fr = false;
-        lp_idmap_put(path_seen, &cid, &fr);
-        if (fr) (*(int64 *)lp_idmap_get(c->counts, &cid, NULL))++;
-    }
-    lp_idmap_free(path_seen);
+    c->generation++;
+    coocc_side(c, g.p, false);
+    coocc_side(c, g.p, true);
 }
 
 PG_FUNCTION_INFO_V1(laplace_entity_cooccurrence);
@@ -345,14 +372,22 @@ Datum laplace_entity_cooccurrence(PG_FUNCTION_ARGS)
     int32 max_text = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 160;
     if (lim < 1) lim = 1;
 
+    int16 ceiling = LP_COOCC_MAX_TIER;
+    int32 radius = LP_COOCC_RADIUS;
+    if (PG_NARGS() == 5) {
+        if (PG_ARGISNULL(3) || PG_ARGISNULL(4) ||
+            (ceiling = PG_GETARG_INT16(3)) <= 0 || (radius = PG_GETARG_INT32(4)) <= 0)
+            ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                            errmsg("cooccurrence requires a positive max_tier and radius")));
+    }
     MemoryContext cctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_entity_cooccurrence", ALLOCSET_DEFAULT_SIZES);
-    lp_idmap *counts = lp_idmap_sized(sizeof(int64));
+    lp_idmap *counts = lp_idmap_sized(sizeof(CooccPeer));
     lp_idmap *lmap = lp_idmap_sized(sizeof(PgLabelEntry));
 
     PG_TRY();
     {
-        CooccCollect col = { target, lp_pg_tier0(), counts };
-        lp_pg_holders_direct(&target, 1, NULL, 0, false, -1, -1, 3, 0, 0, coocc_holder_hit, &col);
+        CooccCollect col = { target, lp_pg_tier0(), counts, 0, (uint32)radius };
+        lp_pg_holders_bounded_direct(&target, 1, NULL, 0, false, -1, ceiling, -1, 3, 0, 0, coocc_holder_hit, &col);
         size_t nc = lp_idmap_count(counts);
         if (nc > 0) {
             /* Frequency alone cannot bound the final information-weighted
@@ -362,13 +397,15 @@ Datum laplace_entity_cooccurrence(PG_FUNCTION_ARGS)
                                 errmsg("cooccurrence peer set exceeds addressable memory")));
             CooccEntry *arr = (CooccEntry *)palloc0(sizeof(CooccEntry) * nc);
             for (size_t i = 0; i < nc; i++) {
+                CHECK_FOR_INTERRUPTS();
                 arr[i].peer = *lp_idmap_key(counts, i);
-                arr[i].co_paths = *(const int64 *)lp_idmap_at(counts, i);
+                arr[i].co_paths = ((const CooccPeer *)lp_idmap_at(counts, i))->paths;
             }
             PgSalience *sals = (PgSalience *)palloc(sizeof(PgSalience) * nc);
-            lp_pg_salience_df(lp_idmap_keys(counts), (int)nc, sals);
+            lp_pg_peer_salience(counts, sals);
 
             for (size_t i = 0; i < nc; i++) {
+                CHECK_FOR_INTERRUPTS();
                 arr[i].salience = sals[i].salience;
                 double ib = sals[i].info_bits > 0.0 ? sals[i].info_bits : 0.0;
                 arr[i].score = (double)arr[i].co_paths * sals[i].salience * ib;
@@ -378,11 +415,15 @@ Datum laplace_entity_cooccurrence(PG_FUNCTION_ARGS)
 
             size_t nout = nc < (size_t)lim ? nc : (size_t)lim;
             lp_id *oids = (lp_id *)palloc(sizeof(lp_id) * nout);
-            for (size_t i = 0; i < nout; i++) oids[i] = arr[i].peer;
+            for (size_t i = 0; i < nout; i++) {
+                CHECK_FOR_INTERRUPTS();
+                oids[i] = arr[i].peer;
+            }
             lp_pg_realize_labels_map(oids, nout, max_text, false, cctx, lmap);
             pfree(oids);
 
             for (size_t i = 0; i < nout; i++) {
+                CHECK_FOR_INTERRUPTS();
                 char phx[33]; lp_id_hex(&arr[i].peer, phx);
                 const PgLabelEntry *pl = (const PgLabelEntry *)lp_idmap_lookup(lmap, &arr[i].peer);
                 bytea *b_pr = bytes_datum(arr[i].peer.b, sizeof(lp_id));

@@ -409,6 +409,7 @@ typedef struct PgSalience {
 void lp_pg_salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope, PgSalience *out);
 void lp_pg_posting_counts(const lp_id *ids, int count, PgSalience *out);
 void lp_pg_salience_df(const lp_id *ids, int count, PgSalience *out);
+void lp_pg_peer_salience(const lp_idmap *peers, PgSalience *out);
 
 typedef struct {
     char *text;

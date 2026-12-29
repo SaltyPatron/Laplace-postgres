@@ -792,20 +792,24 @@ int64 lp_pg_gin_part_rows(Relation table, Oid relid, Oid pk_oid, int64 pending, 
 
 /* Unordered candidates share the sequence reader's exact posting
  * counts. They need neither span pairs nor attestation lookups. */
-static void posting_stats(const lp_id *ids, int count, PgSalience *out, bool normalize)
+static void posting_stats(const lp_id *ids, int count, PgSalience *out, bool normalize, bool peers)
 {
     if (count <= 0 || !out) return;
     memset(out, 0, sizeof(PgSalience) * (size_t)count);
 
-    const lp_tier0_record *t0 = normalize ? lp_pg_tier0() : NULL;
-    int16 *tiers = normalize ? palloc(sizeof(int16) * (size_t)count) : NULL;
-    if (normalize) lp_pg_lookup_entity_tiers(ids, (size_t)count, tiers);
+    /* Peers are distinct by construction and have at least one visible
+     * path in this snapshot. They do not consume the tier projection or
+     * need the absent-and-unknown adjustment. */
+    const lp_tier0_record *t0 = normalize && !peers ? lp_pg_tier0() : NULL;
+    int16 *tiers = normalize && !peers ? palloc(sizeof(int16) * (size_t)count) : NULL;
+    if (tiers) lp_pg_lookup_entity_tiers(ids, (size_t)count, tiers);
 
-    int *id_to_u = palloc(sizeof(int) * (size_t)count);
-    lp_idmap *umap = lp_idmap_sized(sizeof(int));
-    int nu = 0;
-    for (int i = 0; i < count; i++) {
-        if (normalize) {
+    int *id_to_u = peers ? NULL : palloc(sizeof(int) * (size_t)count);
+    lp_idmap *umap = peers ? NULL : lp_idmap_sized(sizeof(int));
+    int nu = peers ? count : 0;
+    for (int i = 0; !peers && i < count; i++) {
+        CHECK_FOR_INTERRUPTS();
+        if (tiers) {
             if (tiers[i] < 0 && lp_tier0_codepoint(t0, &ids[i]) >= 0) tiers[i] = 0;
             out[i].tier = tiers[i];
         }
@@ -816,7 +820,7 @@ static void posting_stats(const lp_id *ids, int count, PgSalience *out, bool nor
         id_to_u[i] = *slot;
     }
 
-    const lp_id *u_ids = lp_idmap_keys(umap);
+    const lp_id *u_ids = peers ? ids : lp_idmap_keys(umap);
     int64 *df = palloc0(sizeof(int64) * (size_t)nu);
     int64 total = 0;
 
@@ -827,13 +831,15 @@ static void posting_stats(const lp_id *ids, int count, PgSalience *out, bool nor
     table_close(phys_parent, NoLock);
 
     for (int u = 0; u < nu; u++) {
+        CHECK_FOR_INTERRUPTS();
         if (total < df[u]) total = df[u];
     }
 
     double *raw = normalize ? palloc0(sizeof(double) * (size_t)count) : NULL;
     double raw_sum = 0.0;
     for (int i = 0; i < count; i++) {
-        int u = id_to_u[i];
+        CHECK_FOR_INTERRUPTS();
+        int u = peers ? i : id_to_u[i];
         out[i].df = df[u];
         out[i].total = total;
         out[i].info_bits = -log2((double)(df[u] + 1) / (double)(total + 1));
@@ -841,29 +847,37 @@ static void posting_stats(const lp_id *ids, int count, PgSalience *out, bool nor
         out[i].span_lift = 0.0;
         out[i].loss_contrast = 0.0;
         double inv_df = 1.0 / sqrt((double)(df[u] + 1));
-        if (tiers[i] < 0 && df[u] == 0) inv_df *= 0.25;
+        if (tiers && tiers[i] < 0 && df[u] == 0) inv_df *= 0.25;
         raw[i] = inv_df;
         raw_sum += inv_df;
     }
     if (raw_sum > 0.0) {
-        for (int i = 0; i < count; i++) out[i].salience = raw[i] / raw_sum;
+        for (int i = 0; i < count; i++) {
+            CHECK_FOR_INTERRUPTS();
+            out[i].salience = raw[i] / raw_sum;
+        }
     }
 
     if (raw) pfree(raw);
     pfree(df);
-    lp_idmap_free(umap);
-    pfree(id_to_u);
+    if (umap) lp_idmap_free(umap);
+    if (id_to_u) pfree(id_to_u);
     if (tiers) pfree(tiers);
 }
 
 void lp_pg_posting_counts(const lp_id *ids, int count, PgSalience *out)
 {
-    posting_stats(ids,count,out,false);
+    posting_stats(ids,count,out,false,false);
 }
 
 void lp_pg_salience_df(const lp_id *ids, int count, PgSalience *out)
 {
-    posting_stats(ids, count, out, true);
+    posting_stats(ids, count, out, true, false);
+}
+
+void lp_pg_peer_salience(const lp_idmap *peers, PgSalience *out)
+{
+    posting_stats(lp_idmap_keys(peers), (int)lp_idmap_count(peers), out, true, true);
 }
 
 /* Membership information and intrinsic masks do not need coordinate,

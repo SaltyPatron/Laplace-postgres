@@ -1358,6 +1358,13 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_cooccurrence(
     LANGUAGE c STABLE ROWS 24 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_entity_cooccurrence';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_cooccurrence(
+    id bytea, lim integer, max_text integer, max_tier smallint, radius integer,
+    OUT peer_id bytea, OUT peer_label text, OUT co_paths bigint, OUT salience double precision)
+    RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 24 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_entity_cooccurrence';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_relation_bands(
     OUT band integer,
     OUT name text,

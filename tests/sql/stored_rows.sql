@@ -225,4 +225,30 @@ BEGIN
   RAISE EXCEPTION 'limited output lost eligible path evidence';
  END IF;
 END $$;
+
+-- The explicit radius is independent of the page size. Count overlapping
+-- windows and repeated occurrences only once per path. Trunks require opt-in.
+CREATE TEMP TABLE scoped_containers AS
+ SELECT tier, ARRAY[pg_temp.leaf(40000),pg_temp.leaf(40001),pg_temp.leaf(40002),
+                    pg_temp.leaf(40001),pg_temp.leaf(40002),pg_temp.leaf(40003),
+                    pg_temp.leaf(40004+tier)] parts FROM (VALUES (6),(7),(8)) x(tier);
+INSERT INTO entity(id,coord,hilbert)
+ SELECT laplace_compose(parts),laplace_coord('abcdefg'),laplace_hilbert('abcdefg') FROM scoped_containers;
+INSERT INTO physicality(entity,tier,path)
+ SELECT laplace_compose(parts),tier,laplace_path(parts) FROM scoped_containers;
+DO $$ DECLARE anchor bytea:=decode(pg_temp.leaf(40002)::text,'hex');
+BEGIN
+ IF (SELECT sum(co_paths) FROM laplace_entity_cooccurrence(anchor,10)) IS DISTINCT FROM 4::numeric
+ OR (SELECT count(*) FROM laplace_entity_cooccurrence(anchor,10,160,8::smallint,1)
+     WHERE co_paths=3 AND peer_id IN (decode(pg_temp.leaf(40001)::text,'hex'),
+                                      decode(pg_temp.leaf(40003)::text,'hex')))<>2
+ OR (SELECT count(*) FROM laplace_entity_cooccurrence(anchor,10,160,8::smallint,1))<>2 THEN
+  RAISE EXCEPTION 'cooccurrence tier, radius or within-path multiplicity mismatch';
+ END IF;
+ BEGIN
+  PERFORM * FROM laplace_entity_cooccurrence(anchor,10,160,8::smallint,0);
+  RAISE EXCEPTION 'invalid cooccurrence radius accepted';
+ EXCEPTION WHEN invalid_parameter_value THEN NULL;
+ END;
+END $$;
 ROLLBACK;
