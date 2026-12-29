@@ -113,12 +113,13 @@ Datum laplace_code_symbols(PG_FUNCTION_ARGS){
             fs->present = true;
 
 
-            /* Collect claims in source order (matching fo_collect_claims) */
+            /* Retain every occurrence, including runs at the file root. */
             pend.n = 0;
             for (size_t k = fn->n; k-- > 0;) {
                 uint32 sd = fn->v[k].said;
-                if (sd == LP_SAID_RECORD || sd == LP_SAID_HOLDS || sd == LP_SAID_CLAIM)
-                    lp_push(&pend, ((Pend){fn->v[k].id, sd}));
+                if (sd != LP_SAID_RECORD && sd != LP_SAID_HOLDS && sd != LP_SAID_CLAIM) continue;
+                uint32 run = fn->v[k].run ? fn->v[k].run : 1;
+                while (run--) lp_push(&pend, ((Pend){fn->v[k].id, sd}));
             }
             RealizeIdVec fclaims = {0};
             while (pend.n > 0) {
