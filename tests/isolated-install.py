@@ -11,11 +11,58 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 
 
+def check_publication(engine, extension, roms, port, env, sql):
+    """Exercise a real ALTER EXTENSION, including failure after UPDATE."""
+    version = sql("SELECT extversion FROM pg_extension WHERE extname='laplace';").strip()
+    if not version.isalnum() or sql("SHOW laplace_test.cluster;").strip() != "isolated":
+        raise RuntimeError("Expected a private installation")
+    endpoint = f"host=127.0.0.1 port={port} user=postgres dbname=postgres"
+    runtime = dict(env, LAPLACE_CONNINFO=endpoint)
+    for name, path in roms.items():
+        runtime["LAPLACE_" + name.upper()] = str(path.resolve(strict=True))
+
+    def deploy(failure=False):
+        run = subprocess.run([engine.resolve(strict=True), "deploy", "--prepare", "-d", endpoint],
+                             env=runtime, text=True, capture_output=True, timeout=180)
+        if failure:
+            if run.returncode == 0 or "isolated index failure" not in run.stderr:
+                raise AssertionError(f"Expected failure during index verification: {run.stderr[-1200:]}")
+        elif run.returncode or "publish verified extension" not in run.stdout:
+            raise AssertionError(f"Deployment failed: {run.stdout[-700:]} {run.stderr[-1200:]}")
+
+    # Both transitions are confined to the private copy of the package.
+    # Introduce an older version label without changing the storage schema.
+    older = extension / f"laplace--{version}--prior.sql"
+    older.write_text("SELECT 1;\n", encoding="utf8")
+    sql("ALTER EXTENSION laplace UPDATE TO 'prior';")
+    older.unlink()
+    state = """SELECT e.extversion, pg_get_functiondef('laplace_schema_indexes()'::regprocedure),
+                      pg_get_functiondef('laplace_restore_function_bindings()'::regprocedure)
+               FROM pg_extension e WHERE e.extname='laplace';"""
+    original = sql(state)
+    failing = extension / f"laplace--prior--{version}.sql"
+    failing.write_text("""CREATE OR REPLACE FUNCTION @extschema@.laplace_schema_indexes() RETURNS void
+        LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'isolated index failure'; END $$;""", encoding="utf8")
+    deploy(failure=True)
+    if sql(state) != original:
+        raise AssertionError("Late deployment failure published a partial extension")
+    failing.unlink()
+    deploy()
+    if sql("SELECT extversion FROM pg_extension WHERE extname='laplace';").strip() != version:
+        raise AssertionError("Deployment did not migrate the installed version")
+    restored = sql(state)
+    deploy()
+    if restored != sql(state):
+        raise AssertionError("Repeat deployment changed the restored definitions")
+    print("Atomic deployment rollback, in-place migration and repeat deployment passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path)
     parser.add_argument("--prepared", type=Path, help="Complete prepared tier0 ROM directory")
     parser.add_argument("--routes", type=Path, help="Pull image compiled for the selected ROMs")
+    parser.add_argument("--engine", type=Path, help="Verify rollback, migration and replay with this Engine CLI")
     parser.add_argument("--catalog", type=Path, help="Write a clean extension snapshot before any repair or test")
     parser.add_argument("--compare-catalog", type=Path,
                         help="Fail on differences from a read-only extension-catalog.sql snapshot (psql -XAtq)")
@@ -140,6 +187,8 @@ def main():
                 sql("CALL laplace_measure_attestations();", "root has no stored path")
                 sql(verify)
                 print("Committed recovery and retry passed", flush=True)
+                if args.engine:
+                    check_publication(args.engine, extension, roms, port, env, sql)
             finally:
                 subprocess.run([*pg_ctl, "-m", "fast", "stop"], check=True, env=env)
         except Exception:
