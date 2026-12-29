@@ -192,6 +192,7 @@ laplace_point4d_gist_union	false
 laplace_posting_stats	false
 laplace_precedes	false
 laplace_predications	false
+laplace_name_handles	false
 laplace_named_predications	false
 laplace_aligned_readings	false
 laplace_perceptions	false

@@ -225,6 +225,38 @@ static void hilbert_neighbors_seek(Oid part_oid, Oid parent_index, Snapshot snap
     lp_pg_hilbert_close(&h);
 }
 
+/* Both endpoints are inclusive. A range nominates identities only. The
+ * caller must apply its complete eligibility and standing order. */
+void lp_pg_hilbert_range(int64 lo, int64 hi, bool atoms_only,
+                         void (*visit)(const lp_id *, void *), void *context)
+{
+    const char *cols[] = {"id","hilbert"}, *col = NULL;
+    Relation parent = lp_pg_read_parent(lp_pg_relation("entity"), &col, cols, lengthof(cols));
+    const char *name = atoms_only ? "entity_atom_hilbert" : "entity_hilbert";
+    Oid parent_index = get_relname_relid(name, RelationGetNamespace(parent));
+    if (!OidIsValid(parent_index)) elog(ERROR,"Missing %s index",name);
+    const Oid *parts = NULL;
+    int n = lp_pg_canonical_partitions("entity", &parts, NULL, NULL, NULL);
+    Snapshot snap = GetActiveSnapshot();
+    PgTierBatch batch = {0};
+    for (int p=0;p<n;p++) {
+        Relation part = table_open(parts[p], AccessShareLock);
+        Relation idx = hilbert_index(part,parent_index,get_attnum(parts[p],"hilbert"),get_attnum(parts[p],"id"));
+        HilbPartHandle h;
+        lp_pg_hilbert_open(&h,part,idx,&batch);
+        ScanKeyData keys[2];
+        ScanKeyInit(keys,1,BTGreaterEqualStrategyNumber,F_INT8GE,Int64GetDatum(lo));
+        ScanKeyInit(keys+1,1,BTLessEqualStrategyNumber,F_INT8LE,Int64GetDatum(hi));
+        h.scan = index_beginscan(part,idx,snap,NULL,2,0);
+        h.scan->xs_want_itup=h.index_only;
+        index_rescan(h.scan,keys,2,NULL,0);
+        HilbertNeighbor next;
+        while (lp_pg_hilbert_next(&h,ForwardScanDirection,&batch,NULL,&next)) visit(&next.id,context);
+        lp_pg_hilbert_close(&h);
+    }
+    table_close(parent,NoLock);
+}
+
 PG_FUNCTION_INFO_V1(laplace_hilbert_neighbors);
 Datum laplace_hilbert_neighbors(PG_FUNCTION_ARGS)
 {

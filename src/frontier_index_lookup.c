@@ -729,7 +729,7 @@ void lp_pg_lookup_entity_tiers(const lp_id *ids, size_t count, int16 *tiers)
     }
 }
 
-typedef struct { AttrNumber a_tier, a_mask; lp_idmap *out_map; int16 *tiers; } EntityMetaCtx;
+typedef struct { AttrNumber a_tier, a_mask, a_hilbert; lp_idmap *out_map; int16 *tiers; } EntityMetaCtx;
 static void entity_meta_visit(TupleTableSlot *slot, const PresenceKey *key, void *context)
 {
     EntityMetaCtx *c = context;
@@ -743,26 +743,33 @@ static void entity_meta_visit(TupleTableSlot *slot, const PresenceKey *key, void
     PgEntityMeta *m = lp_idmap_get(c->out_map, &key->id, NULL);
     m->tier = tier;
     m->mask = nm ? 0 : DatumGetInt64(dm);
+    if (c->a_hilbert != InvalidAttrNumber) {
+        bool missing;
+        Datum value=slot_getattr(slot,c->a_hilbert,&missing);
+        if (missing) elog(ERROR,"Missing entity Hilbert key");
+        m->hilbert=DatumGetInt64(value);
+    }
     m->present = (c->a_tier != InvalidAttrNumber) ? !nt : !nm;
 }
 
-static void lookup_entity_meta(const lp_id *ids, size_t count, lp_idmap *out_map, bool need_tier)
+void lp_pg_lookup_entity_form(const lp_id *ids, size_t count, lp_idmap *out_map, bool need_tier, bool need_hilbert)
 {
     if (!count || !out_map) return;
     if (count > MaxAllocHugeSize / sizeof(PresenceKey))
         ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("Native entity meta lookup exceeds addressable memory")));
     Oid target = lp_pg_relation("entity");
     AttrNumber a_tier = need_tier ? get_attnum(target, "tier") : InvalidAttrNumber;
-    const char *selected_t[] = { "id", "tier", "mask" };
-    const char *selected_nt[] = { "id", "mask" };
+    const char *selected_t[] = { "id", "tier", "mask", "hilbert" };
+    const char *selected_nt[] = { "id", "mask", "hilbert" };
     const char *column = NULL;
     Relation parent = lp_pg_read_parent(target, &column,
         a_tier != InvalidAttrNumber ? selected_t : selected_nt,
-        a_tier != InvalidAttrNumber ? 3 : 2);
+        (a_tier != InvalidAttrNumber ? 3 : 2) + need_hilbert);
     PresenceKey *keys = palloc_extended(count * sizeof(*keys), MCXT_ALLOC_HUGE);
     for (size_t i = 0; i < count; i++) keys[i] = (PresenceKey){ .id = ids[i], .ordinal = (int64)i + 1 };
     int16 *tiers = need_tier && a_tier == InvalidAttrNumber ? palloc_extended(count * sizeof(int16), MCXT_ALLOC_HUGE) : NULL;
-    EntityMetaCtx ctx = { a_tier, get_attnum(target, "mask"), out_map, tiers };
+    EntityMetaCtx ctx = { a_tier, get_attnum(target, "mask"),
+        need_hilbert ? get_attnum(target, "hilbert") : InvalidAttrNumber, out_map, tiers };
     lp_pg_fi_entity_rows(parent, column, keys, count, tiers, entity_meta_visit, &ctx);
     if (tiers) pfree(tiers);
     pfree(keys);
@@ -771,12 +778,12 @@ static void lookup_entity_meta(const lp_id *ids, size_t count, lp_idmap *out_map
 
 void lp_pg_lookup_entity_meta(const lp_id *ids, size_t count, lp_idmap *out_map)
 {
-    lookup_entity_meta(ids, count, out_map, true);
+    lp_pg_lookup_entity_form(ids, count, out_map, true, false);
 }
 
 void lp_pg_lookup_entity_masks(const lp_id *ids, size_t count, lp_idmap *out_map)
 {
-    lookup_entity_meta(ids, count, out_map, false);
+    lp_pg_lookup_entity_form(ids, count, out_map, false, false);
 }
 
 typedef struct { AttrNumber a_rating, a_dev, a_vol, a_matches; lp_idmap *out_map; } StandingMapCtx;

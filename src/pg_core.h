@@ -447,7 +447,9 @@ typedef struct {
     int16 tier;
     int64 mask;
     bool present;
+    int64 hilbert;
 } PgEntityMeta;
+void lp_pg_lookup_entity_form(const lp_id *ids, size_t count, lp_idmap *out_map, bool need_tier, bool need_hilbert);
 void lp_pg_lookup_entity_meta(const lp_id *ids, size_t count, lp_idmap *out_map);
 void lp_pg_lookup_entity_masks(const lp_id *ids, size_t count, lp_idmap *out_map);
 bool lp_pg_gin_has_mask(Relation table, Relation index, AttrNumber column, int bits);

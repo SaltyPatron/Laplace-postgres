@@ -50,6 +50,8 @@ typedef struct {
 
 void lp_pg_hilbert_open(HilbPartHandle *h, Relation part, Relation idx, PgTierBatch *batch);
 void lp_pg_hilbert_close(HilbPartHandle *h);
+void lp_pg_hilbert_range(int64 lo, int64 hi, bool atoms_only,
+                         void (*visit)(const lp_id *, void *), void *context);
 bool lp_pg_hilbert_next(HilbPartHandle *h, ScanDirection direction, PgTierBatch *batch,
                          size_t *budget, HilbertNeighbor *out);
 bool lp_pg_hilbert_seek(HilbPartHandle *h, Snapshot snap, int64 key, StrategyNumber strategy,

@@ -108,6 +108,7 @@ add_library(laplace_pg MODULE
   src/read_ops.c
   src/read_ops_response.c
   src/read_ops_browse.c
+  src/read_ops_names.c
   src/read_ops_leaderboard.c
   src/read_ops_leaders.c
   src/read_ops_band_frontier.c

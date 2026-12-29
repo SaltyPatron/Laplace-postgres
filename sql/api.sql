@@ -745,6 +745,33 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_leaderboard(
     LANGUAGE c STABLE ROWS 50 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_leaderboard';
 
+-- Named and browse readers share one eligibility and ranking pipeline.
+-- With no seed the inclusive Hilbert interval nominates candidates directly.
+-- With seeds it restricts the exact, variant, constituent and holder stream.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_browse_entities(
+    tiers smallint[], mask_bits integer[], exact_root @extschema@.blake3,
+    lim integer, off integer, cap integer, variants @extschema@.blake3[],
+    members @extschema@.blake3[], discover boolean, required @extschema@.mask256,
+    hilbert_lo bigint, hilbert_hi bigint,
+    OUT id @extschema@.blake3, OUT matched_id @extschema@.blake3, OUT tier smallint,
+    OUT entity_mask bigint, OUT path_mask @extschema@.mask256, OUT match_kind smallint,
+    OUT rating double precision, OUT deviation double precision, OUT volatility double precision,
+    OUT confidence double precision, OUT matches bigint, OUT total_count bigint, OUT truncated boolean)
+    RETURNS SETOF record LANGUAGE c STABLE ROWS 50 PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_name_handles';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_named_entities(
+    tiers smallint[], mask_bits integer[], exact_root @extschema@.blake3,
+    lim integer, off integer, cap integer, variants @extschema@.blake3[],
+    members @extschema@.blake3[], discover boolean, required @extschema@.mask256,
+    hilbert_lo bigint, hilbert_hi bigint,
+    OUT id @extschema@.blake3, OUT matched_id @extschema@.blake3, OUT tier smallint,
+    OUT entity_mask bigint, OUT path_mask @extschema@.mask256, OUT match_kind smallint,
+    OUT rating double precision, OUT deviation double precision, OUT volatility double precision,
+    OUT confidence double precision, OUT matches bigint, OUT total_count bigint, OUT truncated boolean)
+    RETURNS SETOF record LANGUAGE c STABLE ROWS 50 PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_name_handles';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_browse_entities(
     tiers smallint[] DEFAULT NULL,
     mask_bits integer[] DEFAULT NULL,

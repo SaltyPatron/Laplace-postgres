@@ -1,17 +1,6 @@
 /* Zero-SPI indexed entity browsing across prefix, entity_mask GIN, and
  * consensus_standing 16-way merge (laplace_browse_entities). */
-#include "read_ops_internal.h"
-
-enum {
-    BROWSE_KIND_EXACT = 0,
-    BROWSE_KIND_CASE_VARIANT = 1,
-    BROWSE_KIND_PREFIX = 2,
-    BROWSE_KIND_CONSTITUENT = 3,
-    BROWSE_KIND_MEMBER = 4,
-    BROWSE_KIND_MASK = 5,
-    BROWSE_KIND_STANDING = 6,
-    BROWSE_KIND_ENTITY = 7
-};
+#include "read_ops_names.h"
 
 static const char *browse_kind_name(int kind)
 {
@@ -27,96 +16,6 @@ static const char *browse_kind_name(int kind)
     }
 }
 
-typedef struct {
-    lp_id id;
-    int16 tier;
-    int64 mask;
-    bool has_standing;
-    double rating;
-    double deviation;
-    double confidence;
-    int64 matches;
-    double sal_score;
-    int match_kind;
-} BrowseCand;
-
-static int cmp_browse_cand(const void *a, const void *b)
-{
-    const BrowseCand *x = a, *y = b;
-    if (x->match_kind != y->match_kind) return x->match_kind < y->match_kind ? -1 : 1;
-    if (x->sal_score != y->sal_score) return x->sal_score > y->sal_score ? -1 : 1;
-    if (x->has_standing != y->has_standing) return x->has_standing ? -1 : 1;
-    if (x->has_standing) {
-        if (x->confidence != y->confidence) return x->confidence > y->confidence ? -1 : 1;
-        if (x->matches != y->matches) return x->matches > y->matches ? -1 : 1;
-    }
-    if (x->tier != y->tier) return x->tier < y->tier ? -1 : 1;
-    return memcmp(x->id.b, y->id.b, sizeof(lp_id));
-}
-
-typedef struct {
-    bool has_tiers;
-    bool want_tier[256];
-    int16 max_tier_filter;
-    bool has_mask;
-    lp_mask want_mask;
-    ArrayType *mask_arr;
-} BrowseFilter;
-
-static inline bool browse_tier_ok(const BrowseFilter *f, int16 tier)
-{
-    if (!f->has_tiers) return true;
-    return tier >= 0 && tier <= 255 && f->want_tier[tier];
-}
-
-typedef lp_vec(BrowseCand) BrowsePage;
-
-/* Mask postings arrive in heap order. Qualify and rank every batch with the
- * final comparator. A row behind need others in its batch cannot enter the
- * global page. Count all qualifying rows, including displaced candidates. */
-static void browse_merge_mask(BrowsePage *page, BrowsePage *pending,
-                              const BrowseFilter *filter, size_t need,
-                              lp_idmap *standings, int64 *total)
-{
-    size_t n = pending->n;
-    if (!n) return;
-    lp_id *ids = palloc_array(lp_id, n);
-    int16 *tiers = palloc_array(int16, n);
-    for (size_t i = 0; i < n; i++) ids[i] = pending->v[i].id;
-    lp_pg_lookup_entity_tiers(ids, n, tiers);
-    size_t keep = 0;
-    size_t *keep_idx = palloc_array(size_t, n);
-    for (size_t i = 0; i < n; i++) {
-        int16 t = Max(tiers[i], 0);
-        if (!browse_tier_ok(filter, t)) continue;
-        ids[keep] = pending->v[i].id;
-        keep_idx[keep++] = i;
-    }
-    if (keep) {
-        lp_idmap_clear(standings);
-        lp_pg_lookup_standings(ids, keep, standings);
-        for (size_t k = 0; k < keep; k++) {
-            size_t i = keep_idx[k];
-            BrowseCand bc = pending->v[i];
-            bc.tier = Max(tiers[i], 0);
-            (*total)++;
-            const PgStandingEntry *se = lp_idmap_lookup(standings, &bc.id);
-            if (se && se->present) {
-                bc.has_standing = true;
-                bc.rating = se->rating;
-                bc.deviation = se->deviation;
-                bc.confidence = lp_pg_ro_standing_confidence(se->rating, se->deviation);
-                bc.matches = se->matches;
-            }
-            lp_push(page, bc);
-        }
-    }
-    pfree(keep_idx); pfree(tiers); pfree(ids);
-    pending->n = 0;
-    if (page->n > 1) lp_sort(page->v, page->n, sizeof(BrowseCand), cmp_browse_cand);
-    page->n = Min(page->n, need);
-}
-
 static inline bool browse_part_tier_ok(const BrowseFilter *f, int16 lo, int16 hi)
 {
     if (!f->has_tiers) return true;
@@ -125,12 +24,6 @@ static inline bool browse_part_tier_ok(const BrowseFilter *f, int16 lo, int16 hi
     for (int t = a; t <= b; t++)
         if (f->want_tier[t]) return true;
     return false;
-}
-
-static inline bool browse_mask_ok(const BrowseFilter *f, int64 mask)
-{
-    if (!f->has_mask) return true;
-    return (((lp_mask)mask) & f->want_mask) != 0;
 }
 
 typedef struct {
@@ -155,93 +48,6 @@ static void browse_segment(void *sink, size_t offset, size_t length, const lp_re
         if (fresh) *bc = (BrowseCand){.id=value->id, .match_kind=BROWSE_KIND_CONSTITUENT};
         break;
     }
-}
-
-typedef struct {
-    lp_idmap *cands; /* lp_id -> BrowseCand */
-    const BrowseFilter *filter;
-} BrowseHolderCollect;
-
-static void browse_holder_hit(const PgHolderHit *hit, void *context)
-{
-    BrowseHolderCollect *c = context;
-    if (hit->hub || !hit->path) return;
-    if (c->filter->has_tiers && !browse_tier_ok(c->filter, hit->tier)) return;
-    bool fresh = false;
-    BrowseCand *bc = lp_idmap_get(c->cands, &hit->entity, &fresh);
-    if (fresh) {
-        memset(bc, 0, sizeof(*bc));
-        bc->id = hit->entity;
-        bc->tier = hit->tier;
-        bc->match_kind = BROWSE_KIND_MEMBER;
-    }
-}
-
-static void browse_discover_holders(lp_idmap *cands, const BrowseFilter *filter)
-{
-    size_t n = lp_idmap_count(cands);
-    if (n > INT_MAX || n > MaxAllocSize / sizeof(lp_id))
-        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("Browse input exceeds key array capacity")));
-    /* Holder insertion can grow the candidate map. Keep its input independent. */
-    lp_id *ids = palloc(n * sizeof(*ids));
-    memcpy(ids, lp_idmap_keys(cands), n * sizeof(*ids));
-    /* Only constituents are ordered by salience. For a single word every
-     * holder has the same match class, so no posting count is needed. */
-    bool rank_constituents = false;
-    for (size_t i = 0; i < n; i++) {
-        const BrowseCand *bc = lp_idmap_at(cands, i);
-        if (bc->match_kind == BROWSE_KIND_CONSTITUENT) {
-            rank_constituents = true;
-            break;
-        }
-    }
-    if (rank_constituents) {
-        PgSalience *sal = palloc0_array(PgSalience, n);
-        lp_pg_salience(ids, (int)n, NULL, 0, sal);
-        for (size_t j = 0; j < n; j++) {
-            BrowseCand *candidate = lp_idmap_lookup(cands, &ids[j]);
-            if (candidate->match_kind == BROWSE_KIND_CONSTITUENT)
-                candidate->sal_score = sal[j].salience;
-        }
-        pfree(sal);
-    }
-    /* One union, one visit per holder. Pagination is applied to the sorted
-     * qualified set and cannot affect which paths enter it. */
-    int16 floor = -1, ceil = -1;
-    if (filter->has_tiers) {
-        int16 min_t = 256;
-        for (int t = 0; t <= 255; t++) {
-            if (filter->want_tier[t]) { min_t = (int16)t; break; }
-        }
-        if (min_t <= 255) {
-            floor = min_t > 0 ? (int16)(min_t - 1) : -1;
-            ceil = filter->max_tier_filter;
-        }
-    }
-    BrowseHolderCollect hc = {cands, filter};
-    lp_pg_holders_direct(ids, (int)n, NULL, 0, false, floor, ceil, 3, 0, 0, browse_holder_hit, &hc);
-    pfree(ids);
-}
-
-static bool ascii_is_ws_only(const char *s, size_t len)
-{
-    for (size_t i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)s[i];
-        if (c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != '\f' && c != '\v')
-            return false;
-    }
-    return true;
-}
-
-static bool str_starts_with_ci(const char *hay, int hay_len, const char *needle, int needle_len)
-{
-    if (needle_len <= 0 || hay_len < needle_len) return false;
-    for (int i = 0; i < needle_len; i++) {
-        unsigned char a = (unsigned char)hay[i];
-        unsigned char b = (unsigned char)needle[i];
-        if (pg_tolower(a) != pg_tolower(b)) return false;
-    }
-    return true;
 }
 
 static Oid find_entity_mask_gin(Relation part, AttrNumber a_mask, int *out_col, Oid *out_op)
@@ -339,26 +145,8 @@ static void emit_browse_page(FunctionCallInfo fcinfo,Tuplestorestate *ts,TupleDe
     pfree(found);pfree(paths);pfree(tiers);pfree(ids);
 }
 
-PG_FUNCTION_INFO_V1(laplace_browse_entities);
-Datum laplace_browse_entities(PG_FUNCTION_ARGS)
+bool lp_pg_browse_filter(FunctionCallInfo fcinfo, BrowseFilter *out)
 {
-    TupleDesc td;
-    Tuplestorestate *ts = set_begin(fcinfo, "laplace_browse_entities", &td);
-
-    int32 lim = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_INT32(3) : 50;
-    int32 off = (PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? PG_GETARG_INT32(4) : 0;
-    int32 max_text = (PG_NARGS() > 5 && !PG_ARGISNULL(5)) ? PG_GETARG_INT32(5) : 160;
-
-    if (lim < 0)
-        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                        errmsg("laplace_browse_entities: lim must be >= 0 (got %d)", lim)));
-    if (off < 0)
-        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                        errmsg("laplace_browse_entities: off must be >= 0 (got %d)", off)));
-    if (max_text < 0)
-        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                        errmsg("laplace_browse_entities: max_text must be >= 0 (got %d)", max_text)));
-
     BrowseFilter filter = { 0 };
     if (!PG_ARGISNULL(0)) {
         ArrayType *ta = PG_GETARG_ARRAYTYPE_P(0);
@@ -385,7 +173,7 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
         }
         if (elems) pfree(elems);
         if (nulls) pfree(nulls);
-        if (nt == 0) PG_RETURN_NULL();
+        if (nt == 0) return false;
     }
 
     if (!PG_ARGISNULL(1)) {
@@ -417,9 +205,36 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
         }
         if (elems) pfree(elems);
         if (nulls) pfree(nulls);
-        if (nbits == 0) PG_RETURN_NULL();
+        if (nbits == 0) return false;
         filter.mask_arr = construct_array(bit_vals, nbits, INT2OID, sizeof(int16), true, TYPALIGN_SHORT);
     }
+
+    *out=filter;
+    return true;
+}
+
+PG_FUNCTION_INFO_V1(laplace_browse_entities);
+Datum laplace_browse_entities(PG_FUNCTION_ARGS)
+{
+    TupleDesc td;
+    Tuplestorestate *ts = set_begin(fcinfo, "laplace_browse_entities", &td);
+
+    int32 lim = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_INT32(3) : 50;
+    int32 off = (PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? PG_GETARG_INT32(4) : 0;
+    int32 max_text = (PG_NARGS() > 5 && !PG_ARGISNULL(5)) ? PG_GETARG_INT32(5) : 160;
+
+    if (lim < 0)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("laplace_browse_entities: lim must be >= 0 (got %d)", lim)));
+    if (off < 0)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("laplace_browse_entities: off must be >= 0 (got %d)", off)));
+    if (max_text < 0)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("laplace_browse_entities: max_text must be >= 0 (got %d)", max_text)));
+
+    BrowseFilter filter;
+    if (!lp_pg_browse_filter(fcinfo,&filter)) PG_RETURN_NULL();
 
     char *prefix = NULL;
     int prefix_len = 0;
@@ -460,6 +275,7 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
 
         if (prefix != NULL) {
             /* ---- Path 1: prefix / named-entity indexed lookup & holder discovery ---- */
+            bool discover = false;
             lp_id hex_id;
             if (prefix_len == 32 && lp_id_unhex(prefix, &hex_id)) {
                 BrowseCand *bc = lp_idmap_get(cand_map, &hex_id, NULL);
@@ -502,60 +318,18 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                 }
                 pfree(vbuf);
 
-                browse_discover_holders(cand_map, &filter);
+                discover = true;
             }
-
-            /* Batch-verify entity existence, tier, mask, and consensus standing. */
-            size_t nc = lp_idmap_count(cand_map);
-            if (nc > 0) {
-                lp_pg_lookup_entity_meta(lp_idmap_keys(cand_map), nc, meta_map);
-                lp_pg_lookup_standings(lp_idmap_keys(cand_map), nc, st_map);
+            BrowsePage qualified = {0};
+            lp_pg_browse_names(cand_map,&filter,discover,NULL,need,&qualified,&total_count);
+            if ((size_t)off<qualified.n) {
+                size_t count=qualified.n-(size_t)off;
+                lp_id *ids=palloc_array(lp_id,count);
+                for (size_t i=0;i<count;i++) ids[i]=qualified.v[off+i].id;
+                lp_pg_realize_labels_map(ids,count,max_text,false,bctx,label_map);
+                pfree(ids);
+                emit_browse_page(fcinfo,ts,td,qualified.v+off,count,total_count,label_map,meta_map);
             }
-
-            lp_vec(BrowseCand) qualified = { 0 };
-            for (size_t i = 0; i < nc; i++) {
-                BrowseCand bc = *(BrowseCand *)lp_idmap_at(cand_map, i);
-                const PgEntityMeta *em = lp_idmap_lookup(meta_map, &bc.id);
-                if (!em || !em->present) continue;
-                bc.tier = em->tier;
-                bc.mask = em->mask;
-                if (!browse_tier_ok(&filter, bc.tier)) continue;
-                if (!browse_mask_ok(&filter, bc.mask)) continue;
-                const PgStandingEntry *se = lp_idmap_lookup(st_map, &bc.id);
-                if (se && se->present) {
-                    bc.has_standing = true;
-                    bc.rating = se->rating;
-                    bc.deviation = se->deviation;
-                    bc.confidence = lp_pg_ro_standing_confidence(se->rating, se->deviation);
-                    bc.matches = se->matches;
-                }
-                lp_push(&qualified, bc);
-            }
-
-            /* Realize labels for prefix-boost check (on member hits) and output. */
-            if (qualified.n > 0) {
-                lp_id *qids = palloc(sizeof(lp_id) * qualified.n);
-                for (size_t i = 0; i < qualified.n; i++) qids[i] = qualified.v[i].id;
-                lp_pg_realize_labels_map(qids, qualified.n, max_text, false, bctx, label_map);
-                pfree(qids);
-
-                if (!ascii_is_ws_only(prefix, (size_t)prefix_len)) {
-                    for (size_t i = 0; i < qualified.n; i++) {
-                        if (qualified.v[i].match_kind == BROWSE_KIND_MEMBER) {
-                            const PgLabelEntry *le = lp_idmap_lookup(label_map, &qualified.v[i].id);
-                            if (le && !le->is_hex && str_starts_with_ci(le->text, le->len, prefix, prefix_len))
-                                qualified.v[i].match_kind = BROWSE_KIND_PREFIX;
-                        }
-                    }
-                }
-                if (qualified.n > 1)
-                    lp_sort(qualified.v, qualified.n, sizeof(BrowseCand), cmp_browse_cand);
-            }
-
-            total_count = (int64)qualified.n;
-            if ((size_t)off<qualified.n)
-                emit_browse_page(fcinfo,ts,td,qualified.v+off,Min(need,qualified.n)-(size_t)off,
-                                 total_count,label_map,meta_map);
             lp_vec_free(&qualified);
         } else if (filter.has_mask) {
             /* ---- Path 2: entity_mask GIN (?|) bitmap scan across non-pruned entity partitions ---- */
@@ -614,7 +388,7 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                                     bc.match_kind = BROWSE_KIND_MASK;
                                     lp_push(&pending, bc);
                                     if (pending.n == batch_size)
-                                        browse_merge_mask(&pool, &pending, &filter, need, st_map, &total_count);
+                                        lp_pg_browse_merge(&pool, &pending, &filter, need, st_map, &total_count, true);
                                 }
                             }
                             ExecClearTuple(slot);
@@ -643,7 +417,7 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                                 bc.match_kind = BROWSE_KIND_MASK;
                                 lp_push(&pending, bc);
                                 if (pending.n == batch_size)
-                                    browse_merge_mask(&pool, &pending, &filter, need, st_map, &total_count);
+                                    lp_pg_browse_merge(&pool, &pending, &filter, need, st_map, &total_count, true);
                             }
                         }
                         ExecClearTuple(slot);
@@ -654,7 +428,7 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                 table_close(part, NoLock);
             }
 
-            browse_merge_mask(&pool, &pending, &filter, need, st_map, &total_count);
+            lp_pg_browse_merge(&pool, &pending, &filter, need, st_map, &total_count, true);
             lp_vec_free(&pending);
             if (pool.n > 0) {
                 size_t start = Min((size_t)off, pool.n);
