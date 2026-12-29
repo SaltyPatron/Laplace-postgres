@@ -644,7 +644,6 @@ static int peer_hit_order(const void *a, const void *b)
     return c ? c : memcmp(x->peer.b, y->peer.b, sizeof(lp_id));
 }
 
-static int pair_order(const void *a, const void *b);
 
 /* Ranked endpoint hits carry standings. Resolve only the remaining
  * structural projections, at most once per snapshot, including misses. */
@@ -884,17 +883,8 @@ static void discover(Graph *g)
             lp_idmap *cset = lp_idmap_new();
             for (size_t k = 0; k < pc.hits.n; k++)
                 lp_idmap_put(cset, &pc.hits.v[k].claim, NULL);
-            PgAttrRows ca = { 0 };
-            lp_pg_read_attestation_pk(lp_idmap_keys(cset), (int)lp_idmap_count(cset), NULL, &ca, NULL);
-            if (ca.n > 1) lp_sort(ca.v, ca.n, sizeof(*ca.v), pair_order);
             wit_counts = lp_idmap_sized(sizeof(int64));
-            for (size_t k = 0; k < ca.n; k++) {
-                if (k && !pair_order(&ca.v[k - 1], &ca.v[k])) continue;
-                bool fresh = false;
-                int64 *w = lp_idmap_get(wit_counts, &ca.v[k].claim, &fresh);
-                *w = fresh ? 1 : *w + 1;
-            }
-            lp_vec_free(&ca);
+            lp_pg_claim_witness_counts(cset,wit_counts,NULL);
             lp_idmap_free(cset);
         }
         /* Register all surviving consensus projections/standings first so induced()
@@ -1176,7 +1166,7 @@ static void emit(Graph *g,const lp_id *from,const lp_id *to,const char *kind,
         v[17]=BoolGetDatum(lp_confidence(&r,-2.0)<0.5);
         for(int k=10;k<=17;k++) nl[k]=false;
     }
-    nl[14]=!w;
+    nl[14]=!w || !*w;
     if(w)v[14]=Int64GetDatum(*w);
     v[18]=BoolGetDatum(g->partial);
     set_put(g->call,g->rows,g->desc,v,nl);
@@ -1192,12 +1182,6 @@ static void placements(const lp_id *id,Datum path,Datum mask,void *ctx)
         lp_id child=lp_path_id(geo.p,k);
         emit(g,id,&child,"path",k+1,lp_path_run(geo.p,k),lp_path_said(geo.p,k),NULL,NULL);
     }
-}
-static int pair_order(const void *a,const void *b)
-{
-    const PgAttrRow *x=a,*y=b;
-    int c=memcmp(x->claim.b,y->claim.b,sizeof(lp_id));
-    return c?c:memcmp(x->trunk.b,y->trunk.b,sizeof(lp_id));
 }
 static void induced_claim(const PgClaimHit *hit,void *context)
 {
@@ -1237,23 +1221,20 @@ static void induced(Graph *g)
                 lp_idmap_put(claims,lp_idmap_key(g->projections,i),NULL);
         }
     }
-    PgAttrRows a={0};
-    if (lp_idmap_count(claims) > 0) {
+    PgWitnessLinks links={0};
+    if (lp_idmap_count(claims)>0) {
         missing_standings(g,claims);
-        lp_pg_read_attestation_pk(lp_idmap_keys(claims),(int)lp_idmap_count(claims),NULL,&a,NULL);
-    }
-    if(a.n>1) lp_sort(a.v,a.n,sizeof(*a.v),pair_order);
-    for(size_t i=0;i<a.n;i++) {
-        if(i && !pair_order(&a.v[i-1],&a.v[i]))continue;
-        bool fresh;
-        int64 *w=lp_idmap_get(g->counts,&a.v[i].claim,&fresh);
-        *w=fresh?1:*w+1;
-    }
-    if (g->family_mask & GF_ATTESTATION) {
-        for(size_t i=0;i<a.n;i++) {
-            if(i && !pair_order(&a.v[i-1],&a.v[i]))continue;
-            emit(g,&a.v[i].trunk,&a.v[i].claim,"attestation",0,0,0,&a.v[i].claim,NULL);
-        }
+        PG_TRY(); {
+            lp_pg_claim_witness_counts(claims,g->counts,
+                                       (g->family_mask & GF_ATTESTATION) ? &links : NULL);
+            for (size_t i=0;i<links.n;i++) {
+                CHECK_FOR_INTERRUPTS();
+                const PgWitnessLink *link=links.v+i;
+                emit(g,&link->trunk,&link->claim,"attestation",0,0,0,&link->claim,NULL);
+            }
+        } PG_FINALLY(); {
+            lp_vec_free(&links);
+        } PG_END_TRY();
     }
     if (g->family_mask & GF_CONSENSUS) {
         for(size_t i=0;i<lp_idmap_count(g->projections);i++) {
@@ -1265,7 +1246,6 @@ static void induced(Graph *g)
                 emit(g,&p->subject,&p->object,"consensus",0,0,0,id,p->binary?NULL:&p->predicate);
         }
     }
-    lp_vec_free(&a);
     lp_idmap_free(claims);
 }
 

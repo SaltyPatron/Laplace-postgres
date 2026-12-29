@@ -524,36 +524,6 @@ lp_id *lp_pg_parse_bytea_ids(ArrayType *arr, int *out_n, const char *fn_name, bo
     return ids;
 }
 
-typedef struct { lp_id claim, trunk; } PgClaimWitPair;
-static int cmp_claim_wit_pair(const void *a, const void *b)
-{
-    const PgClaimWitPair *x = (const PgClaimWitPair *)a, *y = (const PgClaimWitPair *)b;
-    int c = lp_id_cmp(&x->claim, &y->claim);
-    return c ? c : lp_id_cmp(&x->trunk, &y->trunk);
-}
-
-void lp_pg_claim_witness_counts(const lp_id *claims, int nclaims, lp_idmap *out_counts)
-{
-    if (!claims || nclaims <= 0 || !out_counts) return;
-    PgAttrRows att = { 0 };
-    lp_pg_read_attestation_rows(claims, nclaims, NULL, &att, NULL);
-    if (att.n > 0) {
-        PgClaimWitPair *pairs = (PgClaimWitPair *)palloc(sizeof(PgClaimWitPair) * att.n);
-        for (size_t i = 0; i < att.n; i++) {
-            pairs[i].claim = att.v[i].claim;
-            pairs[i].trunk = att.v[i].trunk;
-        }
-        if (att.n > 1) lp_sort(pairs, att.n, sizeof(PgClaimWitPair), cmp_claim_wit_pair);
-        for (size_t i = 0; i < att.n; i++) {
-            if (i > 0 && lp_id_eq(&pairs[i].claim, &pairs[i - 1].claim) &&
-                lp_id_eq(&pairs[i].trunk, &pairs[i - 1].trunk))
-                continue;
-            (*(int32 *)lp_idmap_get(out_counts, &pairs[i].claim, NULL))++;
-        }
-        pfree(pairs);
-    }
-    lp_vec_free(&att);
-}
 PG_FUNCTION_INFO_V1(laplace_path_parts);
 Datum laplace_path_parts(PG_FUNCTION_ARGS){
     int n;

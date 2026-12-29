@@ -552,5 +552,8 @@ void lp_pg_file_originals(const lp_id *ids, int n, PgFileMetadata *out);
 void lp_pg_file_metadata(const lp_id *ids, int n, PgFileMetadata *out);
 
 lp_id *lp_pg_parse_bytea_ids(ArrayType *arr, int *out_n, const char *fn_name, bool allow_empty, bool skip_nulls);
-void lp_pg_claim_witness_counts(const lp_id *claims, int nclaims, lp_idmap *out_counts);
+typedef struct { lp_id claim, trunk; } PgWitnessLink;
+typedef lp_vec(PgWitnessLink) PgWitnessLinks;
+/* Counts are int64, unique by claim/witness across lineage rows. */
+void lp_pg_claim_witness_counts(const lp_idmap *claims, lp_idmap *counts, PgWitnessLinks *links);
 #endif

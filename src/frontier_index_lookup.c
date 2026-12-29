@@ -967,8 +967,9 @@ static PresenceKey *attestation_keys(const lp_id *claims, int n, Oid *type)
 /* A scope proof needs just the two leading keys of the canonical unique
  * index. Registration rows are self-pairs. For a source without a registration
  * the row must supply its own trust, as in read_attestation_row. */
-void lp_pg_attestation_proofs(const lp_id *claims, int n, const lp_idmap *roots,
-                              const lp_idmap *registered, bool *allowed)
+static void read_witness_keys(const lp_id *claims, int n, const lp_idmap *roots,
+                              const lp_idmap *registered, bool *allowed,
+                              lp_idmap *counts, PgWitnessLinks *links)
 {
     if (!n) return;
     Oid type;
@@ -977,6 +978,8 @@ void lp_pg_attestation_proofs(const lp_id *claims, int n, const lp_idmap *roots,
     int nparts = lp_pg_canonical_partitions("attestation", &parts, &pks, NULL, NULL);
     Snapshot snapshot = GetActiveSnapshot();
     int64 covered = 0, fetched = 0;
+    PgWitnessLink last={0};
+    bool have_last=false;
     for (size_t first = 0; first < (size_t)n;) {
         size_t end = first + 1;
         while (end < (size_t)n && keys[end].partition == keys[first].partition) end++;
@@ -1017,7 +1020,7 @@ void lp_pg_attestation_proofs(const lp_id *claims, int n, const lp_idmap *roots,
                     ereport(ERROR,(errmsg("invalid attestation proof keys")));
                 const lp_id *claim = (const lp_id *)DatumGetPointer(c);
                 const lp_id *witness = (const lp_id *)DatumGetPointer(w);
-                if (lp_id_eq(claim,witness) || lp_idmap_find(roots,witness)<0) continue;
+                if (lp_id_eq(claim,witness) || (roots && lp_idmap_find(roots,witness)<0)) continue;
                 while (at < limit && lp_id_cmp(&keys[at].id,claim)<0) at++;
                 if (at == limit || !lp_id_eq(&keys[at].id,claim))
                     ereport(ERROR,(errmsg("unexpected claim in attestation proof")));
@@ -1034,7 +1037,19 @@ void lp_pg_attestation_proofs(const lp_id *claims, int n, const lp_idmap *roots,
                                        errmsg("laplace attestation: unregistered witness for NULL-trust row")));
                     ExecClearTuple(slot);
                 }
-                allowed[keys[at].ordinal] = true;
+                if (allowed) allowed[keys[at].ordinal] = true;
+                if (counts) {
+                    /* Scan keys are unique and the ordered B-tree returns
+                     * all lineages for one pair consecutively. Only a
+                     * visible version can suppress the next occurrence. */
+                    if (have_last && lp_id_eq(&last.claim,claim) && lp_id_eq(&last.trunk,witness)) continue;
+                    last=(PgWitnessLink){*claim,*witness};
+                    have_last=true;
+                    int64 *count=lp_idmap_lookup(counts,claim);
+                    if (!count) elog(ERROR,"missing claim in witness count");
+                    ++*count;
+                    if (links) lp_push(links,last);
+                }
             }
             pfree(ids);
             base = limit;
@@ -1049,6 +1064,39 @@ void lp_pg_attestation_proofs(const lp_id *claims, int n, const lp_idmap *roots,
     elog(DEBUG1,"Laplace proof keys: %d candidates, " INT64_FORMAT " covered, " INT64_FORMAT " heap checks",
          n,covered,fetched);
     pfree(keys);
+}
+
+void lp_pg_attestation_proofs(const lp_id *claims, int n, const lp_idmap *roots,
+                              const lp_idmap *registered, bool *allowed)
+{
+    read_witness_keys(claims,n,roots,registered,allowed,NULL,NULL);
+}
+
+static int witness_link_order(const void *a,const void *b)
+{
+    const PgWitnessLink *x=a,*y=b;
+    int c=lp_id_cmp(&x->claim,&y->claim);
+    return c ? c : lp_id_cmp(&x->trunk,&y->trunk);
+}
+
+void lp_pg_claim_witness_counts(const lp_idmap *claims, lp_idmap *counts, PgWitnessLinks *links)
+{
+    size_t n=lp_idmap_count(claims);
+    if (!n) return;
+    if (n>INT_MAX) ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                                 errmsg("too many claims for witness counts")));
+    for (size_t i=0;i<n;i++) {
+        CHECK_FOR_INTERRUPTS();
+        *(int64 *)lp_idmap_get(counts,lp_idmap_key(claims,i),NULL)=0;
+    }
+    lp_idmap *registered=lp_idmap_sized(sizeof(PgSeriesWitness));
+    PG_TRY(); {
+        lp_pg_scan_all_witnesses(lp_pg_witness_metadata,registered);
+        read_witness_keys(lp_idmap_keys(claims),(int)n,NULL,registered,NULL,counts,links);
+        if (links && links->n>1) lp_sort(links->v,links->n,sizeof(PgWitnessLink),witness_link_order);
+    } PG_FINALLY(); {
+        lp_idmap_free(registered);
+    } PG_END_TRY();
 }
 
 void lp_pg_read_attestation_pk_present(const lp_id *claims, int n, const lp_idmap *roots, PgAttrRows *out, lp_idmap *witnesses, lp_idmap *published)

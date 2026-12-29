@@ -27,6 +27,14 @@ static int cmp_qtrace_order(const void *pa, const void *pb)
 
 /* ---------------------------------------------------------------- laplace_walk_trace */
 
+static int32 trace_sources(const lp_idmap *counts,const lp_id *claim)
+{
+    const int64 *n=claim ? lp_idmap_lookup(counts,claim) : NULL;
+    if (n && *n>PG_INT32_MAX)
+        ereport(ERROR,(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),errmsg("trace witness count exceeds integer range")));
+    return n ? (int32)*n : 0;
+}
+
 PG_FUNCTION_INFO_V1(laplace_walk_trace);
 Datum laplace_walk_trace(PG_FUNCTION_ARGS)
 {
@@ -363,11 +371,11 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
             earr[emitted++]=*ep;
         }
         /* Testimony source counts + standings on referenced claims */
-        lp_idmap *src_cnt_map = lp_idmap_sized(sizeof(int32));
+        lp_idmap *src_cnt_map = lp_idmap_sized(sizeof(int64));
         lp_idmap *st_map = lp_idmap_sized(sizeof(PgStandingEntry));
         if (lp_idmap_count(all_claims) > 0) {
             lp_pg_lookup_standings(lp_idmap_keys(all_claims), lp_idmap_count(all_claims), st_map);
-            lp_pg_claim_witness_counts(lp_idmap_keys(all_claims), (int)lp_idmap_count(all_claims), src_cnt_map);
+            lp_pg_claim_witness_counts(all_claims,src_cnt_map,NULL);
         }
 
         if (lp_idmap_count(req_labels) > 0)
@@ -387,8 +395,7 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
             const char *rlbl = lp_pg_q_best_label(&pm->rel, lmap, NULL, rhx, &rlen);
 
             const PgStandingEntry *se = (const PgStandingEntry *)lp_idmap_lookup(st_map, &pm->claim);
-            const int32 *sc = (const int32 *)lp_idmap_lookup(src_cnt_map, &pm->claim);
-            int32 nsrc = sc ? *sc : 0;
+            int32 nsrc=trace_sources(src_cnt_map,&pm->claim);
 
             Datum v[26];
             bool nl[26] = { false };
@@ -439,8 +446,7 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
                     rlbl = lp_pg_q_best_label(&ep->top_rel, lmap, NULL, rhx, &rlen);
                 }
                 const PgStandingEntry *se = ep->has_via ? (const PgStandingEntry *)lp_idmap_lookup(st_map, &ep->top_via) : NULL;
-                const int32 *sc = ep->has_via ? (const int32 *)lp_idmap_lookup(src_cnt_map, &ep->top_via) : NULL;
-                int32 nsrc = sc ? *sc : 0;
+                int32 nsrc=trace_sources(src_cnt_map,ep->has_via ? &ep->top_via : NULL);
 
                 Datum v[26];
                 bool nl[26] = { false };
