@@ -87,6 +87,8 @@ void lp_pg_gin_entry_batch(Relation index,int column,const lp_id *sorted,size_t 
                           PgGinEntryBatch *batch);
 void lp_pg_gin_entry_finish(PgGinEntryBatch *batch,bool complete);
 bool lp_pg_gin_union_leaves(GinState *gin,int column,const lp_id *ids,size_t count,PgGinUnion *out);
+bool lp_pg_gin_role_postings(GinState *gin,int column,const lp_id *ids,size_t count,
+                             uint8 role,PgGinPosting *postings);
 bool lp_pg_gin_union_members(Relation index,int column,const lp_id *sorted,lp_idmap *wanted,
                              TIDBitmap *bitmap,uint64 *nominated);
 void lp_pg_gin_read_entries(Relation index,int column,const lp_id *ids,size_t count,int endpoint);

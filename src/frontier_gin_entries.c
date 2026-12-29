@@ -114,6 +114,44 @@ bool lp_pg_gin_union_leaves(GinState *gin,int column,const lp_id *ids,size_t cou
     return read_role(gin,column,ids,count,PATH_MEMBER,out);
 }
 
+/* The masked reader keeps a separate pending list per input and role.
+ * Route the distinct keys in byte order, then return ownership of each
+ * list in the original order. On a concurrent split discard the entire
+ * partial traversal before the caller uses the ordinary GIN descent. */
+typedef struct { lp_id id; size_t index; } RoleOrdinal;
+
+static int compare_role_id(const void *a,const void *b)
+{
+    const RoleOrdinal *x=a,*y=b;
+    return lp_id_cmp(&x->id,&y->id);
+}
+
+bool lp_pg_gin_role_postings(GinState *gin,int column,const lp_id *ids,size_t count,
+                             uint8 role,PgGinPosting *postings)
+{
+    if (!count) return true;
+    RoleOrdinal *order=palloc_array(RoleOrdinal,count);
+    lp_id *keys=palloc_array(lp_id,count);
+    PgGinPosting *sorted=palloc0_array(PgGinPosting,count);
+    for (size_t i=0;i<count;i++) order[i]=(RoleOrdinal){ids[i],i};
+    lp_sort(order,count,sizeof *order,compare_role_id);
+    for (size_t i=0;i<count;i++) {
+        keys[i]=order[i].id;
+        sorted[i].root=InvalidBlockNumber;
+    }
+    PgGinUnion read={.postings=sorted};
+    bool complete=read_role(gin,column,keys,count,role,&read);
+    for (size_t i=0;i<count;i++) {
+        CHECK_FOR_INTERRUPTS();
+        if (complete) postings[order[i].index]=sorted[i];
+        else if (sorted[i].items) pfree(sorted[i].items);
+    }
+    pfree(sorted);
+    pfree(keys);
+    pfree(order);
+    return complete;
+}
+
 void lp_pg_gin_read_entries(Relation index,int column,const lp_id *ids,size_t count,int endpoint)
 {
     if (!count || get_tablespace_io_concurrency(index->rd_rel->reltablespace)<=1) return;
