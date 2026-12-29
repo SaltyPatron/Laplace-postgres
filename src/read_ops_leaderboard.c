@@ -88,9 +88,7 @@ PG_FUNCTION_INFO_V1(laplace_claim_predicate);
 Datum laplace_claim_predicate(PG_FUNCTION_ARGS)
 {
     ScopedGeo g = geo_of(PG_GETARG_DATUM(0));
-    uint64 arity = 0;
-    for (size_t i=0; i<g.p.n && arity<3; i++) arity += lp_path_run(g.p,i);
-    if (arity<3) {
+    if (!geo_has_predicate(g.p)) {
         geo_free(&g);
         PG_RETURN_NULL();
     }

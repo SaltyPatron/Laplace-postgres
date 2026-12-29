@@ -1,5 +1,6 @@
 /* Stage-to-canonical bulk merge kernel (laplace_merge_stage). */
 #include "enrichment_internal.h"
+#include "catalog/partition.h"
 #include "portability/instr_time.h"
 #include "utils/resowner.h"
 
@@ -203,6 +204,7 @@ static uint64 merge_insert_table(Relation parent, const char *relname, bool is_p
      * share spatial locality, while entity_pkey inserts in its own sorted pass. */
     lp_sort(ins.v, ins.n, sizeof(MergeRow), is_paths ? merge_insert_id_cmp : merge_insert_hilbert_cmp);
 
+    Oid predicate_parent = is_paths ? lp_pg_relation("physicality_predicates") : InvalidOid;
     uint64 inserted = 0;
     CommandId cid = GetCurrentCommandId(true);
     for (size_t begin = 0; begin < ins.n;) {
@@ -284,6 +286,10 @@ static uint64 merge_insert_table(Relation parent, const char *relname, bool is_p
                  * for entity_hilbert and 4D GiST entity_coord) so sibling
                  * 2+ GB indexes never evict each other from shared_buffers. */
                 if (per_index_ok && npart > 0) {
+                    Oid predicate_index = is_paths ? index_get_partition(part, predicate_parent) : InvalidOid;
+                    if (is_paths && !OidIsValid(predicate_index))
+                        ereport(ERROR, (errmsg("missing physicality_predicates partition for %s",
+                                                RelationGetRelationName(part))));
                     const MergeRow **ord = palloc(sizeof(const MergeRow *) * npart);
                     const MergeRow **id_ord = NULL;
                     ExprContext *econtext = GetPerTupleExprContext(estate);
@@ -336,6 +342,8 @@ static uint64 merge_insert_table(Relation parent, const char *relname, bool is_p
                                                   indexInfo->ii_NumIndexKeyAttrs == 2 &&
                                                   indexInfo->ii_IndexAttrNumbers[0] == a_id &&
                                                   indexInfo->ii_IndexAttrNumbers[1] == a_tier);
+                        bool is_claim_pred = RelationGetRelid(indexRel) == predicate_index &&
+                                             indexInfo->ii_Predicate != NIL;
                         bool is_roles_phys_pred = (is_paths && indexInfo->ii_Predicate != NIL &&
                                                    indexRel->rd_rel->relam == GIN_AM_OID &&
                                                    indexInfo->ii_NumIndexKeyAttrs == 1 &&
@@ -388,6 +396,11 @@ static uint64 merge_insert_table(Relation parent, const char *relname, bool is_p
                                 if (is_entity_mask_gin && r->mask.w[0] == 0) continue;
                                 if (is_atom_hilbert_pred && t0 && !lp_tier0_contains(t0, &r->id)) continue;
                                 if (is_file_phys_pred && !(r->mask.w[0] & (UINT64_C(1) << LP_KIND_FILE))) continue;
+                                if (is_claim_pred) {
+                                    if (!(r->mask.w[0] & (UINT64_C(1) << LP_KIND_CLAIM))) continue;
+                                    ScopedGeo path = geo_of(r->carrier);
+                                    if (!geo_has_predicate(path.p)) continue;
+                                }
                                 if (is_roles_phys_pred &&
                                     !lp_pg_path_has_roles(r->carrier, (uint8)((1u << LP_SAID_CLAIM) | (1u << LP_SAID_RECORD))))
                                     continue;

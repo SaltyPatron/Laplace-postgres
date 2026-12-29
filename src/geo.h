@@ -71,6 +71,14 @@ static inline uint64 geo_length(Datum d){
     return lp_path_len(g.p);
 }
 
+/* A claim predicate occupies logical slot two of arity >= 3. A single
+ * compressed vertex may cover all three logical positions. */
+static inline bool geo_has_predicate(lp_path path){
+    uint64 arity = 0;
+    for (size_t i = 0; i < path.n && arity < 3; i++) arity += lp_path_run(path, i);
+    return arity >= 3;
+}
+
 /* Four doubles per resolved vertex. Refuse an unrepresentable PostgreSQL
  * value before allocating scratch space or narrowing its point count. */
 static inline size_t curve_length(lp_path p){
