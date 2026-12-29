@@ -544,9 +544,17 @@ void lp_pg_attr_solve_rivalry_groups(const lp_id *ordered_claims, size_t nclaims
     }
 }
 
-void lp_pg_attr_eval_series_ex(Oid pending_oid, Oid native_id, lp_idmap *claims, lp_idmap *tiers,
+static void release_series(void *data)
+{
+    PgSeriesBatch *batch=data;
+    /* evaluate_series borrows the caller's map even on ERROR. */
+    batch->claims=NULL;
+    lp_pg_attr_series_batch_free(data);
+}
+
+static void evaluate_series(Oid pending_oid, Oid native_id, lp_idmap *claims, lp_idmap *tiers,
                                PgRivalryEvalMode rmode, bool keep_only_requested,
-                               MemoryContext result_ctx, PgEvaluatedSeries *out)
+                               MemoryContext result_ctx, PgEvaluatedSeries *out, lp_idmap *prepared)
 {
     memset(out, 0, sizeof *out);
     size_t req_count = lp_idmap_count(claims);
@@ -557,7 +565,7 @@ void lp_pg_attr_eval_series_ex(Oid pending_oid, Oid native_id, lp_idmap *claims,
     MemoryContextSwitchTo(context);
     PgSeriesBatch *batch = palloc0(sizeof *batch);
     MemoryContextCallback *cleanup = palloc(sizeof *cleanup);
-    *cleanup = (MemoryContextCallback){ .func = lp_pg_attr_series_batch_free, .arg = batch };
+    *cleanup = (MemoryContextCallback){ .func = release_series, .arg = batch };
     MemoryContextRegisterResetCallback(context, cleanup);
 
     lp_idmap *req_only = NULL;
@@ -567,8 +575,11 @@ void lp_pg_attr_eval_series_ex(Oid pending_oid, Oid native_id, lp_idmap *claims,
         for (size_t i = 0; i < req_count; i++) lp_idmap_put(req_only, &rkeys[i], NULL);
     }
 
-    lp_idmap *claim_slots = (rmode != PG_RIVALRY_ISOLATED) ? lp_idmap_sized(sizeof(PgClaimSlotInfo)) : NULL;
-    lp_pg_attr_prepare_rivalry_slots(claims, tiers, true, rmode, claim_slots);
+    lp_idmap *claim_slots = prepared;
+    if (!prepared) {
+        if (rmode != PG_RIVALRY_ISOLATED) claim_slots=lp_idmap_sized(sizeof(PgClaimSlotInfo));
+        lp_pg_attr_prepare_rivalry_slots(claims,tiers,true,rmode,claim_slots);
+    }
     size_t count = lp_idmap_count(claims);
 
     batch->claims = claims;
@@ -663,9 +674,8 @@ void lp_pg_attr_eval_series_ex(Oid pending_oid, Oid native_id, lp_idmap *claims,
         dst++;
     }
 
-    if (claim_slots) lp_idmap_free(claim_slots);
+    if (claim_slots && !prepared) lp_idmap_free(claim_slots);
     if (req_only) lp_idmap_free(req_only);
-    batch->claims = NULL; /* Caller owns lifetime of claims map if separate */
     MemoryContextSwitchTo(caller);
     MemoryContextDelete(context);
 
@@ -673,6 +683,13 @@ void lp_pg_attr_eval_series_ex(Oid pending_oid, Oid native_id, lp_idmap *claims,
     out->standings = out_standings;
     out->present = out_present;
     out->count = dst;
+}
+
+void lp_pg_attr_eval_series_ex(Oid pending_oid, Oid native_id, lp_idmap *claims, lp_idmap *tiers,
+                               PgRivalryEvalMode rmode, bool keep_only_requested,
+                               MemoryContext result_ctx, PgEvaluatedSeries *out)
+{
+    evaluate_series(pending_oid,native_id,claims,tiers,rmode,keep_only_requested,result_ctx,out,NULL);
 }
 
 void lp_pg_attr_eval_series_for_claims(Oid pending_oid, Oid native_id, lp_idmap *claims,
@@ -900,118 +917,139 @@ static void lock_new_claim_buckets(const lp_idmap *claims, uint8_t locked[256])
     }
 }
 
+/* Collect each affected slot before taking bucket locks. A GIN lookup can
+ * add members outside the input range. Keep per-probe scratch bounded
+ * independently of the size of the publication. */
+static void collect_series_slots(lp_idmap *claims,lp_idmap *tiers,PgRivalryEvalMode mode,lp_idmap *slots)
+{
+    size_t n=lp_idmap_count(claims);
+    if (n<=LP_PG_CONSENSUS_CHUNK_CLAIMS) {
+        lp_pg_attr_prepare_rivalry_slots(claims,tiers,true,mode,slots);
+        return;
+    }
+    lp_idmap *keys=lp_idmap_new();
+    PG_TRY(); {
+        for (size_t i=0;i<n;i+=LP_PG_CONSENSUS_CHUNK_CLAIMS) {
+            CHECK_FOR_INTERRUPTS();
+            size_t take=Min(n-i,(size_t)LP_PG_CONSENSUS_CHUNK_CLAIMS);
+            lp_idmap_clear(keys);
+            for (size_t j=0;j<take;j++) lp_idmap_put(keys,lp_idmap_key(claims,i+j),NULL);
+            lp_pg_attr_prepare_rivalry_slots(keys,tiers,true,mode,slots);
+            for (size_t j=take;j<lp_idmap_count(keys);j++)
+                lp_idmap_put(claims,lp_idmap_key(keys,j),NULL);
+        }
+    } PG_FINALLY(); {
+        lp_idmap_free(keys);
+    } PG_END_TRY();
+}
+
+/* Independent claims can be split anywhere. Rivalry groups are solved
+ * together. A member nominated from several windows gets one write. */
+static lp_id *order_series_groups(lp_idmap *claims,lp_idmap *slots,size_t n)
+{
+    lp_id *order=palloc_extended(n*sizeof(*order),MCXT_ALLOC_HUGE);
+    size_t free_count=0,used=0;
+    size_t grouped=slots ? lp_idmap_count(slots) : 0;
+    SlotMemberRef *links=grouped ? palloc_extended(grouped*sizeof(*links),MCXT_ALLOC_HUGE) : NULL;
+    for (size_t i=0;i<n;i++) {
+        CHECK_FOR_INTERRUPTS();
+        const lp_id *id=lp_idmap_key(claims,i);
+        const PgClaimSlotInfo *slot=slots ? lp_idmap_lookup(slots,id) : NULL;
+        if (!slot) order[free_count++]=*id;
+        else {
+            SlotMemberRef *link=links+used++;
+            link->claim_idx=i;
+            memcpy(link->key,slot->key,sizeof(link->key));
+        }
+    }
+    if (free_count>1) lp_sort(order,free_count,sizeof(*order),lp_id_cmp);
+    if (used>1) lp_sort(links,used,sizeof(*links),slot_member_cmp);
+    for (size_t i=0;i<used;i++) order[free_count+i]=*lp_idmap_key(claims,links[i].claim_idx);
+    if (links) pfree(links);
+    return order;
+}
+
+static size_t series_group_end(const lp_id *order,size_t first,size_t total,lp_idmap *slots)
+{
+    size_t end=Min(total,first+LP_PG_CONSENSUS_CHUNK_CLAIMS);
+    if (!slots || end==total) return end;
+    const PgClaimSlotInfo *after=lp_idmap_lookup(slots,order+end);
+    if (!after) return end;
+    while (end>first) {
+        const PgClaimSlotInfo *prior=lp_idmap_lookup(slots,order+end-1);
+        if (!prior || memcmp(prior->key,after->key,sizeof(after->key))) break;
+        end--;
+    }
+    /* A single slot larger than the transport chunk is indivisible. */
+    if (end==first) {
+        end=first+LP_PG_CONSENSUS_CHUNK_CLAIMS;
+        while (end<total) {
+            CHECK_FOR_INTERRUPTS();
+            const PgClaimSlotInfo *next=lp_idmap_lookup(slots,order+end);
+            if (!next || memcmp(after->key,next->key,sizeof(after->key))) break;
+            end++;
+        }
+    }
+    return end;
+}
+
 int64 lp_pg_attr_attest_tiered_ex(Oid pending_oid, Oid native_id, lp_idmap *claims, uint16_t buckets,
                                   lp_idmap *tiers, PgRivalryEvalMode rmode)
 {
-    size_t initial_total = lp_idmap_count(claims);
-    if (initial_total == 0) return 0;
-
+    if (!lp_idmap_count(claims)) return 0;
     (void)buckets;
-    uint8_t b0_locked[256] = {0};
-
-    /* When expanding rivalry slots on a single-wave batch, discover sibling claims
-     * before taking ascending 0..255 advisory locks and the evaluation snapshot. */
-    if (rmode == PG_RIVALRY_EXPAND && initial_total <= LP_PG_CONSENSUS_CHUNK_CLAIMS) {
-        PushActiveSnapshot(IsolationUsesXactSnapshot() ? GetTransactionSnapshot() : GetLatestSnapshot());
-        PG_TRY(); {
-            lp_idmap *pre_slots = lp_idmap_sized(sizeof(PgClaimSlotInfo));
-            lp_pg_attr_prepare_rivalry_slots(claims, tiers, true, PG_RIVALRY_EXPAND, pre_slots);
-            lp_idmap_free(pre_slots);
-        } PG_FINALLY(); {
-            PopActiveSnapshot();
-        } PG_END_TRY();
-    }
-
-    lock_new_claim_buckets(claims, b0_locked);
-    size_t total = lp_idmap_count(claims);
-
-    int64 affected = 0;
-    PushActiveSnapshot(IsolationUsesXactSnapshot() ? GetTransactionSnapshot() : GetLatestSnapshot());
+    uint8_t locked[256]={0};
+    lp_idmap *slots=rmode==PG_RIVALRY_ISOLATED ? NULL : lp_idmap_sized(sizeof(PgClaimSlotInfo));
+    lp_idmap *group=lp_idmap_new();
+    int64 affected=0;
+    MemoryContext caller=CurrentMemoryContext;
+    MemoryContext work=AllocSetContextCreate(caller,"Native consensus groups",ALLOCSET_DEFAULT_SIZES);
     PG_TRY(); {
-        if (total <= LP_PG_CONSENSUS_CHUNK_CLAIMS) {
-            PgEvaluatedSeries eval = {0};
-            /* Tier hints are keyed by claim ID. Only newly discovered
-             * siblings without a known tier require an unhinted lookup. */
-            lp_pg_attr_eval_series_ex(pending_oid, native_id, claims, tiers,
-                                      rmode == PG_RIVALRY_EXPAND ? PG_RIVALRY_GROUP_ONLY : rmode,
-                                      false, CurrentMemoryContext, &eval);
-            if (eval.count > 0) {
-                ConsensusWriteItem *items = palloc_extended(sizeof(*items) * eval.count, MCXT_ALLOC_HUGE);
-                for (size_t i = 0; i < eval.count; i++) {
-                    items[i] = (ConsensusWriteItem){
-                        .claim = eval.claims[i],
-                        .standing = eval.standings[i],
-                        .present = eval.present[i],
-                        .partition = InvalidOid,
-                        .orig_idx = i
-                    };
-                }
-                affected = lp_pg_attr_write_consensus_items(items, eval.count, native_id);
-                pfree(items);
-            }
-            if (eval.claims) pfree(eval.claims);
-            if (eval.standings) pfree(eval.standings);
-            if (eval.present) pfree(eval.present);
-        } else {
-            /* Bound per-wave consensus evaluation and B-tree upsert memory on multi-million-claim
-             * ingests while keeping each 64K-claim wave ordered by ID for sequential leaf access. */
-            if (rmode == PG_RIVALRY_EXPAND) {
-                for (int b = 0; b < 256; b++) {
-                    if (!b0_locked[b]) {
-                        DirectFunctionCall2(pg_advisory_xact_lock_int4, Int32GetDatum(1279348803), Int32GetDatum(b));
-                        b0_locked[b] = 1;
-                    }
-                }
-            }
-            lp_id *sorted = palloc_extended(sizeof(lp_id) * total, MCXT_ALLOC_HUGE);
-            memcpy(sorted, lp_idmap_keys(claims), sizeof(lp_id) * total);
-            lp_sort(sorted, total, sizeof(lp_id), lp_id_cmp);
-
-            MemoryContext caller = CurrentMemoryContext;
-            MemoryContext chunk_ctx = AllocSetContextCreate(caller, "Native consensus chunk", ALLOCSET_DEFAULT_SIZES);
-            lp_idmap *chunk_claims = NULL;
+        if (slots) {
+            PushActiveSnapshot(IsolationUsesXactSnapshot() ? GetTransactionSnapshot() : GetLatestSnapshot());
             PG_TRY(); {
-                for (size_t off = 0; off < total; off += LP_PG_CONSENSUS_CHUNK_CLAIMS) {
-                    CHECK_FOR_INTERRUPTS();
-                    size_t nchunk = Min((size_t)LP_PG_CONSENSUS_CHUNK_CLAIMS, total - off);
-                    chunk_claims = lp_idmap_new();
-                    for (size_t i = 0; i < nchunk; i++)
-                        lp_idmap_put(chunk_claims, &sorted[off + i], NULL);
-
-                    MemoryContextSwitchTo(chunk_ctx);
-                    PgEvaluatedSeries eval = {0};
-                    lp_pg_attr_eval_series_ex(pending_oid, native_id, chunk_claims, tiers,
-                                              rmode, false, chunk_ctx, &eval);
-                    lp_idmap_free(chunk_claims);
-                    chunk_claims = NULL;
-
-                    if (eval.count > 0) {
-                        ConsensusWriteItem *items = palloc_extended(sizeof(*items) * eval.count, MCXT_ALLOC_HUGE);
-                        for (size_t i = 0; i < eval.count; i++) {
-                            items[i] = (ConsensusWriteItem){
-                                .claim = eval.claims[i],
-                                .standing = eval.standings[i],
-                                .present = eval.present[i],
-                                .partition = InvalidOid,
-                                .orig_idx = i
-                            };
-                        }
-                        affected += lp_pg_attr_write_consensus_items(items, eval.count, native_id);
-                    }
-                    MemoryContextSwitchTo(caller);
-                    MemoryContextReset(chunk_ctx);
-                }
+                collect_series_slots(claims,tiers,rmode,slots);
             } PG_FINALLY(); {
-                if (chunk_claims) lp_idmap_free(chunk_claims);
-                MemoryContextSwitchTo(caller);
-                MemoryContextDelete(chunk_ctx);
-                pfree(sorted);
+                PopActiveSnapshot();
             } PG_END_TRY();
         }
+        lock_new_claim_buckets(claims,locked);
+        size_t total=lp_idmap_count(claims);
+        lp_id *ordered=order_series_groups(claims,slots,total);
+        elog(DEBUG1,"Laplace publication: %zu claims, %zu rivalry members",total,slots ? lp_idmap_count(slots) : 0);
+        for (size_t first=0;first<total;) {
+            CHECK_FOR_INTERRUPTS();
+            size_t end=series_group_end(ordered,first,total,slots);
+            lp_idmap_clear(group);
+            for (size_t i=first;i<end;i++) lp_idmap_put(group,ordered+i,NULL);
+            /* The previous write advances the command counter. Never
+             * reuse its active snapshot for the next set of index probes. */
+            PushActiveSnapshot(IsolationUsesXactSnapshot() ? GetTransactionSnapshot() : GetLatestSnapshot());
+            PG_TRY(); {
+                MemoryContextSwitchTo(work);
+                PgEvaluatedSeries eval={0};
+                evaluate_series(pending_oid,native_id,group,tiers,rmode,false,work,&eval,slots);
+                if (eval.count) {
+                    ConsensusWriteItem *items=palloc_extended(sizeof(*items)*eval.count,MCXT_ALLOC_HUGE);
+                    for (size_t i=0;i<eval.count;i++)
+                        items[i]=(ConsensusWriteItem){.claim=eval.claims[i],.standing=eval.standings[i],
+                            .present=eval.present[i],.partition=InvalidOid,.orig_idx=i};
+                    affected+=lp_pg_attr_write_consensus_items(items,eval.count,native_id);
+                }
+            } PG_FINALLY(); {
+                MemoryContextSwitchTo(caller);
+                PopActiveSnapshot();
+                MemoryContextReset(work);
+            } PG_END_TRY();
+            first=end;
+        }
+        pfree(ordered);
     } PG_FINALLY(); {
-        PopActiveSnapshot();
+        MemoryContextSwitchTo(caller);
+        MemoryContextDelete(work);
+        lp_idmap_free(group);
+        if (slots) lp_idmap_free(slots);
     } PG_END_TRY();
-
     return affected;
 }
 
