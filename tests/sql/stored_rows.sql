@@ -53,8 +53,25 @@ DO $$
 DECLARE known blake3:=laplace_compose(ARRAY[pg_temp.leaf(97),pg_temp.leaf(98),pg_temp.leaf(98)]);
         missing blake3:='00000000000000000000000000000000';
         requested blake3[];
+        wide mask256:='0000800000000000000000000000000180000000000000010000000000000000';
+        altitude smallint:=laplace_tier('abb');
 BEGIN
  requested:=ARRAY[known,missing,known];
+ UPDATE physicality SET mask=wide WHERE entity=known;
+ IF (SELECT array_agg(ordinal ORDER BY ordinal)
+       FROM laplace_path_masks(ARRAY[known,known,missing,known],
+                               ARRAY[altitude,(altitude+1)::smallint,altitude,altitude])
+       WHERE tier=altitude AND mask256_send(mask)=mask256_send(wide))
+      IS DISTINCT FROM ARRAY[1,4]::bigint[]
+ OR (SELECT count(*) FROM laplace_path_masks(ARRAY[known,known],ARRAY[altitude,(altitude+1)::smallint]))<>1
+ OR (SELECT count(*) FROM laplace_physicalities(requested)
+       WHERE mask256_send(mask)=mask256_send(wide))<>2 THEN
+   RAISE EXCEPTION 'path mask lost an upper word, tier or duplicate ordinal';
+ END IF;
+ BEGIN
+   PERFORM * FROM laplace_path_masks(requested,ARRAY[altitude]);
+   RAISE EXCEPTION 'tier vector length mismatch accepted';
+ EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
  IF EXISTS (
    SELECT FROM laplace_posting_stats(requested,true,true) s
    FULL JOIN laplace_salience_df(requested) d USING(ord)
@@ -98,7 +115,7 @@ BEGIN
            WHERE r.tier<>ph.tier OR r.hilbert<>e.hilbert OR r.mask<>e.mask
               OR ST_AsEWKB(r.coord)<>ST_AsEWKB(e.coord))
  OR EXISTS(SELECT FROM laplace_physicalities(requested) r JOIN physicality p ON p.entity=r.entity
-           WHERE r.tier<>p.tier OR r.mask<>p.mask::bigint
+           WHERE r.tier<>p.tier OR mask256_send(r.mask) IS DISTINCT FROM mask256_send(p.mask)
               OR ST_AsEWKB(r.path)<>ST_AsEWKB(p.path)) THEN
   RAISE EXCEPTION 'stored-row carrier differs from PostgreSQL';
  END IF;
@@ -126,7 +143,7 @@ BEGIN
      (SELECT entity FROM physicality WHERE laplace_mask256_has(mask,3::smallint)
        AND entity < known ORDER BY entity DESC LIMIT 1), 1) r
    JOIN physicality p ON p.entity=r.entity AND p.tier=r.tier
-   WHERE r.entity=known AND r.mask=laplace_mask_slot('kind','file') AND ST_AsEWKB(r.path)=ST_AsEWKB(p.path))
+   WHERE r.entity=known AND r.mask=laplace_mask_slot('kind','file')::mask256 AND ST_AsEWKB(r.path)=ST_AsEWKB(p.path))
  OR EXISTS (SELECT FROM laplace_library_page(known,1) WHERE entity<=known) THEN
    RAISE EXCEPTION 'library file mask, path, or exclusive page boundary changed';
  END IF;
