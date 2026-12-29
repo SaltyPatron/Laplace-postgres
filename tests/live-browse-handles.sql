@@ -61,7 +61,15 @@ SELECT :'leaf'::blake3=laplace_text_id('a') AND
         :'leaf'::blake3,1,0,1,NULL,NULL,false,NULL,NULL,NULL)
         WHERE tier=0 AND path_mask IS NULL AND id=:'leaf'::blake3
     \gset
-    SELECT :'ranked_ok'::boolean AND :'form_ok'::boolean AND :'leaf_ok'::boolean AS complete
+    SELECT count(*)=1 AND bool_and(total_count=:total AND NOT truncated AND id IS NULL
+        AND matched_id IS NULL AND tier IS NULL AND path_mask IS NULL) AS count_ok
+    FROM laplace_browse_entities(NULL,NULL,:'root'::blake3,0,0,0,NULL,NULL,true,NULL,NULL,NULL)
+    \gset
+    SELECT count(*)=1 AND bool_and(total_count=:total AND truncated AND id IS NULL) AS exhausted_ok
+    FROM laplace_browse_entities(NULL,NULL,:'root'::blake3,1,20,20,NULL,NULL,true,NULL,NULL,NULL)
+    \gset
+    SELECT :'ranked_ok'::boolean AND :'form_ok'::boolean AND :'leaf_ok'::boolean
+      AND :'count_ok'::boolean AND :'exhausted_ok'::boolean AS complete
     \gset
     \if :complete
     \else

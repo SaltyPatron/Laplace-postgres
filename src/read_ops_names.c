@@ -219,7 +219,7 @@ static void emit_names(FunctionCallInfo fcinfo, Tuplestorestate *ts, TupleDesc t
             Datum v[]={PointerGetDatum(&c->id),PointerGetDatum(&c->matched),Int16GetDatum(c->tier),
                 Int64GetDatum(m?m->mask:0),PointerGetDatum(masks+i),Int16GetDatum((int16)c->match_kind),
                 Float8GetDatum(c->rating),Float8GetDatum(c->deviation),Float8GetDatum(c->volatility),
-                Float8GetDatum(c->confidence),Int64GetDatum(c->matches),Int64GetDatum(total),BoolGetDatum(total>cap)};
+                Float8GetDatum(c->confidence),Int64GetDatum(c->matches),Int64GetDatum(total),BoolGetDatum(cap>0 && total>cap)};
             bool nulls[lengthof(v)]={false};
             nulls[3]=!m || !m->present;
             nulls[4]=!found[i];
@@ -239,14 +239,14 @@ Datum laplace_name_handles(PG_FUNCTION_ARGS)
     int32 lim=PG_GETARG_INT32(3), off=PG_GETARG_INT32(4), cap=PG_GETARG_INT32(5);
     bool discover=PG_GETARG_BOOL(8);
     int64 range[2]={0};
-    if (lim<0 || off<0 || cap<1 || PG_ARGISNULL(10)!=PG_ARGISNULL(11))
+    if (lim<0 || off<0 || cap<0 || (!cap && !discover) || PG_ARGISNULL(10)!=PG_ARGISNULL(11))
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("Invalid name query bounds")));
     if (!PG_ARGISNULL(10)) {
         range[0]=PG_GETARG_INT64(10);range[1]=PG_GETARG_INT64(11);
         if (range[0]>range[1]) ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("Reversed Hilbert range")));
     }
     BrowseFilter filter;
-    if (!lp_pg_browse_filter(fcinfo,&filter) || !lim || off>=cap) PG_RETURN_NULL();
+    if (!lp_pg_browse_filter(fcinfo,&filter)) PG_RETURN_NULL();
     if (!PG_ARGISNULL(9)) { filter.required=lp_pg_phys_mask256(PG_GETARG_DATUM(9));filter.filter_path=true; }
     lp_idmap *seeds=lp_idmap_sized(sizeof(BrowseCand));
     BrowsePage page={0};
@@ -259,9 +259,22 @@ Datum laplace_name_handles(PG_FUNCTION_ARGS)
         }
         if (!PG_ARGISNULL(6)) seed_names(seeds,PG_GETARG_ARRAYTYPE_P(6),BROWSE_KIND_CASE_VARIANT);
         if (!PG_ARGISNULL(7)) seed_names(seeds,PG_GETARG_ARRAYTYPE_P(7),BROWSE_KIND_CONSTITUENT);
-        size_t need=Min((size_t)cap,(size_t)lim+off);
+        /* Discovery can page the whole qualified union (capacity zero).
+         * Count-only and exhausted pages need no retained prefix. */
+        size_t need=lim && (!cap || off<cap) ? (size_t)lim+off : 0;
+        if (cap && need>(size_t)cap) need=(size_t)cap;
         lp_pg_browse_names(seeds,&filter,discover,PG_ARGISNULL(10)?NULL:range,need,&page,&total);
         if ((size_t)off<page.n) emit_names(fcinfo,ts,td,page.v+off,page.n-off,total,cap);
+        else if (total) {
+            /* No selected identity. Publish the aggregate in the same
+             * snapshot without fabricating a hit or issuing a second scan. */
+            Datum v[13]={0};
+            bool nulls[13];
+            memset(nulls,true,sizeof nulls);
+            v[11]=Int64GetDatum(total); nulls[11]=false;
+            v[12]=BoolGetDatum(cap>0 && total>cap); nulls[12]=false;
+            set_put(fcinfo,ts,td,v,nulls);
+        }
     } PG_FINALLY(); {
         lp_vec_free(&page);
         lp_idmap_free(seeds);
