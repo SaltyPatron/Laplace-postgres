@@ -797,6 +797,52 @@ static bool holder_row(TupleTableSlot *slot,void *context)
     size_t groups=lp_idmap_count(read->wanted)*((read->kinds&1?1:0)+(read->kinds&2?1:0));
     return read->cap<0 || read->saturated<groups;
 }
+/* A scope too large to enumerate still applies before admission. Save a
+ * window of heap tuples (leaving external paths toasted), filter their IDs
+ * together, and advance only authorized per-key counters. */
+typedef struct {
+    HolderRead *read;
+    TupleTableSlot *slot;
+    lp_id *ids;
+    bool *allowed;
+    MinimalTuple *rows;
+    size_t n,capacity,bytes;
+} ScopeWindow;
+
+static bool flush_scope_window(ScopeWindow *w)
+{
+    if (!w->n) return true;
+    HolderRead *read=w->read;
+    lp_pg_filter_witness_entities(w->ids,w->n,read->scope,read->nscope,w->allowed);
+    bool more=true;
+    for (size_t i=0;i<w->n;i++) {
+        if (more && w->allowed[i]) {
+            ExecStoreMinimalTuple(w->rows[i],w->slot,false);
+            more=holder_row(w->slot,read);
+            ExecClearTuple(w->slot);
+        }
+        pfree(w->rows[i]);
+    }
+    w->n=w->bytes=0;
+    return more;
+}
+
+static bool queue_scoped_holder(TupleTableSlot *slot,void *context)
+{
+    ScopeWindow *w=context;
+    bool missing;
+    Datum id=slot_getattr(slot,w->read->id,&missing);
+    if (missing) elog(ERROR,"Native holder ID is null");
+    memcpy(w->ids[w->n].b,DatumGetPointer(id),sizeof(lp_id));
+    MemoryContext old=MemoryContextSwitchTo(w->read->owner);
+    MinimalTuple row=ExecCopySlotMinimalTuple(slot);
+    MemoryContextSwitchTo(old);
+    w->rows[w->n++]=row;
+    w->bytes+=row->t_len;
+    if (w->n>=w->capacity || w->bytes>=(size_t)work_mem*1024) return flush_scope_window(w);
+    return true;
+}
+
 static void holder_from_scope(TupleTableSlot *slot,const PresenceKey *key,void *context)
 {
     HolderRead *read=context;
@@ -856,6 +902,18 @@ void lp_pg_gin_run_holders_query(HolderRead *read,const lp_id *ids,int count,con
                 lp_pg_indexed_keys_tiers(parent,column,authorized,nauthorized,
                     (int16)(read->floor>=0?read->floor+1:-1),(int16)(read->ceil>0?read->ceil:-1),holder_from_scope,read);
             pfree(authorized);
+            read->scope_applied=true;
+        }else if(read->scope && read->nscope>0 && read->cap>=0 && !read->count_only){
+            ScopeWindow w={.read=read,.capacity=frontier_window_ids(),
+                .slot=MakeSingleTupleTableSlot(RelationGetDescr(parent),&TTSOpsMinimalTuple)};
+            w.ids=palloc_array(lp_id,w.capacity);
+            w.rows=palloc_array(MinimalTuple,w.capacity);
+            w.allowed=palloc_array(bool,w.capacity);
+            lp_pg_gin_scan_container_rows(parent,column,read->wanted,3,read->required,false,
+                read->endpoint,NULL,bits,false,h_cap,(int16)read->floor,(int16)read->ceil,queue_scoped_holder,&w);
+            flush_scope_window(&w);
+            ExecDropSingleTupleTableSlot(w.slot);
+            pfree(w.allowed); pfree(w.rows); pfree(w.ids);
             read->scope_applied=true;
         }else if(read->claims_unbounded && read->kinds==3 && !read->count_only && read->cap>=0 &&
                  (uint64)read->cap<((UINT64_C(1)<<60)-1)){

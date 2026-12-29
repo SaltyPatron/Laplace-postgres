@@ -1,0 +1,118 @@
+"""Exercise a candidate CMake package on a private, loopback-only PG18 cluster."""
+import argparse
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import subprocess
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("build", type=Path)
+    parser.add_argument("--prepared", type=Path, help="Complete prepared tier0 ROM directory")
+    parser.add_argument("--routes", type=Path, help="Pull image compiled for the selected ROMs")
+    parser.add_argument("--probe", type=Path, action="append", default=[],
+                        help="Additional SQL regression to run in the private cluster")
+    cases = parser.add_mutually_exclusive_group()
+    cases.add_argument("--case", action="append", default=[])
+    cases.add_argument("--all", action="store_true", help="Run every registered SQL regression")
+    args = parser.parse_args()
+    build = args.build.resolve(strict=True)
+    pg = Path(os.environ["LAPLACE_PG_DIR"]).resolve(strict=True) / "bin"
+    floor = args.prepared / "tier0.bin" if args.prepared else Path(os.environ["LAPLACE_TIER0"])
+    roms = dict(tier0=floor, flags=floor.with_suffix(".flags"), chess=floor.with_suffix(".chess"),
+                highway=floor.with_suffix(".highway") if args.prepared else Path(os.environ["LAPLACE_HIGHWAY"]),
+                routes=args.routes or build / "laplace.routes")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
+    env["PGPASSWORD"] = secrets.token_urlsafe(32)
+    env["PGCLIENTENCODING"] = "UTF8"
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = str(sock.getsockname()[1])
+
+    with tempfile.TemporaryDirectory(prefix="laplace-ddl-") as scratch:
+        root = Path(scratch)
+        data, log = root / "cluster", root / "postmaster.log"
+        password = root / "password"
+        password.write_text(env["PGPASSWORD"] + "\n", encoding="ascii")
+        subprocess.run([pg / "initdb", "-D", data, "-A", "scram-sha-256", "-U", "postgres",
+                        "--no-sync", "--no-locale", "-E", "UTF8", "--pwfile", password],
+                       check=True, env=env, stdout=subprocess.DEVNULL)
+        password.unlink()
+        package = root / "package"
+        extension = package / "extension"
+        shutil.copytree(build / "extension", extension)
+        name = (extension / "laplace_module.txt").read_text().strip()
+        dll = (build / (name + (".dll" if os.name == "nt" else ".so"))).resolve(strict=True)
+        if dll.parent != build or dll.read_bytes() != (build / ("laplace" + dll.suffix)).read_bytes():
+            raise ValueError("Candidate generation differs from linked module")
+        control = extension / "laplace.control"
+        source = control.read_text()
+        control.write_text(source.replace("$libdir/" + name, dll.with_suffix("").as_posix()))
+        print("Candidate", name, flush=True)
+        with (data / "postgresql.conf").open("a", encoding="utf8") as conf:
+            conf.write("\nlisten_addresses = '127.0.0.1'\nport = " + port + "\n")
+            conf.write("laplace_test.cluster = 'isolated'\n")
+            conf.write("extension_control_path = '" + package.as_posix().replace("'", "''")
+                       + os.pathsep + "$system'\n")
+            for key, path in roms.items():
+                value = path.resolve(strict=True).as_posix().replace("'", "''")
+                conf.write(f"laplace.{key} = '{value}'\n")
+        pg_ctl = [pg / "pg_ctl", "-D", data, "-w"]
+        psql = [pg / "psql", "-XwAtq", "-h", "127.0.0.1", "-p", port, "-U", "postgres",
+                "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-f", "-"]
+
+        def sql(script, expected_error=None):
+            run = subprocess.run(psql, cwd=HERE / 'sql', input=script, env=env, text=True, encoding="utf8",
+                                 capture_output=True, timeout=180)
+            if expected_error is not None:
+                if run.returncode != 3 or expected_error not in run.stderr:
+                    raise AssertionError(f"Expected {expected_error}: {run.stderr[-1500:]}")
+            elif run.returncode:
+                raise RuntimeError(run.stderr[-2000:])
+            return run.stdout
+
+        try:
+            subprocess.run([*pg_ctl, "-l", log, "start"], check=True, env=env)
+            try:
+                if Path(sql("SHOW data_directory;").strip()).resolve() != data:
+                    raise RuntimeError("Private test cluster mismatch")
+                sql("CREATE EXTENSION postgis; CREATE EXTENSION laplace; SELECT laplace_ensure_stage();")
+                active = sql("SELECT DISTINCT probin FROM pg_proc WHERE proname='laplace_restore_function_bindings';")
+                active = active.strip()
+                if active != dll.with_suffix("").as_posix():
+                    raise RuntimeError("Wrong module " + active)
+                print("Cold install", active, flush=True)
+                sql((HERE / "isolated-rebind.sql").read_text(encoding="utf8"))
+                print("Module drift and missing API repair passed", flush=True)
+                selected = (HERE / "regression_cases.txt").read_text().splitlines() if args.all else [
+                    "function_bindings", *args.case]
+                for case in selected:
+                    result = sql((HERE / "sql" / (case + ".sql")).read_text(encoding="utf8"))
+                    expected = (HERE / "expected" / (case + ".out")).read_text(encoding="utf8")
+                    if result.splitlines() != expected.splitlines()[1:]:
+                        raise AssertionError(f"{case} regression output differs: {result[:450]}")
+                    print(case, "passed", flush=True)
+                for probe in args.probe:
+                    print(sql(probe.read_text(encoding="utf8")), end="")
+                    print(probe, "passed", flush=True)
+                setup, verify = (HERE / "isolated-measurement.sql").read_text(encoding="utf8").split("-- Retry")
+                sql(setup)
+                sql("CALL laplace_measure_attestations();", "root has no stored path")
+                sql(verify)
+                print("Committed recovery and retry passed", flush=True)
+            finally:
+                subprocess.run([*pg_ctl, "-m", "fast", "stop"], check=True, env=env)
+        except Exception:
+            if log.exists():
+                print(log.read_text(encoding="utf8", errors="replace")[-2000:])
+            raise
+
+
+if __name__ == "__main__":
+    main()
