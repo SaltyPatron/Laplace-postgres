@@ -76,6 +76,6 @@ uint64 lp_pg_enr_enrich_partition_rows(Oid partOid, Oid pkOid, Oid idtype, bool 
                                        bool update_path_acl_checked, Oid parent_target,
                                        const StageEnrichRow *rows, size_t n, Snapshot snap, bool *touched,
                                        size_t *matched_unique);
-int64 lp_pg_enr_clean_partition_oid_list(const Oid *part_oids, int n);
+int64 lp_pg_enr_clean_partition_oid_list(const Oid *part_oids, int n, bool over_limit_only);
 
 #endif

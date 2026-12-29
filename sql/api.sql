@@ -124,6 +124,12 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_pending_gin_indexes(partitions oi
     LANGUAGE c STABLE STRICT ROWS 16 PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_pending_gin_indexes';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_publish_batch(entities bytea, paths bytea, witnesses bytea, observations bytea,
+    OUT entity_rows bigint, OUT physicality_rows bigint, OUT updated_rows bigint,
+    OUT admitted bigint, OUT consensus_rows bigint) RETURNS record
+    LANGUAGE c VOLATILE STRICT PARALLEL UNSAFE
+    AS 'MODULE_PATHNAME', 'laplace_publish_batch';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_merge_stage(entities regclass, paths regclass, defer_index boolean,
     OUT entity_rows bigint, OUT physicality_rows bigint, OUT updated_rows bigint, OUT pending_partitions oid[]) RETURNS record
     LANGUAGE c VOLATILE

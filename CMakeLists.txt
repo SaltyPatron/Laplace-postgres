@@ -98,6 +98,7 @@ add_library(laplace_pg MODULE
   src/frontier_witness.c
   src/enrichment.c
   src/enrichment_merge.c
+  src/publication_batch.c
   src/enrichment_diag.c
   src/walk.c
   src/rated_pull.c

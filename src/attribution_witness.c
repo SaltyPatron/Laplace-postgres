@@ -1,6 +1,7 @@
 /* Series delta application, witness registration, and witness trunk measurement
  * (laplace_apply_series, laplace_register_witnesses, laplace_measure_witness). */
 #include "attribution_internal.h"
+#include "publication_batch.h"
 
 typedef struct {
     lp_id claim, witness, lineage;
@@ -364,30 +365,23 @@ int64 lp_pg_attr_upsert_witness_registrations(WitnessRegItem *regs, size_t n, Oi
     return written;
 }
 
-PG_FUNCTION_INFO_V1(laplace_register_witnesses);
-Datum laplace_register_witnesses(PG_FUNCTION_ARGS)
+static int64 register_rows(Oid wit_oid, bytea *payload)
 {
-    if (PG_ARGISNULL(0))
-        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                        errmsg("laplace_register_witnesses requires a witness stage table")));
-    Oid wit_oid = PG_GETARG_OID(0);
-    lp_pg_attr_require_stage_kind(wit_oid, true, "laplace_register_witnesses requires an UNLOGGED or TEMP witness stage table");
-    lp_pg_attr_require_rel_priv(wit_oid, ACL_SELECT);
-
     Oid att_oid = lp_pg_relation("attestation");
     Oid native_id = get_atttype(att_oid, get_attnum(att_oid, "claim"));
 
-    Relation wrel = table_open(wit_oid, AccessShareLock);
-    AttrNumber w_id = lp_pg_attr_require_attnum(wit_oid, "id", native_id, NULL);
-    AttrNumber w_lin = lp_pg_attr_require_attnum(wit_oid, "lineage", native_id, NULL);
-    AttrNumber w_tr = lp_pg_attr_require_attnum(wit_oid, "trust", InvalidOid, NULL);
-    Oid tw_tr = get_atttype(wit_oid, w_tr);
+    LpBatchReader *batch = payload ? lp_batch_open(payload, 3, (Oid[]){native_id, native_id, FLOAT8OID}) : NULL;
+    Relation wrel = batch ? NULL : table_open(wit_oid, AccessShareLock);
+    AttrNumber w_id = batch ? 1 : lp_pg_attr_require_attnum(wit_oid, "id", native_id, NULL);
+    AttrNumber w_lin = batch ? 2 : lp_pg_attr_require_attnum(wit_oid, "lineage", native_id, NULL);
+    AttrNumber w_tr = batch ? 3 : lp_pg_attr_require_attnum(wit_oid, "trust", InvalidOid, NULL);
+    Oid tw_tr = batch ? FLOAT8OID : get_atttype(wit_oid, w_tr);
 
     lp_vec(WitnessRegItem) regs = {0};
     Snapshot snap = GetActiveSnapshot();
-    TableScanDesc scan = table_beginscan(wrel, snap, 0, NULL);
-    TupleTableSlot *slot = table_slot_create(wrel, NULL);
-    while (table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
+    TableScanDesc scan = batch ? NULL : table_beginscan(wrel, snap, 0, NULL);
+    TupleTableSlot *slot = batch ? lp_batch_slot(batch) : table_slot_create(wrel, NULL);
+    while (batch ? lp_batch_next(batch) : table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
         CHECK_FOR_INTERRUPTS();
         bool ni = false, nl = false, nt = false;
         WitnessRegItem r = {0};
@@ -403,13 +397,34 @@ Datum laplace_register_witnesses(PG_FUNCTION_ARGS)
         lp_push(&regs, r);
         ExecClearTuple(slot);
     }
-    ExecDropSingleTupleTableSlot(slot);
-    table_endscan(scan);
-    table_close(wrel, NoLock);
+    if (batch) lp_batch_close(batch);
+    else {
+        ExecDropSingleTupleTableSlot(slot);
+        table_endscan(scan);
+        table_close(wrel, NoLock);
+    }
 
     int64 written = lp_pg_attr_upsert_witness_registrations(regs.v, regs.n, native_id);
     lp_vec_free(&regs);
-    PG_RETURN_INT64(written);
+    return written;
+}
+
+void lp_batch_witnesses(bytea *witnesses)
+{
+    register_rows(InvalidOid, witnesses);
+}
+
+PG_FUNCTION_INFO_V1(laplace_register_witnesses);
+Datum laplace_register_witnesses(PG_FUNCTION_ARGS)
+{
+    if (PG_ARGISNULL(0))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("laplace_register_witnesses requires a witness stage table")));
+    Oid wit_oid = PG_GETARG_OID(0);
+    lp_pg_attr_require_stage_kind(wit_oid, true, "laplace_register_witnesses requires an UNLOGGED or TEMP witness stage table");
+    lp_pg_attr_require_rel_priv(wit_oid, ACL_SELECT);
+
+    PG_RETURN_INT64(register_rows(wit_oid, NULL));
 }
 
 static void collect_measure_root(const lp_id *id, const lp_id *lineage, double trust, void *context)

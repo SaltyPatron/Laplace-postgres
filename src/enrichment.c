@@ -768,7 +768,7 @@ static ArrayType *stage_partition_ids(Oid input)
     return ids;
 }
 
-int64 lp_pg_enr_clean_partition_oid_list(const Oid *part_oids, int n)
+int64 lp_pg_enr_clean_partition_oid_list(const Oid *part_oids, int n, bool over_limit_only)
 {
     Oid parent_oid = resolve_physicality_parent();
     const Oid *parts = NULL;
@@ -796,8 +796,15 @@ int64 lp_pg_enr_clean_partition_oid_list(const Oid *part_oids, int n)
         foreach(lc, idxs) {
             Oid ioid = lfirst_oid(lc);
             Relation idx = index_open(ioid, AccessShareLock);
-            if (idx->rd_rel->relam == GIN_AM_OID && idx->rd_index && idx->rd_index->indislive)
-                gin_oids[ngins++] = ioid;
+            if (idx->rd_rel->relam == GIN_AM_OID && idx->rd_index && idx->rd_index->indislive) {
+                bool drain = !over_limit_only;
+                if (over_limit_only) {
+                    GinStatsData stats;
+                    ginGetStats(idx, &stats);
+                    drain = (int64)stats.nPendingPages * BLCKSZ > (int64)GinGetPendingListCleanupSize(idx) * 1024;
+                }
+                if (drain) gin_oids[ngins++] = ioid;
+            }
             index_close(idx, NoLock);
         }
         list_free(idxs);
@@ -821,7 +828,7 @@ static int64 clean_partition_ids(ArrayType *ids)
         oids[n++] = DatumGetObjectId(item);
     }
     array_free_iterator(it);
-    int64 cleaned = lp_pg_enr_clean_partition_oid_list(oids, n);
+    int64 cleaned = lp_pg_enr_clean_partition_oid_list(oids, n, false);
     pfree(oids);
     return cleaned;
 }

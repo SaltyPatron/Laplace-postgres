@@ -1,5 +1,6 @@
 /* Stage-to-canonical bulk merge kernel (laplace_merge_stage). */
 #include "enrichment_internal.h"
+#include "publication_batch.h"
 #include "catalog/partition.h"
 #include "portability/instr_time.h"
 #include "utils/resowner.h"
@@ -49,32 +50,46 @@ static int merge_row_ptr_id_cmp(const void *a, const void *b)
     return memcmp(x->id.b, y->id.b, sizeof(lp_id));
 }
 
-static bool stage_load_and_validate(Relation stage_e, Relation stage_p, Oid ent_oid, Oid path_oid,
+static bool stage_load_and_validate(Relation stage_e, Relation stage_p, bytea *entities, bytea *paths,
+                                    Oid ent_oid, Oid path_oid,
                                     MemoryContext ctx, MergeRowVec *erows, MergeRowVec *prows)
 {
-    (void)ent_oid; (void)path_oid;
-    Oid e_oid = RelationGetRelid(stage_e), p_oid = RelationGetRelid(stage_p);
+    bool batch = entities != NULL;
+    Oid e_oid = batch ? ent_oid : RelationGetRelid(stage_e);
+    Oid p_oid = batch ? path_oid : RelationGetRelid(stage_p);
     AttrNumber ea_pres = get_attnum(e_oid, "present"), pa_pres = get_attnum(p_oid, "present");
     if (ea_pres != InvalidAttrNumber && get_atttype(e_oid, ea_pres) != BOOLOID)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("entity presence classification must be boolean")));
     if (pa_pres != InvalidAttrNumber && get_atttype(p_oid, pa_pres) != BOOLOID)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("path presence classification must be boolean")));
-    bool use_pres = (ea_pres != InvalidAttrNumber && pa_pres != InvalidAttrNumber);
+    bool use_pres = batch || (ea_pres != InvalidAttrNumber && pa_pres != InvalidAttrNumber);
 
     AttrNumber ea_id = get_attnum(e_oid, "id"),
                ea_coord = get_attnum(e_oid, "coord"), ea_hilb = get_attnum(e_oid, "hilbert"),
                ea_mask = get_attnum(e_oid, "mask");
     AttrNumber pa_id = get_attnum(p_oid, "entity"), pa_tier = get_attnum(p_oid, "tier"),
                pa_path = get_attnum(p_oid, "path"), pa_mask = get_attnum(p_oid, "mask");
+    LpBatchReader *er = NULL, *pr = NULL;
+    if (batch) {
+        Oid id = get_atttype(ent_oid, ea_id);
+        Oid geometry = get_atttype(path_oid, pa_path);
+        er = lp_batch_open(entities, 5, (Oid[]){id, geometry, INT8OID, INT8OID, BOOLOID});
+        pr = lp_batch_open(paths, 5, (Oid[]){id, INT2OID, geometry, get_atttype(path_oid, pa_mask), BOOLOID});
+        ea_id = pa_id = 1;
+        ea_coord = pa_tier = 2;
+        ea_hilb = pa_path = 3;
+        ea_mask = pa_mask = 4;
+        ea_pres = pa_pres = 5;
+    }
     const lp_highway *hw = lp_pg_highway();
     Snapshot snap = GetActiveSnapshot();
     lp_idmap *pairs = lp_idmap_sized(sizeof(MergePair));
     bool invalid = false;
 
     PG_TRY(); {
-        TableScanDesc es = table_beginscan(stage_e, snap, 0, NULL);
-        TupleTableSlot *slot = table_slot_create(stage_e, NULL);
-        while (!invalid && table_scan_getnextslot(es, ForwardScanDirection, slot)) {
+        TableScanDesc es = batch ? NULL : table_beginscan(stage_e, snap, 0, NULL);
+        TupleTableSlot *slot = batch ? lp_batch_slot(er) : table_slot_create(stage_e, NULL);
+        while (!invalid && (batch ? lp_batch_next(er) : table_scan_getnextslot(es, ForwardScanDirection, slot))) {
             CHECK_FOR_INTERRUPTS();
             bool ni = false, nc = false, nh = false, nm = false, np = false;
             Datum di = slot_getattr(slot, ea_id, &ni);
@@ -109,8 +124,8 @@ static bool stage_load_and_validate(Relation stage_e, Relation stage_p, Oid ent_
             lp_push(erows, row);
             ExecClearTuple(slot);
         }
-        ExecDropSingleTupleTableSlot(slot);
-        table_endscan(es);
+        if (batch) lp_batch_close(er);
+        else { ExecDropSingleTupleTableSlot(slot); table_endscan(es); }
 
         /* Align prows strictly by pair->e_idx so erows[i] and prows[i] always refer to
          * the exact same entity regardless of heap page placement (FSM reuse / TOAST /
@@ -121,9 +136,9 @@ static bool stage_load_and_validate(Relation stage_e, Relation stage_p, Oid ent_
         }
         size_t p_seen = 0;
 
-        TableScanDesc ps = table_beginscan(stage_p, snap, 0, NULL);
-        TupleTableSlot *pslot = table_slot_create(stage_p, NULL);
-        while (!invalid && table_scan_getnextslot(ps, ForwardScanDirection, pslot)) {
+        TableScanDesc ps = batch ? NULL : table_beginscan(stage_p, snap, 0, NULL);
+        TupleTableSlot *pslot = batch ? lp_batch_slot(pr) : table_slot_create(stage_p, NULL);
+        while (!invalid && (batch ? lp_batch_next(pr) : table_scan_getnextslot(ps, ForwardScanDirection, pslot))) {
             CHECK_FOR_INTERRUPTS();
             bool ni = false, nt = false, nc = false, nm = false, np = false;
             Datum di = slot_getattr(pslot, pa_id, &ni);
@@ -164,8 +179,8 @@ static bool stage_load_and_validate(Relation stage_e, Relation stage_p, Oid ent_
             p_seen++;
             ExecClearTuple(pslot);
         }
-        ExecDropSingleTupleTableSlot(pslot);
-        table_endscan(ps);
+        if (batch) lp_batch_close(pr);
+        else { ExecDropSingleTupleTableSlot(pslot); table_endscan(ps); }
 
         prows->n = p_seen;
         if (!invalid && erows->n != p_seen) invalid = true;
@@ -567,49 +582,10 @@ static uint64 merge_enrich_subset(Relation parent, bool is_paths, Oid idtype, in
     return updated;
 }
 
-PG_FUNCTION_INFO_V1(laplace_merge_stage);
-Datum laplace_merge_stage(PG_FUNCTION_ARGS)
+static ArrayType *merge_records(Relation stage_e, Relation stage_p, bool defer_index,
+                                bytea *entities, bytea *paths, LpBatchResult *result)
 {
-    bool has_defer = (PG_NARGS() >= 3);
-    if (has_defer && PG_ARGISNULL(2))
-        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                        errmsg("laplace_merge_stage requires an explicit index-maintenance policy")));
-    bool defer_index = has_defer ? PG_GETARG_BOOL(2) : false;
-
-    Oid e_oid = PG_GETARG_OID(0), p_oid = PG_GETARG_OID(1);
-    Oid stage_ns = get_namespace_oid("stage", false);
-    if (!OidIsValid(e_oid) || !OidIsValid(p_oid) || e_oid == p_oid ||
-        get_rel_namespace(e_oid) != stage_ns || get_rel_namespace(p_oid) != stage_ns ||
-        get_rel_persistence(e_oid) != RELPERSISTENCE_UNLOGGED || get_rel_persistence(p_oid) != RELPERSISTENCE_UNLOGGED ||
-        get_rel_relkind(e_oid) != RELKIND_RELATION || get_rel_relkind(p_oid) != RELKIND_RELATION)
-        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                        errmsg("laplace_merge_stage requires distinct UNLOGGED stage input tables")));
-
-    /* Acquire AccessExclusiveLock upfront in deterministic OID order (including
-     * TOAST relations) because lp_pg_truncate_rel truncates both stage tables at
-     * the end of the call. Locking upfront avoids ShareLock->AccessExclusiveLock
-     * upgrades and concurrent autovacuum updates on the stage TOAST tables. */
-    Relation stage_e, stage_p;
-    if (e_oid < p_oid) {
-        stage_e = try_relation_open(e_oid, AccessExclusiveLock);
-        stage_p = try_relation_open(p_oid, AccessExclusiveLock);
-    } else {
-        stage_p = try_relation_open(p_oid, AccessExclusiveLock);
-        stage_e = try_relation_open(e_oid, AccessExclusiveLock);
-    }
-    if (!stage_e || !stage_p ||
-        RelationGetNamespace(stage_e) != stage_ns || stage_e->rd_rel->relpersistence != RELPERSISTENCE_UNLOGGED || stage_e->rd_rel->relkind != RELKIND_RELATION ||
-        RelationGetNamespace(stage_p) != stage_ns || stage_p->rd_rel->relpersistence != RELPERSISTENCE_UNLOGGED || stage_p->rd_rel->relkind != RELKIND_RELATION) {
-        if (stage_e) table_close(stage_e, NoLock);
-        if (stage_p) table_close(stage_p, NoLock);
-        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                        errmsg("laplace_merge_stage requires distinct UNLOGGED stage input tables")));
-    }
-    if (OidIsValid(stage_e->rd_rel->reltoastrelid))
-        LockRelationOid(stage_e->rd_rel->reltoastrelid, AccessExclusiveLock);
-    if (OidIsValid(stage_p->rd_rel->reltoastrelid))
-        LockRelationOid(stage_p->rd_rel->reltoastrelid, AccessExclusiveLock);
-
+    bool batch = entities != NULL;
     Oid ent_oid = lp_pg_relation("entity"), path_oid = lp_pg_relation("physicality");
     Relation ent_parent = table_open(ent_oid, AccessShareLock);
     Relation path_parent = table_open(path_oid, AccessShareLock);
@@ -630,12 +606,11 @@ Datum laplace_merge_stage(PG_FUNCTION_ARGS)
     MergeRowVec e_exist = {0}, p_exist = {0};
     instr_time t0, t1, t2, t3, t4, t5;
     INSTR_TIME_SET_CURRENT(t0);
-    bool use_pres = stage_load_and_validate(stage_e, stage_p, ent_oid, path_oid, merge_ctx, &erows, &prows);
+    bool use_pres = stage_load_and_validate(stage_e, stage_p, entities, paths, ent_oid, path_oid, merge_ctx, &erows, &prows);
     INSTR_TIME_SET_CURRENT(t1);
 
     /* Close stage relations before truncate while keeping AccessExclusiveLock to EOT. */
-    table_close(stage_e, NoLock);
-    table_close(stage_p, NoLock);
+    if (!batch) { table_close(stage_e, NoLock); table_close(stage_p, NoLock); }
 
     Oid e_idtype = get_atttype(ent_oid, get_attnum(ent_oid, "id"));
     Oid p_idtype = get_atttype(path_oid, get_attnum(path_oid, "entity"));
@@ -657,13 +632,17 @@ Datum laplace_merge_stage(PG_FUNCTION_ARGS)
                  (prows.v[i].mask.w[0] | prows.v[i].mask.w[1] | prows.v[i].mask.w[2] | prows.v[i].mask.w[3]) == 0)
             nnoop++;
     }
-    if (n > 0 && exclusive_buckets && np > 0) {
+    if (n > 0 && exclusive_buckets && (batch || np > 0)) {
         uint8_t b0_seen[256] = {0};
         for (size_t i = 0; i < n; i++)
-            if (!erows.v[i].present || !prows.v[i].present)
+            if (batch || !erows.v[i].present || !prows.v[i].present)
                 b0_seen[erows.v[i].id.b[0]] = 1;
         for (int b = 0; b < 256; b++) {
             if (!b0_seen[b]) continue;
+            if (batch) {
+                DirectFunctionCall2(pg_advisory_xact_lock_int4, Int32GetDatum(1279348804), Int32GetDatum(b));
+                continue;
+            }
             if (!DatumGetBool(DirectFunctionCall2(pg_try_advisory_xact_lock_int4,
                                                   Int32GetDatum(1279348804), Int32GetDatum(b)))) {
                 exclusive_buckets = false;
@@ -680,7 +659,8 @@ Datum laplace_merge_stage(PG_FUNCTION_ARGS)
      * entity_pkey runs first in Phase 2, so any rare concurrent collision aborts
      * before secondary index writes, rolls back cleanly, and falls through to
      * exact presence probing + enrichment with zero TOCTOU race. */
-    bool try_optimistic = (n > 0 && exclusive_buckets && use_pres && np > 0);
+    if (batch) PushActiveSnapshot(GetLatestSnapshot());
+    bool try_optimistic = (!batch && n > 0 && exclusive_buckets && use_pres && np > 0);
     bool *phys_verified = (nnoop > 0) ? palloc0(n * sizeof(bool)) : NULL;
     if (nnoop > 0) {
         lp_id *pnoop_ids = palloc(nnoop * sizeof(lp_id));
@@ -900,7 +880,7 @@ Datum laplace_merge_stage(PG_FUNCTION_ARGS)
         pending_arr = construct_array(od, pi, OIDOID, sizeof(Oid), true, TYPALIGN_INT);
         pfree(od);
     } else {
-        if (!defer_index && pi > 0) lp_pg_enr_clean_partition_oid_list(pending_oids, pi);
+        if (!defer_index && pi > 0) lp_pg_enr_clean_partition_oid_list(pending_oids, pi, batch);
         pending_arr = construct_empty_array(OIDOID);
     }
     pfree(pending_oids);
@@ -913,15 +893,72 @@ Datum laplace_merge_stage(PG_FUNCTION_ARGS)
     MemoryContextDelete(merge_ctx);
 
     CommandCounterIncrement();
+    if (batch) PopActiveSnapshot();
+    result->entities = (int64)entity_rows;
+    result->paths = (int64)physicality_rows;
+    result->updated = (int64)updated_rows;
+    return pending_arr;
+}
+
+void lp_batch_merge(bytea *entities, bytea *paths, LpBatchResult *result)
+{
+    merge_records(NULL, NULL, false, entities, paths, result);
+}
+
+PG_FUNCTION_INFO_V1(laplace_merge_stage);
+Datum laplace_merge_stage(PG_FUNCTION_ARGS)
+{
+    bool has_defer = (PG_NARGS() >= 3);
+    if (has_defer && PG_ARGISNULL(2))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("laplace_merge_stage requires an explicit index-maintenance policy")));
+    bool defer_index = has_defer ? PG_GETARG_BOOL(2) : false;
+
+    Oid e_oid = PG_GETARG_OID(0), p_oid = PG_GETARG_OID(1);
+    Oid stage_ns = get_namespace_oid("stage", false);
+    if (!OidIsValid(e_oid) || !OidIsValid(p_oid) || e_oid == p_oid ||
+        get_rel_namespace(e_oid) != stage_ns || get_rel_namespace(p_oid) != stage_ns ||
+        get_rel_persistence(e_oid) != RELPERSISTENCE_UNLOGGED || get_rel_persistence(p_oid) != RELPERSISTENCE_UNLOGGED ||
+        get_rel_relkind(e_oid) != RELKIND_RELATION || get_rel_relkind(p_oid) != RELKIND_RELATION)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("laplace_merge_stage requires distinct UNLOGGED stage input tables")));
+
+    /* Acquire AccessExclusiveLock upfront in deterministic OID order (including
+     * TOAST relations) because lp_pg_truncate_rel truncates both stage tables at
+     * the end of the call. Locking upfront avoids ShareLock->AccessExclusiveLock
+     * upgrades and concurrent autovacuum updates on the stage TOAST tables. */
+    Relation stage_e, stage_p;
+    if (e_oid < p_oid) {
+        stage_e = try_relation_open(e_oid, AccessExclusiveLock);
+        stage_p = try_relation_open(p_oid, AccessExclusiveLock);
+    } else {
+        stage_p = try_relation_open(p_oid, AccessExclusiveLock);
+        stage_e = try_relation_open(e_oid, AccessExclusiveLock);
+    }
+    if (!stage_e || !stage_p ||
+        RelationGetNamespace(stage_e) != stage_ns || stage_e->rd_rel->relpersistence != RELPERSISTENCE_UNLOGGED || stage_e->rd_rel->relkind != RELKIND_RELATION ||
+        RelationGetNamespace(stage_p) != stage_ns || stage_p->rd_rel->relpersistence != RELPERSISTENCE_UNLOGGED || stage_p->rd_rel->relkind != RELKIND_RELATION) {
+        if (stage_e) table_close(stage_e, NoLock);
+        if (stage_p) table_close(stage_p, NoLock);
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("laplace_merge_stage requires distinct UNLOGGED stage input tables")));
+    }
+    if (OidIsValid(stage_e->rd_rel->reltoastrelid))
+        LockRelationOid(stage_e->rd_rel->reltoastrelid, AccessExclusiveLock);
+    if (OidIsValid(stage_p->rd_rel->reltoastrelid))
+        LockRelationOid(stage_p->rd_rel->reltoastrelid, AccessExclusiveLock);
+
+    LpBatchResult result = {0};
+    ArrayType *pending_arr = merge_records(stage_e, stage_p, defer_index, NULL, NULL, &result);
     lp_pg_truncate_rel(e_oid, p_oid);
 
     TupleDesc desc;
     if (get_call_result_type(fcinfo, NULL, &desc) != TYPEFUNC_COMPOSITE)
         ereport(ERROR, (errmsg("laplace_merge_stage requires composite result")));
     Datum vals[4] = {
-        Int64GetDatum((int64)entity_rows),
-        Int64GetDatum((int64)physicality_rows),
-        Int64GetDatum((int64)updated_rows),
+        Int64GetDatum(result.entities),
+        Int64GetDatum(result.paths),
+        Int64GetDatum(result.updated),
         pending_arr ? PointerGetDatum(pending_arr) : (Datum)0
     };
     bool nulls[4] = {false, false, false, pending_arr == NULL};
