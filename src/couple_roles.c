@@ -198,7 +198,7 @@ static void fills_closure_hit(const PgHolderHit *hit, void *context){
     lp_idmap_get(c->level_seen, &hit->entity, &fresh_lvl);
     if (!fresh_lvl) return;
 
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     int64 gain=0;
     for (size_t k=0;k<g.p.n;k++) {
         lp_id part=lp_path_id(g.p,k);

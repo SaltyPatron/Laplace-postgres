@@ -1,10 +1,4 @@
-/* Zero-SPI Native C chess roster & game-altitude continuation operators:
- *   - laplace_chess_players: unified unfiltered + filtered player roster & FIDE
- *     identity resolution directly in PostgreSQL shared buffers, deduplicating
- *     record -> meta -> seat_pair -> seat in 4 level-wide waves.
- *   - laplace_chess_continuations: game-altitude [P0..Pn] GIN trajectory
- *     intersection for position -> legal child position standings.
- */
+/* Shared collector for continuation standings and their ranked trajectories. */
 #include "pg_core.h"
 #include "geo.h"
 #include "frontier_gin_internal.h"
@@ -16,6 +10,8 @@
 /* One indexed parent AND (any requested child) probe. Posting order cannot
  * select the evidence for an aggregate. A trajectory may revisit a position,
  * but its standing contributes once per distinct adjacent child. */
+enum { LINE_MIN_TIER = 4, LINE_MAX_TIER = 6 };
+
 typedef struct {
     lp_id game;
     size_t child;
@@ -23,17 +19,42 @@ typedef struct {
 typedef struct {
     lp_id parent;
     lp_idmap *children;
+    lp_idmap **rated;
+    size_t cap, window;
+    lp_id *excluded;
+    int nexcluded;
     AttrNumber a_id, a_path, a_tier, a_mask;
     lp_mask claim_bits;
     MemoryContext owner;
     lp_vec(Continuation) hits;
 } ChessContScanCtx;
 
-static int continuation_order(const void *a,const void *b)
+/* Flush adjacency hits even mid-scan. Unrated paths never consume the
+ * per-child cap, and repeated occurrences of a rated game count only once. */
+static void flush_continuations(ChessContScanCtx *c)
 {
-    const Continuation *x=a,*y=b;
-    int c=memcmp(x->game.b,y->game.b,sizeof(lp_id));
-    return c ? c : (x->child>y->child)-(x->child<y->child);
+    if (!c->hits.n) return;
+    CHECK_FOR_INTERRUPTS();
+    lp_idmap *ids=lp_idmap_new();
+    for (size_t i=0;i<c->hits.n;i++)
+        lp_idmap_put(ids,&c->hits.v[i].game,NULL);
+    lp_idmap *standings=lp_idmap_sized(sizeof(PgStandingEntry));
+    lp_pg_lookup_standings(lp_idmap_keys(ids),lp_idmap_count(ids),standings);
+    for (size_t i=0;i<c->hits.n;i++) {
+        const Continuation *hit=&c->hits.v[i];
+        const PgStandingEntry *st=lp_idmap_lookup(standings,&hit->game);
+        if (!st || !st->present || st->matches<=0) continue;
+        lp_idmap **games=&c->rated[hit->child];
+        if (!*games) *games=lp_idmap_sized(sizeof(PgStandingEntry));
+        if (lp_idmap_find(*games,&hit->game)>=0) continue;
+        if (lp_idmap_count(*games)>=c->cap)
+            ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                errmsg("laplace_chess_continuations: rated trajectories exceed requested cap")));
+        *(PgStandingEntry *)lp_idmap_get(*games,&hit->game,NULL)=*st;
+    }
+    lp_idmap_free(standings);
+    lp_idmap_free(ids);
+    c->hits.n=0;
 }
 
 static bool chess_cont_gin_visit(TupleTableSlot *slot, void *ctx)
@@ -43,12 +64,21 @@ static bool chess_cont_gin_visit(TupleTableSlot *slot, void *ctx)
     Datum dm=slot_getattr(slot,c->a_mask,&missing);
     if (missing || !(lp_pg_phys_mask_w0(dm)&c->claim_bits)) return true;
     Datum dt=slot_getattr(slot,c->a_tier,&missing);
-    if (missing || DatumGetInt16(dt)<4 || DatumGetInt16(dt)>6) return true;
+    if (missing || DatumGetInt16(dt)<LINE_MIN_TIER || DatumGetInt16(dt)>LINE_MAX_TIER) return true;
     Datum di=slot_getattr(slot,c->a_id,&missing);
     if (missing) return true;
     Datum dp=slot_getattr(slot,c->a_path,&missing);
     if (missing) return true;
-    Geo g=geo_of(dp);
+    ScopedGeo g=geo_of(dp);
+    if (g.p.n && c->nexcluded) {
+        lp_id first=lp_path_id(g.p,0);
+        for (int i=0;i<c->nexcluded;i++) {
+            if (lp_id_eq(&first,&c->excluded[i])) {
+                geo_free(&g);
+                return true;
+            }
+        }
+    }
     for (size_t k=0;k<g.p.n;k++) {
         lp_id id=lp_path_id(g.p,k);
         if (!lp_id_eq(&id,&c->parent)) continue;
@@ -62,6 +92,7 @@ static bool chess_cont_gin_visit(TupleTableSlot *slot, void *ctx)
             Continuation *hit=lp_vec_add(&c->hits);
             memcpy(hit->game.b,DatumGetPointer(di),sizeof(lp_id));
             hit->child=(size_t)idx;
+            if (c->hits.n>=c->window) flush_continuations(c);
             MemoryContextSwitchTo(old);
         }
     }
@@ -70,17 +101,110 @@ static bool chess_cont_gin_visit(TupleTableSlot *slot, void *ctx)
 }
 
 typedef struct {
-    int64 games, rated;
-    double weighted_rating;
-    double weighted_dev;
-    double weight_sum;
-} ChessContAcc;
+    const lp_id *id;
+    const PgStandingEntry *standing;
+    double confidence;
+} RankedLine;
 
-PG_FUNCTION_INFO_V1(laplace_chess_continuations);
-Datum laplace_chess_continuations(PG_FUNCTION_ARGS)
+static int game_order(const void *a,const void *b)
 {
+    const RankedLine *x=a,*y=b;
+    return memcmp(x->id,y->id,sizeof(lp_id));
+}
+
+static int rank_order(const void *a,const void *b)
+{
+    const RankedLine *x=a,*y=b;
+    return x->confidence==y->confidence ? game_order(a,b) : (x->confidence>y->confidence ? -1 : 1);
+}
+
+typedef struct { lp_idmap *paths; MemoryContext owner; } CurvePaths;
+static void collect_curve(const lp_id *id,Datum path,Datum mask,void *context)
+{
+    CurvePaths *c=context;
+    Datum *out=lp_idmap_lookup(c->paths,id);
+    if (out && !*out) *out=geo_copy_to(c->owner,path);
+}
+
+/* Sum in game-ID order, then elect curves with all boundary ties. Fetch
+ * geometry only for elected trajectories, in bounded lookup windows. */
+static void emit_child(FunctionCallInfo fcinfo, Tuplestorestate *ts, TupleDesc td,
+                       int ordinal, const lp_id *child,lp_idmap *rated,size_t fan)
+{
+    if (!rated) return;
+    size_t n=lp_idmap_count(rated);
+    RankedLine *line=palloc_array(RankedLine,n);
+    for (size_t i=0;i<n;i++)
+        line[i]=(RankedLine){lp_idmap_key(rated,i),lp_idmap_at(rated,i),0};
+    lp_sort(line,n,sizeof(*line),game_order);
+    int64 games=0;
+    double weighted_rating=0,weighted_dev=0,weight_sum=0;
+    for (size_t i=0;i<n;i++) {
+        const PgStandingEntry *st=line[i].standing;
+        if (st->matches>PG_INT64_MAX-games)
+            ereport(ERROR,(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+                errmsg("laplace_chess_continuations: match count exceeds bigint")));
+        double w=(double)st->matches;
+        games+=st->matches;
+        weighted_rating+=st->rating*w;
+        weighted_dev+=st->deviation*w;
+        weight_sum+=w;
+        if (fan) {
+            lp_rating rating={st->rating,st->deviation,st->volatility};
+            line[i].confidence=lp_confidence(&rating,LP_QUERY_CONFIDENCE_K);
+        }
+    }
+    lp_rating avg={weighted_rating/weight_sum,weighted_dev/weight_sum,0.06};
+    bytea *cid=bytes_datum(child->b,sizeof(lp_id));
+    Datum v[12]={Int32GetDatum(ordinal),PointerGetDatum(cid),Int64GetDatum(games),
+                 Float8GetDatum(avg.rating),Float8GetDatum(avg.deviation),
+                 Float8GetDatum(lp_confidence(&avg,LP_QUERY_CONFIDENCE_K))};
+    bool nl[12]={0};
+    if (!fan) set_put(fcinfo,ts,td,v,nl);
+    else {
+        lp_sort(line,n,sizeof(*line),rank_order);
+        size_t end=Min(fan,n);
+        while (end<n && line[end].confidence==line[end-1].confidence) end++;
+        CurvePaths c={lp_idmap_sized(sizeof(Datum)),CurrentMemoryContext};
+        for (size_t start=0;start<end;) {
+            CHECK_FOR_INTERRUPTS();
+            size_t limit=Min(end,start+frontier_window_ids());
+            for (size_t j=start;j<limit;j++) *(Datum *)lp_idmap_get(c.paths,line[j].id,NULL)=0;
+            lp_pg_lookup_paths_tiers(lp_idmap_keys(c.paths),lp_idmap_count(c.paths),false,
+                                     LINE_MIN_TIER,LINE_MAX_TIER,collect_curve,&c);
+            for (size_t j=start;j<limit;j++) {
+                const PgStandingEntry *st=line[j].standing;
+                Datum path=*(Datum *)lp_idmap_lookup(c.paths,line[j].id);
+                if (!path) elog(ERROR,"laplace_chess_continuation_curves: elected trajectory missing");
+                v[6]=PointerGetDatum(line[j].id);
+                v[7]=path;
+                v[8]=Float8GetDatum(st->rating);
+                v[9]=Float8GetDatum(st->deviation);
+                v[10]=Float8GetDatum(st->volatility);
+                v[11]=Int64GetDatum(st->matches);
+                set_put(fcinfo,ts,td,v,nl);
+                pfree(DatumGetPointer(path));
+            }
+            lp_idmap_clear(c.paths);
+            start=limit;
+        }
+        lp_idmap_free(c.paths);
+    }
+    pfree(cid);
+    pfree(line);
+}
+
+static Datum read_continuations(FunctionCallInfo fcinfo,bool curves)
+{
+    if (PG_NARGS()<=2 || PG_ARGISNULL(2) || PG_GETARG_INT32(2)<1)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("laplace_chess_continuations: cap must be non-NULL and >= 1")));
+    if (curves && (PG_ARGISNULL(3) || PG_GETARG_INT32(3)<1 || PG_ARGISNULL(4)))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("laplace_chess_continuation_curves: positive fan and excluded prefixes required")));
     TupleDesc td;
-    Tuplestorestate *ts = set_begin(fcinfo, "laplace_chess_continuations", &td);
+    const char *fn=curves ? "laplace_chess_continuation_curves" : "laplace_chess_continuations";
+    Tuplestorestate *ts=set_begin(fcinfo,fn,&td);
 
     if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
         PG_RETURN_NULL();
@@ -99,23 +223,19 @@ Datum laplace_chess_continuations(PG_FUNCTION_ARGS)
         PG_RETURN_NULL();
     }
 
-    bool limited=PG_NARGS()>2 && !PG_ARGISNULL(2);
-    int32 cap=limited ? PG_GETARG_INT32(2) : 0;
-    if (limited && cap<1) {
-        pfree(children);
-        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                        errmsg("laplace_chess_continuations: cap must be >= 1")));
-    }
-
     const char *cols[4] = { "entity", "path", "tier", "mask" };
     const char *id_col = NULL;
     Relation phys = lp_pg_read_parent(lp_pg_relation("physicality"), &id_col, cols, 4);
     ChessContScanCtx sctx;
     memset(&sctx, 0, sizeof sctx);
     sctx.parent = parent;
+    sctx.cap=(size_t)PG_GETARG_INT32(2);
+    sctx.window=frontier_window_ids();
+    if (curves) sctx.excluded=ids_of(PG_GETARG_ARRAYTYPE_P(4),&sctx.nexcluded);
     sctx.owner = CurrentMemoryContext;
     sctx.children=lp_idmap_sized(sizeof(uint64));
     for (int i=0;i<n;i++) *(uint64 *)lp_idmap_get(sctx.children,children+i,NULL)=0;
+    sctx.rated=palloc0_array(lp_idmap *,lp_idmap_count(sctx.children));
     sctx.a_id = get_attnum(RelationGetRelid(phys), "entity");
     sctx.a_path = get_attnum(RelationGetRelid(phys), "path");
     sctx.a_tier = get_attnum(RelationGetRelid(phys), "tier");
@@ -126,80 +246,36 @@ Datum laplace_chess_continuations(PG_FUNCTION_ARGS)
     *(uint64 *)lp_idmap_at(req_map, lp_idmap_put(req_map, &parent, &fresh)) = 0;
 
     PG_TRY(); {
+        /* GIN min_floor is exclusive. A board at t3 is not a game line. */
         lp_pg_gin_scan_container_rows(phys,id_col,sctx.children,3,req_map,false,0,NULL,
-            lp_pg_gin_low_mask(sctx.claim_bits),false,0,3,6,chess_cont_gin_visit,&sctx);
+            lp_pg_gin_low_mask(sctx.claim_bits),false,0,LINE_MIN_TIER-1,LINE_MAX_TIER,chess_cont_gin_visit,&sctx);
     } PG_FINALLY(); {
         lp_idmap_free(req_map);
         table_close(phys, AccessShareLock);
     } PG_END_TRY();
 
-    /* Canonical order is independent of heap, partition, GIN and batch
-     * order. Count only rated trajectories. An explicit work ceiling fails
-     * the read rather than publishing a partial weighted standing. */
-    size_t unique=lp_idmap_count(sctx.children);
-    ChessContAcc *acc=palloc0_array(ChessContAcc,unique);
-    if (sctx.hits.n>1)
-        lp_sort(sctx.hits.v,sctx.hits.n,sizeof(Continuation),continuation_order);
-    size_t window=frontier_window_ids();
-    for (size_t start=0;start<sctx.hits.n;) {
-        CHECK_FOR_INTERRUPTS();
-        lp_idmap *ids=lp_idmap_new();
-        size_t end=start;
-        while (end<sctx.hits.n) {
-            Continuation *hit=&sctx.hits.v[end];
-            if (lp_idmap_count(ids)>=window && !lp_id_eq(&hit->game,&sctx.hits.v[end-1].game)) break;
-            lp_idmap_put(ids,&hit->game,NULL);
-            end++;
-        }
-        lp_idmap *standings=lp_idmap_sized(sizeof(PgStandingEntry));
-        lp_pg_lookup_standings(lp_idmap_keys(ids),lp_idmap_count(ids),standings);
-        for (size_t k=start;k<end;k++) {
-            const Continuation *hit=&sctx.hits.v[k];
-            if (k && !continuation_order(hit-1,hit)) continue;
-            const PgStandingEntry *st=lp_idmap_lookup(standings,&hit->game);
-            if (!st || !st->present || st->matches<=0) continue;
-            ChessContAcc *a=&acc[hit->child];
-            if (cap && ++a->rated>cap)
-                ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-                    errmsg("laplace_chess_continuations: rated trajectories exceed requested cap")));
-            if (st->matches>PG_INT64_MAX-a->games)
-                ereport(ERROR,(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-                    errmsg("laplace_chess_continuations: match count exceeds bigint")));
-            double w=(double)st->matches;
-            a->games+=st->matches;
-            a->weighted_rating+=st->rating*w;
-            a->weighted_dev+=st->deviation*w;
-            a->weight_sum+=w;
-        }
-        lp_idmap_free(standings);
-        lp_idmap_free(ids);
-        start=end;
-    }
+    flush_continuations(&sctx);
     lp_vec_free(&sctx.hits);
-
-    for (int i=0;i<n;i++) {
-        const ChessContAcc *a=&acc[lp_idmap_find(sctx.children,&children[i])];
-        if (a->games<=0 || a->weight_sum<=0.0) continue;
-        double rating=a->weighted_rating/a->weight_sum;
-        double dev=a->weighted_dev/a->weight_sum;
-        lp_rating gr = { rating, dev, 0.06 };
-        double conf = lp_confidence(&gr, 2.0);
-        bytea *cid = bytes_datum(children[i].b, sizeof(lp_id));
-        Datum v[6] = {
-            Int32GetDatum(i + 1),
-            PointerGetDatum(cid),
-            Int64GetDatum(a->games),
-            Float8GetDatum(rating),
-            Float8GetDatum(dev),
-            Float8GetDatum(conf)
-        };
-        bool nl[6] = { false, false, false, false, false, false };
-        set_put(fcinfo, ts, td, v, nl);
-        pfree(cid);
-    }
-
-    pfree(acc);
+    size_t fan=curves ? (size_t)PG_GETARG_INT32(3) : 0;
+    for (int i=0;i<n;i++)
+        emit_child(fcinfo,ts,td,i+1,children+i,sctx.rated[lp_idmap_find(sctx.children,children+i)],fan);
+    for (size_t i=0;i<lp_idmap_count(sctx.children);i++)
+        if (sctx.rated[i]) lp_idmap_free(sctx.rated[i]);
+    pfree(sctx.rated);
+    if (sctx.excluded) pfree(sctx.excluded);
     lp_idmap_free(sctx.children);
     pfree(children);
     PG_RETURN_NULL();
+}
+
+PG_FUNCTION_INFO_V1(laplace_chess_continuations);
+Datum laplace_chess_continuations(PG_FUNCTION_ARGS)
+{
+    return read_continuations(fcinfo,false);
+}
+
+PG_FUNCTION_INFO_V1(laplace_chess_continuation_curves);
+Datum laplace_chess_continuation_curves(PG_FUNCTION_ARGS)
+{
+    return read_continuations(fcinfo,true);
 }

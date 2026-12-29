@@ -137,7 +137,7 @@ Datum laplace_hilbert_neighbors(PG_FUNCTION_ARGS)
     TupleDesc td;
     Tuplestorestate *ts = set_begin(fcinfo, "laplace_hilbert_neighbors", &td);
     if (PG_ARGISNULL(0)) return (Datum)0;
-    Geo g = geo_of(PG_GETARG_DATUM(0));
+    ScopedGeo g = geo_of(PG_GETARG_DATUM(0));
     if (g.type != 1 || g.p.n != 1) ereport(ERROR, (errmsg("laplace_hilbert_neighbors: expected a POINT ZM")));
     lp_coord anchor_c;
     lp_coord_trunc(xyzm(&g), &anchor_c);
@@ -406,7 +406,7 @@ static void constellation_path_len(const lp_id *id, Datum path, Datum mask, void
 {
     (void)mask;
     lp_idmap *lens = context;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     int32 len = (int32)Min((size_t)PG_INT32_MAX, lp_path_len(g.p));
     *(int32 *)lp_idmap_get(lens, id, NULL) = len;
 }

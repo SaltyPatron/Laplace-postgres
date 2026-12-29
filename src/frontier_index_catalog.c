@@ -16,7 +16,7 @@ static void collect_witness_id(const lp_id *id, const lp_id *lineage, double tru
 static void collect_trunk_start(const lp_id *id, Datum path, Datum mask, void *context)
 {
     (void)id; (void)mask;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     if (g.p.n > 0) {
         lp_id first = lp_path_id(g.p, 0);
         lp_idmap_put((lp_idmap *)context, &first, NULL);

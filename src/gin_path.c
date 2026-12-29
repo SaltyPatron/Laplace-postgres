@@ -17,7 +17,7 @@
 /* Roles are edge metadata, never entity identity. This predicate deliberately
  * reads the stored M values rather than inferring roles from a child's mask. */
 bool lp_pg_path_has_roles(Datum path,uint8 roles){
-    Geo geometry=geo_of(path);
+    ScopedGeo geometry=geo_of(path);
     for(size_t i=0;i<geometry.p.n;i++){
         double m;memcpy(&m,geometry.p.v+(4*i+3)*sizeof(double),sizeof m);
         if(roles&(1u<<lp_m_said(m)))return true;
@@ -361,7 +361,7 @@ Datum laplace_path_times(PG_FUNCTION_ARGS){
     typedef struct { lp_id *id; uint64 *times; int n, i; } State;
     if (SRF_IS_FIRSTCALL()) {
         fx = SRF_FIRSTCALL_INIT(); MemoryContext old = MemoryContextSwitchTo(fx->multi_call_memory_ctx);
-        Geo g = geo_of(PG_GETARG_DATUM(0)); int k; lp_id *q = ids_of(PG_GETARG_ARRAYTYPE_P(1), &k);
+        ScopedGeo g = geo_of(PG_GETARG_DATUM(0)); int k; lp_id *q = ids_of(PG_GETARG_ARRAYTYPE_P(1), &k);
         State *s = palloc(sizeof(State)); s->id = q; s->n = (int)lp_ids_unique(q, (size_t)k); s->i = 0;
         s->times = palloc(sizeof(uint64) * (s->n ? s->n : 1)); lp_path_times(g.p, q, (size_t)s->n, s->times); fx->user_fctx = s;
         TupleDesc td; if (get_call_result_type(fcinfo, NULL, &td) != TYPEFUNC_COMPOSITE) ereport(ERROR, (errmsg("laplace_path_times: composite result expected")));

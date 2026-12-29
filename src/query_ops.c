@@ -53,7 +53,7 @@ void lp_pg_q_path3_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
     (void)mask;
     lp_idmap *m = (lp_idmap *)ctx;
     if (!path) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     if (!g.p.n) return;
     QPath3 *e = lp_idmap_get(m, id, NULL);
     e->nparts = lp_path_len(g.p);
@@ -66,7 +66,7 @@ void lp_pg_q_claim_hit(const PgClaimHit *hit, void *ctx)
 {
     QClaimCollect *c = (QClaimCollect *)ctx;
     if (!hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_claim_parts claim;
     if (!lp_claim_decode(g.p, &claim)) { geo_free(&g); return; }
     QClaimRow r = {
@@ -296,7 +296,7 @@ void lp_pg_q_coord_visit(int64 ord, const lp_id *id, int16 tier, Datum coord, in
     (void)ord; (void)tier; (void)hilbert;
     lp_idmap *m = (lp_idmap *)ctx;
     if (!coord) return;
-    Geo g = geo_of(coord);
+    ScopedGeo g = geo_of(coord);
     if (g.p.n < 1) return;
     QCoord4 *qc = (QCoord4 *)lp_idmap_get(m, id, NULL);
     memcpy(qc->c, g.p.v, sizeof(double) * 4);

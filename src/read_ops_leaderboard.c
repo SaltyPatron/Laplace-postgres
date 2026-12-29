@@ -70,7 +70,7 @@ static void lb_path_visit(const lp_id *id, Datum path, Datum mask, void *context
     bool fresh = false;
     LbPartsEntry *pe = lp_idmap_get(c->paths_map, id, &fresh);
     if (!fresh) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     size_t n = g.p.n;
     if (n > 64) n = 64;
     pe->nparts = (int)n;
@@ -87,10 +87,8 @@ static void lb_path_visit(const lp_id *id, Datum path, Datum mask, void *context
 PG_FUNCTION_INFO_V1(laplace_claim_predicate);
 Datum laplace_claim_predicate(PG_FUNCTION_ARGS)
 {
-    Geo g = geo_of(PG_GETARG_DATUM(0));
-    uint64 arity = 0;
-    for (size_t i=0; i<g.p.n && arity<3; i++) arity += lp_path_run(g.p,i);
-    if (arity<3) {
+    ScopedGeo g = geo_of(PG_GETARG_DATUM(0));
+    if (!geo_has_predicate(g.p)) {
         geo_free(&g);
         PG_RETURN_NULL();
     }

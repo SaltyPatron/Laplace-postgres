@@ -184,7 +184,9 @@ static bool semantic_walk(const Graph *g)
 static void branch_tuple(const lp_id *id,Datum path,Datum mask,void *ctx)
 {
     Graph *g=ctx;
-    if (lp_pg_phys_mask_w0(mask)&g->claim_bit) project_tuple(g,id,geo_of(path).p,lp_pg_phys_mask_w0(mask));
+    if (!(lp_pg_phys_mask_w0(mask)&g->claim_bit)) return;
+    ScopedGeo geo = geo_of(path);
+    project_tuple(g,id,geo.p,lp_pg_phys_mask_w0(mask));
 }
 
 /* Rank the complete set of marked records. Unmarked details retain their
@@ -307,7 +309,7 @@ static void children(const lp_id *id, Datum path, Datum mask, void *ctx)
     Graph *g = ctx;
     int i = front_index(g,id);
     if (i < 0 || g->next[i].step.provenance) return;
-    Geo geo = geo_of(path);
+    ScopedGeo geo = geo_of(path);
     Neighbors *n=g->next+i;
     bool claim=(lp_pg_phys_mask_w0(mask) & g->claim_bit)!=0;
     if (claim) project_tuple(g,id,geo.p,lp_pg_phys_mask_w0(mask));
@@ -361,7 +363,8 @@ static void parents(const PgHolderHit *hit,void *ctx)
     int i=u->map[k];
     if (i<0 || i>=g->n) return;
     if (hit->path) {
-        lp_path p=geo_of(hit->path).p;
+        ScopedGeo geo = geo_of(hit->path);
+        lp_path p=geo.p;
         uint64 len=lp_path_len(p);
         if (hit->kind && (len==2 || len==3)) {
             /* Claims are discovered directly via lp_pg_claims_each_direct (GF_CONSENSUS);
@@ -490,7 +493,7 @@ static void seek_path(const lp_id *id, Datum path, Datum mask, void *ctx)
     }
     lp_idmap *collections=s->g->next[s->index].lane[DOWN];
     if (collections && lp_idmap_find(collections,id)>=0) s->collection_children=true;
-    Geo geo=geo_of(path);
+    ScopedGeo geo=geo_of(path);
     bool records=has_records(geo.p);
     for (size_t k=0; k<geo.p.n && !s->done; k++) {
         uint32 role=lp_path_said(geo.p,k);
@@ -601,7 +604,8 @@ static void claim_peer_hit(const PgClaimHit *hit, void *context)
     if (k < 0 || k >= pc->n || !hit->path) return;
     int i = pc->map[k];
     if (i < 0 || i >= pc->g->n) return;
-    lp_path p = geo_of(hit->path).p;
+    ScopedGeo geo = geo_of(hit->path);
+    lp_path p = geo.p;
     RelationParts parts;
     if (!relation_parts(pc->g,p,hit->mask,&parts)) return;
     lp_id subject = parts.subject, object = parts.object;
@@ -709,7 +713,7 @@ static bool witness_candidate(TupleTableSlot *slot,void *ctx)
     if (missing || !lp_pg_gin_mask_matches(mask,&j->bits)) return true;
     Datum datum=slot_getattr(slot,j->path,&missing);
     if (missing) ereport(ERROR,(errmsg("null claim path in graph witness join")));
-    Geo geo=geo_of(datum);
+    ScopedGeo geo=geo_of(datum);
     uint64 len=lp_path_len(geo.p);
     if (len==2 || len==3) {
         lp_id first=lp_path_id(geo.p,0),last=lp_path_id(geo.p,geo.p.n-1);
@@ -1182,7 +1186,7 @@ static void emit(Graph *g,const lp_id *from,const lp_id *to,const char *kind,
 static void placements(const lp_id *id,Datum path,Datum mask,void *ctx)
 {
     Graph *g=ctx;
-    Geo geo=geo_of(path);
+    ScopedGeo geo=geo_of(path);
     if (lp_pg_phys_mask_w0(mask)&g->claim_bit) project_tuple(g,id,geo.p,lp_pg_phys_mask_w0(mask));
     for (size_t k=0;k<geo.p.n;k++) {
         lp_id child=lp_path_id(geo.p,k);
@@ -1197,7 +1201,8 @@ static int pair_order(const void *a,const void *b)
 }
 static void induced_claim(const PgClaimHit *hit,void *context)
 {
-    project_tuple(context,&hit->entity,geo_of(hit->path).p,hit->mask);
+    ScopedGeo geo = geo_of(hit->path);
+    project_tuple(context,&hit->entity,geo.p,hit->mask);
 }
 
 static void induced(Graph *g)

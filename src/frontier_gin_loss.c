@@ -80,7 +80,7 @@ static bool loss_project(TupleTableSlot *slot, void *context)
     if (missing) ereport(ERROR, (errmsg("Native loss holder is null")));
     Datum path = slot_getattr(slot, s->path, &missing);
     if (missing) ereport(ERROR, (errmsg("Native loss path is null")));
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     if (!g.p.n) return true;
     if (is_claim && s->excluded) {
         lp_claim_parts parts;

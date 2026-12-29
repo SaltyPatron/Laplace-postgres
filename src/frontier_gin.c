@@ -99,7 +99,7 @@ bool lp_pg_gin_container_matches(TupleTableSlot *slot,AttrNumber path,lp_idmap *
 {
     bool missing;Datum value=slot_getattr(slot,path,&missing);
     if(missing)ereport(ERROR,(errcode(ERRCODE_DATA_EXCEPTION),errmsg("Native containment path is null")));
-    Geo geometry=geo_of(value);size_t required=lp_idmap_count(wanted),found=0;
+    ScopedGeo geometry=geo_of(value);size_t required=lp_idmap_count(wanted),found=0;
     if(all && geometry.p.n<required)return false;
     if(all && ++*epoch==0){
         for(size_t i=0;i<required;i++)*(uint64 *)lp_idmap_at(wanted,i)=0;
@@ -125,7 +125,7 @@ static bool container_endpoint_matches(TupleTableSlot *slot,AttrNumber path,lp_i
 {
     bool missing;Datum value=slot_getattr(slot,path,&missing);
     if(missing)ereport(ERROR,(errcode(ERRCODE_DATA_EXCEPTION),errmsg("Native containment path is null")));
-    Geo geometry=geo_of(value);if(!geometry.p.n)return false;
+    ScopedGeo geometry=geo_of(value);if(!geometry.p.n)return false;
     lp_id first=lp_path_id(geometry.p,0),last=lp_path_id(geometry.p,geometry.p.n-1);
     return ((endpoint&1) && lp_idmap_find(wanted,&first)>=0)
         || ((endpoint&2) && lp_idmap_find(wanted,&last)>=0);
@@ -718,7 +718,7 @@ static bool holder_row(TupleTableSlot *slot,void *context)
     Datum values[]={Int64GetDatum(0),id,path,tier,out_mask,Int16GetDatum((int16)kind),BoolGetDatum(false)};
     bool nulls[lengthof(values)]={false};
     if(!read->per_part && !read->count_only && read->min_distinct<=1){holder_emit(read,0,values,nulls);return true;}
-    Geo geometry=geo_of(path);
+    ScopedGeo geometry=geo_of(path);
     if(read->min_distinct>1 && geometry.p.n<(size_t)read->min_distinct)return true;
     int distinct=0;
     if(++read->epoch==0){

@@ -8,7 +8,6 @@ project(LaplacePostgres VERSION 1.0.0 LANGUAGES C CXX ASM)
 if(CMAKE_EXECUTABLE_FORMAT STREQUAL "Unknown" AND CMAKE_C_COMPILER_ABI STREQUAL "ELF")
   set(CMAKE_EXECUTABLE_FORMAT ELF)
 endif()
-include(cmake/LaplacePgExecutor.cmake)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # Laplace-postgres: built with CMake against pg_config's paths, linked with the installed Laplace-Native package
@@ -142,7 +141,7 @@ target_include_directories(laplace_pg PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(laplace_pg SYSTEM PRIVATE "${LAPLACE_ICU_DIR}/include")
 set_target_properties(laplace_pg PROPERTIES OUTPUT_NAME laplace PREFIX "" C_VISIBILITY_PRESET hidden
                                             BUILD_RPATH "${LAPLACE_ICU_DIR}/lib" INSTALL_RPATH "${LAPLACE_ICU_DIR}/lib")
-target_link_libraries(laplace_pg PRIVATE Laplace::text Laplace::laplace_static BLAKE3::blake3 laplace_pg_executor)
+target_link_libraries(laplace_pg PRIVATE Laplace::text Laplace::laplace_static BLAKE3::blake3)
 if(TARGET Laplace::linalg)
   target_link_libraries(laplace_pg PRIVATE Laplace::linalg)
 endif()

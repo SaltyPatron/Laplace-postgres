@@ -116,7 +116,7 @@ static void preview_node_visit(const lp_id *id, Datum path, Datum mask, void *co
 
     bool fresh = false;
     PreviewNode *pn = (PreviewNode *)lp_idmap_get(c->nodes, id, &fresh);
-    Geo geo = geo_of(path);
+    ScopedGeo geo = geo_of(path);
     lp_path p = geo.p;
     lp_mask w0 = mask ? lp_pg_phys_mask_w0(mask) : 0;
     bool is_file = (w0 & c->file_mask) != 0;

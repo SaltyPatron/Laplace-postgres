@@ -45,7 +45,7 @@ static void follow(Overlap *s,const lp_id *parent,Datum path)
     unsigned char membership=*flags & 7;
     /* No pointer into the ID map survives an insertion. */
     *flags |= (membership<<3) | 64;
-    Geo g=geo_of(path);
+    ScopedGeo g=geo_of(path);
     for (size_t k=0;k<g.p.n;k++) {
         lp_id child=lp_path_id(g.p,k);
         unsigned char *value=lp_idmap_get(s->seen,&child,NULL);

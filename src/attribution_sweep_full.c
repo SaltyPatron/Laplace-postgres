@@ -490,7 +490,7 @@ int64 lp_pg_attr_sweep_full_descending(Oid native_id)
                                 Datum dp = slot_getattr(slot, ap, &np);
                                 if (!np) {
                                     MemoryContextSwitchTo(row_ctx);
-                                    Geo g = geo_of(dp);
+                                    ScopedGeo g = geo_of(dp);
                                     for (size_t k = 0; k < g.p.n; k++) {
                                         lp_id child = lp_path_id(g.p, k);
                                         if (sweep_idset_put(&live, &child))
@@ -543,7 +543,7 @@ int64 lp_pg_attr_sweep_full_descending(Oid native_id)
                                     Datum dp = slot_getattr(slot, ap, &np);
                                     if (!np) {
                                         MemoryContextSwitchTo(row_ctx);
-                                        Geo g = geo_of(dp);
+                                        ScopedGeo g = geo_of(dp);
                                         path_batch_push_geo(&batch, &g);
                                         geo_free(&g);
                                         MemoryContextSwitchTo(old_ctx);
@@ -616,7 +616,7 @@ int64 lp_pg_attr_sweep_full_descending(Oid native_id)
                         Datum dp = slot_getattr(slot, ap, &np);
                         if (!np) {
                             MemoryContextSwitchTo(row_ctx);
-                            Geo g = geo_of(dp);
+                            ScopedGeo g = geo_of(dp);
                             path_batch_push_geo(&batch, &g);
                             geo_free(&g);
                             MemoryContextSwitchTo(old_ctx);
@@ -667,7 +667,7 @@ int64 lp_pg_attr_sweep_full_descending(Oid native_id)
                             Datum dp = slot_getattr(slot, ap, &np);
                             if (!np) {
                                 MemoryContextSwitchTo(row_ctx);
-                                Geo g = geo_of(dp);
+                                ScopedGeo g = geo_of(dp);
                                 path_batch_push_geo(&batch, &g);
                                 geo_free(&g);
                                 MemoryContextSwitchTo(old_ctx);

@@ -16,7 +16,7 @@ static void blank_segment(const lp_id *id,Datum path,Datum mask,void *ctx){
     LexicalSkip *skip=b->skip;
     (void)mask;
     if (!path) return;
-    Geo g=geo_of(path);
+    ScopedGeo g=geo_of(path);
     bool blank=g.p.n>0;
     size_t start=b->children.n;
     for (size_t i=0;blank && i<g.p.n;i++) {
@@ -156,7 +156,7 @@ static int cmp_comp_acc(const void *pa, const void *pb){
 static void parent_successors(const PgHolderHit *hit,void *ctx){
     SuffixScan *scan=ctx;
     if (!hit->path || hit->hub) ereport(ERROR,(errmsg("incomplete parent scan")));
-    Geo g=geo_of(hit->path);
+    ScopedGeo g=geo_of(hit->path);
     lp_id after={{0}};
     bool have=false;
     MemoryContext old=MemoryContextSwitchTo(scan->owner);

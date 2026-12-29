@@ -27,7 +27,7 @@ static void collect_containers(const lp_id *id, Datum path, Datum mask, void *co
 {
     ContainerSet *c = context;
     if (!path || !c->space) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     for (size_t i=0; i<g.p.n && c->space; i++) {
         if (!container_link(lp_path_said(g.p,i))) continue;
         lp_id child = lp_path_id(g.p,i);
@@ -92,7 +92,7 @@ static void read_roles(const lp_id *id, Datum path, Datum mask, void *context)
     RosterDelta *d = context;
     if (!path || d->candidate || d->exceeded) return;
     uint8 roles = *(const uint8 *)lp_idmap_lookup(d->front,id);
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     if (roles & ROOT_META) {
         lp_id pair;
         d->candidate = roster_meta_pair(g.p,d->rc,&pair);

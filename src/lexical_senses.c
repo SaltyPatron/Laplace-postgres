@@ -25,7 +25,7 @@ static void raw_sense_claim_hit(const PgClaimHit *hit, void *context)
 {
     RawSenseVec *v = context;
     if (!hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_id part[4];
     if (lp_path_len(g.p) != 3 || lp_path_expand(g.p, part, 4) != 3) return;
     RawSenseCand c = {
@@ -51,7 +51,7 @@ static void sense_tuple_visit(const lp_id *id, Datum path, Datum mask, void *con
     lp_idmap *m = context;
     SenseTuple3 *st = lp_idmap_lookup(m, id);
     if (!st || !path) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     lp_claim_parts claim;
     if (!lp_claim_decode(g.p, &claim) || !claim.has_relation) return;
     st->lemma = claim.subj;
@@ -74,7 +74,7 @@ static void ili_def_hit(const PgClaimHit *hit, void *context)
     IliDefCollect *c = context;
     int idx = (int)hit->i - 1;
     if (idx < 0 || idx >= c->nilis || !hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_claim_parts claim;
     if (!lp_claim_decode(g.p, &claim) || !claim.has_relation) return;
     double conf = lex_confidence(hit->rating, hit->deviation);
@@ -94,7 +94,7 @@ static void gloss_unwrap_visit(const lp_id *id, Datum path, Datum mask, void *co
     lp_idmap *m = context;
     GlossUnwrap *gu = lp_idmap_lookup(m, id);
     if (!gu || !path) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     lp_id part[4];
     if (lp_path_len(g.p) == 2 && lp_path_expand(g.p, part, 4) == 2) {
         gu->unwrapped = part[0];
@@ -314,7 +314,7 @@ static void iso_equiv_hit(const PgClaimHit *hit, void *context)
     IsoEquivCollect *c = context;
     int idx = (int)hit->i - 1;
     if (idx < 0 || idx >= c->nsrc || !hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_claim_parts claim;
     if (!lp_claim_decode(g.p, &claim) || !claim.has_relation) return;
     const lp_id *other = lp_id_eq(&claim.subj, &c->src_langs[idx]) ? &claim.obj : &claim.subj;
@@ -345,7 +345,7 @@ static void ili_trans_holder_hit(const PgHolderHit *hit, void *context)
     if (hit->hub || !hit->path) return;
     int idx = (int)hit->ordinal - 1;
     if (idx < 0 || idx >= c->nilis) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_id part[4];
     if (lp_path_len(g.p) != 3 || lp_path_expand(g.p, part, 4) != 3) return;
     if (!lp_id_eq(&part[2], &c->ilis[idx])) return;

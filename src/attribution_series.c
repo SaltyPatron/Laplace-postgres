@@ -183,7 +183,7 @@ static void verify_and_slot_row(const lp_id *id, Datum path, Datum mask, void *c
     if ((lp_pg_phys_mask_w0(mask) & ctx->binding.claim) == 0) return;
 
     MemoryContext prev = MemoryContextSwitchTo(ctx->binding.context);
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     lp_claim_parts parts;
     bool ok = lp_claim_decode(g.p, &parts);
     if (ok && parts.arity == 3 && parts.has_relation) {
@@ -196,6 +196,7 @@ static void verify_and_slot_row(const lp_id *id, Datum path, Datum mask, void *c
             total += run;
         }
     }
+    geo_free(&g);
     MemoryContextSwitchTo(prev);
     MemoryContextReset(ctx->binding.context);
     if (!ok) return;
@@ -247,9 +248,10 @@ static void expand_sibling_visit(const PgHolderHit *hit, void *context)
     ExpandSiblingCtx *ctx = (ExpandSiblingCtx *)context;
     if (!hit || hit->hub || !hit->path) return;
     MemoryContext prev = MemoryContextSwitchTo(ctx->row_ctx);
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_claim_parts parts;
     bool ok = lp_claim_decode(g.p, &parts);
+    geo_free(&g);
     MemoryContextSwitchTo(prev);
     MemoryContextReset(ctx->row_ctx);
     if (!ok) return;

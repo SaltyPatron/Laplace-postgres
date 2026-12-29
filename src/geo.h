@@ -15,15 +15,27 @@
 #define G2_EXTENDED 0x10
 #define G2_VERSION 0x40
 
-typedef struct { uint32 type; lp_path p; bool owned; } Geo;   /* Any GeometryZM: zero-copy block on POINT/LINESTRING, span-gathered on general ZM */
+/* The view can borrow a flat datum, own a detoasted datum, and/or own a
+ * gathered multipart vertex span. The vertex pointer of a flat geometry
+ * points into the datum, never to the start of its allocation. */
+typedef struct { uint32 type; lp_path p; bytea *detoasted; bool owned; } Geo;
 static inline const double *xyzm(const Geo *g){ return (const double *)g->p.v; }
 static inline void geo_free(Geo *g){
-    if (g && g->owned && g->p.v) {
-        pfree((void *)g->p.v);
-        g->p.v = NULL;
-        g->p.n = 0;
-        g->owned = false;
-    }
+    if (g->owned) pfree((void *)g->p.v);
+    if (g->detoasted) pfree(g->detoasted);
+    *g = (Geo){0};
+}
+
+/* icx/Clang and GCC emit geo_free on every normal scope exit, including
+ * return, break and continue. On ERROR PostgreSQL reclaims the context.
+ * Release explicitly before resetting an arena in the same scope. */
+#define ScopedGeo Geo __attribute__((cleanup(geo_free)))
+
+static inline Datum geo_copy_to(MemoryContext context, Datum d){
+    MemoryContext old = MemoryContextSwitchTo(context);
+    Datum copy = PointerGetDatum(PG_DETOAST_DATUM_COPY(d));
+    MemoryContextSwitchTo(old);
+    return copy;
 }
 
 Geo lp_pg_geo_general_zm(Datum d, uint32 root_type);
@@ -43,14 +55,28 @@ static inline Geo geo_of(Datum d){
     memcpy(&r.type, p + off, 4);
     if (r.type != 1 && r.type != 2) {
         r = lp_pg_geo_general_zm(PointerGetDatum(g), r.type);
-        if ((Pointer)g != DatumGetPointer(d)) pfree(g);
+        r.detoasted = (Pointer)g != DatumGetPointer(d) ? g : NULL;
         return r;
     }
     memcpy(&n, p + off + 4, 4);
     if ((size_t)n > (total - off - 8u) / 32u) ereport(ERROR, (errmsg("laplace: truncated geometry")));
     r.p = lp_path_block(p + off + 8, n);
+    r.detoasted = (Pointer)g != DatumGetPointer(d) ? g : NULL;
     r.owned = false;
     return r;
+}
+
+static inline uint64 geo_length(Datum d){
+    ScopedGeo g = geo_of(d);
+    return lp_path_len(g.p);
+}
+
+/* A claim predicate occupies logical slot two of arity >= 3. A single
+ * compressed vertex may cover all three logical positions. */
+static inline bool geo_has_predicate(lp_path path){
+    uint64 arity = 0;
+    for (size_t i = 0; i < path.n && arity < 3; i++) arity += lp_path_run(path, i);
+    return arity >= 3;
 }
 
 /* Four doubles per resolved vertex. Refuse an unrepresentable PostgreSQL

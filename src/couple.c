@@ -4,7 +4,7 @@
 /* ---------------------------------------------------------------- COUPLE, one coarse native operator
  * laplace_couple: the coupling field of an admitted observation
  * (Sequence 20.2), in one call: bounded direct-AM indexed set access, zero SQL/SPI.
- *   strand       every claim holding an occurrence, refusals out before the fan (15.5): the claim's other end
+ *   strand       the claim's other end and its ordered vertices, refusals out before the fan (15.5)
  *   containment  every in-scope observation holding an occurrence (19.3)
  *   shape        the observed curves nearest the observation's own (19.6, 19.7): nominated by the GIN (what holds the
  *                occurrences) and the GiST (what lies nearest its centroid), each realized from its children's real
@@ -44,7 +44,7 @@ static double *curve_scratch(const Curves *curves){
 }
 static void nominate(Curves *cv, lp_idmap *seen, const lp_id *id, Datum path){
     bool fresh; lp_idmap_put(seen, id, &fresh); if (!fresh) return;
-    Geo g = geo_of(path); size_t n=curve_length(g.p); if (n<2) { geo_free(&g); return; }
+    ScopedGeo g = geo_of(path); size_t n=curve_length(g.p); if (n<2) { geo_free(&g); return; }
     Curve *c = lp_vec_add(cv); c->id = *id; c->v = palloc(sizeof(lp_id) * n); c->nv = (int)lp_path_expand(g.p, c->v, n);
     geo_free(&g);
 }
@@ -54,6 +54,7 @@ static double measure(int shape, double shape_n, const double *a, size_t na, con
         case 2: { size_t s; double d = lp_dtw4(a, na, b, nb, &s); return s ? d / (double)s : d; }
         case 3: return (double)lp_edr4(a, na, b, nb, shape_n);
         case 4: return lp_frechet4_sub(a, na, b, nb, NULL, NULL);
+        case 5: return lp_hausdorff4(a, na, b, nb);
         default: return nb > na ? lp_frechet4_sub(a, na, b, nb, NULL, NULL) : lp_frechet4(a, na, b, nb);
     }
 }
@@ -140,7 +141,7 @@ static void couple_strand_hit(const PgClaimHit *hit, void *context){
     int idx=(int)hit->i-1;
     if (idx<0 || idx>=c->nocc || !hit->path)
         elog(ERROR,"laplace_couple: missing ranked strand");
-    Geo g=geo_of(hit->path);
+    ScopedGeo g=geo_of(hit->path);
     lp_claim_parts claim;
     if (!lp_claim_decode(g.p,&claim)) elog(ERROR,"laplace_couple: invalid ranked strand");
     lp_id ends[]={claim.subj,claim.obj};
@@ -157,8 +158,16 @@ static void couple_strand_hit(const PgClaimHit *hit, void *context){
         geo_free(&g);
         return;
     }
+    /* The queried end can be either the subject or the object. Returning
+     * only the opposite end and first predicate loses direction, repeated
+     * operands and qualifiers needed to recover the attested claim ID. */
+    size_t n=curve_length(g.p);
+    lp_id *vertices=palloc_array(lp_id,n);
+    if (lp_path_expand(g.p,vertices,n)!=n)
+        elog(ERROR,"laplace_couple: incomplete strand path");
     emit(c->f,&ends[other],idx+1,ROUTE_STRAND,&rt,&c->occ[idx],
-         claim.has_relation ? &claim.rel : &c->occ[idx],0,0.0,NULL,0);
+         claim.has_relation ? &claim.rel : &c->occ[idx],0,0.0,vertices,(int)n);
+    pfree(vertices);
     geo_free(&g);
 }
 
@@ -186,7 +195,7 @@ static void admit_container(ContainCollect *c, const Held *h, int ord){
         bool first=false;
         lp_idmap_put(c->projected,&h->entity,&first);
         if (!first) return;
-        Geo g=geo_of(h->path);
+        ScopedGeo g=geo_of(h->path);
         for (int i=0;i<c->nocc;i++) {
             if (c->layout[i] && lp_path_holds(g.p,c->occ+i,1,true))
                 emit(c->f,&h->entity,i+1,ROUTE_CONTAIN,NULL,NULL,NULL,h->tier,0.0,NULL,0);
@@ -273,7 +282,7 @@ static Datum read_coupling(FunctionCallInfo fcinfo, bool peers){
     /* -1 is the explicit unrestricted peer read. Shape nomination needs
      * an actual width and must never allocate using the sentinel. */
     bool all_peers = fan==-1 && keep==0;
-    if ((fan<0 && !all_peers) || keep<0 || shape < -1 || shape > 4)
+    if ((fan<0 && !all_peers) || keep<0 || shape < -1 || shape > 5)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("%s: invalid fan, keep or shape",name)));
     if (PG_ARGISNULL(scope+1))
         ereport(ERROR,(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),errmsg("%s: k is required",name)));
@@ -450,7 +459,7 @@ typedef struct { lp_id *v; int nv; } CurveSlot;
 typedef struct { lp_idmap *slots; MemoryContext keep; } CurveRead;
 static void curve_path(const lp_id *id, Datum path, Datum mask, void *context){
     (void)mask; CurveRead *r = context; CurveSlot *s = lp_idmap_lookup(r->slots, id); if (!s || s->v) return;
-    Geo g = geo_of(path); size_t n=curve_length(g.p); if (n<2) { geo_free(&g); return; }
+    ScopedGeo g = geo_of(path); size_t n=curve_length(g.p); if (n<2) { geo_free(&g); return; }
     MemoryContext previous = MemoryContextSwitchTo(r->keep);
     s->v = palloc(sizeof(lp_id) * n); s->nv = (int)lp_path_expand(g.p, s->v, n);
     geo_free(&g);

@@ -51,10 +51,14 @@ static inline float f32_hi(double v){
 #define LAPLACE_KNN_ANGULAR 17     /* ORDER BY geometry <=> geometry on laplace_point4d_ops (entity_coord) */
 
 /* ---------------------------------------------------------------- the key type */
-static inline const double *point_of(Datum d){
-    Geo g = geo_of(d);
+/* Copy the four doubles into the caller's scope. Never return a pointer
+ * into a detoasted point that has already been released. */
+#define point_of(d) point_into((d), (double[4]){0})
+static inline const double *point_into(Datum d, double out[4]){
+    ScopedGeo g = geo_of(d);
     if (g.type != 1 || g.p.n != 1) ereport(ERROR, (errmsg("laplace_point4d_ops: expected a POINT ZM, not an empty point or a LINESTRING")));
-    return xyzm(&g);
+    memcpy(out, xyzm(&g), 4 * sizeof(double));
+    return out;
 }
 
 static inline void direction_of(const double p[4], double u[4]){

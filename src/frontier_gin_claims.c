@@ -34,13 +34,7 @@ static void claim_fill_path(const lp_id *id,Datum path,Datum mask,void *context)
     ClaimRead *read=context;
     ClaimStanding *st=lp_idmap_lookup(read->parents,id);
     if(!st || st->path || !path)return;
-    MemoryContext prev=MemoryContextSwitchTo(read->tuple_context);
-    bytea *detoasted=(bytea *)PG_DETOAST_DATUM(path);
-    Size sz=VARSIZE_ANY(detoasted);
-    bytea *copied=MemoryContextAlloc(read->tuple_context,sz);
-    memcpy(copied,detoasted,sz);
-    st->path=PointerGetDatum(copied);
-    MemoryContextSwitchTo(prev);
+    st->path=geo_copy_to(read->tuple_context,path);
 }
 
 /* Query membership is built once for the whole frontier. A run which
@@ -106,8 +100,8 @@ static bool claim_nominate(TupleTableSlot *slot,void *context)
     if(!read->each && tier<=read->floor)return true;
     Datum path_datum=slot_getattr(slot,read->path,&missing);
     if(missing)ereport(ERROR,(errmsg("Native claim path is null")));
-    bytea *detoasted=(bytea *)PG_DETOAST_DATUM(path_datum);
-    Geo path=geo_of(PointerGetDatum(detoasted));
+    ScopedGeo path=geo_of(path_datum);
+    const bytea *detoasted=path.detoasted ? path.detoasted : (const bytea *)DatumGetPointer(path_datum);
     if(read->arity && lp_path_len(path.p)!=(uint64)read->arity)return true;
     if(read->strand){
         /* Only the other end can answer. A predicate-only occurrence, a
@@ -163,6 +157,7 @@ static bool claim_nominate(TupleTableSlot *slot,void *context)
     if(fresh && (read->stream || read->limit<UINT64_MAX)){
         read->pending++;
         read->bytes_pending+=VARSIZE_ANY(detoasted);
+        geo_free(&path);
         if(read->pending>=read->window || read->bytes_pending>=(size_t)work_mem*1024){
             if(read->stream){
                 rank_claim_window(read,false);
@@ -207,7 +202,7 @@ static void claim_emit_cached(ClaimRead *read,const PresenceKey *key)
         }
         read->done=++read->sent>=read->limit;
     }else{
-        Geo geometry=geo_of(path);
+        ScopedGeo geometry=geo_of(path);
         size_t target_dirs=lp_idmap_count(read->wanted)*(read->endpoint==3 && !read->rank_edges?2:1);
         if(++read->epoch==0){for(size_t i=0;i<lp_idmap_count(read->wanted);i++){ClaimKey *k=lp_idmap_at(read->wanted,i);k->epoch[0]=k->epoch[1]=0;}read->epoch=1;}
         for(size_t i=claim_first_position(read->endpoint,geometry.p.n);i<geometry.p.n;
@@ -290,7 +285,7 @@ static void rank_claim_window(ClaimRead *read,bool selecting)
     for(size_t i=0;i<n;i++){
         const ClaimStanding *st=lp_idmap_at(read->parents,i);
         if(read->emit_routes && !st->known){
-            Geo g=geo_of(st->path);
+            ScopedGeo g=geo_of(st->path);
             lp_claim_parts c;
             bool skip=lp_claim_decode(g.p,&c) && c.has_relation && lp_pg_internal_head(read->emit_routes,&c.rel);
             geo_free(&g);
@@ -342,7 +337,7 @@ static void rank_claim_window(ClaimRead *read,bool selecting)
                 ? -lp_cost(&rt,read->k,read->per_hop)
                 : lp_confidence(&rt,read->strand ? read->k : LP_QUERY_CONFIDENCE_K);
             if (!read->defer_path && read->emit_routes && (!read->rank_edges || read->strand) && st->path) {
-                Geo g = geo_of(st->path);
+                ScopedGeo g = geo_of(st->path);
                 lp_claim_parts cparts;
                 if (lp_claim_decode(g.p, &cparts))
                     score *= lp_pg_claim_priority_weight(read->emit_routes, rank_hw, &cparts);
@@ -1060,7 +1055,7 @@ static void probe_holders(const lp_id *ids,const int16 *tiers,size_t count,
                                 bool missing;
                                 Datum path = slot_getattr(slot,a_path,&missing);
                                 if (missing) elog(ERROR,"Missing holder path");
-                                Geo geo=geo_of(path);
+                                ScopedGeo geo=geo_of(path);
                                 if (!lp_path_holds(geo.p,&ids[i],1,true)) { ExecClearTuple(slot); continue; }
                                 Datum mask = slot_getattr(slot,get_attnum(part_oid,"mask"),&missing);
                                 if (missing) elog(ERROR,"Missing holder mask");

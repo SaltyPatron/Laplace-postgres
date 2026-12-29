@@ -229,8 +229,24 @@ BEGIN
           ARRAY[w_bridge],1,NULL,altitude,altitude,wanted,ARRAY[192]::smallint[],3::smallint)) THEN
       RAISE EXCEPTION 'typed forward holder did not preserve the full physicality mask';
     END IF;
+    IF (SELECT count(*) FROM laplace_holders_with_standings(
+          ARRAY[w_bridge,w_bridge],'{}',true,(altitude-1)::smallint,1,3::smallint,
+          wanted,0::smallint,NULL,altitude,NULL)
+          WHERE entity=cl_def AND tier=altitude AND laplace_mask256_has_all(mask,wanted)) <> 2
+       OR EXISTS (SELECT FROM laplace_holders_with_standings(
+          ARRAY[w_bridge],'{}',true,(altitude-1)::smallint,1,3::smallint,
+          wanted,0::smallint,NULL,altitude,ARRAY[192]::smallint[])) THEN
+      RAISE EXCEPTION 'bounded holder lost repeated parts or full physicality mask';
+    END IF;
+    BEGIN
+      PERFORM FROM laplace_holders_with_standings(
+          ARRAY[w_bridge],'{}',true,(altitude-1)::smallint,-1,3::smallint,
+          wanted,0::smallint,NULL,altitude,NULL);
+      RAISE EXCEPTION 'bounded holders accepted a negative cap';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
     IF NOT EXISTS (SELECT FROM laplace_couple(ARRAY[w_bridge],1,'{}',-1::smallint,0.0,0,NULL,
-                    2.0,NULL,altitude,altitude,wanted,NULL) WHERE route=0 AND via=w_bridge AND rel=w_def AND entity=w_b) THEN
+                    2.0,NULL,altitude,altitude,wanted,NULL) WHERE route=0 AND via=w_bridge AND rel=w_def AND entity=w_b
+                    AND vertices=ARRAY[w_b,w_def,w_bridge]) THEN
       RAISE EXCEPTION 'typed couple lost the eligible lower-ranked strand';
     END IF;
     SELECT coord INTO STRICT anchor FROM entity WHERE id=cl_def;
@@ -1496,9 +1512,35 @@ BEGIN
       PERFORM pg_temp.put_node(ARRAY[a,b,w_mid],c_mask);
       INSERT INTO consensus VALUES (x,1700,40,0.06,3),(y,1300,80,0.06,1),(z,2100,40,0.06,10);
       SELECT count(*) INTO matched FROM public.laplace_chess_continuations(
-          blake3_send(a),ARRAY[blake3_send(b),blake3_send(w_def),blake3_send(b)],NULL)
+          blake3_send(a),ARRAY[blake3_send(b),blake3_send(w_def),blake3_send(b)],2)
       WHERE ordinal IN (1,3) AND games=4 AND rating=1600 AND deviation=50;
       IF matched<>2 THEN RAISE EXCEPTION 'continuation pair aggregation mismatch, got %',matched; END IF;
+      SELECT count(*) INTO matched FROM public.laplace_chess_continuation_curves(
+          blake3_send(a),ARRAY[blake3_send(b),blake3_send(w_def),blake3_send(b)],2,1,'{}')
+      WHERE ordinal IN (1,3) AND games=4 AND rating=1600 AND deviation=50
+        AND trajectory=x AND path IS NOT NULL AND game_rating=1700 AND game_matches=3;
+      IF matched<>2 THEN RAISE EXCEPTION 'curve aggregation or election mismatch, got %',matched; END IF;
+      SELECT count(*) INTO matched FROM public.laplace_chess_continuation_curves(
+          blake3_send(a),ARRAY[blake3_send(b)],1,1,ARRAY[w_mid])
+      WHERE games=3 AND rating=1700 AND deviation=40 AND trajectory=x;
+      IF matched<>1 THEN RAISE EXCEPTION 'excluded prefix leaked into continuation'; END IF;
+      BEGIN
+        PERFORM FROM public.laplace_chess_continuations(blake3_send(a),ARRAY[blake3_send(b)],NULL);
+        RAISE EXCEPTION 'NULL cap accepted';
+      EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+      BEGIN
+        PERFORM FROM public.laplace_chess_continuations(NULL,NULL,0);
+        RAISE EXCEPTION 'zero cap accepted';
+      EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+      BEGIN
+        PERFORM FROM public.laplace_chess_continuation_curves(NULL,NULL,-1,1,'{}');
+        RAISE EXCEPTION 'negative cap accepted';
+      EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+      UPDATE consensus SET rating=1700,deviation=40 WHERE claim=y;
+      SELECT count(*) INTO matched FROM public.laplace_chess_continuation_curves(
+          blake3_send(a),ARRAY[blake3_send(b)],2,1,'{}')
+      WHERE trajectory IN (x,y) AND games=4 AND rating=1700 AND deviation=40;
+      IF matched<>2 THEN RAISE EXCEPTION 'curve fan split a tie, got %',matched; END IF;
       BEGIN
         PERFORM FROM public.laplace_chess_continuations(blake3_send(a),ARRAY[blake3_send(b)],1);
         RAISE EXCEPTION 'continuation cap returned a partial standing';

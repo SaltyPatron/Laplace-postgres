@@ -589,7 +589,7 @@ static void collect_coord4_fast(TupleTableSlot *slot, const PresenceKey *key, vo
     if (nc || !dc) return;
     PgCoord4 *c = lp_idmap_lookup(ctx->out, &key->id);
     if (!c) return;
-    Geo g = geo_of(dc);
+    ScopedGeo g = geo_of(dc);
     if (g.p.n >= 1) { memcpy(c->x, xyzm(&g), sizeof c->x); c->has = true; }
 }
 
@@ -866,7 +866,7 @@ void lp_pg_lookup_standings(const lp_id *ids, size_t count, lp_idmap *out_map)
 static void sql_entity_coord_emit(int64 ordinal, const lp_id *id, int16 tier, Datum coord, int64 hilbert, void *context)
 {
     PresenceOutput *out = context;
-    Geo g = geo_of(coord);
+    ScopedGeo g = geo_of(coord);
     const double *p = xyzm(&g);
     Datum v[8] = {
         Int64GetDatum(ordinal + 1), id_datum(id), Int16GetDatum(tier),
@@ -894,7 +894,7 @@ Datum laplace_entity_coords(PG_FUNCTION_ARGS)
 static void sql_entity_point_emit(int64 ordinal, const lp_id *id, int16 tier, Datum coord, int64 hilbert, void *context)
 {
     PresenceOutput *out = context;
-    Geo g = geo_of(coord);
+    ScopedGeo g = geo_of(coord);
     const double *p = xyzm(&g);
     Datum v[6] = {Int64GetDatum(ordinal + 1), id_datum(id),
                   Float8GetDatum(p[0]), Float8GetDatum(p[1]), Float8GetDatum(p[2]), Float8GetDatum(p[3])};

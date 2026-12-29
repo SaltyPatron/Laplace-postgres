@@ -313,7 +313,7 @@ static void traj_vert_path_visit(const lp_id *id, Datum path, Datum mask, void *
     (void)id;
     TrajVertCollect *c = (TrajVertCollect *)ctx;
     if (!path) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     bool is_tuple = (lp_pg_phys_mask_w0(mask) & lp_pg_kind_mask(LP_KIND_TUPLE)) != 0;
     for (size_t i = 0; i < g.p.n; i++) {
         TrajVertRaw tv = { 0 };

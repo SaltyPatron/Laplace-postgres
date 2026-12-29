@@ -21,7 +21,7 @@ static void replay_verify_collect_claim(const lp_id *id, Datum path, Datum mask,
     (void)mask;
     if (!id || path == (Datum)0) return;
     MemoryContextSwitchTo(ctx->row_ctx);
-    size_t len = lp_path_len(geo_of(path).p);
+    size_t len = geo_length(path);
     MemoryContextSwitchTo(ctx->old_ctx);
     MemoryContextReset(ctx->row_ctx);
     if (len >= 2) lp_idmap_put(ctx->valid_claims, id, NULL);

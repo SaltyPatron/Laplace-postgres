@@ -15,7 +15,7 @@ typedef struct {
 static void fills_hit(const PgHolderHit *hit, void *context){
     FillsVisit *v = context;
     if (hit->hub || !hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     size_t n=0;
     for (size_t k=0;k<g.p.n;k++) {
         lp_id id=lp_path_id(g.p,k);
@@ -147,7 +147,7 @@ void lp_pg_observed_successor(SuffixScan *scan,const lp_id *id,int32 span,int64 
  * suffix. Read its observation posting set once. Mark membership once per
  * path, then extend left until a necessary constituent is absent. */
 static void count_suffixes(SuffixScan *scan, const lp_id *entity, Datum path, int16 tier){
-    Geo g=geo_of(path);
+    ScopedGeo g=geo_of(path);
     ++scan->epoch;
     /* For a one-constituent suffix the membership walk already sees
      * every immediate successor. Keep runs compressed for that count. */
@@ -359,7 +359,7 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
                     if (best_w >= 0) {
                         const Helds *src = &w_held[best_w];
                         for (size_t r = 0; r < src->n; r++) {
-                            const Held *h = &src->v[r]; Geo g = geo_of(h->path);
+                            const Held *h = &src->v[r]; ScopedGeo g = geo_of(h->path);
                             if (h->tier > floor && lp_path_holds(g.p, ids + i, (size_t)np, true)) lp_push(&held[next], *h);
                         }
                         have = 1;
@@ -374,12 +374,12 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
                         have = 1;
                     }
                 } else
-                    for (size_t r = 0; r < held[cur].n; r++) { const Held *h = &held[cur].v[r]; Geo g = geo_of(h->path);
+                    for (size_t r = 0; r < held[cur].n; r++) { const Held *h = &held[cur].v[r]; ScopedGeo g = geo_of(h->path);
                         if (h->tier > floor && lp_path_holds(g.p, &ids[j], 1, true)) lp_push(&held[next], *h); }
                 uint64 paths = held[next].n; int64 runs = 0; bool unfollowed = paths == 0;
                 lp_idmap_clear(followed);
                 for (size_t r = 0; r < held[next].n; r++) {
-                    Geo g = geo_of(held[next].v[r].path);
+                    ScopedGeo g = geo_of(held[next].v[r].path);
                     size_t found=couple_path_successors(g.p,ids+i,(size_t)np,NULL,&out,NULL);
                     geo_free(&g);
                     if (!found) { unfollowed = true; continue; }

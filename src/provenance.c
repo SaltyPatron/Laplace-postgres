@@ -164,8 +164,7 @@ void lp_pg_claim_bind(PgClaimBinding *binding)
 static bool pg_claim_carrier(PgClaimBinding *binding,Datum path,Datum mask,const Geo *decoded)
 {
     if(!(lp_pg_phys_mask_w0(mask)&binding->claim))return false;
-    Geo geometry;if(!decoded){geometry=geo_of(path);decoded=&geometry;}
-    size_t length=lp_path_len(decoded->p);
+    uint64 length=decoded ? lp_path_len(decoded->p) : geo_length(path);
     if(length>PG_INT64_MAX)
         ereport(ERROR,(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),errmsg("laplace_path_length: run count exceeds bigint")));
     return length>=2;
@@ -188,7 +187,7 @@ static void pg_down_frontier_row(const lp_id *id,Datum path,Datum mask,void *con
 {
     PgDownFrontier *front=context;PgDag *d=front->dag;
     size_t pi=pg_dag_node(d,id,NULL);lp_idmap_put(front->seen,id,NULL);
-    Geo geometry=geo_of(path);
+    ScopedGeo geometry=geo_of(path);
     d->n.v[pi].claim=pg_claim_carrier(&front->binding,path,mask,&geometry);
     int nv=(int)geometry.p.n;if(nv<=0)return;
     PgVertices *vertices=front->vertices;lp_vec_reserve(vertices,(size_t)nv);
@@ -214,7 +213,7 @@ static void pg_down_frontier_row(const lp_id *id,Datum path,Datum mask,void *con
 typedef struct { PgVertices *vertices;size_t found; } PgRootFrontier;
 static void pg_root_frontier_row(const lp_id *id,Datum path,Datum mask,void *context)
 {
-    PgRootFrontier *front=context;Geo geometry=geo_of(path);
+    PgRootFrontier *front=context;ScopedGeo geometry=geo_of(path);
     lp_vec_reserve(front->vertices,geometry.p.n);
     if(lp_path_decode(geometry.p,front->vertices->v,geometry.p.n)!=geometry.p.n)
         ereport(ERROR,(errcode(ERRCODE_DATA_EXCEPTION),errmsg("laplace_contained_series: invalid stored path")));
@@ -353,7 +352,7 @@ static void pg_upward_path(const lp_id *key,Datum value,Datum mask,void *context
 {
     PgUpward *walk=context;lp_id id=*key;bool first;(void)mask;
     lp_idmap_put(walk->seen,&id,&first);if(!first)return;
-    Geo geometry=geo_of(value);int count=(int)geometry.p.n;if(count<=0)return;
+    ScopedGeo geometry=geo_of(value);int count=(int)geometry.p.n;if(count<=0)return;
     lp_vec_reserve(walk->vertices,(size_t)count);lp_vertex *vertices=walk->vertices->v;
     if(lp_path_decode(geometry.p,vertices,(size_t)count)!=(size_t)count)return;
     size_t parent=PG_NONE;int fresh=0;const lp_trust_class *pending=NULL;lp_id dependence={{0}};
@@ -662,7 +661,7 @@ static void replay_export_collect_claim(const lp_id *id, Datum path, Datum mask,
     (void)mask;
     if (!id || path == (Datum)0) return;
     MemoryContextSwitchTo(ctx->row_ctx);
-    size_t len = lp_path_len(geo_of(path).p);
+    size_t len = geo_length(path);
     MemoryContextSwitchTo(ctx->old_ctx);
     MemoryContextReset(ctx->row_ctx);
     if (len >= 2) lp_idmap_put(ctx->claim_set, id, NULL);

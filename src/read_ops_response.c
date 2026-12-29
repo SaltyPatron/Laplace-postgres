@@ -16,7 +16,7 @@ static void rf_nominate_curve(RfCurves *cv, lp_idmap *seen, const lp_id *id, Dat
     bool fresh = false;
     lp_idmap_put(seen, id, &fresh);
     if (!fresh) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     size_t n = curve_length(g.p);
     if (n < 2) { geo_free(&g); return; }
     RfCurve *c = lp_vec_add(cv);

@@ -31,7 +31,7 @@ static void exp_curve_path_visit(const lp_id *id, Datum path, Datum mask, void *
     (void)mask;
     ExpCurvePathCtx *c = (ExpCurvePathCtx *)ctx;
     if (!path) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     size_t count = lp_path_len(g.p);
     if (!count) return;
     if (count > MaxAllocSize / (sizeof(double) * 4))
@@ -165,7 +165,7 @@ Datum laplace_neighbors4d(PG_FUNCTION_ARGS)
                 for (int i = 0; i < nhits; i++) {
                     double hx = 0, hy = 0, hz = 0, hm = 0;
                     if (hits[i].coord) {
-                        Geo g = geo_of(hits[i].coord);
+                        ScopedGeo g = geo_of(hits[i].coord);
                         if (g.p.n >= 1) {
                             double pts[4]; memcpy(pts, g.p.v, sizeof(pts));
                             hx = pts[0]; hy = pts[1]; hz = pts[2]; hm = pts[3];
@@ -355,7 +355,7 @@ static void contrast_claim_hit(const PgClaimHit *hit, void *ctx)
 {
     ContrastCollect *c = (ContrastCollect *)ctx;
     if (!hit->path || (hit->i != 1 && hit->i != 2)) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_claim_parts claim;
     if (!lp_claim_decode(g.p, &claim)) return;
 

@@ -394,7 +394,7 @@ static void diag_scan_stage_rows(Relation rel, bool is_paths, MemoryContext ctx,
 
 static char *diag_format_point_zm(Datum coord)
 {
-    Geo g = geo_of(coord);
+    ScopedGeo g = geo_of(coord);
     const double *p = xyzm(&g);
     return psprintf("POINT ZM (%.15g %.15g %.15g %.15g)", p[0], p[1], p[2], p[3]);
 }

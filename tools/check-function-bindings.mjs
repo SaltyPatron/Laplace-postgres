@@ -6,19 +6,32 @@ import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
 
 const root=path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const build=path.resolve(process.argv[2]);
+const build=path.resolve(process.argv[2] ?? path.join(process.env.LAPLACE_BUILD ?? '', 'Laplace-postgres', 'icx-release'));
 const commands=JSON.parse(fs.readFileSync(path.join(build,'compile_commands.json'),'utf8'));
 const scratch=fs.mkdtempSync(path.join(os.tmpdir(),'laplace-bindings-'));
 const graph=new Map(), globals=new Map(), exports=new Map();
-function callsOf(node,calls){
+// A detached path span or detoasted datum cannot outlive the owning Geo.
+const geometrySites = new Set();
+function callsOf(node,calls,owner=null){
+  if(node.kind==='VarDecl')owner=node;
+
   if(node.kind==='CallExpr'){
     const pending=[node.inner?.[0]];
     while(pending.length){const x=pending.pop();if(!x)continue;
-      if(x.kind==='DeclRefExpr'&&x.referencedDecl?.kind==='FunctionDecl')calls.add(x.referencedDecl.name);
+      if(x.kind==='DeclRefExpr'&&x.referencedDecl?.kind==='FunctionDecl'){
+        const name=x.referencedDecl.name;
+        calls.add(name);
+        if(name==='geo_of'){
+          const location=node.range.begin;
+          if(owner?.type?.qualType!=='Geo'||!owner.inner.some(child=>child.kind==='CleanupAttr'))
+            throw Error('Geometry decoder needs a ScopedGeo owner at '+JSON.stringify(location));
+          geometrySites.add(JSON.stringify(location));
+        }
+      }
       else pending.push(...(x.inner||[]));
     }
   }
-  for(const child of node.inner||[])callsOf(child,calls);
+  for(const child of node.inner||[])callsOf(child,calls,owner);
 }
 try{
   for(const command of commands.filter(c=>path.dirname(path.resolve(c.directory,c.file))===path.join(root,'src'))){
@@ -52,7 +65,7 @@ try{
     const seen=new Set(),todo=[unit+':'+name];let sql=false;
     while(todo.length){const key=todo.pop();if(seen.has(key))continue;seen.add(key);
       const node=graph.get(key);if(!node)continue;
-      for(const call of node.calls){if(call.startsWith('SPI_'))sql=true;
+      for(const call of node.calls){if(call.startsWith('SPI'))sql=true;
         const local=node.unit+':'+call;const target=graph.has(local)?local:globals.get(call);if(target)todo.push(target);
       }
     }
@@ -60,5 +73,7 @@ try{
     expected.delete(name);
   }
   if(expected.size)throw Error(`Binding registry contains missing Native exports: ${[...expected.keys()].join(', ')}`);
+  if(!geometrySites.size)throw Error('Compiler reported no geometry decoder calls');
+  console.log('Scoped Geo cleanup verified on every compiled geo_of call');
   console.log(`Native function bindings: ${exports.size} exports match the compiler call graph`);
 }finally{fs.rmSync(scratch,{recursive:true,force:true});}

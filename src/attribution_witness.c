@@ -217,29 +217,14 @@ Datum laplace_apply_series(PG_FUNCTION_ARGS)
     PG_RETURN_INT64(affected);
 }
 
-typedef struct {
-    bool found;
-    bool has_lineage;
-    lp_id lineage;
-    double trust;
-} MeasureWitnessMeta;
-
-static void capture_witness_meta(const lp_id *id, const lp_id *lineage, double trust, void *context)
-{
-    (void)id;
-    MeasureWitnessMeta *m = context;
-    m->found = true;
-    m->has_lineage = (lineage != NULL);
-    if (lineage) m->lineage = *lineage;
-    m->trust = trust;
-}
-
 static int measure_attest_cmp(const void *a, const void *b)
 {
     const MeasureAttestItem *x = a, *y = b;
     int c = (x->partition > y->partition) - (x->partition < y->partition);
     if (c) return c;
     c = lp_id_cmp(&x->claim, &y->claim);
+    if (c) return c;
+    c = lp_id_cmp(&x->witness, &y->witness);
     if (c) return c;
     if (x->has_lin != y->has_lin) return (int)x->has_lin - (int)y->has_lin;
     return x->has_lin ? lp_id_cmp(&x->lineage, &y->lineage) : 0;
@@ -427,19 +412,64 @@ Datum laplace_register_witnesses(PG_FUNCTION_ARGS)
     PG_RETURN_INT64(written);
 }
 
-PG_FUNCTION_INFO_V1(laplace_measure_witness);
-Datum laplace_measure_witness(PG_FUNCTION_ARGS)
+static void collect_measure_root(const lp_id *id, const lp_id *lineage, double trust, void *context)
 {
-    lp_id witness;
-    memcpy(witness.b, DatumGetPointer(PG_GETARG_DATUM(0)), sizeof(lp_id));
+    (void)lineage;
+    (void)trust;
+    *(int64 *)lp_idmap_get(context, id, NULL) = 0;
+}
 
-    MeasureWitnessMeta meta = {0};
-    lp_pg_lookup_witnesses(&witness, 1, true, capture_witness_meta, &meta);
-    if (!meta.found) PG_RETURN_INT64(0);
+/* Retain complete roots on a transaction boundary. Current MVCC-visible
+ * row counts size the work, never decide whether a root needs recovery.
+ * An unmeasured or oversized witness is indivisible, even on restart. */
+PG_FUNCTION_INFO_V1(laplace_measurement_batches);
+Datum laplace_measurement_batches(PG_FUNCTION_ARGS)
+{
+    TupleDesc td;
+    Tuplestorestate *ts = set_begin(fcinfo, "laplace_measurement_batches", &td);
+    lp_idmap *roots = lp_idmap_sized(sizeof(int64));
+    PG_TRY(); {
+        if (PG_ARGISNULL(0)) {
+            lp_pg_scan_all_witnesses(collect_measure_root, roots);
+        } else {
+            int n;
+            lp_id *ids = ids_of(PG_GETARG_ARRAYTYPE_P(0), &n);
+            lp_pg_lookup_witnesses(ids, n, true, collect_measure_root, roots);
+            pfree(ids);
+        }
+        lp_pg_count_testimony(roots);
+        Oid el = get_element_type(TupleDescAttr(td, 0)->atttypid);
+        int64 budget = Min((int64)LP_PG_CONSENSUS_CHUNK_CLAIMS,
+                           (int64)work_mem * 1024 / (int64)(sizeof(MeasureAttestItem) + sizeof(PgContainedSeriesRow)));
+        for (size_t start = 0; start < lp_idmap_count(roots);) {
+            CHECK_FOR_INTERRUPTS();
+            int64 rows = 0;
+            size_t end = start;
+            while (end < lp_idmap_count(roots) && end - start < PG_WRITER_BATCH) {
+                int64 count = *(int64 *)lp_idmap_at(roots, end);
+                if (end > start && (!count || count > budget - rows)) break;
+                end++;
+                rows += count;
+                if (!count || rows >= budget) break;
+            }
+            ArrayType *batch = id_array_of(el, lp_idmap_keys(roots) + start, (int)(end - start));
+            Datum values[2] = {PointerGetDatum(batch), Int64GetDatum(rows)};
+            bool nulls[2] = {false, false};
+            set_put(fcinfo, ts, td, values, nulls);
+            pfree(batch);
+            start = end;
+        }
+    } PG_FINALLY(); {
+        lp_idmap_free(roots);
+    } PG_END_TRY();
+    PG_RETURN_NULL();
+}
 
+static int64 measure_registered(const lp_id *roots, int n)
+{
     PgContainedSeriesRows series = {0};
-    lp_pg_contained_series(&witness, 1, &series);
-    if (!series.n) { lp_vec_free(&series); PG_RETURN_INT64(0); }
+    lp_pg_contained_series(roots, n, &series);
+    if (!series.n) { lp_vec_free(&series); return 0; }
 
     Oid att_oid = lp_pg_relation("attestation");
     lp_pg_attr_require_rel_priv(att_oid, ACL_SELECT | ACL_INSERT | ACL_UPDATE);
@@ -457,7 +487,7 @@ Datum laplace_measure_witness(PG_FUNCTION_ARGS)
         double score = fmin(1.0, fmax(0.0, s->score / s->games));
         MeasureAttestItem item = {
             .claim = s->claim,
-            .witness = witness,
+            .witness = s->trunk,
             .games = games,
             .tokens = tokens,
             .score = score,
@@ -473,7 +503,7 @@ Datum laplace_measure_witness(PG_FUNCTION_ARGS)
     }
     table_close(parent, NoLock);
     lp_vec_free(&series);
-    if (!items.n) { lp_vec_free(&items); PG_RETURN_INT64(0); }
+    if (!items.n) { lp_vec_free(&items); return 0; }
 
     lp_sort(items.v, items.n, sizeof(*items.v), measure_attest_cmp);
     /* Merge any duplicate resolved (claim, witness, lineage) rows by summing games/tokens and weighting score. */
@@ -481,6 +511,7 @@ Datum laplace_measure_witness(PG_FUNCTION_ARGS)
     for (size_t i = 0; i < items.n; i++) {
         if (keep > 0 && items.v[keep - 1].partition == items.v[i].partition
             && lp_id_eq(&items.v[keep - 1].claim, &items.v[i].claim)
+            && lp_id_eq(&items.v[keep - 1].witness, &items.v[i].witness)
             && items.v[keep - 1].has_lin == items.v[i].has_lin
             && (!items.v[i].has_lin || lp_id_eq(&items.v[keep - 1].lineage, &items.v[i].lineage))) {
             MeasureAttestItem *dst = &items.v[keep - 1];
@@ -555,8 +586,9 @@ Datum laplace_measure_witness(PG_FUNCTION_ARGS)
                     lp_pg_attr_writer_update_tid(&w, &items.v[i].tid, lp_pg_attr_fill_attestation_slot, &fctx, false))
                     affected++;
             } else {
-                lp_pg_attr_fill_attestation_slot(NULL, w.new_slot, &fctx);
-                lp_pg_attr_writer_insert_new_slot(&w);
+                TupleTableSlot *slot = lp_pg_attr_writer_acquire_insert_slot(&w);
+                lp_pg_attr_fill_attestation_slot(NULL, slot, &fctx);
+                lp_pg_attr_writer_commit_insert_slot(&w);
                 affected++;
             }
         }
@@ -566,5 +598,37 @@ Datum laplace_measure_witness(PG_FUNCTION_ARGS)
 
     lp_vec_free(&items);
     if (affected > 0) CommandCounterIncrement();
+    return affected;
+}
+
+/* Revalidate registrations in the batch's own snapshot. The procedure may
+ * have committed an earlier batch since its initial witness selection. */
+static int64 measure_witnesses(const lp_id *ids, int n)
+{
+    lp_idmap *roots = lp_idmap_sized(sizeof(int64));
+    int64 affected = 0;
+    PG_TRY(); {
+        lp_pg_lookup_witnesses(ids, n, true, collect_measure_root, roots);
+        if (lp_idmap_count(roots))
+            affected = measure_registered(lp_idmap_keys(roots), (int)lp_idmap_count(roots));
+    } PG_FINALLY(); {
+        lp_idmap_free(roots);
+    } PG_END_TRY();
+    return affected;
+}
+
+PG_FUNCTION_INFO_V1(laplace_measure_witness);
+Datum laplace_measure_witness(PG_FUNCTION_ARGS)
+{
+    PG_RETURN_INT64(measure_witnesses((const lp_id *)PG_GETARG_POINTER(0), 1));
+}
+
+PG_FUNCTION_INFO_V1(laplace_measure_witness_batch);
+Datum laplace_measure_witness_batch(PG_FUNCTION_ARGS)
+{
+    int n;
+    lp_id *ids = ids_of(PG_GETARG_ARRAYTYPE_P(0), &n);
+    int64 affected = measure_witnesses(ids, n);
+    pfree(ids);
     PG_RETURN_INT64(affected);
 }

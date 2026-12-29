@@ -23,7 +23,7 @@ static void header_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
 {
     if (!path) return;
     HeaderCtx *c = ctx;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     bool file = mask && (lp_pg_phys_mask_w0(mask) & c->file_mask) != 0;
     if (g.p.n && (file || lp_path_said(g.p, 0) == LP_SAID_METADATA)) {
         FileHeader *h = lp_idmap_get(c->headers, id, NULL);
@@ -58,7 +58,7 @@ static void insp_path_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
     bool fresh = false;
     InspPath *ip = lp_idmap_get(c->map, id, &fresh);
     if (!fresh || !path) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     size_t total = lp_path_len(g.p);
     if (total > MaxAllocSize / sizeof(lp_id))
         ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
@@ -349,7 +349,7 @@ static void slot_holder_visit(const PgHolderHit *hit, void *ctx)
     bool fresh;
     lp_idmap_put(c->seen, &hit->entity, &fresh);
     if (!fresh) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     size_t len = lp_path_len(g.p);
     if (len > PG_INT32_MAX)
         ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("slot ordinal exceeds int4 range")));
@@ -477,7 +477,7 @@ static void role_walk_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
     else e->mask_b |= m0;
 
     if (!path || lp_idmap_count(c->diff) >= c->node_limit) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     for (size_t i = 0; i < g.p.n; i++) {
         lp_id ch = lp_path_id(g.p, i);
         bool fresh = false;

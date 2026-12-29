@@ -58,7 +58,7 @@ static void inv_trunk_path(const lp_id *id, Datum path, Datum mask, void *contex
     WitnessInvCollect *c = context;
     size_t *pidx = lp_idmap_lookup(c->by_w, id);
     if (!pidx) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     if (g.p.n == 0) { geo_free(&g); return; }
     WitnessInvRow *r = &c->rows.v[*pidx];
     r->record_id = lp_path_id(g.p, 0);
@@ -85,7 +85,7 @@ static void inv_content_path(const lp_id *id, Datum path, Datum mask, void *cont
     WitnessInvCollect *c = context;
     size_t *pidx = lp_idmap_lookup(c->by_content, id);
     if (!pidx) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     if (g.p.n == 0) { geo_free(&g); return; }
     WitnessInvRow *owner = &c->rows.v[*pidx];
     size_t clen = lp_path_len(g.p);
