@@ -3,6 +3,7 @@
 #include "pg_core.h"
 #include "geo.h"
 #include "catalog/pg_type.h"
+#include "lib/binaryheap.h"
 
 typedef struct { lp_id *v; size_t n, cap; } WalkIds;
 typedef struct {
@@ -185,12 +186,50 @@ Datum laplace_chains(PG_FUNCTION_ARGS){
  * laplace_above(ids, hops, cap): hop 1 every direct container of the IDs (the container index, no mask), each later hop
  * the direct containers of the hop before's new entities; every entity once, at the first hop it is met; the inputs
  * are not their own containers. One container read a hop, one tier read a call. At most cap rows, in hop order then
- * ID order (the container index visits parents in ascending ID order). */
-typedef struct { lp_idmap *seen; lp_id *found; int32 *hop; int64 n, room, cap; int32 at; } AboveWalk;
+ * ID order. A bitmap scan can visit the same set in different heap orders. */
+typedef struct {
+    lp_idmap *seen;
+    lp_id *found;
+    int32 *hop;
+    int64 n, room, cap, begin;
+    int32 at;
+    MemoryContext memory;
+    binaryheap *selected;
+} AboveWalk;
+
+static int above_later(bh_node_type a,bh_node_type b,void *context)
+{
+    return lp_id_cmp(DatumGetPointer(a),DatumGetPointer(b));
+}
+
 static void above_row(const lp_id *id, Datum path, Datum mask, void *context){
-    (void)path; (void)mask; AboveWalk *w = context; bool fresh;
-    if (w->n >= w->cap) return;
-    lp_idmap_put(w->seen, id, &fresh); if (!fresh) return;
+    (void)path; (void)mask; AboveWalk *w = context;
+    /* The container reader deduplicates within one hop. Only seeds and
+     * previously completed hops belong to seen during this scan. */
+    if (lp_idmap_find(w->seen,id)>=0) return;
+    if (w->n == w->cap) {
+        /* Allocate the heap only on overflow. Its pointers cannot move
+         * once the result array has reached its final capacity. */
+        if (!w->selected) {
+            int64 width=w->n-w->begin;
+            if (width>INT_MAX) ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                                             errmsg("laplace_above: hop too large for selection")));
+            MemoryContext old=MemoryContextSwitchTo(w->memory);
+            w->selected=binaryheap_allocate((int)width,above_later,NULL);
+            for (int64 i=w->begin;i<w->n;i++) {
+                CHECK_FOR_INTERRUPTS();
+                binaryheap_add_unordered(w->selected,PointerGetDatum(w->found+i));
+            }
+            binaryheap_build(w->selected);
+            MemoryContextSwitchTo(old);
+        }
+        lp_id *last=(lp_id *)DatumGetPointer(binaryheap_first(w->selected));
+        if (lp_id_cmp(id,last)<0) {
+            *last=*id;
+            binaryheap_replace_first(w->selected,PointerGetDatum(last));
+        }
+        return;
+    }
     if (w->n == w->room) {
         w->room = Min(w->cap, w->room * 2);
         w->found = repalloc_huge(w->found, sizeof(lp_id) * (Size)w->room); w->hop = repalloc_huge(w->hop, sizeof(int32) * (Size)w->room);
@@ -205,19 +244,28 @@ Datum laplace_above(PG_FUNCTION_ARGS){
     int n; lp_id *ids = ids_of(PG_GETARG_ARRAYTYPE_P(0), &n);
     if (!n || !hops || !cap) PG_RETURN_NULL();
     cap = Min(cap, (int64)(MaxAllocHugeSize / sizeof(lp_id)));
-    AboveWalk w = { .seen = lp_idmap_new(), .cap = cap, .room = Min(cap, (int64)1024) };
+    AboveWalk w = { .seen = lp_idmap_new(), .cap = cap, .room = Min(cap, (int64)1024),
+                    .memory=CurrentMemoryContext };
     PG_TRY(); {
         w.found = palloc_extended(sizeof(lp_id) * (Size)w.room, MCXT_ALLOC_HUGE); w.hop = palloc_extended(sizeof(int32) * (Size)w.room, MCXT_ALLOC_HUGE);
         lp_id *start = palloc(sizeof(lp_id) * (size_t)n); size_t nstart = 0;
         for (int i = 0; i < n; i++) { bool fresh; lp_idmap_put(w.seen, &ids[i], &fresh); if (fresh) start[nstart++] = ids[i]; }
         lp_id *frontier = start; size_t nfront = nstart;
-        for (int32 h = 1; h <= hops && nfront > 0 && w.n < cap; h++) {
+        for (int64 h = 1; h <= hops && nfront > 0 && w.n < cap; h++) {
             CHECK_FOR_INTERRUPTS();
-            int64 before = w.n; w.at = h;
+            w.begin=w.n; w.at=(int32)h;
             lp_pg_lookup_containers(frontier, nfront, false, false, above_row, &w);
-            /* the next frontier is this hop's new entities, copied: the result arrays may move as they grow */
-            nfront = (size_t)(w.n - before);
-            frontier = palloc(sizeof(lp_id) * (nfront ? nfront : 1)); memcpy(frontier, w.found + before, sizeof(lp_id) * nfront);
+            if (w.selected) { binaryheap_free(w.selected); w.selected=NULL; }
+            nfront = (size_t)(w.n-w.begin);
+            if (nfront>1) lp_sort(w.found+w.begin,nfront,sizeof(lp_id),lp_id_cmp);
+            if (h==hops || w.n==cap || !nfront) break;
+            for (int64 i=w.begin;i<w.n;i++) {
+                CHECK_FOR_INTERRUPTS();
+                lp_idmap_put(w.seen,w.found+i,NULL);
+            }
+            /* Copy the next frontier before the growing result can move. */
+            frontier=repalloc_huge(frontier,sizeof(lp_id)*nfront);
+            memcpy(frontier,w.found+w.begin,sizeof(lp_id)*nfront);
         }
         int16 *tiers = palloc(sizeof(int16) * (Size)(w.n ? w.n : 1));
         if (w.n) lp_pg_lookup_entity_tiers(w.found, (size_t)w.n, tiers);
