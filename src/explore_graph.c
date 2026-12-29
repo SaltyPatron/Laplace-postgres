@@ -38,7 +38,7 @@ typedef struct {
     lp_idmap *nodes, *projections, *standing, *counts, *retired, *expanded;
     lp_idmap *assignments, *sources, *scoped, *branch_tiers, *source_claims;
     size_t testimony_bound, projected_budget;
-    size_t next_comparison;
+    size_t next_comparison, tested_postings;
     PgRoutes *properties;
     lp_id *front;
     int n, fan, limit;
@@ -520,6 +520,7 @@ static void seek_witness(const lp_id *id,const lp_id *lineage,double trust,void 
     lp_idmap_put(g->sources,id,NULL);
     g->testimony_bound=SIZE_MAX;
     g->next_comparison=BLCKSZ/sizeof(ItemPointerData);
+    g->tested_postings=0;
     /* Previous endpoint scans did not include this source. Recheck the
      * corresponding induced pairs under the enlarged witness set. */
     if (lp_idmap_count(g->scoped)) {
@@ -691,6 +692,9 @@ static bool continue_endpoint_join(WitnessJoin *j)
         size_t budget=Min(g->projected_budget,size*2);
         g->testimony_bound=lp_pg_testimony_bound(lp_idmap_keys(g->sources),
                                                  lp_idmap_count(g->sources),budget,SIZE_MAX);
+        /* Only a count-only probe can prove that a smaller posting budget
+         * would also fail. Keep that proof until the witness set changes. */
+        g->tested_postings=budget;
         g->next_comparison=(budget==g->projected_budget || g->testimony_bound!=SIZE_MAX)
                            ? SIZE_MAX : budget+1;
     }
@@ -726,19 +730,21 @@ static bool witness_candidate(TupleTableSlot *slot,void *ctx)
     return continue_endpoint_join(j);
 }
 
-/* The endpoint scan has completed. A witness can have more claims than
- * endpoints and still occupy far fewer heap pages than the scattered
- * (claim,witness) probes. A complete scan of its postings can prove that
- * comparison without touching the heap. Use the same MVCC projection as
- * the preview, and intersect ALL candidates, including the first batch. */
+/* Compare the complete endpoint x witness key set with both dimensions
+ * of a source scan. A tightly packed witness still costs a visibility
+ * check and a hash insertion per row. The index-only estimate selects
+ * the access path. Only the subsequent MVCC scan supplies evidence. */
 static const char *witness_intersect(Graph *g,lp_idmap *wanted,lp_idmap *observed)
 {
     size_t n=lp_idmap_count(wanted);
     const lp_id *ids=lp_idmap_keys(wanted);
     if (!n) return "empty";
-    if (g->projected_budget &&
-        lp_pg_testimony_bound(lp_idmap_keys(g->sources),lp_idmap_count(g->sources),
-                              g->projected_budget,n)!=SIZE_MAX) {
+    size_t nw=lp_idmap_count(g->sources);
+    size_t budget=nw>g->projected_budget/n ? g->projected_budget : nw*n;
+    bool larger=g->testimony_bound==SIZE_MAX ? g->tested_postings>=budget :
+                                                g->testimony_bound>budget;
+    if (budget && !larger &&
+        lp_pg_testimony_bound(lp_idmap_keys(g->sources),nw,budget,n)!=SIZE_MAX) {
         g->source_claims=lp_idmap_new();
         lp_pg_testimony_claims(lp_idmap_keys(g->sources),lp_idmap_count(g->sources),
                                g->source_claims,NULL);
@@ -748,6 +754,8 @@ static const char *witness_intersect(Graph *g,lp_idmap *wanted,lp_idmap *observe
             if (lp_idmap_find(g->source_claims,ids+i)>=0) lp_idmap_put(observed,ids+i,NULL);
         return "page intersection";
     }
+    elog(DEBUG1,"graph composite join claims=%zu witnesses=%zu projection_budget=%zu tested=%zu",
+         n,nw,budget,g->tested_postings);
     PgAttrRows rows={0};
     lp_pg_read_attestation_pk(ids,(int)n,g->sources,&rows,NULL);
     for (size_t i=0;i<rows.n;i++) lp_idmap_put(observed,&rows.v[i].claim,NULL);
