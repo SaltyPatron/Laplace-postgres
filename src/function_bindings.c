@@ -17,11 +17,49 @@
 #include "parser/parse_func.h"
 #include "parser/parse_type.h"
 #include "utils/regproc.h"
-#include "executor/spi.h"
+#include "access/genam.h"
+#include "access/htup_details.h"
+#include "access/table.h"
+#include "access/xact.h"
+#include "catalog/pg_depend.h"
+#include "catalog/pg_extension.h"
+#include "catalog/pg_language_d.h"
+#include "nodes/makefuncs.h"
+#include "tcop/utility.h"
+#include "utils/fmgroids.h"
 
 typedef struct { const char *symbol; bool sql_scope; } FunctionBinding;
 #include "laplace_function_bindings.h"
 #include "laplace_current_api.h"
+
+/* Only installation DDL reaches the utility dispatcher. Use PostgreSQL's
+ * normal permission, dependency and event-trigger checks, never write the
+ * catalogs by hand. Retain the declaration for post-command lookup. */
+static void apply_declaration(const char *source, RawStmt *raw)
+{
+    Node *node = raw->stmt;
+    if (!(IsA(node, CreateFunctionStmt) || IsA(node, AlterFunctionStmt) ||
+          IsA(node, AlterExtensionContentsStmt) ||
+          (IsA(node, DefineStmt) && ((DefineStmt *)node)->kind == OBJECT_TYPE)))
+        elog(ERROR, "unexpected Laplace installation statement");
+    PlannedStmt *stmt = makeNode(PlannedStmt);
+    stmt->commandType = CMD_UTILITY;
+    stmt->canSetTag = false;
+    stmt->utilityStmt = node;
+    stmt->stmt_location = raw->stmt_location;
+    stmt->stmt_len = raw->stmt_len;
+    ProcessUtility(stmt, source, true, PROCESS_UTILITY_QUERY,
+                   NULL, NULL, None_Receiver, NULL);
+    CommandCounterIncrement();
+}
+
+static void apply_install_ddl(const char *source)
+{
+    List *statements = raw_parser(source, RAW_PARSE_DEFAULT);
+    ListCell *cell;
+    foreach(cell, statements)
+        apply_declaration(source, lfirst_node(RawStmt, cell));
+}
 
 static void ensure_mask256_type(const char *module, Oid extension)
 {
@@ -54,8 +92,7 @@ static void ensure_mask256_type(const char *module, Oid extension)
         nsp, nsp, literal,
         nsp, nsp, literal,
         nsp, nsp, nsp, nsp, nsp);
-    if (SPI_execute(ddl.data, false, 0) < 0)
-        elog(ERROR, "Native API mask256 type bootstrap failed");
+    apply_install_ddl(ddl.data);
     pfree(ddl.data);
     pfree(literal);
 
@@ -63,8 +100,7 @@ static void ensure_mask256_type(const char *module, Oid extension)
                                CStringGetDatum("mask256"), ObjectIdGetDatum(ns));
     if (OidIsValid(mask_oid) && getExtensionOfObject(TypeRelationId, mask_oid) != extension) {
         char *add_type = psprintf("ALTER EXTENSION laplace ADD TYPE %s.mask256", nsp);
-        if (SPI_execute(add_type, false, 0) < 0)
-            elog(ERROR, "Native API mask256 type membership restoration failed");
+        apply_install_ddl(add_type);
         pfree(add_type);
     }
 
@@ -80,8 +116,7 @@ static void ensure_mask256_type(const char *module, Oid extension)
         Oid fn = LookupFuncName(list_make2(makeString(raw_ns), makeString((char *)io_fns[i].name)), 1, &arg, true);
         if (OidIsValid(fn) && getExtensionOfObject(ProcedureRelationId, fn) != extension) {
             char *add_fn = psprintf("ALTER EXTENSION laplace ADD FUNCTION %s", format_procedure_qualified(fn));
-            if (SPI_execute(add_fn, false, 0) < 0)
-                elog(ERROR, "Native API mask256 I/O membership restoration failed");
+            apply_install_ddl(add_fn);
             pfree(add_fn);
         }
     }
@@ -127,15 +162,12 @@ static void restore_declared_api(const char *module,Oid extension)
                 ereport(ERROR,(errcode(ERRCODE_DUPLICATE_OBJECT),errmsg("Native API conflicts with a foreign function: %s",format_procedure_qualified(procedure))));
             if(!function->replace)continue;
         }
-        const char *start=sql.data+raw->stmt_location;
-        char *definition=raw->stmt_len?pnstrdup(start,raw->stmt_len):pstrdup(start);
-        if(SPI_execute(definition,false,0)<0)elog(ERROR,"Native API creation failed");
-        pfree(definition);
+        apply_declaration(sql.data, raw);
         procedure=LookupFuncName(function->funcname,count,arguments,false);
         if(getExtensionOfObject(ProcedureRelationId,procedure)!=extension){
             char *membership=psprintf("ALTER EXTENSION laplace ADD %s %s",
                 function->is_procedure?"PROCEDURE":"FUNCTION",format_procedure_qualified(procedure));
-            if(SPI_execute(membership,false,0)<0)elog(ERROR,"Native API membership restoration failed");
+            apply_install_ddl(membership);
             pfree(membership);
         }
     }
@@ -155,56 +187,124 @@ Datum laplace_function_bindings(PG_FUNCTION_ARGS)
     PG_RETURN_NULL();
 }
 
+/* Keep the scan and the DDL phases separate. CREATE OR REPLACE can
+ * invalidate pg_proc cache entries and change the dependency list. */
+static List *member_routines(Oid extension)
+{
+    Relation deps = table_open(DependRelationId, AccessShareLock);
+    ScanKeyData keys[2];
+    ScanKeyInit(&keys[0], Anum_pg_depend_refclassid, BTEqualStrategyNumber,
+                F_OIDEQ, ObjectIdGetDatum(ExtensionRelationId));
+    ScanKeyInit(&keys[1], Anum_pg_depend_refobjid, BTEqualStrategyNumber,
+                F_OIDEQ, ObjectIdGetDatum(extension));
+    SysScanDesc scan = systable_beginscan(deps, DependReferenceIndexId, true, NULL, 2, keys);
+    List *members = NIL;
+    HeapTuple tuple;
+    while (HeapTupleIsValid(tuple = systable_getnext(scan))) {
+        Form_pg_depend dep = (Form_pg_depend)GETSTRUCT(tuple);
+        if (dep->classid == ProcedureRelationId && dep->deptype == DEPENDENCY_EXTENSION)
+            members = lappend_oid(members, dep->objid);
+    }
+    systable_endscan(scan);
+    table_close(deps, AccessShareLock);
+    return members;
+}
+
+static bool has_search_path(HeapTuple proc)
+{
+    bool missing;
+    Datum value = SysCacheGetAttr(PROCOID, proc, Anum_pg_proc_proconfig, &missing);
+    if (missing) return false;
+    ArrayType *config = DatumGetArrayTypeP(value);
+    ArrayIterator iter = array_create_iterator(config, 0, NULL);
+    bool found = false;
+    while (array_iterate(iter, &value, &missing)) {
+        if (missing) continue;
+        char *option = TextDatumGetCString(value);
+        found = strncmp(option, "search_path=", sizeof("search_path=") - 1) == 0;
+        pfree(option);
+        if (found) break;
+    }
+    array_free_iterator(iter);
+    return found;
+}
+
+static HeapTuple routine_tuple(Oid oid)
+{
+    HeapTuple tuple = SearchSysCache1(PROCOID, ObjectIdGetDatum(oid));
+    if (!HeapTupleIsValid(tuple))
+        ereport(ERROR, (errcode(ERRCODE_UNDEFINED_FUNCTION),
+                        errmsg("Laplace function binding: routine %u disappeared", oid)));
+    return tuple;
+}
+
+/* Change just the parsed AS clause of the installed definition, preserving
+ * overloads, defaults, privileges, dependencies and the function's OID. */
+static void rebind_module(Oid oid, const char *module, const char *symbol)
+{
+    char *source = TextDatumGetCString(OidFunctionCall1(F_PG_GET_FUNCTIONDEF, ObjectIdGetDatum(oid)));
+    List *stmts = raw_parser(source, RAW_PARSE_DEFAULT);
+    if (list_length(stmts) != 1)
+        elog(ERROR, "unexpected Laplace definition for routine %u", oid);
+    RawStmt *raw = linitial_node(RawStmt, stmts);
+    CreateFunctionStmt *fn = castNode(CreateFunctionStmt, raw->stmt);
+    ListCell *cell;
+    foreach(cell, fn->options) {
+        DefElem *option = lfirst_node(DefElem, cell);
+        if (strcmp(option->defname, "as") != 0) continue;
+        option->arg = (Node *)list_make2(makeString(pstrdup(module)), makeString(pstrdup(symbol)));
+        apply_declaration(source, raw);
+        return;
+    }
+    ereport(ERROR, (errmsg("Laplace function binding: missing C body for %s",
+                           format_procedure_qualified(oid))));
+}
+
 PG_FUNCTION_INFO_V1(laplace_restore_function_bindings);
 Datum laplace_restore_function_bindings(PG_FUNCTION_ARGS)
 {
-    HeapTuple self=SearchSysCache1(PROCOID,ObjectIdGetDatum(fcinfo->flinfo->fn_oid));
-    if(!HeapTupleIsValid(self))ereport(ERROR,(errmsg("Laplace function binding: function disappeared")));
-    bool missing;
-    Datum module_value=SysCacheGetAttr(PROCOID,self,Anum_pg_proc_probin,&missing);
-    if(missing)ereport(ERROR,(errmsg("Laplace function binding: module is not declared")));
-    char *module=TextDatumGetCString(module_value);
+    HeapTuple self = routine_tuple(fcinfo->flinfo->fn_oid);
+    char *module = TextDatumGetCString(SysCacheGetAttrNotNull(PROCOID, self, Anum_pg_proc_probin));
     ReleaseSysCache(self);
-    if(SPI_connect()!=SPI_OK_CONNECT)ereport(ERROR,(errmsg("Laplace function binding: SPI_connect")));
-    Oid type=OIDOID;Datum extension=ObjectIdGetDatum(get_extension_oid("laplace",false));
-    restore_declared_api(module,DatumGetObjectId(extension));
-    if(SPI_execute_with_args(
-        "SELECT pg_catalog.format('%I.%I(%s)',n.nspname,p.proname,pg_catalog.pg_get_function_identity_arguments(p.oid)),"
-        "p.prosrc,l.lanname,p.probin,pg_catalog.pg_get_functiondef(p.oid),"
-        "EXISTS(SELECT FROM pg_catalog.unnest(p.proconfig) s WHERE s LIKE 'search_path=%') "
-        "FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace "
-        "JOIN pg_catalog.pg_language l ON l.oid=p.prolang "
-        "JOIN pg_catalog.pg_depend d ON d.classid='pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid=p.oid "
-        "WHERE d.refclassid='pg_catalog.pg_extension'::pg_catalog.regclass AND d.refobjid=$1 AND d.deptype='e' "
-        "AND (l.lanname='c' OR (l.lanname='sql' AND NOT p.prosecdef AND p.proconfig IS NOT NULL))",1,&type,&extension,NULL,false,0)!=SPI_OK_SELECT)
-        ereport(ERROR,(errmsg("Laplace function binding: catalog read failed")));
-    StringInfoData ddl;initStringInfo(&ddl);
-    bool present[lengthof(bindings)]={false};
-    for(uint64 row=0;row<SPI_processed;row++){
-        char *signature=SPI_getvalue(SPI_tuptable->vals[row],SPI_tuptable->tupdesc,1);
-        char *symbol=SPI_getvalue(SPI_tuptable->vals[row],SPI_tuptable->tupdesc,2);
-        char *language=SPI_getvalue(SPI_tuptable->vals[row],SPI_tuptable->tupdesc,3);
-        bool known=strcmp(language,"sql")==0;
-        for(size_t i=0;i<lengthof(bindings);i++)if(strcmp(language,"c")==0 && strcmp(bindings[i].symbol,symbol)==0){known=true;present[i]=true;break;}
-        if(!known)ereport(ERROR,(errmsg("Native function has no binding contract: %s",signature)));
-        if(strcmp(language,"c")==0){
-            char *old_module=SPI_getvalue(SPI_tuptable->vals[row],SPI_tuptable->tupdesc,4);
-            if(!old_module || strcmp(old_module,module)!=0){
-                char *definition=SPI_getvalue(SPI_tuptable->vals[row],SPI_tuptable->tupdesc,5);
-                char *body=strstr(definition,"\nAS ");
-                if(!body)ereport(ERROR,(errmsg("Laplace function binding: missing C body for %s",signature)));
-                /* Preserve the complete declaration, attributes, defaults and OID.
-                 * Only the module/symbol body changes; dependent objects survive. */
-                appendBinaryStringInfo(&ddl,definition,(int)(body-definition));
-                appendStringInfo(&ddl,"\nAS %s, %s;\n",quote_literal_cstr(module),quote_literal_cstr(symbol));
-            }
+    Oid extension = get_extension_oid("laplace", false);
+    restore_declared_api(module, extension);
+    List *members = member_routines(extension);
+    bool present[lengthof(bindings)] = {false};
+    ListCell *cell;
+    foreach(cell, members) {
+        CHECK_FOR_INTERRUPTS();
+        Oid oid = lfirst_oid(cell);
+        HeapTuple tuple = routine_tuple(oid);
+        Form_pg_proc proc = (Form_pg_proc)GETSTRUCT(tuple);
+        bool native = proc->prolang == ClanguageId;
+        bool reset = (native || (proc->prolang == SQLlanguageId && !proc->prosecdef))
+                     && has_search_path(tuple);
+        char *symbol = NULL;
+        if (native) {
+            bool missing;
+            Datum value = SysCacheGetAttr(PROCOID, tuple, Anum_pg_proc_probin, &missing);
+            char *library = missing ? NULL : TextDatumGetCString(value);
+            char *name = TextDatumGetCString(SysCacheGetAttrNotNull(PROCOID, tuple, Anum_pg_proc_prosrc));
+            size_t i = 0;
+            while (i < lengthof(bindings) && strcmp(bindings[i].symbol, name) != 0) i++;
+            if (i == lengthof(bindings))
+                ereport(ERROR, (errmsg("Native function has no binding contract: %s",
+                                       format_procedure_qualified(oid))));
+            present[i] = true;
+            if (!library || strcmp(library, module) != 0)
+                symbol = name;
         }
-        char *has_scope=SPI_getvalue(SPI_tuptable->vals[row],SPI_tuptable->tupdesc,6);
-        if(strcmp(has_scope,"t")==0)appendStringInfo(&ddl,"ALTER FUNCTION %s RESET search_path;\n",signature);
+        ReleaseSysCache(tuple);
+        if (symbol) rebind_module(oid, module, symbol);
+        if (reset) {
+            char *reset_sql = psprintf("ALTER ROUTINE %s RESET search_path", format_procedure_qualified(oid));
+            apply_install_ddl(reset_sql);
+            pfree(reset_sql);
+        }
     }
-    for(size_t i=0;i<lengthof(bindings);i++)if(!present[i])
-        ereport(ERROR,(errcode(ERRCODE_UNDEFINED_FUNCTION),errmsg("Native API is missing its declared function: %s",bindings[i].symbol)));
-    SPI_freetuptable(SPI_tuptable);
-    if(ddl.len && SPI_execute(ddl.data,false,0)<0)ereport(ERROR,(errmsg("Laplace function binding: metadata update failed")));
-    pfree(ddl.data);SPI_finish();PG_RETURN_VOID();
+    for (size_t i = 0; i < lengthof(bindings); i++)
+        if (!present[i])
+            ereport(ERROR, (errcode(ERRCODE_UNDEFINED_FUNCTION),
+                            errmsg("Native API is missing its declared function: %s", bindings[i].symbol)));
+    PG_RETURN_VOID();
 }
