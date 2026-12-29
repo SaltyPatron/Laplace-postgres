@@ -35,5 +35,19 @@ SELECT count(*) AS expected,count(*)= :measured AND count(*)>0 AS correct
 \else
 DO $$ BEGIN RAISE EXCEPTION 'Witness count differs from visible testimony'; END $$;
 \endif
-SELECT count(*) AS roster FROM laplace_source_roster(blake3_send(:'w'::blake3),20);
+WITH old AS MATERIALIZED (
+  SELECT subject_id,object_id,observations,ordinality
+  FROM laplace_source_roster(blake3_send(:'w'::blake3),20) WITH ORDINALITY
+), handles AS MATERIALIZED (
+  SELECT claim_id, blake3_send(subject_id) AS subject_id, blake3_send(object_id) AS object_id, observations,ordinality
+  FROM laplace_source_roster_handles(:'w'::blake3,20) WITH ORDINALITY
+)
+SELECT count(*) AS roster, count(*)>0 AND bool_and(h.claim_id IS NOT NULL AND o.ordinality IS NOT NULL
+       AND (h.subject_id,h.object_id,h.observations) IS NOT DISTINCT FROM (o.subject_id,o.object_id,o.observations))
+       AS same_roster FROM handles h FULL JOIN old o USING (ordinality) \gset
+\echo roster :roster matching_records :same_roster
+\if :same_roster
+\else
+DO $ BEGIN RAISE EXCEPTION 'Source roster IDs, order or observations changed'; END $;
+\endif
 ROLLBACK;

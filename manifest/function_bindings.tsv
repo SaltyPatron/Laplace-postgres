@@ -294,6 +294,7 @@ laplace_converse_intent	false
 laplace_forward_trace	false
 laplace_prompt_languages	false
 laplace_source_roster	false
+laplace_source_roster_handles	false
 laplace_walk_trace	false
 mask256_in	false
 mask256_out	false
