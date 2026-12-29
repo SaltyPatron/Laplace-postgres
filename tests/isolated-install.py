@@ -7,8 +7,61 @@ import shutil
 import socket
 import subprocess
 import tempfile
+from contextlib import ExitStack
 
 HERE = Path(__file__).resolve().parent
+
+
+def concurrent_postings(psql, env, sql):
+    """Keep xmin pinned while another writer commits below the same xmax."""
+    if sql("SHOW laplace_test.cluster;").strip() != "isolated":
+        raise RuntimeError("Expected a private installation")
+
+    def ask(process, command):
+        process.stdin.write(command + "\n")
+        process.stdin.flush()
+        response = process.stdout.readline()
+        if not response:
+            raise RuntimeError("Concurrent snapshot probe failed: " + process.stderr.read()[-1000:])
+        return response.strip()
+
+    with ExitStack() as stack:
+        def connect():
+            process = stack.enter_context(subprocess.Popen(psql, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                          stderr=subprocess.PIPE, text=True, env=env))
+            stack.callback(process.stdin.close)
+            return process
+        guard, writer, reader = connect(), connect(), connect()
+        ask(guard, "BEGIN; SELECT pg_current_xact_id();")
+        xid = ask(writer, """
+            BEGIN;
+            SAVEPOINT child;
+            INSERT INTO entity(id,coord,hilbert)
+                SELECT laplace_text_id('xy'), laplace_coord('xy'), laplace_hilbert('xy');
+            INSERT INTO physicality(entity,tier,path)
+                SELECT laplace_text_id('xy'),1,laplace_path(ARRAY[laplace_cp_id(120),laplace_cp_id(121)]);
+            RELEASE SAVEPOINT child;
+            SELECT pg_current_xact_id();
+        """)
+        sql("SELECT pg_current_xact_id();")
+        probe = """
+            SELECT pg_snapshot_xmin(s),pg_snapshot_xmax(s),pg_visible_in_snapshot(%s,s),df
+            FROM pg_current_snapshot() s,laplace_posting_stats(ARRAY[laplace_cp_id(120)],false,true);
+        """ % xid
+        before = ask(reader, probe).split("|")
+        if before[2] != "f" or int(xid) >= int(before[1]):
+            raise AssertionError(f"Writer absent from reader exclusion set: {before}")
+        if ask(reader, probe).split("|") != before:
+            raise AssertionError("Reader changed without commit")
+        ask(writer, "COMMIT; SELECT 'done';")
+        after = ask(reader, probe).split("|")
+        if after[:2] != before[:2] or after[2] != "t" or int(after[3]) != int(before[3]) + 1:
+            raise AssertionError(f"Changed visibility at identical bounds: {before} -> {after}")
+        sql("DELETE FROM physicality WHERE entity=laplace_text_id('xy'); DELETE FROM entity WHERE id=laplace_text_id('xy');")
+        # The existing peer fixture asserts zero heap revisits in the same
+        # reader snapshot. Leave the guard active throughout both pages.
+        sql((HERE / "isolated-postings.sql").read_text(encoding="utf8"), required_diagnostic="histogram=reused")
+    print("Concurrent snapshot reuse and same-bound invalidation passed", flush=True)
 
 
 def check_publication(engine, extension, roms, port, env, sql):
@@ -176,6 +229,7 @@ def main():
                     print(case, "passed", flush=True)
                 probes = dict.fromkeys(probe.resolve() for probe in args.probe)
                 if args.all:
+                    concurrent_postings(psql, env, sql)
                     probes[HERE / "isolated-postings.sql"] = None
                 for probe in probes:
                     if probe.resolve() == misses:
