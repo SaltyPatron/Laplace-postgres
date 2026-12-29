@@ -229,6 +229,11 @@ BEGIN
           ARRAY[w_bridge],1,NULL,altitude,altitude,wanted,ARRAY[192]::smallint[],3::smallint)) THEN
       RAISE EXCEPTION 'typed forward holder did not preserve the full physicality mask';
     END IF;
+    IF (SELECT count(*) FROM laplace_physicalities(ARRAY[cl_def,cl_def],altitude,altitude)
+          WHERE entity=cl_def AND tier=altitude AND laplace_mask256_has_all(mask,wanted)) <> 2
+       OR EXISTS (SELECT FROM laplace_physicalities(ARRAY[cl_def],(altitude+1)::smallint,NULL)) THEN
+      RAISE EXCEPTION 'bounded physicality lookup lost ordinals, mask or tier';
+    END IF;
     IF (SELECT count(*) FROM laplace_holders_with_standings(
           ARRAY[w_bridge,w_bridge],'{}',true,(altitude-1)::smallint,1,3::smallint,
           wanted,0::smallint,NULL,altitude,NULL)

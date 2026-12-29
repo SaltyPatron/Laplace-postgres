@@ -720,7 +720,8 @@ Relation lp_pg_presence_parent(Oid target, const char **column, int columns)
  * IDs have no row. Tier-0 cache entries remain virtual until admitted. */
 typedef struct {
     PresenceOutput output; AttrNumber attributes[6]; int columns;
-    const int16 *synth_tiers; bool synthesize_tier; bool mask_is_256;
+    const int16 *synth_tiers; bool synthesize_tier; bool legacy_mask;
+    bool bounded; int16 lo,hi;
 } StoredRows;
 
 static void stored_row(TupleTableSlot *slot, const PresenceKey *key, void *context)
@@ -737,7 +738,8 @@ static void stored_row(TupleTableSlot *slot, const PresenceKey *key, void *conte
         values[5] = slot_getattr(slot, out->attributes[3], &nulls[5]);
     } else {
         for (int i = 0; i < out->columns; i++) values[i + 1] = slot_getattr(slot, out->attributes[i], &nulls[i + 1]);
-        if (out->mask_is_256 && !nulls[4])
+        if (out->bounded && (nulls[2] || DatumGetInt16(values[2])<out->lo || DatumGetInt16(values[2])>out->hi)) return;
+        if (out->legacy_mask && !nulls[4])
             values[4] = lp_pg_entity_mask_sql(lp_pg_phys_mask_w0(values[4]));
     }
     set_put(out->output.fcinfo, out->output.output, out->output.descriptor, values, nulls);
@@ -752,6 +754,14 @@ static Datum stored_rows(FunctionCallInfo fcinfo, int kind)
     const char *name = kind == 2 ? "laplace_standings" : kind == 1 ? "laplace_physicalities" : "laplace_entities";
     StoredRows out = {0}; out.output.fcinfo = fcinfo;
     out.output.output = set_begin(fcinfo, name, &out.output.descriptor);
+    if (kind==1 && PG_NARGS()==3) {
+        out.bounded=true;
+        out.lo=PG_ARGISNULL(1)?0:PG_GETARG_INT16(1);
+        out.hi=PG_ARGISNULL(2)?PG_INT16_MAX:PG_GETARG_INT16(2);
+        if (out.lo<0 || out.hi<out.lo)
+            ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_physicalities: invalid tier range")));
+        if (PG_ARGISNULL(0)) return (Datum)0;
+    }
     int count; lp_id *ids = ids_of(PG_GETARG_ARRAYTYPE_P(0), &count);
     if (!count) { pfree(ids); return (Datum)0; }
     Oid target = lp_pg_relation(kind == 2 ? "consensus" : kind == 1 ? "physicality" : "entity"); const char *column;
@@ -767,10 +777,11 @@ static Datum stored_rows(FunctionCallInfo fcinfo, int kind)
     Relation parent = lp_pg_read_parent(target, &column, selected, out.columns);
     for (int i = 0; i < out.columns; i++) out.attributes[i] = get_attnum(target, selected[i]);
     if (kind == 1 && get_atttype(target, out.attributes[3]) != INT8OID)
-        out.mask_is_256 = true;
+        out.legacy_mask = TupleDescAttr(out.output.descriptor,4)->atttypid==INT8OID;
     PresenceKey *keys = palloc_extended((Size)count * sizeof(*keys), MCXT_ALLOC_HUGE);
     for (int i = 0; i < count; i++) keys[i] = (PresenceKey){.id = ids[i], .ordinal = (int64)i + 1};
-    lp_pg_fi_entity_rows(parent, column, keys, (size_t)count, synth_tiers, stored_row, &out);
+    if (out.bounded) lp_pg_indexed_keys_tiers(parent,column,keys,(size_t)count,out.lo,out.hi,stored_row,&out);
+    else lp_pg_fi_entity_rows(parent, column, keys, (size_t)count, synth_tiers, stored_row, &out);
     if (synth_tiers) pfree(synth_tiers);
     pfree(keys); pfree(ids); table_close(parent, NoLock); return (Datum)0;
 }

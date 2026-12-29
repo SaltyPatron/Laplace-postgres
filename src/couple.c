@@ -317,7 +317,9 @@ static Datum read_coupling(FunctionCallInfo fcinfo, bool peers){
         lp_pg_ranked_edges(occ,nocc,fan,&q,couple_strand_hit,&sc);
     }
     pfree(refuse);
-    if (peers) {
+    /* With no shape search a required claim bit rules out every
+     * containment candidate. Avoid a second scan of the same claims. */
+    if (peers || (keep==0 && (req_mask.w[0]&lp_pg_kind_mask(LP_KIND_CLAIM)))) {
         if (witnesses) pfree(witnesses);
         pfree(occ);
         PG_RETURN_NULL();

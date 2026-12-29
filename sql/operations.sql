@@ -117,6 +117,12 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_physicalities(ids @extschema@.bla
     LANGUAGE c STABLE STRICT ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_physicalities';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_physicalities(ids @extschema@.blake3[], min_tier smallint, max_tier smallint,
+    OUT ordinal bigint, OUT entity @extschema@.blake3, OUT tier smallint,
+    OUT path @extschema:postgis@.geometry, OUT mask @extschema@.mask256) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_physicalities';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_constituents(ids @extschema@.blake3[],
     OUT entity @extschema@.blake3, OUT ordinal integer, OUT child @extschema@.blake3,
     OUT run_length integer, OUT flags bigint) RETURNS SETOF record
