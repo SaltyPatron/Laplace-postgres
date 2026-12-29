@@ -1398,6 +1398,16 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_cooccurrence(
     LANGUAGE c STABLE ROWS 24 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_entity_cooccurrence';
 
+-- This reader always reports the evidence scope. A page with no peers
+-- carries a single metadata row with NULL peer fields.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_cooccurrence_page(
+    id bytea, lim integer, max_text integer, path_budget integer DEFAULT NULL,
+    OUT peer_id bytea, OUT peer_label text, OUT co_paths bigint, OUT salience double precision,
+    OUT paths_examined bigint, OUT paths_total bigint, OUT radius_clipped bigint, OUT truncated boolean)
+    RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 24 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_entity_cooccurrence';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_relation_bands(
     OUT band integer,
     OUT name text,

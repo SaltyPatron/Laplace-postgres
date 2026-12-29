@@ -62,8 +62,35 @@ SELECT count(*)=1 AND bool_and(peer_id=decode((:'peers'::blake3[])[2]::text,'hex
 SELECT count(*)=0 AS below FROM laplace_entity_cooccurrence(:'anchor',2,45,1::smallint,1) \gset
 SELECT count(*)=2 AS restored FROM laplace_entity_cooccurrence(:'anchor',2) \gset
 COMMIT;
+-- The chosen content must survive a change of heap order, page size
+-- and snapshot. Compare to the actual least identity, not a first run.
+SELECT ARRAY[(:'peers'::blake3[])[1],(:'peers'::blake3[])[3]] AS other_parts \gset
+SELECT laplace_compose(:'other_parts'::blake3[]) AS other \gset
+INSERT INTO entity(id,coord,hilbert) VALUES (:'other',laplace_coord('abef'),laplace_hilbert('abef'));
+INSERT INTO physicality(entity,tier,path) VALUES (:'other',2,laplace_path(:'other_parts'::blake3[]));
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SELECT count(*)=CASE WHEN :'other'::blake3<:'container'::blake3 THEN 1 ELSE 2 END
+       AND bool_and(paths_examined=1 AND paths_total=2 AND truncated AND radius_clipped=0 AND co_paths=1)
+       AS bounded FROM laplace_entity_cooccurrence_page(:'anchor',5,45,1) \gset
+SELECT count(*)=2 AND sum(co_paths)=3 AND bool_and(paths_examined=paths_total AND NOT truncated)
+       AS extended FROM laplace_entity_cooccurrence_page(:'anchor',5,45) \gset
+COMMIT;
+DELETE FROM physicality WHERE entity=:'container';
+INSERT INTO physicality(entity,tier,path) VALUES (:'container',2,laplace_path(:'peers'::blake3[]));
+SELECT count(*)=CASE WHEN :'other'::blake3<:'container'::blake3 THEN 1 ELSE 2 END
+       AND bool_and(truncated AND co_paths=1) AS reordered
+       FROM laplace_entity_cooccurrence_page(:'anchor',2,45,1) \gset
+DELETE FROM physicality WHERE entity=:'other';
+DELETE FROM entity WHERE id=:'other';
 DELETE FROM physicality WHERE entity=:'container';
 SELECT count(*)=0 AS expired FROM laplace_entity_cooccurrence(:'anchor',2) \gset
+SELECT :'bounded'::boolean AND :'extended'::boolean AND :'reordered'::boolean
+       AND count(*)=1 AND bool_and(peer_id IS NULL AND paths_examined=0 AND paths_total=0 AND NOT truncated)
+       AS metadata FROM laplace_entity_cooccurrence_page(:'anchor',5,45) \gset
+\if :metadata
+\else
+  DO $$ BEGIN RAISE EXCEPTION 'cooccurrence budget, content order or coverage metadata mismatch'; END $$;
+\endif
 DELETE FROM entity WHERE id=:'container';
 SELECT :'first_page'::boolean AND :'measured'::boolean AND :'full_page'::boolean AND :'reused'::boolean AND :'nearby'::boolean AND :'below'::boolean AND :'restored'::boolean AND :'expired'::boolean AS pass \gset
 \if :pass

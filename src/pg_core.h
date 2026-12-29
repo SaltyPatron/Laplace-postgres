@@ -423,7 +423,8 @@ typedef struct {
     lp_id target;
     int16 ceiling;
     uint32 radius;
-    uint64 paths, clipped;
+    uint32 budget;
+    uint64 paths, clipped, candidates;
 } PgPeerScope;
 bool lp_pg_peer_counts_read(PgPeerScope *scope,lp_idmap *counts);
 void lp_pg_peer_counts_store(const PgPeerScope *scope,lp_idmap *counts);
