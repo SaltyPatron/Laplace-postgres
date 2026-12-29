@@ -212,25 +212,39 @@ DO $wide_path_results$
 DECLARE proc_id oid;
 BEGIN
   FOR proc_id IN
+    WITH upgraded AS (
+      SELECT pg_catalog.to_regprocedure(pg_catalog.format(contract.sig,n.nspname)) AS oid
+      FROM pg_catalog.pg_extension x
+      JOIN pg_catalog.pg_namespace n ON n.oid=x.extnamespace
+      CROSS JOIN (VALUES
+        ('%1$I.laplace_containers(%1$I.blake3[],smallint[])'),
+        ('%1$I.laplace_holders(%1$I.blake3[],%1$I.blake3[],boolean,smallint,bigint,smallint)'),
+        ('%1$I.laplace_holders(%1$I.blake3[],%1$I.blake3[],boolean,smallint,bigint,smallint,smallint[],smallint)'),
+        ('%1$I.laplace_holders_with_standings(%1$I.blake3[],%1$I.blake3[],boolean,smallint,bigint,smallint,smallint[],smallint)'),
+        ('%1$I.laplace_holders_with_standings(%1$I.blake3[],%1$I.blake3[],boolean,smallint,bigint,smallint,smallint[],smallint,%1$I.blake3[])'),
+        ('%1$I.laplace_holders_with_standings(%1$I.blake3[],%1$I.blake3[],boolean,smallint,bigint,smallint,smallint[],smallint,%1$I.blake3[],integer)'),
+        ('%1$I.laplace_forward_holders(%1$I.blake3[],bigint,%1$I.blake3[])'),
+        ('%1$I.laplace_library_page(%1$I.blake3,integer)'),
+        ('%1$I.laplace_physicalities(%1$I.blake3[])'),
+        ('%1$I.laplace_entity_facets(bytea[],integer)'),
+        ('%1$I.laplace_witness_role_diff(%1$I.blake3,%1$I.blake3,integer)'),
+        ('%1$I.laplace_browse_entities(smallint[],integer[],text,integer,integer,integer)')
+      ) AS contract(sig)
+      WHERE x.extname='laplace'
+    )
     SELECT p.oid
-    FROM pg_catalog.pg_proc p
+    FROM upgraded u
+    JOIN pg_catalog.pg_proc p ON p.oid=u.oid
     JOIN pg_catalog.pg_depend d ON d.classid='pg_catalog.pg_proc'::regclass
       AND d.objid=p.oid AND d.deptype='e'
       AND d.refclassid='pg_catalog.pg_extension'::regclass
     JOIN pg_catalog.pg_extension e ON e.oid=d.refobjid
        AND e.extname='laplace' AND e.extnamespace=p.pronamespace
-    WHERE (p.proname,p.pronargs) IN (
-      ('laplace_holders',6),('laplace_holders',8),
-      ('laplace_holders_with_standings',8),('laplace_holders_with_standings',9),
-      ('laplace_holders_with_standings',10),('laplace_forward_holders',3),
-      ('laplace_physicalities',1),('laplace_containers',2),
-      ('laplace_library_page',2),('laplace_entity_facets',2),
-      ('laplace_witness_role_diff',3),('laplace_browse_entities',6))
-      AND EXISTS (SELECT 1 FROM pg_catalog.generate_subscripts(p.proallargtypes,1) i
+    WHERE EXISTS (SELECT 1 FROM pg_catalog.generate_subscripts(p.proallargtypes,1) i
         WHERE p.proargmodes[i]='o' AND p.proallargtypes[i]='bigint'::regtype
           AND p.proargnames[i] IN ('mask','path_mask','mask_a','mask_b'))
     ORDER BY p.oid
   LOOP
-    EXECUTE pg_catalog.format('DROP FUNCTION %s',proc_id::regprocedure);
+    EXECUTE pg_catalog.format('DROP FUNCTION %s RESTRICT',proc_id::regprocedure);
   END LOOP;
 END $wide_path_results$;
