@@ -771,11 +771,15 @@ static ArrayType *stage_partition_ids(Oid input)
 int64 lp_pg_enr_clean_partition_oid_list(const Oid *part_oids, int n, bool over_limit_only)
 {
     Oid parent_oid = resolve_physicality_parent();
+    Oid entity_oid = over_limit_only ? lp_pg_relation("entity") : InvalidOid;
+    const Oid *entity_parts = NULL;
+    int nentities = over_limit_only ? lp_pg_canonical_partitions("entity", &entity_parts, NULL, NULL, NULL) : 0;
     const Oid *parts = NULL;
     int nparts = lp_pg_canonical_partitions("physicality", &parts, NULL, NULL, NULL);
     HASHCTL control = {.keysize = sizeof(Oid), .entrysize = sizeof(Oid)};
     HTAB *allowed = hash_create("Native maintenance partitions", Max(nparts, 1), &control, HASH_ELEM | HASH_BLOBS);
     for (int i = 0; i < nparts; i++) hash_search(allowed, &parts[i], HASH_ENTER, NULL);
+    for (int i = 0; i < nentities; i++) hash_search(allowed, &entity_parts[i], HASH_ENTER, NULL);
     for (int i = 0; i < n; i++) {
         if (!OidIsValid(part_oids[i]) || !hash_search(allowed, &part_oids[i], HASH_FIND, NULL))
             ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("laplace_clean_partitions requires Native physicality partitions")));
@@ -786,6 +790,9 @@ int64 lp_pg_enr_clean_partition_oid_list(const Oid *part_oids, int n, bool over_
     int64 cleaned = 0;
     for (int i = 0; i < n; i++) {
         Oid poid = part_oids[i];
+        Oid owner_parent = parent_oid;
+        for (int j = 0; j < nentities; j++)
+            if (entity_parts[j] == poid) { owner_parent = entity_oid; break; }
         Relation part = table_open(poid, AccessShareLock);
         List *idxs = RelationGetIndexList(part);
         table_close(part, NoLock);
@@ -810,7 +817,7 @@ int64 lp_pg_enr_clean_partition_oid_list(const Oid *part_oids, int n, bool over_
         list_free(idxs);
         if (ngins > 1) lp_sort(gin_oids, (size_t)ngins, sizeof(Oid), lp_pg_enr_oid_cmp);
         for (int j = 0; j < ngins; j++)
-            cleaned += clean_gin_index_oid(gin_oids[j], poid, parent_oid, uid);
+            cleaned += clean_gin_index_oid(gin_oids[j], poid, owner_parent, uid);
         pfree(gin_oids);
     }
     return cleaned;

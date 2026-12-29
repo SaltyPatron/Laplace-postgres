@@ -35,6 +35,52 @@ TupleTableSlot *lp_batch_slot(LpBatchReader *reader)
     return reader->slot;
 }
 
+static const char *read_field(StringInfo input, int column, int32 *length)
+{
+    int32 len = (int32)pq_getmsgint(input, 4);
+    *length = len;
+    if (len == -1) return NULL;
+    if (len < 0 || len > input->len - input->cursor)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                        errmsg("invalid publication field length at column %d", column)));
+    return pq_getmsgbytes(input, len);
+}
+
+/* Include known entities pruned by the client, self-registrations and
+ * stand-alone claims in the same lock order as bulk merge. The first
+ * column of each stream is its target key. Observation column 2 is a
+ * witness, which may also require registration. No writes precede these
+ * locks and the reader snapshot is taken only after the last wait. */
+static void lock_targets(bytea *const streams[4])
+{
+    const int counts[] = {5,5,3,10};
+    bool used[256] = {false};
+    for (int i = 0; i < 4; i++) {
+        StringInfoData input;
+        initReadOnlyStringInfo(&input, VARDATA_ANY(streams[i]), VARSIZE_ANY_EXHDR(streams[i]));
+        while (input.cursor < input.len) {
+            CHECK_FOR_INTERRUPTS();
+            int n = pq_getmsgint(&input, 2);
+            if (n != counts[i])
+                ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                                errmsg("publication stream %d has %d fields, expected %d", i+1, n, counts[i])));
+            for (int col = 0; col < n; col++) {
+                int32 length;
+                const char *value = read_field(&input, col+1, &length);
+                if (col == 0 || (i == 3 && col == 1)) {
+                    if (!value || length != sizeof(lp_id))
+                        ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                                        errmsg("invalid publication target")));
+                    used[(uint8)value[0]] = true;
+                }
+            }
+        }
+    }
+    for (int b = 0; b < lengthof(used); b++)
+        if (used[b])
+            DirectFunctionCall2(pg_advisory_xact_lock_int4, Int32GetDatum(1279348804), Int32GetDatum(b));
+}
+
 bool lp_batch_next(LpBatchReader *r)
 {
     TupleTableSlot *slot = r->slot;
@@ -47,15 +93,13 @@ bool lp_batch_next(LpBatchReader *r)
                         errmsg("publication row has %d fields, expected %d", n, slot->tts_tupleDescriptor->natts)));
     MemoryContext old = MemoryContextSwitchTo(r->row);
     for (int i = 0; i < n; i++) {
-        int32 len = (int32)pq_getmsgint(&r->input, 4);
-        slot->tts_isnull[i] = (len == -1);
-        if (len == -1) continue;
-        if (len < 0 || len > (r->input.len - r->input.cursor))
-            ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                            errmsg("invalid publication field length at column %d", i + 1)));
+        int32 len;
+        const char *data = read_field(&r->input, i+1, &len);
+        slot->tts_isnull[i] = data == NULL;
+        if (!data) continue;
         StringInfoData field;
         initStringInfoExt(&field, len + 1);
-        appendBinaryStringInfo(&field, pq_getmsgbytes(&r->input, len), len);
+        appendBinaryStringInfo(&field, data, len);
         ColumnReceiver *c = &r->columns[i];
         slot->tts_values[i] = ReceiveFunctionCall(&c->receive, &field, c->param, -1);
         pq_getmsgend(&field);
@@ -84,12 +128,17 @@ Datum laplace_publish_batch(PG_FUNCTION_ARGS)
         ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
                         errmsg("laplace_publish_batch requires READ COMMITTED for post-lock visibility")));
     LpBatchResult result = {0};
-    lp_batch_merge(PG_GETARG_BYTEA_PP(0), PG_GETARG_BYTEA_PP(1), &result);
+    bytea *streams[4];
+    for (int i = 0; i < lengthof(streams); i++) streams[i] = PG_GETARG_BYTEA_PP(i);
+    lock_targets(streams);
     PushActiveSnapshot(GetLatestSnapshot());
-    lp_batch_witnesses(PG_GETARG_BYTEA_PP(2));
+    lp_batch_merge(streams[0], streams[1], &result);
     PopActiveSnapshot();
     PushActiveSnapshot(GetLatestSnapshot());
-    lp_batch_testimony(PG_GETARG_BYTEA_PP(3), &result);
+    lp_batch_witnesses(streams[2]);
+    PopActiveSnapshot();
+    PushActiveSnapshot(GetLatestSnapshot());
+    lp_batch_testimony(streams[3], &result);
     PopActiveSnapshot();
     Datum vals[] = { Int64GetDatum(result.entities), Int64GetDatum(result.paths),
                      Int64GetDatum(result.updated), Int64GetDatum(result.admitted),

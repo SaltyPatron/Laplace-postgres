@@ -113,6 +113,11 @@ static bool stage_load_and_validate(Relation stage_e, Relation stage_p, bytea *e
             lp_mask256_from64(mask, &row.mask);
             memcpy(row.id.b, DatumGetPointer(di), sizeof(lp_id));
             if (!nc) {
+                if (batch) {
+                    ScopedGeo point = geo_of(dc);
+                    if (point.type != 1 || point.p.n != 1)
+                        ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION), errmsg("expected a PointZM centroid")));
+                }
                 row.carrier = geo_copy_to(ctx, dc);
             }
             bool fresh = false;
@@ -166,6 +171,8 @@ static bool stage_load_and_validate(Relation stage_e, Relation stage_p, bytea *e
             if (!nc) {
                 row.carrier = geo_copy_to(ctx, dc);
             }
+            if (batch && !nc && geo_length(dc) < 2)
+                ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION), errmsg("expected a composition trajectory")));
             int64 found = lp_idmap_find(pairs, &row.id);
             if (found < 0) { invalid = true; ExecClearTuple(pslot); break; }
             MergePair *pair = lp_idmap_at(pairs, (size_t)found);
@@ -632,17 +639,13 @@ static ArrayType *merge_records(Relation stage_e, Relation stage_p, bool defer_i
                  (prows.v[i].mask.w[0] | prows.v[i].mask.w[1] | prows.v[i].mask.w[2] | prows.v[i].mask.w[3]) == 0)
             nnoop++;
     }
-    if (n > 0 && exclusive_buckets && (batch || np > 0)) {
+    if (!batch && n > 0 && exclusive_buckets && np > 0) {
         uint8_t b0_seen[256] = {0};
         for (size_t i = 0; i < n; i++)
-            if (batch || !erows.v[i].present || !prows.v[i].present)
+            if (!erows.v[i].present || !prows.v[i].present)
                 b0_seen[erows.v[i].id.b[0]] = 1;
         for (int b = 0; b < 256; b++) {
             if (!b0_seen[b]) continue;
-            if (batch) {
-                DirectFunctionCall2(pg_advisory_xact_lock_int4, Int32GetDatum(1279348804), Int32GetDatum(b));
-                continue;
-            }
             if (!DatumGetBool(DirectFunctionCall2(pg_try_advisory_xact_lock_int4,
                                                   Int32GetDatum(1279348804), Int32GetDatum(b)))) {
                 exclusive_buckets = false;
@@ -659,7 +662,6 @@ static ArrayType *merge_records(Relation stage_e, Relation stage_p, bool defer_i
      * entity_pkey runs first in Phase 2, so any rare concurrent collision aborts
      * before secondary index writes, rolls back cleanly, and falls through to
      * exact presence probing + enrichment with zero TOCTOU race. */
-    if (batch) PushActiveSnapshot(GetLatestSnapshot());
     bool try_optimistic = (!batch && n > 0 && exclusive_buckets && use_pres && np > 0);
     bool *phys_verified = (nnoop > 0) ? palloc0(n * sizeof(bool)) : NULL;
     if (nnoop > 0) {
@@ -740,7 +742,8 @@ static ArrayType *merge_records(Relation stage_e, Relation stage_p, bool defer_i
     /* Fail fast on known-row compatibility before inserting novel rows, then insert novel, then enrich concurrently landed. */
     INSTR_TIME_SET_CURRENT(t2);
     Snapshot snap = GetActiveSnapshot();
-    volatile uint64 updated_rows = merge_enrich_subset(ent_parent, false, e_idtype, neparts, eparts, epks, e_exist.v, e_exist.n, snap, NULL);
+    HTAB *touched_entities = batch ? touched_parts : NULL;
+    volatile uint64 updated_rows = merge_enrich_subset(ent_parent, false, e_idtype, neparts, eparts, epks, e_exist.v, e_exist.n, snap, touched_entities);
     updated_rows += merge_enrich_subset(path_parent, true, p_idtype, npparts, pparts, ppks, p_exist.v, p_exist.n, snap, touched_parts);
     INSTR_TIME_SET_CURRENT(t3);
 
@@ -820,7 +823,7 @@ static ArrayType *merge_records(Relation stage_e, Relation stage_p, bool defer_i
         } PG_END_TRY();
     }
     if (!optimistic_done) {
-        entity_rows = merge_insert_table(ent_parent, "entity", false, e_idtype, neparts, eparts, epks, erows.v, erows.n, &e_conc, NULL, exclusive_buckets, &ent_tm);
+        entity_rows = merge_insert_table(ent_parent, "entity", false, e_idtype, neparts, eparts, epks, erows.v, erows.n, &e_conc, touched_entities, exclusive_buckets, &ent_tm);
         INSTR_TIME_SET_CURRENT(t4);
         physicality_rows = merge_insert_table(path_parent, "physicality", true, p_idtype, npparts, pparts, ppks, prows.v, prows.n, &p_conc, touched_parts, exclusive_buckets, &phy_tm);
         INSTR_TIME_SET_CURRENT(t5);
@@ -855,7 +858,7 @@ static ArrayType *merge_records(Relation stage_e, Relation stage_p, bool defer_i
         Snapshot latest = RegisterSnapshot(GetLatestSnapshot());
         PG_TRY(); {
             if (e_conc.n > 0)
-                updated_rows += merge_enrich_subset(ent_parent, false, e_idtype, neparts, eparts, epks, e_conc.v, e_conc.n, latest, NULL);
+                updated_rows += merge_enrich_subset(ent_parent, false, e_idtype, neparts, eparts, epks, e_conc.v, e_conc.n, latest, touched_entities);
             if (p_conc.n > 0)
                 updated_rows += merge_enrich_subset(path_parent, true, p_idtype, npparts, pparts, ppks, p_conc.v, p_conc.n, latest, touched_parts);
         } PG_FINALLY(); {
@@ -893,7 +896,6 @@ static ArrayType *merge_records(Relation stage_e, Relation stage_p, bool defer_i
     MemoryContextDelete(merge_ctx);
 
     CommandCounterIncrement();
-    if (batch) PopActiveSnapshot();
     result->entities = (int64)entity_rows;
     result->paths = (int64)physicality_rows;
     result->updated = (int64)updated_rows;

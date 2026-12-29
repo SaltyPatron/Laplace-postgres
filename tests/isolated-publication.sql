@@ -33,6 +33,12 @@ BEGIN
     RAISE EXCEPTION 'malformed last observation accepted';
   EXCEPTION WHEN invalid_binary_representation THEN NULL;
   END;
+  BEGIN
+    PERFORM laplace_publish_batch(entities,paths,registrations,pg_temp.frame(blake3_send(key_id),blake3_send(wit),
+        blake3_send(lineage),int8send(0),int8send(2),float8send(1),int4send(7),float8send(0.6),float8send(1),int2send(1::smallint)));
+    RAISE EXCEPTION 'zero-game observation accepted';
+  EXCEPTION WHEN invalid_parameter_value THEN NULL;
+  END;
   IF EXISTS (SELECT FROM entity WHERE id=key_id) OR EXISTS (SELECT FROM attestation WHERE witness=wit) THEN
     RAISE EXCEPTION 'late error left a partial publication';
   END IF;
