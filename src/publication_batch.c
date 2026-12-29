@@ -76,7 +76,7 @@ static void lock_targets(bytea *const streams[4])
             }
         }
     }
-    for (int b = 0; b < lengthof(used); b++)
+    for (int b = 0; b < (int)lengthof(used); b++)
         if (used[b])
             DirectFunctionCall2(pg_advisory_xact_lock_int4, Int32GetDatum(1279348804), Int32GetDatum(b));
 }
@@ -129,7 +129,7 @@ Datum laplace_publish_batch(PG_FUNCTION_ARGS)
                         errmsg("laplace_publish_batch requires READ COMMITTED for post-lock visibility")));
     LpBatchResult result = {0};
     bytea *streams[4];
-    for (int i = 0; i < lengthof(streams); i++) streams[i] = PG_GETARG_BYTEA_PP(i);
+    for (int i = 0; i < (int)lengthof(streams); i++) streams[i] = PG_GETARG_BYTEA_PP(i);
     lock_targets(streams);
     PushActiveSnapshot(GetLatestSnapshot());
     lp_batch_merge(streams[0], streams[1], &result);

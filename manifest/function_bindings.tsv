@@ -121,6 +121,7 @@ laplace_knn4d	false
 laplace_label_array	false
 laplace_label_text	false
 laplace_labels	false
+laplace_leader_handles	false
 laplace_leaderboard	false
 laplace_lexical_holders	false
 laplace_lexical_resolve	false

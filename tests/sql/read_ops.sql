@@ -633,6 +633,26 @@ BEGIN
       RETURNING claim
     )
     SELECT array_agg(claim) INTO tied FROM inserted;
+    IF ARRAY(SELECT claim_id FROM laplace_leaderboard(ARRAY[w_hyp],c_mask::mask256,NULL,games,11,9,true)
+             WITH ORDINALITY page WHERE predicate_id=w_hyp AND subject_id=band_source
+             AND object_id IS NOT NULL AND octet_length(mask256_send(mask))=32 ORDER BY page.ordinality)
+       IS DISTINCT FROM ARRAY(
+         SELECT c.claim FROM consensus c WHERE c.claim=ANY(tied)
+         ORDER BY c.matches DESC,laplace_confidence(c.rating,c.deviation,2::float8) DESC,c.claim
+         LIMIT 11 OFFSET 9) THEN
+      RAISE EXCEPTION 'binary leaderboard lost a boundary tie, carrier or endpoint';
+    END IF;
+    IF ARRAY(SELECT claim_id FROM laplace_leaderboard(ARRAY[w_hyp],NULL,NULL,games,5,3,false)
+             WITH ORDINALITY page ORDER BY page.ordinality)
+       IS DISTINCT FROM ARRAY(
+         SELECT c.claim FROM consensus c WHERE c.claim=ANY(tied)
+         ORDER BY laplace_confidence(c.rating,c.deviation,2::float8) DESC,c.matches DESC,c.claim
+         LIMIT 5 OFFSET 3)
+       OR EXISTS (SELECT FROM laplace_leaderboard('{}'::blake3[],NULL,NULL,games,1,0,false))
+       OR EXISTS (SELECT FROM laplace_leaderboard(NULL::blake3[],laplace_mask256_slot('math_domain','computability'),
+                                                 NULL,games,1,0,false)) THEN
+      RAISE EXCEPTION 'binary predicate, mask or confidence ordering failed';
+    END IF;
     IF ARRAY(SELECT id FROM laplace_leaderboard(ARRAY[2],4,2,games,160,NULL,NULL,true)
                WITH ORDINALITY page WHERE band=2 ORDER BY page.ordinality)
        IS DISTINCT FROM ARRAY(

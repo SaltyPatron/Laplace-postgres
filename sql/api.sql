@@ -680,6 +680,16 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_response_field(
     AS 'MODULE_PATHNAME', 'laplace_response_field';
 
 CREATE OR REPLACE FUNCTION @extschema@.laplace_leaderboard(
+    predicates @extschema@.blake3[], required_bits @extschema@.mask256, target_tier smallint,
+    min_matches bigint, lim integer, off integer, sort_by_matches boolean,
+    OUT claim_id @extschema@.blake3, OUT predicate_id @extschema@.blake3,
+    OUT subject_id @extschema@.blake3, OUT object_id @extschema@.blake3,
+    OUT rating double precision, OUT deviation double precision, OUT volatility double precision,
+    OUT matches bigint, OUT confidence double precision, OUT tier smallint, OUT mask @extschema@.mask256)
+    RETURNS SETOF record LANGUAGE c STABLE ROWS 50 PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_leader_handles';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_leaderboard(
     bands integer[] DEFAULT NULL,
     lim integer DEFAULT 50,
     off integer DEFAULT 0,
