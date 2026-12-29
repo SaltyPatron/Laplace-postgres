@@ -135,6 +135,13 @@ typedef lp_vec(lp_id) RosterIdVec;
 typedef lp_vec(int) RosterIntVec;
 
 typedef lp_vec(RosterPlayer) RosterPlayerVec;
+void roster_match_keys(Oid function, const RosterConsts *rc, const lp_id *sids,
+                       int nsids, const lp_id *fnode, lp_idmap *by_name,
+                       RosterPlayerVec *roster, const char *search, int search_len,
+                       MemoryContext work_ctx);
+bool roster_unfiltered(Oid function, const RosterConsts *rc, lp_idmap *by_name, RosterPlayerVec *roster);
+size_t roster_size(bool cached, const RosterPlayerVec *roster);
+const RosterPlayer *roster_at(bool cached, const RosterPlayerVec *roster, size_t index);
 typedef struct {
     lp_id signature;
     size_t count;
@@ -209,7 +216,10 @@ typedef struct {
     lp_id fnode;
     char digits[32];
     const char *title;
+    lp_id digits_id, title_id;
 } PageFideLink;
+void roster_page_links(const RosterConsts *rc, const lp_id *shown, size_t nshown,
+                       lp_idmap *name_labels, MemoryContext work_ctx, PageFideLink *page_fide);
 
 typedef struct { int src; lp_id fnode; } PageFideCand;
 

@@ -1,6 +1,8 @@
 #include "chess_roster_internal.h"
 #include "access/table.h"
 #include "access/gin.h"
+#include "utils/hsearch.h"
+#include "read_ops_names.h"
 
 typedef struct {
     RosterPlayer player;
@@ -11,6 +13,7 @@ typedef struct {
 static MemoryContext g_roster_cache_ctx = NULL;
 static RosterKey g_roster_key;
 static CachedRosterItem *g_roster_items = NULL;
+static HTAB *g_roster_by_name = NULL;
 static size_t g_roster_nitems = 0;
 static bool g_roster_valid = false;
 static bool g_roster_labels_valid = false;
@@ -67,6 +70,7 @@ static void ensure_trunk_roster_cached(const RosterConsts *rc, Oid function)
         MemoryContextDelete(g_roster_cache_ctx);
         g_roster_cache_ctx = NULL;
     }
+    g_roster_by_name = NULL;
     g_roster_items = NULL;
     g_roster_nitems = 0;
     g_roster_valid = false;
@@ -174,6 +178,138 @@ static void ensure_roster_labels(MemoryContext work_ctx)
     g_roster_labels_valid = true;
 }
 
+static void merge_player(lp_idmap *by_name, RosterPlayerVec *roster, const RosterPlayer *item)
+{
+    bool fresh;
+    int *index=lp_idmap_get(by_name,&item->name,&fresh);
+    if (fresh) {
+        if (roster->n>=INT_MAX) elog(ERROR,"Too many players to enumerate");
+        *index=(int)roster->n;
+        lp_push(roster,*item);
+    } else {
+        RosterPlayer *old=roster->v+*index;
+        old->games=Max(old->games,item->games);
+        old->has_fide|=item->has_fide;
+    }
+}
+
+/* Input names and online handles are client identities. A supplied FIDE
+ * node must decode to the expected tuple before its links participate. */
+void roster_match_keys(Oid function, const RosterConsts *rc, const lp_id *sids,
+                              int nsids, const lp_id *fnode, lp_idmap *by_name,
+                              RosterPlayerVec *roster, const char *search, int search_len,
+                              MemoryContext work_ctx)
+{
+    const lp_mask claim_bits = lp_pg_kind_mask(LP_KIND_CLAIM);
+    RosterIdVec values={0},cand_fnodes={0};
+    lp_idmap *val_once=lp_idmap_new(), *cand_seen=lp_idmap_new();
+    for (int i=0;i<nsids;i++) {
+        bool fresh;
+        lp_idmap_put(val_once,sids+i,&fresh);
+        if (fresh) lp_push(&values,sids[i]);
+    }
+    SuperstringCollect sc = {val_once,&values};
+    lp_pg_holders_direct(sids,nsids,NULL,0,false,-1,-1,2,0,0,superstring_holder_hit,&sc);
+    if (fnode) {
+        lp_idmap_put(cand_seen,fnode,NULL);
+        lp_push(&cand_fnodes,*fnode);
+    }
+    if (rc->has_fide_lex) {
+        const lp_id rels[3] = { rc->fide_name, rc->chesscom_user, rc->lichess_user };
+        int base_n = (int)values.n;
+        /* One endpoint union. The arity-three reader verifies the
+         * logical middle against the entire relation set. */
+        FideReverseCollect frc = { values.v, base_n, cand_seen, &cand_fnodes };
+        lp_pg_claims_each_direct(values.v, base_n, -1, claim_bits,
+                                 NULL, 0, 2, rels, lengthof(rels), 3, NULL, 0,
+                                 fide_reverse_hit, &frc);
+    }
+    lp_idmap_free(cand_seen);
+
+    lp_idmap *valid_fn = lp_idmap_sized(sizeof(lp_id));
+    if (cand_fnodes.n > 0 && rc->has_fide_lex) {
+        VerifyFnodeCtx vfc = { rc->fide, valid_fn };
+        lp_pg_lookup_paths(cand_fnodes.v, cand_fnodes.n, false, verify_fnode_visit, &vfc);
+        size_t n_valid = lp_idmap_count(valid_fn);
+        if (n_valid > 0) {
+            const lp_id *fn_keys = lp_idmap_keys(valid_fn);
+            for (size_t i = 0; i < n_valid; i++) {
+                bool fr = false;
+                lp_idmap_put(val_once, &fn_keys[i], &fr);
+                if (fr) lp_push(&values, fn_keys[i]);
+            }
+            FnodeExpandCtx fec = { rc, fn_keys, (int)n_valid, val_once, &values, by_name, roster };
+            lp_pg_claims_each_direct(fn_keys, (int)n_valid, -1, claim_bits,
+                                     NULL, 0, 1, NULL, 0, 3, NULL, 0,
+                                     fnode_expand_hit, &fec);
+        }
+    }
+    lp_vec_free(&cand_fnodes);
+
+    ensure_trunk_roster_cached(rc,function);
+    if (g_roster_nitems && !search) {
+        /* The index is owned by the same snapshot-keyed cache as the
+         * records. The lexical handle set supplies every lookup key. */
+        if (!g_roster_by_name) {
+            HASHCTL ctl={.keysize=sizeof(lp_id),.entrysize=sizeof(RosterPlayer),.hcxt=g_roster_cache_ctx};
+            HTAB *map=hash_create("Laplace player identities",g_roster_nitems,&ctl,HASH_CONTEXT|HASH_ELEM|HASH_BLOBS);
+            PG_TRY(); {
+                for (size_t i=0;i<g_roster_nitems;i++) {
+                    CHECK_FOR_INTERRUPTS();
+                    const RosterPlayer *p=&g_roster_items[i].player;
+                    *(RosterPlayer *)hash_search(map,&p->name,HASH_ENTER,NULL)=*p;
+                }
+                g_roster_by_name=map;
+            } PG_CATCH(); {
+                hash_destroy(map);
+                PG_RE_THROW();
+            } PG_END_TRY();
+        }
+        for (size_t i=0;i<lp_idmap_count(val_once);i++) {
+            RosterPlayer *p=hash_search(g_roster_by_name,lp_idmap_key(val_once,i),HASH_FIND,NULL);
+            if (p) merge_player(by_name,roster,p);
+        }
+    } else if (g_roster_nitems) {
+        ensure_roster_labels(work_ctx);
+        for (size_t i=0;i<g_roster_nitems;i++) {
+            const CachedRosterItem *ci=&g_roster_items[i];
+            if (lp_idmap_find(val_once,&ci->player.name)>=0 ||
+                roster_ci_contains(ci->label,ci->label_len,search,search_len))
+                merge_player(by_name,roster,&ci->player);
+        }
+    }
+    lp_idmap_free(valid_fn);
+    lp_vec_free(&values);
+    lp_idmap_free(val_once);
+}
+
+bool roster_unfiltered(Oid function, const RosterConsts *rc, lp_idmap *by_name, RosterPlayerVec *roster)
+{
+    const lp_mask claim_bits=lp_pg_kind_mask(LP_KIND_CLAIM);
+    ensure_trunk_roster_cached(rc,function);
+    bool cached_page = g_roster_nitems != 0;
+
+    /* Also include FIDE registered players when no played PGN trunks exist yet */
+    if (!cached_page && roster->n == 0 && rc->has_fide_lex) {
+        elog(DEBUG1, "Laplace roster: no played records, resolving registered names");
+        UnfilteredFideCtx ufc = { rc, by_name, roster };
+        lp_pg_claims_each_direct(&rc->fide_name, 1, -1, claim_bits,
+                                 NULL, 0, 0, NULL, 0, 3, NULL, 0,
+                                 unfiltered_fide_hit, &ufc);
+    }
+    return cached_page;
+}
+
+size_t roster_size(bool cached, const RosterPlayerVec *roster)
+{
+    return cached?g_roster_nitems:roster->n;
+}
+
+const RosterPlayer *roster_at(bool cached, const RosterPlayerVec *roster, size_t index)
+{
+    return cached?&g_roster_items[index].player:roster->v+index;
+}
+
 PG_FUNCTION_INFO_V1(laplace_chess_players);
 Datum laplace_chess_players(PG_FUNCTION_ARGS)
 {
@@ -198,7 +334,6 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
                        errmsg("laplace_chess_players requires complete postings (gin_fuzzy_search_limit=0)")));
     RosterConsts rc;
     roster_consts_init(&rc);
-    const lp_mask claim_bits = UINT64_C(1) << LP_KIND_CLAIM;
 
     MemoryContext caller_ctx = CurrentMemoryContext;
     MemoryContext work_ctx = AllocSetContextCreate(caller_ctx, "laplace_chess_players", ALLOCSET_DEFAULT_SIZES);
@@ -220,245 +355,47 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
                 MemoryContextSwitchTo(caller_ctx);
                 result_text = cstring_to_text_with_len(err.data, err.len);
             } else {
-                RosterIdVec values = { 0 };
-                lp_idmap *val_once = lp_idmap_new();
-                lp_id sids[4];
-                int nsids = 0;
-                sids[nsids++] = sid;
-                lp_idmap_put(val_once, &sid, NULL);
-                lp_push(&values, sid);
-                /* Original plus three distinct legacy spelling probes. */
-                {
-                    char *vbuf=palloc((Size)search_len+1);
-                    lp_id vid;
-                    if (roster_ascii_lower(search, (size_t)search_len, vbuf) &&
-                        lp_text_id(lp_pg_text_context(), vbuf, (size_t)search_len, &vid)) {
-                        bool fr = false;
-                        lp_idmap_put(val_once, &vid, &fr);
-                        if (fr) { sids[nsids++] = vid; lp_push(&values, vid); }
-                    }
-                    if (roster_ascii_title(search, (size_t)search_len, vbuf) &&
-                        lp_text_id(lp_pg_text_context(), vbuf, (size_t)search_len, &vid)) {
-                        bool fr = false;
-                        lp_idmap_put(val_once, &vid, &fr);
-                        if (fr) { sids[nsids++] = vid; lp_push(&values, vid); }
-                    }
-                    if (roster_ascii_upper(search, (size_t)search_len, vbuf) &&
-                        lp_text_id(lp_pg_text_context(), vbuf, (size_t)search_len, &vid)) {
-                        bool fr = false;
-                        lp_idmap_put(val_once, &vid, &fr);
-                        if (fr) { sids[nsids++] = vid; lp_push(&values, vid); }
-                    }
-                    pfree(vbuf);
+                lp_id sids[4] = {sid};
+                int nsids = 1;
+                char *vbuf=palloc((Size)search_len+1);
+                for (int i=0;i<3;i++) {
+                    bool changed=i==0 ? roster_ascii_lower(search,search_len,vbuf) :
+                                 i==1 ? roster_ascii_title(search,search_len,vbuf) :
+                                        roster_ascii_upper(search,search_len,vbuf);
+                    if (changed && lp_text_id(lp_pg_text_context(),vbuf,search_len,&sids[nsids])) nsids++;
                 }
-
-                SuperstringCollect sc = { val_once, &values };
-                lp_pg_holders_direct(sids, nsids, NULL, 0, true, -1, -1, 2, 0, 0, superstring_holder_hit, &sc);
-
-                RosterIdVec cand_fnodes = { 0 };
-                lp_idmap *cand_seen = lp_idmap_new();
-                unsigned fide_q = 0;
-                if (rc.has_fide_lex && roster_parse_uint(search, search_len, &fide_q) && fide_q > 0) {
-                    lp_id fk[2] = { rc.fide, sid }, fnode;
-                    lp_id_compose(fk, 2, &fnode);
-                    bool fr = false;
-                    lp_idmap_put(val_once, &fnode, &fr);
-                    if (fr) lp_push(&values, fnode);
-                    lp_idmap_put(cand_seen, &fnode, &fr);
-                    if (fr) lp_push(&cand_fnodes, fnode);
+                pfree(vbuf);
+                lp_id fnode,*node=NULL;
+                unsigned number=0;
+                if (rc.has_fide_lex && roster_parse_uint(search,search_len,&number) && number) {
+                    lp_id parts[]={rc.fide,sid};
+                    lp_id_compose(parts,lengthof(parts),&fnode);
+                    node=&fnode;
                 }
-
-                if (rc.has_fide_lex) {
-                    const lp_id rels[3] = { rc.fide_name, rc.chesscom_user, rc.lichess_user };
-                    int base_n = (int)values.n;
-                    /* One endpoint union. The arity-three reader verifies the
-                     * logical middle against the entire relation set. */
-                    FideReverseCollect frc = { values.v, base_n, cand_seen, &cand_fnodes };
-                    lp_pg_claims_each_direct(values.v, base_n, -1, claim_bits,
-                                             NULL, 0, 2, rels, lengthof(rels), 3, NULL, 0,
-                                             fide_reverse_hit, &frc);
-                }
-                lp_idmap_free(cand_seen);
-
-                lp_idmap *valid_fn = lp_idmap_sized(sizeof(lp_id));
-                if (cand_fnodes.n > 0 && rc.has_fide_lex) {
-                    VerifyFnodeCtx vfc = { rc.fide, valid_fn };
-                    lp_pg_lookup_paths(cand_fnodes.v, cand_fnodes.n, false, verify_fnode_visit, &vfc);
-                    size_t n_valid = lp_idmap_count(valid_fn);
-                    if (n_valid > 0) {
-                        const lp_id *fn_keys = lp_idmap_keys(valid_fn);
-                        for (size_t i = 0; i < n_valid; i++) {
-                            bool fr = false;
-                            lp_idmap_put(val_once, &fn_keys[i], &fr);
-                            if (fr) lp_push(&values, fn_keys[i]);
-                        }
-                        FnodeExpandCtx fec = { &rc, fn_keys, (int)n_valid, val_once, &values, by_name, &roster };
-                        lp_pg_claims_each_direct(fn_keys, (int)n_valid, -1, claim_bits,
-                                                 NULL, 0, 1, NULL, 0, 3, NULL, 0,
-                                                 fnode_expand_hit, &fec);
-                    }
-                }
-                lp_vec_free(&cand_fnodes);
-
-                ensure_trunk_roster_cached(&rc,fcinfo->flinfo->fn_oid);
-                if (g_roster_nitems > 0) {
-                    /* Match both FIDE-expanded handles (val_once) and case-insensitive substrings directly against cached trunk roster */
-                    ensure_roster_labels(work_ctx);
-                    for (size_t i = 0; i < g_roster_nitems; i++) {
-                        const CachedRosterItem *ci = &g_roster_items[i];
-                        bool matched = (lp_idmap_find(val_once, &ci->player.name) >= 0) ||
-                                       roster_ci_contains(ci->label, ci->label_len, search, search_len);
-                        if (!matched) continue;
-                        bool nf = false;
-                        size_t slot = lp_idmap_put(by_name, &ci->player.name, &nf);
-                        if (nf) {
-                            *(int *)lp_idmap_at(by_name, slot) = (int)roster.n;
-                            lp_push(&roster, ci->player);
-                        } else {
-                            RosterPlayer *ex = &roster.v[*(int *)lp_idmap_at(by_name, slot)];
-                            if (ci->player.games > ex->games) ex->games = ci->player.games;
-                            ex->has_fide |= ci->player.has_fide;
-                        }
-                    }
-                }
-                lp_idmap_free(valid_fn);
-                lp_vec_free(&values);
-                lp_idmap_free(val_once);
+                roster_match_keys(fcinfo->flinfo->fn_oid,&rc,sids,nsids,node,by_name,&roster,search,search_len,work_ctx);
             }
         } else {
-            ensure_trunk_roster_cached(&rc,fcinfo->flinfo->fn_oid);
-            cached_page = g_roster_nitems != 0;
-
-            /* Also include FIDE registered players when no played PGN trunks exist yet */
-            if (!cached_page && roster.n == 0 && rc.has_fide_lex) {
-                elog(DEBUG1, "Laplace roster: no played records, resolving registered names");
-                UnfilteredFideCtx ufc = { &rc, by_name, &roster };
-                lp_pg_claims_each_direct(&rc.fide_name, 1, -1, claim_bits,
-                                         NULL, 0, 0, NULL, 0, 3, NULL, 0,
-                                         unfiltered_fide_hit, &ufc);
-            }
+            cached_page=roster_unfiltered(fcinfo->flinfo->fn_oid,&rc,by_name,&roster);
         }
 
         if (!result_text) {
             if (roster.n > 1)
                 lp_sort(roster.v, roster.n, sizeof(RosterPlayer), cmp_roster_player);
 
-            size_t total = cached_page ? g_roster_nitems : roster.n;
+            size_t total = roster_size(cached_page,&roster);
             size_t from = Min((size_t)off, total);
             size_t to = Min(from + (size_t)lim, total);
             size_t nshown = to - from;
 
             lp_vec(lp_id) shown = { 0 };
-            for (size_t i = from; i < to; i++) lp_push(&shown, cached_page ? g_roster_items[i].player.name : roster.v[i].name);
+            for (size_t i = from; i < to; i++) lp_push(&shown, roster_at(cached_page,&roster,i)->name);
 
             lp_idmap *name_labels = lp_idmap_sized(sizeof(PgLabelEntry));
             if (nshown > 0)
                 lp_pg_realize_text_map(shown.v, nshown, PG_INT32_MAX, work_ctx, name_labels);
 
             PageFideLink *page_fide = (PageFideLink *)palloc0(sizeof(PageFideLink) * (nshown ? nshown : 1));
-            if (nshown > 0 && rc.has_fide_lex) {
-                PageFideCandVec cand_hits = { 0 };
-                lp_idmap *cand_seen = lp_idmap_new();
-                const lp_id rels[3] = { rc.fide_name, rc.chesscom_user, rc.lichess_user };
-                RosterIdVec online_names = { 0 };
-                RosterIntVec online_src = { 0 };
-                for (size_t i = 0; i < nshown; i++) {
-                    lp_push(&online_names, shown.v[i]);
-                    lp_push(&online_src, (int)i);
-                    const PgLabelEntry *lbl = (const PgLabelEntry *)lp_idmap_lookup(name_labels, &shown.v[i]);
-                    if (lbl && lbl->text && lbl->len > 0) {
-                        char *low=palloc((Size)lbl->len+1);
-                        lp_id low_id;
-                        if (roster_ascii_lower(lbl->text, (size_t)lbl->len, low) &&
-                            lp_text_id(lp_pg_text_context(), low, (size_t)lbl->len, &low_id) &&
-                            !lp_id_eq(&low_id, &shown.v[i])) {
-                            lp_push(&online_names, low_id);
-                            lp_push(&online_src, (int)i);
-                        }
-                        pfree(low);
-                    }
-                }
-                for (int r = 0; r < 3; r++) {
-                    const lp_id *qnames = (r == 0) ? shown.v : online_names.v;
-                    const int *qmap = (r == 0) ? NULL : online_src.v;
-                    int qn = (r == 0) ? (int)nshown : (int)online_names.n;
-                    PageFideCandCtx pfcc = { qnames, qmap, qn, rels[r], &cand_hits, cand_seen };
-                    lp_pg_claims_each_direct(qnames, qn, -1, claim_bits,
-                                             NULL, 0, 2, &rels[r], 1, 3, NULL, 0,
-                                             page_fide_cand_hit, &pfcc);
-                }
-                lp_vec_free(&online_names);
-                lp_vec_free(&online_src);
-                if (lp_idmap_count(cand_seen) > 0) {
-                    lp_idmap *valid_fn = lp_idmap_sized(sizeof(lp_id));
-                    VerifyFnodeCtx vfc = { rc.fide, valid_fn };
-                    lp_pg_lookup_paths(lp_idmap_keys(cand_seen), lp_idmap_count(cand_seen), false, verify_fnode_visit, &vfc);
-
-                    if (lp_idmap_count(valid_fn) > 0) {
-                        lp_idmap *digit_req = lp_idmap_new();
-                        for (size_t i = 0; i < lp_idmap_count(valid_fn); i++)
-                            lp_idmap_put(digit_req, (const lp_id *)lp_idmap_at(valid_fn, i), NULL);
-                        lp_idmap *digit_lbls = lp_idmap_sized(sizeof(PgLabelEntry));
-                        lp_pg_realize_text_map(lp_idmap_keys(digit_req), lp_idmap_count(digit_req), PG_INT32_MAX, work_ctx, digit_lbls);
-                        lp_idmap_free(digit_req);
-
-                        uint8_t *state = (uint8_t *)palloc0(nshown);
-                        for (size_t i = 0; i < cand_hits.n; i++) {
-                            int s = cand_hits.v[i].src;
-                            if (state[s] == 2) continue;
-                            const lp_id *did = (const lp_id *)lp_idmap_lookup(valid_fn, &cand_hits.v[i].fnode);
-                            if (!did) continue;
-                            const PgLabelEntry *dl = (const PgLabelEntry *)lp_idmap_lookup(digit_lbls, did);
-                            unsigned num = 0;
-                            if (dl && dl->text && roster_parse_uint(dl->text, dl->len, &num) && num > 0) {
-                                if (state[s] == 0) {
-                                    state[s] = 1;
-                                    page_fide[s].has_fide = 1;
-                                    page_fide[s].fnode = cand_hits.v[i].fnode;
-                                    int cp_len = dl->len < 31 ? dl->len : 31;
-                                    memcpy(page_fide[s].digits, dl->text, (size_t)cp_len);
-                                    page_fide[s].digits[cp_len] = '\0';
-                                } else if (!lp_id_eq(&page_fide[s].fnode, &cand_hits.v[i].fnode)) {
-                                    state[s] = 2;
-                                    page_fide[s].has_fide = 0;
-                                    page_fide[s].digits[0] = '\0';
-                                }
-                            }
-                        }
-                        lp_idmap_free(digit_lbls);
-
-                        lp_vec(lp_id) u_fnodes = { 0 };
-                        lp_idmap *u_map = lp_idmap_sized(sizeof(int));
-                        for (size_t i = 0; i < nshown; i++) {
-                            if (!page_fide[i].has_fide) continue;
-                            bool fr = false;
-                            size_t at = lp_idmap_put(u_map, &page_fide[i].fnode, &fr);
-                            if (fr) {
-                                *(int *)lp_idmap_at(u_map, at) = (int)u_fnodes.n;
-                                lp_push(&u_fnodes, page_fide[i].fnode);
-                            }
-                        }
-                        if (u_fnodes.n > 0) {
-                            BestTitleEntry *best = (BestTitleEntry *)palloc0(sizeof(BestTitleEntry) * u_fnodes.n);
-                            PageTitleCtx ptc = { &rc, u_fnodes.v, (int)u_fnodes.n, best };
-                            lp_pg_claims_each_direct(u_fnodes.v, (int)u_fnodes.n, -1, claim_bits,
-                                                     NULL, 0, 1, NULL, 0, 2, NULL, 0,
-                                                     page_title_hit, &ptc);
-                            for (size_t i = 0; i < nshown; i++) {
-                                if (!page_fide[i].has_fide) continue;
-                                const int *ui = (const int *)lp_idmap_lookup(u_map, &page_fide[i].fnode);
-                                if (ui && best[*ui].has)
-                                    page_fide[i].title = ROSTER_FIDE_TITLES[best[*ui].rank];
-                            }
-                        }
-                        lp_idmap_free(u_map);
-                        lp_vec_free(&u_fnodes);
-                    }
-                    lp_idmap_free(valid_fn);
-                }
-                lp_idmap_free(cand_seen);
-                lp_vec_free(&cand_hits);
-            }
+            roster_page_links(&rc,shown.v,nshown,name_labels,work_ctx,page_fide);
 
             StringInfoData out;
             initStringInfo(&out);
@@ -466,7 +403,7 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
             roster_json_cstr(&out, search, search_len);
             appendStringInfo(&out, ",\"offset\":%d,\"total\":%zu,\"players\":[", off, total);
             for (size_t i = 0; i < nshown; i++) {
-                const RosterPlayer *pe = cached_page ? &g_roster_items[from + i].player : &roster.v[from + i];
+                const RosterPlayer *pe = roster_at(cached_page,&roster,from+i);
                 const PageFideLink *fl = &page_fide[i];
                 const PgLabelEntry *nl = (const PgLabelEntry *)lp_idmap_lookup(name_labels, &pe->name);
                 appendStringInfo(&out, "%s{\"name\":", i > 0 ? "," : "");

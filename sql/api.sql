@@ -1043,6 +1043,18 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_leaderboard(
     LANGUAGE c STABLE ROWS 50 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_leaderboard';
 
+-- A NULL set requests the played roster. A non-NULL set supplies exact
+-- token and name handles. Registration links are returned only if unique.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_chess_players(
+    tiers smallint[], mask_bits integer[], names @extschema@.blake3[],
+    lim integer, off integer, cap integer, fide_node @extschema@.blake3,
+    required @extschema@.mask256, hilbert_lo bigint, hilbert_hi bigint,
+    OUT name_id @extschema@.blake3, OUT games bigint, OUT registered boolean,
+    OUT fide_id @extschema@.blake3, OUT digits_id @extschema@.blake3, OUT title_id @extschema@.blake3,
+    OUT total_count bigint, OUT truncated boolean)
+    RETURNS SETOF record LANGUAGE c STABLE ROWS 25 PARALLEL RESTRICTED
+    AS 'MODULE_PATHNAME', 'laplace_chess_player_handles';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_chess_players(
     search text DEFAULT '',
     lim integer DEFAULT 25,

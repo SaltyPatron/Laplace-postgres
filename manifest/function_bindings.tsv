@@ -42,6 +42,7 @@ laplace_chess_at	false
 laplace_chess_fingerprint	false
 laplace_chess_next	false
 laplace_chess_player	false
+laplace_chess_player_handles	false
 laplace_chess_records_ewkb	false
 laplace_claim_predicate	false
 laplace_claim_preview	false
