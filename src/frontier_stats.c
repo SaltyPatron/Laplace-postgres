@@ -23,6 +23,9 @@ typedef struct {
     Oid relation, role;
     TransactionId xmin;
     FullTransactionId xmax;
+    TransactionId *running;
+    uint32 top_count;
+    int32 sub_count;
     uint64 binding;
     const lp_id *excluded;
     int nexcluded;
@@ -32,17 +35,16 @@ typedef struct {
 static FrontierStats stats;
 static uint64 generation;
 
-/* With empty in-progress lists and no local XID, visibility is the set
- * of committed transactions preceding xmax. Use its epoch as well, since
- * this backend can survive an XID wrap. The active snapshot protects its
- * lower bound while we read nextXid. A copied executor snapshot need not
- * retain the backend's GetSnapshotData reuse counter. Writers, recovery,
- * SSI and parallel scans must perform their own complete reads. */
+/* Compare the complete MVCC exclusion lists, including subtransactions.
+ * A long-running ingest can span several identical reader snapshots. Its
+ * eventual commit can change visibility without advancing either bound.
+ * Preserve array order: a different order costs a miss, never a false hit.
+ * Local writers, recovery, overflow, SSI and parallelism bypass reuse. */
 static bool current_stats(Oid rel)
 {
     Snapshot s=GetActiveSnapshot();
     if (!s || s->snapshot_type!=SNAPSHOT_MVCC || s->takenDuringRecovery ||
-        s->xcnt || s->subxcnt || s->suboverflowed || !TransactionIdIsNormal(s->xmax) ||
+        s->subxcnt<0 || s->suboverflowed || !TransactionIdIsNormal(s->xmax) ||
         TransactionIdIsValid(GetTopTransactionIdIfAny()) || IsolationIsSerializable() ||
         IsInParallelMode() || IsParallelWorker() || GinFuzzySearchLimit) return false;
     FullTransactionId xmax=FullTransactionIdFromAllowableAt(ReadNextFullTransactionId(),s->xmax);
@@ -50,13 +52,25 @@ static bool current_stats(Oid rel)
          s->xmin,U64FromFullTransactionId(xmax),s->snapXactCompletionCount);
     Oid role=GetUserId();
     uint64 binding=lp_pg_binding_generation();
+    Size top=(Size)s->xcnt*sizeof(TransactionId), sub=(Size)s->subxcnt*sizeof(TransactionId);
+    if (top+sub>Min((Size)work_mem*1024,MaxAllocSize)) return false;
     if (stats.values && stats.relation==rel && stats.role==role && stats.binding==binding &&
         stats.xmin==s->xmin && FullTransactionIdEquals(stats.xmax,xmax) &&
+        stats.top_count==s->xcnt && stats.sub_count==s->subxcnt &&
+        (!top || !memcmp(stats.running,s->xip,top)) &&
+        (!sub || !memcmp(stats.running+s->xcnt,s->subxip,sub)) &&
         MemoryContextMemAllocated(stats.memory,true)<=(Size)work_mem*1024) return true;
     if (stats.memory) MemoryContextDelete(stats.memory);
     generation++;
     stats=(FrontierStats){.relation=rel,.role=role,.binding=binding,.xmin=s->xmin,.xmax=xmax};
     stats.memory=AllocSetContextCreate(TopMemoryContext,"Laplace frontier statistics",ALLOCSET_SMALL_SIZES);
+    stats.top_count=s->xcnt;
+    stats.sub_count=s->subxcnt;
+    if (top+sub) {
+        stats.running=MemoryContextAlloc(stats.memory,top+sub);
+        if (top) memcpy(stats.running,s->xip,top);
+        if (sub) memcpy(stats.running+s->xcnt,s->subxip,sub);
+    }
     HASHCTL ctl={.keysize=sizeof(StatKey),.entrysize=sizeof(Stat),.hcxt=stats.memory};
     stats.values=hash_create("Laplace measured postings",1,&ctl,HASH_ELEM|HASH_CONTEXT|HASH_BLOBS);
     return true;
