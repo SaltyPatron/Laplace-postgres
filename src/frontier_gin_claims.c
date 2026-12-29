@@ -801,33 +801,6 @@ void lp_pg_scan_claims_by_mask(lp_mask256 required, lp_pg_path_visit visit, void
     PG_END_TRY();
 }
 
-int64 lp_pg_gin_part_rows(Relation table, Oid relid, Oid pk_oid, int64 pending, Snapshot snap)
-{
-    float4 reltuples = -1.0f;
-    HeapTuple ctup = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
-    if (HeapTupleIsValid(ctup)) {
-        reltuples = ((Form_pg_class)GETSTRUCT(ctup))->reltuples;
-        ReleaseSysCache(ctup);
-    }
-    BlockNumber nblocks = RelationGetNumberOfBlocks(table);
-    if ((reltuples <= 0.0f || (reltuples <= 200.0f && nblocks <= 16)) && nblocks <= 256 && OidIsValid(pk_oid)) {
-        Relation pk_idx = index_open(pk_oid, AccessShareLock);
-        IndexScanDesc pk_scan = index_beginscan(table, pk_idx, snap, NULL, 0, 0);
-        int64 count = 0;
-        ItemPointer tid;
-        index_rescan(pk_scan, NULL, 0, NULL, 0);
-        while ((tid = index_getnext_tid(pk_scan, ForwardScanDirection)) != NULL && ItemPointerIsValid(tid)) {
-            CHECK_FOR_INTERRUPTS();
-            count++;
-        }
-        index_endscan(pk_scan);
-        index_close(pk_idx, NoLock);
-        return count;
-    }
-    if (reltuples > 0.0f) return (int64)llround((double)reltuples) + pending;
-    return Max(pending, (int64)nblocks * 32);
-}
-
 /* Unordered candidates share the sequence reader's exact posting
  * counts. They need neither span pairs nor attestation lookups. */
 static void posting_stats(const lp_id *ids, int count, PgSalience *out, bool normalize, bool peers)

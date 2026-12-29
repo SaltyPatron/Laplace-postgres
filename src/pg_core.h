@@ -108,6 +108,8 @@ lp_pg_path_ends lp_pg_path_endpoints(bytea *ewkb);
 
 /* Bind the installed extension, never the caller's search_path. PostgreSQL
  * catalog invalidation refreshes names after schema/extension changes. */
+int64 lp_pg_posting_population(void);
+void lp_pg_posting_delta(int64 delta);
 Oid lp_pg_schema(void);
 Oid lp_pg_relation(const char *name);
 uint64 lp_pg_binding_generation(void);

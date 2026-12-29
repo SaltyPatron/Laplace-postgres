@@ -538,3 +538,41 @@ BEGIN
     COMMIT;
   END LOOP;
 END $$;
+
+-- Extension bookkeeping for exact self-information. Only the first upgrade
+-- counts existing paths. Hold the write barrier from that snapshot through
+-- trigger installation so concurrent publication cannot escape accounting.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_track_posting_population()
+RETURNS trigger AS 'MODULE_PATHNAME','laplace_track_posting_population' LANGUAGE C;
+REVOKE ALL ON FUNCTION @extschema@.laplace_track_posting_population() FROM PUBLIC;
+
+DO $population$
+DECLARE
+  root regclass := '@extschema@.physicality'::regclass;
+  part regclass;
+BEGIN
+  IF pg_catalog.to_regclass('@extschema@.laplace_posting_population') IS NULL THEN
+    LOCK TABLE @extschema@.physicality IN SHARE ROW EXCLUSIVE MODE;
+    CREATE TABLE @extschema@.laplace_posting_population (
+      writer integer PRIMARY KEY, delta bigint NOT NULL
+    );
+    REVOKE ALL ON TABLE @extschema@.laplace_posting_population FROM PUBLIC;
+    INSERT INTO @extschema@.laplace_posting_population
+      SELECT -1, count(*) FROM @extschema@.physicality;
+  END IF;
+  FOR part IN SELECT relid FROM pg_catalog.pg_partition_tree(root) ORDER BY level, relid LOOP
+    EXECUTE pg_catalog.format(
+      'CREATE OR REPLACE TRIGGER laplace_population_insert AFTER INSERT ON %s
+       REFERENCING NEW TABLE AS added FOR EACH STATEMENT
+       EXECUTE FUNCTION @extschema@.laplace_track_posting_population()',part);
+    EXECUTE pg_catalog.format(
+      'CREATE OR REPLACE TRIGGER laplace_population_delete AFTER DELETE ON %s
+       REFERENCING OLD TABLE AS removed FOR EACH STATEMENT
+       EXECUTE FUNCTION @extschema@.laplace_track_posting_population()',part);
+    IF part<>root THEN
+      EXECUTE pg_catalog.format(
+        'CREATE OR REPLACE TRIGGER laplace_population_truncate BEFORE TRUNCATE ON %s
+         FOR EACH STATEMENT EXECUTE FUNCTION @extschema@.laplace_track_posting_population()',part);
+    END IF;
+  END LOOP;
+END $population$;

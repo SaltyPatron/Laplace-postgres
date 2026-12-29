@@ -141,6 +141,7 @@ static int64 delete_ids_from_partitioned_tiers(const char *relname, const char *
     }
 
     pfree(items);
+    if (!strcmp(relname,"physicality")) lp_pg_posting_delta(-deleted);
     return deleted;
 }
 

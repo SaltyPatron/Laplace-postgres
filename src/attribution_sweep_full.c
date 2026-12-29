@@ -693,7 +693,7 @@ int64 lp_pg_attr_sweep_full_descending(Oid native_id)
         for (int oi = 0; oi < n_ord; oi++) {
             int p = part_order[oi];
             if (!dry && orphan_phys[p].n > 0)
-                (void)sweep_delete_tids_direct(path_parts[p], &orphan_phys[p]);
+                lp_pg_posting_delta(-sweep_delete_tids_direct(path_parts[p], &orphan_phys[p]));
             orphan_vec_free(&orphan_phys[p]);
         }
         free(orphan_phys);

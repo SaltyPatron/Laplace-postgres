@@ -1278,8 +1278,8 @@ int64 lp_pg_count_members_uncached(Oid phys_oid, const lp_id *ids,
                        errmsg("salience requires gin_fuzzy_search_limit=0")));
     Oid element=get_atttype(phys_oid,get_attnum(phys_oid,"entity"));
     Oid array_type=get_array_type(element);
-    const Oid *parts=NULL, *pks=NULL;
-    int ncanon=lp_pg_canonical_partitions("physicality",&parts,&pks,NULL,NULL);
+    const Oid *parts=NULL;
+    int ncanon=lp_pg_canonical_partitions("physicality",&parts,NULL,NULL,NULL);
     Snapshot snap=GetActiveSnapshot();
     lp_idmap *wanted=lp_idmap_new();
     for (int i=0;i<nu;i++) {
@@ -1295,7 +1295,11 @@ int64 lp_pg_count_members_uncached(Oid phys_oid, const lp_id *ids,
     int64 *partition=nkeys ? palloc_array(int64,nkeys) : NULL;
     if (nkeys) memcpy(sorted,lp_idmap_keys(wanted),nkeys*sizeof *sorted);
     if (nkeys>1) lp_sort(sorted,nkeys,sizeof *sorted,lp_id_cmp);
-    int64 total=0;
+    int64 total=lp_pg_posting_population();
+    if (!nkeys) {
+        lp_idmap_free(wanted);
+        return total;
+    }
     for (int p=0;p<(ncanon?ncanon:1);p++) {
         CHECK_FOR_INTERRUPTS();
         Oid part=ncanon?parts[p]:phys_oid;
@@ -1308,16 +1312,6 @@ int64 lp_pg_count_members_uncached(Oid phys_oid, const lp_id *ids,
         int col=0;
         Oid operation=InvalidOid;
         Relation index=lp_pg_gin_part_index(phys_oid,table,path,array_type,7,NIL,false,p,&col,&operation,NULL);
-        int64 pending=0;
-        if (RelationGetNumberOfBlocks(index)>GIN_METAPAGE_BLKNO) {
-            Buffer mbuf=ReadBuffer(index,GIN_METAPAGE_BLKNO);
-            LockBuffer(mbuf,GIN_SHARE);
-            pending=GinPageGetMeta(BufferGetPage(mbuf))->nPendingHeapTuples;
-            UnlockReleaseBuffer(mbuf);
-        }
-        /* This normalization estimate is separate from every measured df
-         * and intersection. Its population is independent of prompt order. */
-        total+=lp_pg_gin_part_rows(table,part,ncanon && pks?pks[p]:InvalidOid,pending,snap);
         if (nkeys > 0) {
             IndexScanDesc scan=NULL;
             ScanKeyData key;
