@@ -399,7 +399,7 @@ Datum laplace_search_code(PG_FUNCTION_ARGS){
         /* This SQL result has no partial-result flags. Unlike held_files it
          * must not skip common keys or silently return an incomplete page. */
         bool cut = false;
-        lp_pg_held_files_direct(terms, nt, NULL, -1, PG_INT64_MAX, true, NULL, NULL, &cut, code_search_hit, &cands);
+        lp_pg_held_files_direct(terms, nt, NULL, 0, -1, PG_INT64_MAX, true, NULL, NULL, &cut, code_search_hit, &cands);
         if (cut) ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
                                 errmsg("laplace_search_code: containment walk exceeded index capacity")));
         if (cands.n > 0) {

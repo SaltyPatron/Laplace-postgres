@@ -78,6 +78,12 @@ BEGIN
        IS DISTINCT FROM (SELECT array_agg(f ORDER BY f) FROM unnest(ARRAY[a::text,b::text]) f) THEN
     RAISE EXCEPTION 'Native held files: trunk scope changed';
   END IF;
+  IF (SELECT array_agg(file::text ORDER BY file::text)
+        FROM laplace_held_files_scoped(ARRAY[alpha,gamma],ARRAY[trunk,trunk]))
+       IS DISTINCT FROM (SELECT array_agg(f ORDER BY f) FROM unnest(ARRAY[a::text,b::text]) f)
+     OR EXISTS (SELECT FROM laplace_held_files_scoped(ARRAY[alpha,gamma],'{}')) THEN
+    RAISE EXCEPTION 'Native held scope must not duplicate files or widen empty authorization';
+  END IF;
   -- a name held only by files' records is no occurrence; an absent key reaches nothing
   IF (SELECT count(*) FROM laplace_held_files(ARRAY[one]) WHERE file IS NULL AND keys=0)<>1
   OR (SELECT count(*) FROM laplace_held_files(ARRAY[one]))<>1

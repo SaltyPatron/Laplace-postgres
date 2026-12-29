@@ -473,7 +473,7 @@ typedef struct {
     int16 unit_tier;
 } PgHeldFileHit;
 typedef void (*lp_pg_held_file_visit)(const PgHeldFileHit *hit, void *context);
-void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk,
+void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk, int ntrunks,
                              int64 cap, int64 most, bool search_original,
                              uint64 *out_hubs, int32 *out_levels, bool *out_cut,
                              lp_pg_held_file_visit visit, void *context);

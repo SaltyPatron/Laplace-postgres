@@ -118,6 +118,12 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_held_files(keys @extschema@.blake
     OUT unit @extschema@.blake3, OUT unit_length bigint, OUT counts bigint[], OUT unit_tier smallint) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 256 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_held_files';
+CREATE OR REPLACE FUNCTION @extschema@.laplace_held_files_scoped(keys @extschema@.blake3[],
+    trunks @extschema@.blake3[], cap bigint DEFAULT -1, max_nodes bigint DEFAULT NULL,
+    OUT file @extschema@.blake3, OUT keys bigint, OUT hubs bigint, OUT levels integer, OUT cut boolean,
+    OUT unit @extschema@.blake3, OUT unit_length bigint, OUT counts bigint[], OUT unit_tier smallint) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 256 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_held_files_scoped';
 COMMENT ON FUNCTION @extschema@.laplace_held_files(@extschema@.blake3[],@extschema@.blake3,bigint,bigint)
     IS 'Up the container index from keys to the files that hold them, in one call: level zero is the capped laplace_holders nomination (a key past cap holders of a kind is a hub and is not walked), each later level one direct-container frontier, never through a file record. Each bigint mask has one bit per supplied key. More than 64 inputs raise an error. The default walks all reachable files. A nonzero hubs mask or true cut means the explicit request excluded work. trunk keeps the files under that trunk. Each file has its unit (the keys'' lowest common ancestor in its content), the unit''s path length and tier, and each key''s occurrences below it. One row a file; none reached gives one row with a null file.';
 CREATE OR REPLACE FUNCTION @extschema@.laplace_standings(ids @extschema@.blake3[],

@@ -99,16 +99,24 @@ static bool held_first(TupleTableSlot *slot,void *context)
 }
 /* The files under a trunk: down its spine by ID, never through a record (the trunk has its source record first as a
  * file has its OS record), to the nodes whose first vertex is such a record. The trunk itself is always read down. */
-typedef struct { lp_idmap *files,*next;const lp_id *trunk; } HeldScope;
+typedef struct { bool nested,header; } ScopeRoot;
+typedef struct { lp_idmap *files,*next,*roots; } HeldScope;
 static void held_scope_row(const lp_id *id,Datum value,Datum mask,void *context)
 {
     (void)mask;HeldScope *scope=context;ScopedGeo geometry=geo_of(value);
-    size_t count=geometry.p.n;if(!count)return;
+    size_t count=geometry.p.n;if(!count){geo_free(&geometry);return;}
     lp_vertex *v=palloc(sizeof(lp_vertex)*count);
     if(lp_path_decode(geometry.p,v,count)!=count)
         ereport(ERROR,(errcode(ERRCODE_DATA_EXCEPTION),errmsg("laplace_held_files: invalid stored path")));
-    if(v[0].said==LP_SAID_METADATA && memcmp(id->b,scope->trunk->b,16))lp_idmap_put(scope->files,id,NULL);
-    else for(size_t i=0;i<count;i++)if(v[i].said!=LP_SAID_METADATA)lp_idmap_put(scope->next,&v[i].id,NULL);
+    ScopeRoot *root=lp_idmap_lookup(scope->roots,id);
+    if (root) root->header=v[0].said==LP_SAID_METADATA;
+    if(v[0].said==LP_SAID_METADATA && !root) lp_idmap_put(scope->files,id,NULL);
+    else for(size_t i=0;i<count;i++)if(v[i].said!=LP_SAID_METADATA) {
+        ScopeRoot *child=lp_idmap_lookup(scope->roots,&v[i].id);
+        if(child) child->nested=true;
+        lp_idmap_put(scope->next,&v[i].id,NULL);
+    }
+    geo_free(&geometry);
     pfree(v);
 }
 /* The walk read down: each node's children among the walked nodes, with the times each is said. */
@@ -234,7 +242,7 @@ static void held_originals(HeldWalk *walk)
     pfree(meta);
 }
 
-void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk,
+void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk, int ntrunks,
                              int64 cap, int64 most, bool search_original,
                              uint64 *out_hubs, int32 *out_levels, bool *out_cut,
                              lp_pg_held_file_visit visit, void *context)
@@ -286,8 +294,12 @@ void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk,
         }
         if(walk.headers)held_originals(&walk);
         if(trunk){
-            HeldScope scan={lp_idmap_new(),lp_idmap_new(),trunk};
-            lp_idmap *front=lp_idmap_new();lp_idmap_put(front,trunk,NULL);
+            HeldScope scan={lp_idmap_new(),lp_idmap_new(),lp_idmap_sized(sizeof(ScopeRoot))};
+            lp_idmap *front=lp_idmap_new();
+            for(int i=0;i<ntrunks;i++) {
+                lp_idmap_put(front,trunk+i,NULL);
+                *(ScopeRoot *)lp_idmap_get(scan.roots,trunk+i,NULL)=(ScopeRoot){0};
+            }
             lp_idmap *visited=lp_idmap_new();
             while(lp_idmap_count(front)){
                 CHECK_FOR_INTERRUPTS();
@@ -300,6 +312,13 @@ void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk,
                 }
                 lp_idmap_clear(scan.next);
             }
+            /* A requested trunk can itself be a file under another
+             * requested trunk. Visit its body once in either order. */
+            for(size_t i=0;i<lp_idmap_count(scan.roots);i++) {
+                ScopeRoot *r=lp_idmap_at(scan.roots,i);
+                if(r->nested && r->header) lp_idmap_put(scan.files,lp_idmap_key(scan.roots,i),NULL);
+            }
+            lp_idmap_free(scan.roots);
             lp_idmap_free(visited);lp_idmap_free(front);lp_idmap_free(scan.next);scope=scan.files;
         }
         /* the walk read down: children by parent, with their times */
@@ -383,10 +402,9 @@ static void held_file_emit(const PgHeldFileHit *hit, void *context){
     e->emitted++;
 }
 
-PG_FUNCTION_INFO_V1(laplace_held_files);
-Datum laplace_held_files(PG_FUNCTION_ARGS)
+static Datum held_files(FunctionCallInfo fcinfo,bool many)
 {
-    TupleDesc descriptor;Tuplestorestate *output=set_begin(fcinfo,"laplace_held_files",&descriptor);
+    TupleDesc descriptor;Tuplestorestate *output=set_begin(fcinfo,many?"laplace_held_files_scoped":"laplace_held_files",&descriptor);
     if(PG_ARGISNULL(0))PG_RETURN_NULL();
     int count;lp_id *ids=ids_of(PG_GETARG_ARRAYTYPE_P(0),&count);
     int64 cap=PG_ARGISNULL(2)?-1:PG_GETARG_INT64(2),most=PG_ARGISNULL(3)?PG_INT64_MAX:PG_GETARG_INT64(3);
@@ -396,16 +414,32 @@ Datum laplace_held_files(PG_FUNCTION_ARGS)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_held_files: at most 64 keys fit in a bigint mask")));
     for(int i=0;i<count;i++)for(int j=0;j<i;j++)if(!memcmp(ids[i].b,ids[j].b,16))
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_held_files: keys are distinct")));
-    const lp_id *trunk = PG_ARGISNULL(1) ? NULL : (const lp_id *)DatumGetPointer(PG_GETARG_DATUM(1));
+    int ntrunks=0;
+    lp_id *trunk=NULL;
+    if (!PG_ARGISNULL(1)) {
+        if (many) {
+            trunk=ids_of(PG_GETARG_ARRAYTYPE_P(1),&ntrunks);
+            if (!ntrunks) { pfree(ids);pfree(trunk);return (Datum)0; }
+        } else {
+            trunk=(lp_id *)DatumGetPointer(PG_GETARG_DATUM(1));
+            ntrunks=1;
+        }
+    }
     uint64 hubs = 0; int32 levels = 0; bool cut = false;
     HeldFileEmitCtx ectx = { fcinfo, output, descriptor, 0 };
-    lp_pg_held_files_direct(ids, count, trunk, cap, most, false, &hubs, &levels, &cut, held_file_emit, &ectx);
+    lp_pg_held_files_direct(ids, count, trunk, ntrunks, cap, most, false, &hubs, &levels, &cut, held_file_emit, &ectx);
+    if(many && trunk) pfree(trunk);
     if(!ectx.emitted){
         Datum values[]={(Datum)0,Int64GetDatum(0),Int64GetDatum((int64)hubs),Int32GetDatum(levels),BoolGetDatum(cut),(Datum)0,(Datum)0,(Datum)0,(Datum)0};
         bool nulls[lengthof(values)]={true,false,false,false,false,true,true,true,true};set_put(fcinfo,output,descriptor,values,nulls);
     }
     pfree(ids);PG_RETURN_NULL();
 }
+
+PG_FUNCTION_INFO_V1(laplace_held_files);
+Datum laplace_held_files(PG_FUNCTION_ARGS){return held_files(fcinfo,false);}
+PG_FUNCTION_INFO_V1(laplace_held_files_scoped);
+Datum laplace_held_files_scoped(PG_FUNCTION_ARGS){return held_files(fcinfo,true);}
 
 /* ---------------------------------------------------------------- generic batched upward closure (held_up in DB) */
 typedef struct {
