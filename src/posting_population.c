@@ -89,7 +89,7 @@ PG_FUNCTION_INFO_V1(laplace_read_generation);
 Datum laplace_read_generation(PG_FUNCTION_ARGS)
 {
     const char *roots[]={"entity","physicality","attestation","consensus"};
-    for (int i=0;i<lengthof(roots);i++)
+    for (size_t i=0;i<lengthof(roots);i++)
         lp_pg_attr_require_rel_priv(lp_pg_relation(roots[i]),ACL_SELECT);
     Relation rel=table_open(population_relation(),AccessShareLock);
     TableScanDesc scan=table_beginscan(rel,GetActiveSnapshot(),0,NULL);
