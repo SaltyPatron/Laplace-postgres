@@ -1,4 +1,12 @@
 -- Run on an empty private install with isolated-install.py --probe.
+-- Populate posting statistics as a read-only backend. Later statements in
+-- the same connection must see their own updates, then the rollback.
+DO $$
+BEGIN
+ IF EXISTS (SELECT FROM laplace_salience(ARRAY[laplace_cp_id(97),laplace_cp_id(98)]) WHERE df<>0)
+ OR EXISTS (SELECT FROM laplace_salience(ARRAY[laplace_cp_id(98),laplace_cp_id(97),laplace_cp_id(99)]) WHERE df<>0)
+ THEN RAISE EXCEPTION 'unexpected initial membership'; END IF;
+END $$;
 BEGIN;
 CREATE FUNCTION pg_temp.check_presence(e boolean,c boolean,m boolean) RETURNS void
 LANGUAGE plpgsql AS $$
@@ -28,6 +36,12 @@ INSERT INTO physicality(entity,tier,path,mask)
 SELECT laplace_compose(ids),1,laplace_path(ids),
        '1000000000000000000000000000000000000000000000000'::mask256
 FROM (SELECT ARRAY[laplace_cp_id(97),laplace_cp_id(98)] ids) s;
+DO $$
+BEGIN
+ IF (SELECT array_agg(df ORDER BY ord) FROM laplace_salience(
+     ARRAY[laplace_cp_id(98),laplace_cp_id(97),laplace_cp_id(99)])) IS DISTINCT FROM ARRAY[1,1,0]::bigint[]
+ THEN RAISE EXCEPTION 'posting cache hid transaction-local insert'; END IF;
+END $$;
 SELECT pg_temp.check_presence(true,false,true);
 SELECT gin_clean_pending_list(indexrelid::regclass)
 FROM pg_index WHERE indrelid=(SELECT tableoid FROM physicality LIMIT 1)
@@ -52,3 +66,8 @@ DELETE FROM consensus;
 DELETE FROM entity;
 SELECT pg_temp.check_presence(false,false,false);
 ROLLBACK;
+DO $$
+BEGIN
+ IF EXISTS (SELECT FROM laplace_salience(ARRAY[laplace_cp_id(98),laplace_cp_id(97)]) WHERE df<>0)
+ THEN RAISE EXCEPTION 'transaction-local insert survived rollback'; END IF;
+END $$;

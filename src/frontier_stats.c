@@ -1,0 +1,170 @@
+/* Snapshot-local GIN statistics. Reuse measurements of individual postings,
+ * intersections and signed outcomes. No paths, labels, positional weights,
+ * nominations, selected rows or prompts are retained. */
+#include "frontier_gin_internal.h"
+#include "access/parallel.h"
+#include "access/xact.h"
+#include "miscadmin.h"
+#include "utils/hsearch.h"
+#include "utils/memutils.h"
+
+typedef enum { MEMBERS, INTERSECTION, ALL_LOSS, ENDPOINT_LOSS } Measure;
+typedef struct { lp_id a, b; Measure kind; } StatKey;
+typedef struct { StatKey key; union { int64 n; double loss; } value; } Stat;
+typedef struct {
+    MemoryContext memory;
+    HTAB *values;
+    Oid relation, role;
+    TransactionId xmin, xmax;
+    uint64 completion, binding;
+    const lp_id *excluded;
+    int nexcluded;
+} FrontierStats;
+
+static FrontierStats stats;
+
+/* GetSnapshotData's completion counter changes on transaction completion,
+ * including abort. Do not share with writers, snapshots with in-flight
+ * transactions, imported snapshots, recovery, SSI or parallel plans. The
+ * latter must still perform all scans to register their predicate locks.
+ * Catalog invalidation also expires measurements (e.g. TRUNCATE). */
+static bool current_stats(Oid rel)
+{
+    Snapshot s=GetActiveSnapshot();
+    if (!s || s->snapshot_type!=SNAPSHOT_MVCC || s->takenDuringRecovery ||
+        !s->snapXactCompletionCount || s->xcnt || s->subxcnt || s->suboverflowed ||
+        TransactionIdIsValid(GetTopTransactionIdIfAny()) || IsolationIsSerializable() ||
+        IsInParallelMode() || IsParallelWorker() || GinFuzzySearchLimit) return false;
+    Oid role=GetUserId();
+    uint64 binding=lp_pg_binding_generation();
+    if (stats.values && stats.relation==rel && stats.role==role && stats.binding==binding &&
+        stats.xmin==s->xmin && stats.xmax==s->xmax && stats.completion==s->snapXactCompletionCount &&
+        MemoryContextMemAllocated(stats.memory,true)<=(Size)work_mem*1024) return true;
+    if (stats.memory) MemoryContextDelete(stats.memory);
+    stats=(FrontierStats){.relation=rel,.role=role,.binding=binding,.completion=s->snapXactCompletionCount,
+                          .xmin=s->xmin,.xmax=s->xmax};
+    stats.memory=AllocSetContextCreate(TopMemoryContext,"Laplace frontier statistics",ALLOCSET_SMALL_SIZES);
+    HASHCTL ctl={.keysize=sizeof(StatKey),.entrysize=sizeof(Stat),.hcxt=stats.memory};
+    stats.values=hash_create("Laplace measured postings",1,&ctl,HASH_ELEM|HASH_CONTEXT|HASH_BLOBS);
+    return true;
+}
+
+static Stat *measure(Measure kind,const lp_id *a,const lp_id *b,HASHACTION action)
+{
+    StatKey key={.a=*a,.kind=kind};
+    if (b) {
+        if (kind==INTERSECTION && lp_id_cmp(a,b)>0) { key.a=*b; key.b=*a; }
+        else key.b=*b;
+    }
+    return hash_search(stats.values,&key,action,NULL);
+}
+
+/* Reduce misses through the very same partition walk. A missing pair
+ * needs both per-partition degrees even if the global degrees are known.
+ * The normalizing population is always refreshed from the live relations. */
+int64 lp_pg_member_counts(Oid phys,const lp_id *ids,int n,int64 *df,const lp_id *variants,
+                          int nv,int64 *variant_df,SalPair *pairs,int npairs)
+{
+    if (nv || !n || !current_stats(phys))
+        return lp_pg_count_members_uncached(phys,ids,n,df,variants,nv,variant_df,pairs,npairs);
+    int *slot=palloc_array(int,n);
+    int *pair_slot=palloc_array(int,npairs);
+    lp_id *remaining=palloc_array(lp_id,n);
+    int64 *counts=palloc0_array(int64,n);
+    SalPair *needed=palloc_array(SalPair,npairs);
+    int m=0,k=0;
+    for (int i=0;i<n;i++) {
+        CHECK_FOR_INTERRUPTS();
+        Stat *hit=measure(MEMBERS,ids+i,NULL,HASH_FIND);
+        slot[i]=hit ? -1 : 0;
+        if (hit) counts[i]=hit->value.n;
+    }
+    for (int i=0;i<npairs;i++) {
+        CHECK_FOR_INTERRUPTS();
+        int a=pairs[i].ua,b=pairs[i].ub;
+        Stat *hit=measure(INTERSECTION,ids+a,ids+b,HASH_FIND);
+        if (hit) {
+            pairs[i].co+=hit->value.n;
+            pair_slot[i]=-1;
+        } else {
+            slot[a]=slot[b]=0;
+            pair_slot[i]=k++;
+        }
+    }
+    for (int i=0;i<n;i++) {
+        CHECK_FOR_INTERRUPTS();
+        if (slot[i]<0) df[i]+=counts[i];
+        else {
+            remaining[m]=ids[i];
+            counts[m]=0;
+            slot[i]=m++;
+        }
+    }
+    for (int i=0;i<npairs;i++) if (pair_slot[i]>=0)
+        needed[pair_slot[i]]=(SalPair){slot[pairs[i].ua],slot[pairs[i].ub],0,pairs[i].stored};
+    int64 total=lp_pg_count_members_uncached(phys,remaining,m,counts,NULL,0,NULL,needed,k);
+    /* Publish only completed measurements. Errors and cancellation leave
+     * no partial count. Do not exceed the backend's working memory budget. */
+    for (int i=0;i<n;i++) if (slot[i]>=0) {
+        CHECK_FOR_INTERRUPTS();
+        int64 count=counts[slot[i]];
+        df[i]+=count;
+        if (MemoryContextMemAllocated(stats.memory,true)<(Size)work_mem*1024)
+            measure(MEMBERS,ids+i,NULL,HASH_ENTER)->value.n=count;
+    }
+    for (int i=0;i<npairs;i++) if (pair_slot[i]>=0) {
+        CHECK_FOR_INTERRUPTS();
+        int64 count=needed[pair_slot[i]].co;
+        pairs[i].co+=count;
+        if (MemoryContextMemAllocated(stats.memory,true)<(Size)work_mem*1024)
+            measure(INTERSECTION,ids+pairs[i].ua,ids+pairs[i].ub,HASH_ENTER)->value.n=count;
+    }
+    elog(DEBUG1,"Laplace posting statistics: %d/%d keys and %d/%d pairs scanned",m,n,k,npairs);
+    pfree(needed); pfree(counts); pfree(remaining); pfree(pair_slot); pfree(slot);
+    return total;
+}
+
+void lp_pg_salience_loss(Oid phys,const lp_id *ids,int n,const int64 *df,
+                         const lp_id *scope,int nscope,const lp_id *exclude,int nexclude,
+                         bool endpoints,double *contrast)
+{
+    /* Scoped testimony always goes through its authorization walk. The
+     * unscoped policy key compares every excluded predicate byte-for-byte. */
+    Size len=(Size)nexclude*sizeof(lp_id);
+    if (scope || nscope || !n || !current_stats(phys) || len>(Size)work_mem*1024 ||
+        (nexclude && stats.excluded && (stats.nexcluded!=nexclude || memcmp(stats.excluded,exclude,len)))) {
+        lp_pg_loss_uncached(phys,ids,n,df,scope,nscope,exclude,nexclude,endpoints,contrast);
+        return;
+    }
+    if (nexclude && !stats.excluded) {
+        lp_id *copy=MemoryContextAlloc(stats.memory,len);
+        memcpy(copy,exclude,len);
+        stats.nexcluded=nexclude;
+        stats.excluded=copy;
+    }
+    Measure kind=endpoints ? ENDPOINT_LOSS : ALL_LOSS;
+    lp_id policy={{0}};
+    policy.b[0]=nexclude!=0;
+    int64 *missing=palloc0_array(int64,n);
+    int m=0;
+    for (int i=0;i<n;i++) {
+        CHECK_FOR_INTERRUPTS();
+        if (!df[i]) continue;
+        Stat *hit=measure(kind,ids+i,&policy,HASH_FIND);
+        if (hit) contrast[i]=hit->value.loss;
+        else { missing[i]=df[i]; m++; }
+    }
+    if (m) {
+        double *computed=palloc0_array(double,n);
+        lp_pg_loss_uncached(phys,ids,n,missing,NULL,0,exclude,nexclude,endpoints,computed);
+        for (int i=0;i<n;i++) if (missing[i]) {
+            CHECK_FOR_INTERRUPTS();
+            contrast[i]=computed[i];
+            if (MemoryContextMemAllocated(stats.memory,true)<(Size)work_mem*1024)
+                measure(kind,ids+i,&policy,HASH_ENTER)->value.loss=computed[i];
+        }
+        pfree(computed);
+    }
+    elog(DEBUG1,"Laplace loss statistics: %d/%d keys scanned",m,n);
+    pfree(missing);
+}

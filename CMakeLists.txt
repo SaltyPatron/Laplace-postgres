@@ -92,6 +92,7 @@ add_library(laplace_pg MODULE
   src/frontier_scope.c
   src/frontier_predicates.c
   src/frontier_gin_counts.c
+  src/frontier_stats.c
   src/frontier_gin_salience.c
   src/frontier_gin_loss.c
   src/frontier_witness.c

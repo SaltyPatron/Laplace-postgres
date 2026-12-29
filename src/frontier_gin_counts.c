@@ -1101,7 +1101,7 @@ static int64 count_members(Relation table, AttrNumber path, IndexScanDesc scan,
     return count;
 }
 
-int64 lp_pg_member_counts(Oid phys_oid, const lp_id *ids,
+int64 lp_pg_count_members_uncached(Oid phys_oid, const lp_id *ids,
                           int nu, int64 *df, const lp_id *variants, int nv, int64 *variant_df,
                           SalPair *pairs, int npairs)
 {

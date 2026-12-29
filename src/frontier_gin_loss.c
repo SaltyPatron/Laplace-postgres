@@ -209,7 +209,7 @@ static void loss_reduce(lp_idmap *batch, lp_idmap *roots, const lp_id *scope, in
     }
 }
 
-void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const int64 *df,
+void lp_pg_loss_uncached(Oid phys, const lp_id *ids, int n, const int64 *df,
                          const lp_id *scope, int nscope, const lp_id *exclude, int nexclude,
                          bool claim_endpoints, double *contrast)
 {
