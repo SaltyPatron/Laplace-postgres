@@ -33,26 +33,45 @@ def check_publication(engine, extension, roms, port, env, sql):
     # Both transitions are confined to the private copy of the package.
     # Introduce an older version label without changing the storage schema.
     older = extension / f"laplace--{version}--prior.sql"
-    older.write_text("SELECT 1;\n", encoding="utf8")
+    older.write_text("""
+        ALTER INDEX @extschema@.attestation_testimony_by_witness RENAME TO isolated_install_cover;
+        CREATE INDEX attestation_testimony_by_witness ON @extschema@.attestation(witness)
+            WHERE games > 0;
+    """, encoding="utf8")
     sql("ALTER EXTENSION laplace UPDATE TO 'prior';")
     older.unlink()
-    state = """SELECT e.extversion, pg_get_functiondef('laplace_schema_indexes()'::regprocedure),
+    shape = """SELECT i.indnkeyatts, count(*) FROM pg_index i
+        JOIN pg_inherits p ON p.inhparent=i.indexrelid
+        JOIN pg_index leaf ON leaf.indexrelid=p.inhrelid
+        WHERE i.indexrelid='attestation_testimony_by_witness'::regclass
+          AND i.indisvalid AND leaf.indisvalid AND leaf.indisready
+          AND leaf.indnkeyatts=i.indnkeyatts AND leaf.indkey=i.indkey
+          AND pg_get_expr(leaf.indpred,leaf.indrelid)='(games > 0)'
+        GROUP BY i.indnkeyatts;"""
+    if sql(shape).strip() != "1|16":
+        raise AssertionError("Expected a one-column witness index on every partition")
+    state = """SELECT e.extversion, 'attestation_testimony_by_witness'::regclass::oid,
+                      pg_get_indexdef('attestation_testimony_by_witness'::regclass),
+                      pg_get_functiondef('laplace_schema_indexes()'::regprocedure),
                       pg_get_functiondef('laplace_restore_function_bindings()'::regprocedure)
                FROM pg_extension e WHERE e.extname='laplace';"""
     original = sql(state)
     failing = extension / f"laplace--prior--{version}.sql"
-    failing.write_text("""CREATE OR REPLACE FUNCTION @extschema@.laplace_schema_indexes() RETURNS void
+    failing.write_text("""SELECT @extschema@.laplace_schema_indexes();
+        CREATE OR REPLACE FUNCTION @extschema@.laplace_schema_indexes() RETURNS void
         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'isolated index failure'; END $$;""", encoding="utf8")
     deploy(failure=True)
-    if sql(state) != original:
+    if sql(state) != original or sql(shape).strip() != "1|16":
         raise AssertionError("Late deployment failure published a partial extension")
     failing.unlink()
     deploy()
     if sql("SELECT extversion FROM pg_extension WHERE extname='laplace';").strip() != version:
         raise AssertionError("Deployment did not migrate the installed version")
+    if sql(shape).strip() != "2|16":
+        raise AssertionError("Deployment did not migrate all testimony indexes")
     restored = sql(state)
     deploy()
-    if restored != sql(state):
+    if restored != sql(state) or sql(shape).strip() != "2|16":
         raise AssertionError("Repeat deployment changed the restored definitions")
     print("Atomic deployment rollback, in-place migration and repeat deployment passed", flush=True)
 

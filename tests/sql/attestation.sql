@@ -1182,6 +1182,11 @@ BEGIN
   IF got IS DISTINCT FROM 0.4 THEN RAISE EXCEPTION 'a witness with derived lineage lost its trust: %', got; END IF;
   SELECT count(*) INTO n FROM laplace_witness_trust(ARRAY[w1, w2, w1, stranger]);
   IF n <> 2 THEN RAISE EXCEPTION 'asked-witness form did not list each witness once: %', n; END IF;
+  IF laplace_attestation_count(NULL) IS DISTINCT FROM (SELECT count(*) FROM attestation WHERE games>0)
+     OR laplace_attestation_count(w1) IS DISTINCT FROM
+        (SELECT count(DISTINCT claim) FROM attestation WHERE witness=w1 AND games>0) THEN
+    RAISE EXCEPTION 'indexed testimony count differs from visible rows or distinct claims';
+  END IF;
   IF laplace_attestation_count(w1) <> 200 OR laplace_attestation_count(w2) <> 1 THEN
     RAISE EXCEPTION 'laplace_attestation_count included self-registration rows: w1=%, w2=%',
       laplace_attestation_count(w1), laplace_attestation_count(w2);
