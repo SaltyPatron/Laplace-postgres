@@ -224,6 +224,7 @@ laplace_segments	false
 laplace_separator_ids	false
 laplace_series	false
 laplace_series_snapshot	false
+laplace_shared_targets	false
 laplace_source_attribution	false
 laplace_source_standings	false
 laplace_srf_support	false
