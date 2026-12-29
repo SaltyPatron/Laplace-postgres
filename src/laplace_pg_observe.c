@@ -39,6 +39,7 @@
 #include "catalog/pg_class.h"
 #include "catalog/pg_extension.h"
 #include "catalog/pg_index.h"
+#include "catalog/partition.h"
 #include "commands/dbcommands.h"
 #include "miscadmin.h"
 #include "nodes/supportnodes.h"
@@ -450,18 +451,22 @@ Datum laplace_srf_support(PG_FUNCTION_ARGS) {
 
 static bool canonical_rel_nonempty(const char *relname, Snapshot snap)
 {
-    const Oid *parts = NULL;
-    int nparts = lp_pg_canonical_partitions(relname, &parts, NULL, NULL, NULL);
+    const Oid *parts = NULL, *pks = NULL;
+    int nparts = lp_pg_canonical_partitions(relname, &parts, &pks, NULL, NULL);
     bool found = false;
     for (int p = 0; p < nparts && !found; p++) {
         CHECK_FOR_INTERRUPTS();
         Relation part = table_open(parts[p], AccessShareLock);
-        TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
+        if (!OidIsValid(pks[p]))
+            ereport(ERROR, (errmsg("missing primary key for %s", RelationGetRelationName(part))));
+        Relation index = index_open(pks[p], AccessShareLock);
+        IndexScanDesc scan = index_beginscan(part, index, snap, NULL, 0, 0);
+        index_rescan(scan, NULL, 0, NULL, 0);
         TupleTableSlot *slot = table_slot_create(part, NULL);
-        if (table_scan_getnextslot(scan, ForwardScanDirection, slot))
-            found = true;
+        found = index_getnext_slot(scan, ForwardScanDirection, slot);
+        index_endscan(scan);
         ExecDropSingleTupleTableSlot(slot);
-        table_endscan(scan);
+        index_close(index, NoLock);
         table_close(part, NoLock);
     }
     return found;
@@ -599,7 +604,48 @@ Datum laplace_consensus_stats(PG_FUNCTION_ARGS)
     PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(BlessTupleDesc(desc), vals, nulls)));
 }
 
-/* Direct-AM early-exit highway registry & populated mask readiness check (zero SPI). */
+static bool indexed_mask_present(const char *table, const char *index_name, int bits)
+{
+    const Oid *parts = NULL;
+    int count = lp_pg_canonical_partitions(table, &parts, NULL, NULL, NULL);
+    Oid parent = lp_pg_relation(index_name);
+    for (int i = 0; i < count; i++) {
+        CHECK_FOR_INTERRUPTS();
+        Relation part = table_open(parts[i], AccessShareLock);
+        Oid oid = index_get_partition(part, parent);
+        if (!OidIsValid(oid))
+            ereport(ERROR, (errmsg("missing %s partition for %s", index_name, RelationGetRelationName(part))));
+        Relation idx = index_open(oid, AccessShareLock);
+        AttrNumber mask = get_attnum(parts[i], "mask");
+        int col = 0;
+        for (int j = 0; j < idx->rd_index->indnkeyatts; j++)
+            if (idx->rd_index->indkey.values[j] == mask) col = j + 1;
+        if (!col || idx->rd_rel->relam != GIN_AM_OID || !idx->rd_index->indisvalid ||
+            !idx->rd_index->indisready || !idx->rd_index->indislive ||
+            TupleDescAttr(RelationGetDescr(idx), col - 1)->atttypid != INT2OID)
+            ereport(ERROR, (errmsg("invalid mask index %s", RelationGetRelationName(idx))));
+        bool found = lp_pg_gin_has_mask(part, idx, (AttrNumber)col, bits);
+        index_close(idx, NoLock);
+        table_close(part, NoLock);
+        if (found) return true;
+    }
+    return false;
+}
+
+/* A registry entry is a cheap positive witness only. A substrate may have
+ * masks on unrelated words or only on high-word structural occurrences. */
+static bool registry_mask_present(const lp_highway *hw)
+{
+    const lp_tier0_record *r = lp_highway_at(hw, hw->bank[0].list, 0);
+    if (!r) return false;
+    lp_idmap *meta = lp_idmap_sized(sizeof(PgEntityMeta));
+    lp_pg_lookup_entity_masks(&r->id, 1, meta);
+    const PgEntityMeta *row = lp_idmap_lookup(meta, &r->id);
+    bool found = row && row->present && row->mask != 0;
+    lp_idmap_free(meta);
+    return found;
+}
+
 PG_FUNCTION_INFO_V1(laplace_highway_ready);
 Datum laplace_highway_ready(PG_FUNCTION_ARGS)
 {
@@ -614,50 +660,9 @@ Datum laplace_highway_ready(PG_FUNCTION_ARGS)
 
     const lp_highway *hw = lp_pg_highway();
     bool reg_ready = (hw != NULL && hw->nbanks > 0);
-    bool has_mask = false;
-    Snapshot snap = GetActiveSnapshot();
-    const Oid *parts = NULL;
-    int nparts = lp_pg_canonical_partitions("entity", &parts, NULL, NULL, NULL);
-    for (int p = 0; p < nparts && !has_mask; p++) {
-        CHECK_FOR_INTERRUPTS();
-        Relation part = table_open(parts[p], AccessShareLock);
-        AttrNumber a_mask = get_attnum(parts[p], "mask");
-        TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
-        TupleTableSlot *slot = table_slot_create(part, NULL);
-        int checked = 0;
-        while (checked < 4096 && table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
-            checked++;
-            bool isnull = false;
-            Datum dm = slot_getattr(slot, a_mask, &isnull);
-            if (!isnull && lp_pg_entity_mask(dm) != 0) { has_mask = true; break; }
-        }
-        ExecDropSingleTupleTableSlot(slot);
-        table_endscan(scan);
-        table_close(part, NoLock);
-    }
-    if (!has_mask) {
-        int np = lp_pg_canonical_partitions("physicality", &parts, NULL, NULL, NULL);
-        for (int p = 0; p < np && !has_mask; p++) {
-            CHECK_FOR_INTERRUPTS();
-            Relation part = table_open(parts[p], AccessShareLock);
-            AttrNumber a_mask = get_attnum(parts[p], "mask");
-            TableScanDesc scan = table_beginscan(part, snap, 0, NULL);
-            TupleTableSlot *slot = table_slot_create(part, NULL);
-            int checked = 0;
-            while (checked < 4096 && table_scan_getnextslot(scan, ForwardScanDirection, slot)) {
-                checked++;
-                bool isnull = false;
-                Datum dm = slot_getattr(slot, a_mask, &isnull);
-                if (!isnull) {
-                    lp_mask256 m = lp_pg_phys_mask256(dm);
-                    if ((m.w[0] | m.w[1] | m.w[2] | m.w[3]) != 0) { has_mask = true; break; }
-                }
-            }
-            ExecDropSingleTupleTableSlot(slot);
-            table_endscan(scan);
-            table_close(part, NoLock);
-        }
-    }
+    bool has_mask = (reg_ready && registry_mask_present(hw)) ||
+                    indexed_mask_present("entity", "entity_mask", LP_MASK_BITS) ||
+                    indexed_mask_present("physicality", "physicality_paths", LP_MASK256_BITS);
 
     Datum vals[2] = { BoolGetDatum(reg_ready), BoolGetDatum(has_mask) };
     bool nulls[2] = { false, false };

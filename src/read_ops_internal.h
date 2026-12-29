@@ -53,10 +53,6 @@ typedef struct {
     TupleTableSlot *slot;
     IndexScanDesc iscan;
     AttrNumber a_claim, a_rating, a_dev, a_vol, a_matches;
-    StandingRow *fallback_rows;
-    size_t fallback_n;
-    size_t fallback_pos;
-    bool use_fallback;
     struct PgBandPostings *bands;
     const uint32 *remaining;
     uint32 membership;

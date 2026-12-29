@@ -51,6 +51,7 @@ static int tid_order(const void *a, const void *b)
 typedef struct {
     OffsetNumber column;
     int16 bit;
+    bool any_bit;
     int endpoint;
     lp_idmap *partners;
     uint8 partner_role;
@@ -83,7 +84,8 @@ static bool pending_members(GinState *gin, int col, lp_idmap *wanted, Pending *e
             GinNullCategory cat=GIN_CAT_NORM_KEY;
             Datum key=gintuple_get_key(gin,t,&cat);
             if (mask && att == mask->column) {
-                if (cat == GIN_CAT_NORM_KEY && DatumGetInt16(key) == mask->bit)
+                if (cat == GIN_CAT_NORM_KEY && (mask->any_bit || DatumGetInt16(key) == mask->bit)
+                    && (!mask->tids.n || !ItemPointerEquals(mask->tids.v + mask->tids.n - 1, &t->t_tid)))
                     lp_push(&mask->tids, t->t_tid);
                 continue;
             }
@@ -241,12 +243,11 @@ static void sort_pending(Pending *pending)
     }
 }
 
-static int64 count_postings_capped(GinState *gin, int col, PostingVis *vis,
-                                   const lp_id *id, Pending *pending, int64 limit)
+static int64 count_key_postings(GinState *gin, int col, PostingVis *vis,
+                                Datum key, Pending *pending, int64 limit)
 {
     sort_pending(pending);
     PostingCount count={.vis=vis,.pending=pending,.limit=limit};
-    Datum key=lp_pg_gin_path_member_key(id);
     GinBtreeData entry;
     ginPrepareEntryScan(&entry,(OffsetNumber)col,key,GIN_CAT_NORM_KEY,gin);
     GinBtreeStack *es=ginFindLeafPage(&entry,true,false);
@@ -261,7 +262,6 @@ static int64 count_postings_capped(GinState *gin, int col, PostingVis *vis,
     }
     LockBuffer(es->buffer,GIN_UNLOCK);
     freeGinBtreeStack(es);
-    pfree(DatumGetPointer(key));
     if (items) {
         merge_postings(&count,items,n);
         pfree(items);
@@ -322,6 +322,43 @@ static int64 count_postings_capped(GinState *gin, int col, PostingVis *vis,
     while (count.next<pending->n && !(count.limit>0 && count.count>=count.limit))
         if (posting_visible(vis,pending->v+count.next++)) count.count++;
     return count.count;
+}
+
+static int64 count_postings_capped(GinState *gin, int col, PostingVis *vis,
+                                   const lp_id *id, Pending *pending, int64 limit)
+{
+    Datum key = lp_pg_gin_path_member_key(id);
+    int64 n = count_key_postings(gin, col, vis, key, pending, limit);
+    pfree(DatumGetPointer(key));
+    return n;
+}
+
+/* A missing ROM sentinel cannot prove absence of mask data. Inspect the
+ * pending list before the main tree so concurrent cleanup cannot hide a
+ * visible row. Only non-null, nonempty mask keys qualify. */
+bool lp_pg_gin_has_mask(Relation table, Relation index, AttrNumber column, int bits)
+{
+    GinState gin;
+    initGinState(&gin, index);
+    PostingVis vis = {.table=table, .snap=GetActiveSnapshot(), .vm=InvalidBuffer, .vm_blk=InvalidBlockNumber};
+    PendingMask mask = {.column=(OffsetNumber)column, .any_bit=true};
+    while (!pending_members(&gin, 0, NULL, NULL, &mask, NULL)) {
+        CHECK_FOR_INTERRUPTS();
+        mask.tids.n = 0;
+    }
+    bool found = false;
+    for (size_t i = 0; i < mask.tids.n && !found; i++) {
+        CHECK_FOR_INTERRUPTS();
+        found = posting_visible(&vis, mask.tids.v+i);
+    }
+    lp_vec_free(&mask.tids);
+    Pending empty = {0};
+    for (int bit = 0; bit < bits && !found; bit++) {
+        CHECK_FOR_INTERRUPTS();
+        found = count_key_postings(&gin, column, &vis, Int16GetDatum(bit), &empty, 1) > 0;
+    }
+    posting_vis_end(&vis);
+    return found;
 }
 
 static int64 count_postings(GinState *gin, int col, PostingVis *vis,

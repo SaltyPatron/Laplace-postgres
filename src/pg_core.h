@@ -428,6 +428,7 @@ typedef struct {
 } PgEntityMeta;
 void lp_pg_lookup_entity_meta(const lp_id *ids, size_t count, lp_idmap *out_map);
 void lp_pg_lookup_entity_masks(const lp_id *ids, size_t count, lp_idmap *out_map);
+bool lp_pg_gin_has_mask(Relation table, Relation index, AttrNumber column, int bits);
 
 typedef struct {
     double rating;

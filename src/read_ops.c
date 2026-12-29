@@ -48,32 +48,6 @@ int lp_pg_ro_cmp_standing_row_desc(const void *a, const void *b)
     return memcmp(x->claim.b, y->claim.b, sizeof(lp_id));
 }
 
-static Oid find_consensus_standing_index(Relation part, AttrNumber a_claim, AttrNumber a_matches)
-{
-    List *idxs = RelationGetIndexList(part);
-    ListCell *lc;
-    Oid found = InvalidOid;
-    foreach(lc, idxs) {
-        Oid ioid = lfirst_oid(lc);
-        Relation idx = index_open(ioid, AccessShareLock);
-        if (idx->rd_rel->relam == BTREE_AM_OID && idx->rd_index &&
-            idx->rd_index->indisvalid && idx->rd_index->indisready && idx->rd_index->indislive &&
-            !idx->rd_index->indisunique &&
-            idx->rd_index->indnkeyatts == 3 &&
-            idx->rd_index->indkey.values[0] == 0 &&
-            idx->rd_index->indkey.values[1] == a_matches &&
-            idx->rd_index->indkey.values[2] == a_claim &&
-            !heap_attisnull(idx->rd_indextuple, Anum_pg_index_indpred, NULL)) {
-            found = ioid;
-            index_close(idx, NoLock);
-            break;
-        }
-        index_close(idx, NoLock);
-    }
-    list_free(idxs);
-    return found;
-}
-
 static bool standing_read_slot(TupleTableSlot *slot, AttrNumber ac, AttrNumber ar,
                                AttrNumber ad, AttrNumber av, AttrNumber am,
                                int64 min_matches, StandingRow *out)
@@ -99,15 +73,6 @@ static bool standing_read_slot(TupleTableSlot *slot, AttrNumber ac, AttrNumber a
 
 static bool standing_part_advance(StandingPartCursor *pc, int64 min_matches)
 {
-    if (pc->use_fallback) {
-        if (pc->fallback_pos < pc->fallback_n) {
-            pc->cur = pc->fallback_rows[pc->fallback_pos++];
-            pc->active = true;
-            return true;
-        }
-        pc->active = false;
-        return false;
-    }
     while (pc->bands ? index_getnext_tid(pc->iscan, ForwardScanDirection)!=NULL :
                        index_getnext_slot(pc->iscan, ForwardScanDirection, pc->slot)) {
         CHECK_FOR_INTERRUPTS();
@@ -164,9 +129,11 @@ static void standing_merge_begin(StandingMerge *m,int64 min_matches,PgBandPostin
     memset(m, 0, sizeof(*m));
     m->advance=-1;
     m->by_matches=by_matches;
-    Oid matches_index = by_matches ? get_relname_relid("consensus_matches",lp_pg_schema()) : InvalidOid;
-    if (by_matches && !OidIsValid(matches_index))
-        ereport(ERROR,(errmsg("match order requires consensus_matches, reconcile the extension")));
+    if (!by_matches && min_matches < 1)
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("confidence ordering requires min_matches >= 1 without a claim filter")));
+    const char *index_name = by_matches ? "consensus_matches" : "consensus_standing";
+    Oid parent_index = lp_pg_relation(index_name);
     m->min_matches = min_matches;
     m->ctx = AllocSetContextCreate(CurrentMemoryContext, "StandingMerge", ALLOCSET_DEFAULT_SIZES);
 
@@ -191,59 +158,32 @@ static void standing_merge_begin(StandingMerge *m,int64 min_matches,PgBandPostin
         pc->a_vol = get_attnum(parts[p], "volatility");
         pc->a_matches = get_attnum(parts[p], "matches");
 
-        Oid idx_oid = by_matches ? index_get_partition(pc->part,matches_index) :
-            (min_matches >= 1) ? find_consensus_standing_index(pc->part, pc->a_claim, pc->a_matches) : InvalidOid;
-        if (by_matches && !OidIsValid(idx_oid))
-            ereport(ERROR,(errmsg("missing consensus_matches partition for %s",RelationGetRelationName(pc->part))));
-        if (OidIsValid(idx_oid)) {
-            pc->bands=bands;
-            pc->remaining=remaining;
-            pc->idx = index_open(idx_oid, AccessShareLock);
-            pc->slot = table_slot_create(pc->part, NULL);
-            ScanKeyData key;
-            if (by_matches) {
-                if (!pc->idx->rd_index->indisvalid || !pc->idx->rd_index->indisready ||
-                    pc->idx->rd_index->indnkeyatts != 1 ||
-                    pc->idx->rd_index->indkey.values[0] != pc->a_matches ||
-                    !(pc->idx->rd_indoption[0] & INDOPTION_DESC))
-                    ereport(ERROR,(errmsg("invalid consensus_matches index on %s",RelationGetRelationName(pc->part))));
-                ScanKeyInit(&key,1,BTGreaterEqualStrategyNumber,F_INT8GE,Int64GetDatum(min_matches));
-            } else if (min_matches>1) {
-                /* consensus_standing is partial on matches>0. PostgreSQL 18
-                 * can skip whole losing runs within each confidence key. */
-                ScanKeyInit(&key,2,BTGreaterEqualStrategyNumber,F_INT8GE,Int64GetDatum(min_matches));
-            }
-            bool keyed=by_matches || min_matches>1;
-            pc->iscan = index_beginscan(pc->part, pc->idx, snap, NULL, keyed ? 1 : 0, 0);
-            pc->iscan->xs_want_itup=bands!=NULL;
-            index_rescan(pc->iscan, keyed ? &key : NULL, keyed ? 1 : 0, NULL, 0);
-            (void)standing_part_advance(pc, min_matches);
-        } else {
-            if (bands) ereport(ERROR,(errmsg("banded reads require a valid consensus_standing index")));
-            pc->use_fallback = true;
-            lp_vec(StandingRow) rows = { 0 };
-            TableScanDesc tscan = table_beginscan(pc->part, snap, 0, NULL);
-            TupleTableSlot *slot = table_slot_create(pc->part, NULL);
-            while (table_scan_getnextslot(tscan, ForwardScanDirection, slot)) {
-                CHECK_FOR_INTERRUPTS();
-                StandingRow sr;
-                if (standing_read_slot(slot, pc->a_claim, pc->a_rating, pc->a_dev,
-                                       pc->a_vol, pc->a_matches, min_matches, &sr))
-                    lp_push(&rows, sr);
-                ExecClearTuple(slot);
-            }
-            ExecDropSingleTupleTableSlot(slot);
-            table_endscan(tscan);
-            if (rows.n > 1)
-                lp_sort(rows.v, rows.n, sizeof(StandingRow), lp_pg_ro_cmp_standing_row_desc);
-            if (rows.n > 0) {
-                pc->fallback_rows = MemoryContextAlloc(m->ctx, rows.n * sizeof(StandingRow));
-                memcpy(pc->fallback_rows, rows.v, rows.n * sizeof(StandingRow));
-                pc->fallback_n = rows.n;
-            }
-            lp_vec_free(&rows);
-            (void)standing_part_advance(pc, min_matches);
-        }
+        Oid idx_oid = index_get_partition(pc->part, parent_index);
+        if (!OidIsValid(idx_oid))
+            ereport(ERROR, (errmsg("missing %s index on %s, reconcile the extension",
+                                   index_name, RelationGetRelationName(pc->part))));
+        pc->bands = bands;
+        pc->remaining = remaining;
+        pc->idx = index_open(idx_oid, AccessShareLock);
+        Form_pg_index idx = pc->idx->rd_index;
+        if (pc->idx->rd_rel->relam != BTREE_AM_OID || !idx->indisvalid || !idx->indisready ||
+            !idx->indislive || idx->indnkeyatts != (by_matches ? 1 : 3) ||
+            !(pc->idx->rd_indoption[0] & INDOPTION_DESC) ||
+            (by_matches ? (idx->indkey.values[0] != pc->a_matches || RelationGetIndexPredicate(pc->idx) != NIL)
+                        : (idx->indkey.values[0] != 0 || idx->indkey.values[1] != pc->a_matches ||
+                           idx->indkey.values[2] != pc->a_claim || !(pc->idx->rd_indoption[1] & INDOPTION_DESC) ||
+                           (pc->idx->rd_indoption[2] & INDOPTION_DESC) || RelationGetIndexPredicate(pc->idx) == NIL)))
+            ereport(ERROR, (errmsg("invalid %s index on %s, reconcile the extension",
+                                   index_name, RelationGetRelationName(pc->part))));
+        pc->slot = table_slot_create(pc->part, NULL);
+        ScanKeyData key;
+        bool keyed = by_matches || min_matches > 1;
+        if (keyed)
+            ScanKeyInit(&key, by_matches ? 1 : 2, BTGreaterEqualStrategyNumber, F_INT8GE, Int64GetDatum(min_matches));
+        pc->iscan = index_beginscan(pc->part, pc->idx, snap, NULL, keyed ? 1 : 0, 0);
+        pc->iscan->xs_want_itup = bands != NULL;
+        index_rescan(pc->iscan, keyed ? &key : NULL, keyed ? 1 : 0, NULL, 0);
+        (void)standing_part_advance(pc, min_matches);
     }
 }
 
