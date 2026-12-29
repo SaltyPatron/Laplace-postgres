@@ -93,24 +93,8 @@ static void collect_played(const RosterConsts *rc,lp_idmap *witnesses,const lp_i
     lp_idmap_free(pair_counts);
 }
 
-static void ensure_trunk_roster_cached(const RosterConsts *rc, Oid function)
+static void roster_cache_store(const RosterKey *key, const RosterPlayerVec *src, bool valid)
 {
-    lp_idmap *witnesses = lp_idmap_sized(sizeof(bool));
-    lp_pg_scan_all_witnesses(collect_witness_root,witnesses);
-    size_t nw = lp_idmap_count(witnesses);
-    const char *fields[] = {"entity","tier","path","mask"};
-    const char *column;
-    Oid paths = lp_pg_relation("physicality");
-    Relation parent = lp_pg_read_parent(paths,&column,fields,lengthof(fields));
-    table_close(parent, NoLock);
-    RosterKey key = {compute_trunks_sig(lp_idmap_keys(witnesses),nw),nw,
-                     MyDatabaseId,GetUserId(),function,paths,lp_pg_relation("attestation")};
-    bool share = roster_can_share();
-    if (share && g_roster_valid && roster_same_key(&g_roster_key,&key)) {
-        lp_idmap_free(witnesses);
-        return;
-    }
-
     if (g_roster_cache_ctx) {
         MemoryContextDelete(g_roster_cache_ctx);
         g_roster_cache_ctx = NULL;
@@ -119,6 +103,59 @@ static void ensure_trunk_roster_cached(const RosterConsts *rc, Oid function)
     g_roster_nitems = 0;
     g_roster_valid = false;
     g_roster_labels_valid = false;
+
+    g_roster_cache_ctx = AllocSetContextCreate(TopMemoryContext, "laplace_chess_roster_cache", ALLOCSET_DEFAULT_SIZES);
+    if (src->n > 0) {
+        g_roster_items = (CachedRosterItem *)MemoryContextAllocZero(g_roster_cache_ctx, sizeof(CachedRosterItem) * src->n);
+        for (size_t i = 0; i < src->n; i++)
+            g_roster_items[i].player = src->v[i];
+    }
+    g_roster_nitems = src->n;
+    g_roster_key = *key;
+    g_roster_valid = valid;
+}
+
+static RosterKey roster_current_key(Oid function, lp_idmap *witnesses)
+{
+    size_t nw = lp_idmap_count(witnesses);
+    const char *fields[] = {"entity","tier","path","mask"};
+    const char *column;
+    Oid paths = lp_pg_relation("physicality");
+    Relation parent = lp_pg_read_parent(paths,&column,fields,lengthof(fields));
+    table_close(parent, NoLock);
+    return (RosterKey){compute_trunks_sig(lp_idmap_keys(witnesses),nw),nw,
+                       MyDatabaseId,GetUserId(),function,paths,lp_pg_relation("attestation")};
+}
+
+/* Reuse an already-published shared roster projection without ever triggering
+ * a cold global rebuild from a filtered request. */
+static bool try_trunk_roster_cached(const RosterConsts *rc, Oid function, lp_idmap *witnesses)
+{
+    if (!roster_can_share()) return false;
+    RosterKey key = roster_current_key(function, witnesses);
+    if (g_roster_valid && roster_same_key(&g_roster_key, &key))
+        return true;
+    RosterPlayerVec tmp_roster = { 0 };
+    if (!roster_peek(&key, &tmp_roster, witnesses, rc)) {
+        lp_vec_free(&tmp_roster);
+        return false;
+    }
+    roster_cache_store(&key, &tmp_roster, true);
+    lp_vec_free(&tmp_roster);
+    return true;
+}
+
+static void ensure_trunk_roster_cached(const RosterConsts *rc, Oid function)
+{
+    lp_idmap *witnesses = lp_idmap_sized(sizeof(bool));
+    lp_pg_scan_all_witnesses(collect_witness_root,witnesses);
+    size_t nw = lp_idmap_count(witnesses);
+    RosterKey key = roster_current_key(function, witnesses);
+    bool share = roster_can_share();
+    if (share && g_roster_valid && roster_same_key(&g_roster_key,&key)) {
+        lp_idmap_free(witnesses);
+        return;
+    }
 
     RosterPlayerVec tmp_roster = { 0 };
     lp_idmap *tmp_by_name = lp_idmap_sized(sizeof(int));
@@ -133,16 +170,8 @@ static void ensure_trunk_roster_cached(const RosterConsts *rc, Oid function)
 
     if (share && !reused) roster_publish(&key, &tmp_roster, witnesses);
     lp_idmap_free(witnesses);
-    g_roster_cache_ctx = AllocSetContextCreate(TopMemoryContext, "laplace_chess_roster_cache", ALLOCSET_DEFAULT_SIZES);
-    if (tmp_roster.n > 0) {
-        g_roster_items = (CachedRosterItem *)MemoryContextAllocZero(g_roster_cache_ctx, sizeof(CachedRosterItem) * tmp_roster.n);
-        for (size_t i = 0; i < tmp_roster.n; i++)
-            g_roster_items[i].player = tmp_roster.v[i];
-    }
-    g_roster_nitems = tmp_roster.n;
+    roster_cache_store(&key, &tmp_roster, share);
     elog(DEBUG1, "Laplace roster: %zu ranked players", g_roster_nitems);
-    g_roster_key = key;
-    g_roster_valid = share;
 
     lp_idmap_free(tmp_by_name);
     lp_vec_free(&tmp_roster);
@@ -203,7 +232,10 @@ void roster_match_keys(Oid function, const RosterConsts *rc, const lp_id *sids,
         if (fresh) lp_push(&values,sids[i]);
     }
     SuperstringCollect sc = {val_once,&values};
-    lp_pg_holders_direct(sids,nsids,NULL,0,false,-1,-1,2,0,0,superstring_holder_hit,&sc);
+    /* Player names are plain text compositions (all vertices said==0), never
+     * tuples, claims, or game/document containers above seat altitude. */
+    lp_mask256 forbid_structured = { .w = { lp_pg_kind_mask(LP_KIND_TUPLE) | claim_bits, 0, 0, 0 } };
+    lp_pg_holders_masked_direct(sids,nsids,NULL,0,false,-1,4,-1,2,NULL,&forbid_structured,0,superstring_holder_hit,&sc);
     if (fnode) {
         lp_idmap_put(cand_seen,fnode,NULL);
         lp_push(&cand_fnodes,*fnode);
@@ -241,12 +273,22 @@ void roster_match_keys(Oid function, const RosterConsts *rc, const lp_id *sids,
     lp_vec_free(&cand_fnodes);
 
     if (!search) {
-        /* Never populate the global roster from a filtered request. Start
-         * below the seat pairs and retain only active registered games. */
+        /* Never populate the global roster from a filtered request. If a shared
+         * roster projection is already live for this exact witness set, probe it
+         * in RAM instead of re-walking seats -> pairs -> metas -> games. */
         lp_idmap *witnesses=lp_idmap_sized(sizeof(bool));
         lp_pg_scan_all_witnesses(collect_witness_root,witnesses);
-        if (lp_idmap_count(witnesses) && lp_idmap_count(val_once))
-            collect_played(rc,witnesses,val_once,by_name,roster);
+        if (lp_idmap_count(witnesses) && lp_idmap_count(val_once)) {
+            if (try_trunk_roster_cached(rc,function,witnesses)) {
+                for (size_t i=0;i<g_roster_nitems;i++) {
+                    const CachedRosterItem *ci=&g_roster_items[i];
+                    if (lp_idmap_find(val_once,&ci->player.name)>=0)
+                        merge_player(by_name,roster,&ci->player);
+                }
+            } else {
+                collect_played(rc,witnesses,val_once,by_name,roster);
+            }
+        }
         lp_idmap_free(witnesses);
     } else {
         ensure_trunk_roster_cached(rc,function);

@@ -85,12 +85,8 @@ static int64 revision_of(TupleTableSlot *slot)
     return rev;
 }
 
-PG_FUNCTION_INFO_V1(laplace_read_generation);
-Datum laplace_read_generation(PG_FUNCTION_ARGS)
+bool lp_pg_read_generation_id(lp_id *out)
 {
-    const char *roots[]={"entity","physicality","attestation","consensus"};
-    for (size_t i=0;i<lengthof(roots);i++)
-        lp_pg_attr_require_rel_priv(lp_pg_relation(roots[i]),ACL_SELECT);
     Relation rel=table_open(population_relation(),AccessShareLock);
     TableScanDesc scan=table_beginscan(rel,GetActiveSnapshot(),0,NULL);
     TupleTableSlot *slot=table_slot_create(rel,NULL);
@@ -99,20 +95,40 @@ Datum laplace_read_generation(PG_FUNCTION_ARGS)
     while (table_scan_getnextslot(scan,ForwardScanDirection,slot)) {
         bool null;
         int32 writer=DatumGetInt32(slot_getattr(slot,1,&null));
-        if (null) elog(ERROR,"missing Laplace writer slot");
+        if (null) {
+            ExecDropSingleTupleTableSlot(slot);
+            table_endscan(scan);
+            table_close(rel,AccessShareLock);
+            lp_vec_free(&versions);
+            elog(ERROR,"missing Laplace writer slot");
+        }
         if (writer==-1) initialized=true;
         lp_push(&versions,((ReadVersion){writer,revision_of(slot)}));
     }
     ExecDropSingleTupleTableSlot(slot);
     table_endscan(scan);
-    lp_id id;
-    if (!initialized) elog(ERROR,"missing Laplace read generation");
+    if (!initialized) {
+        table_close(rel,AccessShareLock);
+        lp_vec_free(&versions);
+        return false;
+    }
     lp_sort(versions.v,versions.n,sizeof *versions.v,version_order);
     lp_push(&versions,((ReadVersion){RelationGetRelid(rel),rel->rd_locator.relNumber}));
     table_close(rel,AccessShareLock);
-    if (!lp_blake3_128((const uint8 *)versions.v,versions.n*sizeof *versions.v,&id))
-        elog(ERROR,"cannot stamp Laplace read generation");
+    bool ok=lp_blake3_128((const uint8 *)versions.v,versions.n*sizeof *versions.v,out);
     lp_vec_free(&versions);
+    return ok;
+}
+
+PG_FUNCTION_INFO_V1(laplace_read_generation);
+Datum laplace_read_generation(PG_FUNCTION_ARGS)
+{
+    const char *roots[]={"entity","physicality","attestation","consensus"};
+    for (size_t i=0;i<lengthof(roots);i++)
+        lp_pg_attr_require_rel_priv(lp_pg_relation(roots[i]),ACL_SELECT);
+    lp_id id;
+    if (!lp_pg_read_generation_id(&id))
+        elog(ERROR,"missing Laplace read generation");
     PG_RETURN_DATUM(id_datum(&id));
 }
 

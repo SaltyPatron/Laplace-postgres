@@ -4,6 +4,7 @@
 #include "chess_roster_internal.h"
 #include "access/parallel.h"
 #include "access/gin.h"
+#include "catalog/pg_class_d.h"
 #include "catalog/pg_proc_d.h"
 #include "miscadmin.h"
 #include "storage/dsm.h"
@@ -103,17 +104,23 @@ static bool roster_read(const RosterKey *key, RosterPlayerVec *players,
 }
 
 
-/* Serialize cold readers on the function, not on substrate relations.
- * PostgreSQL releases the transaction lock on cancellation or ERROR.
- * No LWLock is held while probing, ranking or allocating the projection. */
+bool roster_peek(const RosterKey *key, RosterPlayerVec *players, lp_idmap *roots, const RosterConsts *rc)
+{
+    return roster_read(key,players,roots,rc,NULL);
+}
+
+/* Serialize cold readers on a single database-scoped object tag shared across
+ * both roster overloads, not on substrate relation locks. PostgreSQL releases
+ * the transaction lock on cancellation or ERROR. No LWLock is held while
+ * probing, ranking or allocating the projection. */
 bool roster_acquire(const RosterKey *key, RosterPlayerVec *players, lp_idmap *roots, const RosterConsts *rc)
 {
     if (roster_read(key,players,roots,rc,NULL)) return true;
-    LockDatabaseObject(ProcedureRelationId,key->function,0,ShareUpdateExclusiveLock);
+    LockDatabaseObject(RelationRelationId,key->paths,1,ShareUpdateExclusiveLock);
     bool renew = false;
     if (!roster_read(key,players,roots,rc,&renew)) return false;
     if (renew) roster_publish(key,players,roots);
-    else UnlockDatabaseObject(ProcedureRelationId,key->function,0,ShareUpdateExclusiveLock);
+    else UnlockDatabaseObject(RelationRelationId,key->paths,1,ShareUpdateExclusiveLock);
     return true;
 }
 
@@ -180,5 +187,5 @@ void roster_publish(const RosterKey *key, const RosterPlayerVec *players, lp_idm
     LWLockRelease(&dir->guard);
     for (int i=0;i<nretired;i++) dsm_unpin_segment(retired[i]);
     pfree(retired);
-    UnlockDatabaseObject(ProcedureRelationId,key->function,0,ShareUpdateExclusiveLock);
+    UnlockDatabaseObject(RelationRelationId,key->paths,1,ShareUpdateExclusiveLock);
 }

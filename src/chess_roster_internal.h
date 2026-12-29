@@ -149,7 +149,7 @@ typedef struct {
 } RosterKey;
 static inline bool roster_same_scope(const RosterKey *a, const RosterKey *b)
 {
-    return a->database==b->database && a->role==b->role && a->function==b->function &&
+    return a->database==b->database && a->role==b->role &&
            a->paths==b->paths && a->testimony==b->testimony;
 }
 static inline bool roster_same_key(const RosterKey *a, const RosterKey *b)
@@ -158,6 +158,7 @@ static inline bool roster_same_key(const RosterKey *a, const RosterKey *b)
 }
 typedef struct { lp_id id; bool supplies_games; } RosterRoot;
 bool roster_can_share(void);
+bool roster_peek(const RosterKey *key, RosterPlayerVec *players, lp_idmap *roots, const RosterConsts *rc);
 bool roster_acquire(const RosterKey *key, RosterPlayerVec *players, lp_idmap *roots, const RosterConsts *rc);
 void roster_publish(const RosterKey *key, const RosterPlayerVec *players, lp_idmap *roots);
 lp_idmap *roster_file_containers(lp_idmap *roots);

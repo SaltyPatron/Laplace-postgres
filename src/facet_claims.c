@@ -454,18 +454,22 @@ Datum laplace_claim_testimony_labeled(PG_FUNCTION_ARGS)
                 if (!unbounded && g->count>=(size_t)lim) continue;
                 g->count++;
                 const PgAttrRow *ar=att.v+order[i].idx;
-                const ParsedClaimRow *cr=col.rows.v+order[i].origin;
-                lp_idmap_put(req, &cr->subj, NULL);
-                lp_idmap_put(req, &cr->rel, NULL);
-                lp_idmap_put(req, &cr->obj, NULL);
+                if (max_text > 0) {
+                    const ParsedClaimRow *cr=col.rows.v+order[i].origin;
+                    lp_idmap_put(req, &cr->subj, NULL);
+                    lp_idmap_put(req, &cr->rel, NULL);
+                    lp_idmap_put(req, &cr->obj, NULL);
+                }
                 lp_idmap_put(sources, &ar->trunk, NULL);
             }
             lp_pg_witness_entries(sources, wmap, NULL);
             lp_pg_witness_labels(tctx, sources, wmap);
             /* Unregistered testimony retains its previous handle-label fallback. */
-            for (size_t i = 0; i < lp_idmap_count(sources); i++) {
-                const lp_id *id = lp_idmap_key(sources, i);
-                if (lp_idmap_find(wmap, id) < 0) lp_idmap_put(req, id, NULL);
+            if (max_text > 0) {
+                for (size_t i = 0; i < lp_idmap_count(sources); i++) {
+                    const lp_id *id = lp_idmap_key(sources, i);
+                    if (lp_idmap_find(wmap, id) < 0) lp_idmap_put(req, id, NULL);
+                }
             }
             lp_idmap_free(sources);
             if (max_text > 0 && lp_idmap_count(req) > 0)

@@ -112,6 +112,7 @@ int64 lp_pg_posting_population(void);
 int64 lp_pg_publication_epoch(void);
 void lp_pg_posting_delta(int64 delta);
 void lp_pg_read_changed(void);
+bool lp_pg_read_generation_id(lp_id *out);
 Oid lp_pg_schema(void);
 Oid lp_pg_relation(const char *name);
 uint64 lp_pg_binding_generation(void);
