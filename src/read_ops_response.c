@@ -228,8 +228,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
 
     PG_TRY();
     {
-        lp_id id_language = { { 0 } };
-        bool has_id_language = lp_text_id(lp_pg_text_context(), "language", 8, &id_language);
+        lp_id id_language=lp_pg_locale_predicate();
         if (pref_lang_str) {
             lp_pg_ro_pref_lang_init(&pref_lang, pref_lang_str, pref_lang_len, rfctx);
             if (pref_lang.active) {
@@ -252,7 +251,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
             lp_pg_routes_resolve(properties);
             if (pref_lang.active)
                 lp_pg_ro_score_strand_langs(sc1.hits.v, sc1.hits.n, &pref_lang, desc_rels, lex_rels,
-                                            &id_language, has_id_language, NULL);
+                                            &id_language, true, NULL);
             typedef lp_vec(RfRawStrand) StrandBucket;
             StrandBucket *buckets = palloc0(sizeof(StrandBucket) * (Size)nocc);
             for (size_t i = 0; i < sc1.hits.n; i++) {
@@ -478,7 +477,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                 lp_pg_routes_resolve(properties);
                 if (pref_lang.active)
                     lp_pg_ro_score_strand_langs(scr.hits.v, scr.hits.n, &pref_lang, desc_rels, lex_rels,
-                                                &id_language, has_id_language, NULL);
+                                                &id_language, true, NULL);
                 typedef lp_vec(RfRawStrand) StrandBucket;
                 StrandBucket *occ_hits = palloc0(sizeof(StrandBucket) * (Size)nocc);
                 for (size_t i = 0; i < scr.hits.n; i++) {

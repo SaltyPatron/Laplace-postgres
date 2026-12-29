@@ -21,6 +21,8 @@ struct PgRoutes {
     lp_id image;
     lp_idmap *pending,*heads;
     size_t count;
+    int nbands;
+    const lp_section *bands[PG_BAND_CAP];
     Property properties[FLEXIBLE_ARRAY_MEMBER];
 };
 
@@ -68,6 +70,19 @@ PgRoutes *lp_pg_routes(void)
             s==r->riv_prom || s==r->riv_excl ||
             s==r->tax_eq || s==r->tax_ant || s==r->tax_isa || s==r->tax_sub ||
             s==r->weights || s==binding) continue;
+        if (!strncmp(s->name,"s/",2)) {
+            if (!s->name[2] || !s->count)
+                ereport(ERROR,(errmsg("empty reader section %s",s->name)));
+            continue;
+        }
+        if (!strncmp(s->name,"g/",2)) {
+            char *tail;
+            unsigned long band=strtoul(s->name+2,&tail,10);
+            if (*tail!='/' || !tail[1] || !s->count || band!=r->nbands+1 || band>PG_BAND_CAP)
+                ereport(ERROR,(errmsg("invalid governed band %s",s->name)));
+            r->bands[r->nbands++]=s;
+            continue;
+        }
         char *end;
         size_t position=strtoul(s->name+2,&end,10);
         if (s->name[1]!='/' || !strchr("apb",s->name[0]) || end==s->name+2 || *end!='/' ||
@@ -89,6 +104,54 @@ void lp_pg_routes_free(PgRoutes *r)
     lp_idmap_free(r->heads);
     lp_idmap_free(r->pending);
     pfree(r);
+}
+
+/* Read the compiler's exact identifiers. The projection is already sorted
+ * and deduplicated per section. No backend segmentation or text hashing. */
+static const lp_pair *reader_projection(PgRoutes *r,const lp_section *s)
+{
+    const lp_pair *p=r->cache->pair+s->first;
+    for (uint32 k=0;k<s->count;k++)
+        if (!lp_id_eq(&p[k].b,&r->image) || !lp_id_eq(&p[k].a,&p[k].c))
+            ereport(ERROR,(errmsg("invalid firmware projection for %s",s->name)));
+    return p;
+}
+
+const PgGovernedBandDef *lp_pg_governed_bands(int *out_count)
+{
+    PgRoutes *r=lp_pg_routes();
+    if (!r->nbands) ereport(ERROR,(errmsg("no governed bands in the selected pull firmware")));
+    PgGovernedBandDef *defs=palloc_array(PgGovernedBandDef,r->nbands);
+    for (int i=0;i<r->nbands;i++) {
+        const lp_section *s=r->bands[i];
+        const lp_pair *p=reader_projection(r,s);
+        lp_id *ids=palloc_array(lp_id,s->count);
+        for (uint32 k=0;k<s->count;k++) ids[k]=p[k].a;
+        defs[i]=(PgGovernedBandDef){i+1,strchr(s->name+2,'/')+1,ids,(int)s->count};
+    }
+    *out_count=r->nbands;
+    lp_pg_routes_free(r);
+    return defs;
+}
+
+void lp_pg_reader_predicates(const char *key,lp_idmap *into)
+{
+    PgRoutes *r=lp_pg_routes();
+    const lp_section *s=lp_perfcache_section(r->cache,key);
+    if (!s || strncmp(key,"s/",2)) ereport(ERROR,(errmsg("missing reader selector %s",key)));
+    const lp_pair *p=reader_projection(r,s);
+    for (uint32 i=0;i<s->count;i++) lp_idmap_put(into,&p[i].a,NULL);
+    lp_pg_routes_free(r);
+}
+
+lp_id lp_pg_locale_predicate(void)
+{
+    PgRoutes *r=lp_pg_routes();
+    const lp_section *s=lp_perfcache_section(r->cache,"s/locale");
+    if (!s || s->count!=1) ereport(ERROR,(errmsg("expected one locale predicate in pull firmware")));
+    lp_id id=reader_projection(r,s)->a;
+    lp_pg_routes_free(r);
+    return id;
 }
 
 /* Verify what this backend actually mapped after binding the highway

@@ -268,13 +268,9 @@ lp_id *lp_pg_q_parse_bands_and_rel(ArrayType *bands_arr, const char *rel_str, in
                 if (elems) pfree(elems);
                 if (nulls) pfree(nulls);
                 ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                                errmsg("%s: unknown relation band %d (valid bands are 1..5)", fn, b)));
+                                errmsg("%s: unknown relation band %d", fn, b)));
             }
-            for (int k = 0; k < found->npreds; k++) {
-                lp_id pid;
-                if (tx && lp_text_id(tx, found->preds[k], strlen(found->preds[k]), &pid))
-                    lp_push(&pids, pid);
-            }
+            for (int k=0;k<found->npreds;k++) lp_push(&pids,found->preds[k]);
         }
         if (elems) pfree(elems);
         if (nulls) pfree(nulls);

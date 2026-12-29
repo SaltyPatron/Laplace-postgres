@@ -378,7 +378,8 @@ Datum laplace_lexical_resolve(PG_FUNCTION_ARGS)
             scope->lexical=lp_idmap_new();
             lp_pg_ro_build_desc_rels(scope->descriptions);
             lp_pg_ro_build_lex_rels(scope->lexical);
-            scope->has_language=lp_text_id(lp_pg_text_context(),"language",8,&scope->language_id);
+            scope->language_id=lp_pg_locale_predicate();
+            scope->has_language=true;
         }
         for (int i = 0; i < n; i++) {
             roots[i].senses = lp_idmap_sized(sizeof(BridgeAnchor));

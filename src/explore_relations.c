@@ -545,31 +545,21 @@ Datum laplace_relation_bands(PG_FUNCTION_ARGS)
 
     int nbands = 0;
     const PgGovernedBandDef *defs = lp_pg_governed_bands(&nbands);
-    lp_text *tx = lp_pg_text_context();
 
     for (int bi = 0; bi < nbands; bi++) {
         const PgGovernedBandDef *d = &defs[bi];
         int64 rel_types = 0;
         int64 cons_rows = 0;
-        lp_vec(lp_id) pids = { 0 };
-        for (int k = 0; k < d->npreds; k++) {
-            lp_id pid;
-            if (tx && lp_text_id(tx, d->preds[k], strlen(d->preds[k]), &pid))
-                lp_push(&pids, pid);
+        bool *pres=palloc0_array(bool,d->npreds);
+        PgSalience *sals=palloc0_array(PgSalience,d->npreds);
+        lp_pg_present(d->preds,d->npreds,pres);
+        lp_pg_salience_df(d->preds,d->npreds,sals);
+        for (int k=0;k<d->npreds;k++) {
+            if (pres[k] || sals[k].df>0) rel_types++;
+            cons_rows+=sals[k].df;
         }
-        if (pids.n > 0) {
-            bool *pres = (bool *)palloc0(sizeof(bool) * pids.n);
-            lp_pg_present(pids.v, pids.n, pres);
-            PgSalience *sals = (PgSalience *)palloc0(sizeof(PgSalience) * pids.n);
-            lp_pg_salience_df(pids.v, (int)pids.n, sals);
-            for (size_t k = 0; k < pids.n; k++) {
-                if (pres[k] || sals[k].df > 0) rel_types++;
-                cons_rows += sals[k].df;
-            }
-            pfree(sals);
-            pfree(pres);
-        }
-        lp_vec_free(&pids);
+        pfree(sals);
+        pfree(pres);
 
         text *t_name = cstring_to_text(d->name);
         Datum v[5] = {

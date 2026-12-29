@@ -485,12 +485,16 @@ void lp_pg_held_files_direct(const lp_id *ids, int count, const lp_id *trunk, in
 
 bool lp_pg_resolve_ref_id(text *input, lp_id *out);
 
+/* Band zero is the unfiltered standing, leaving one bit per named band. */
+enum { PG_BAND_CAP = sizeof(uint32)*CHAR_BIT - 1 };
 typedef struct {
     int32 band;
     const char *name;
-    const char *const *preds;
+    const lp_id *preds;
     int npreds;
 } PgGovernedBandDef;
+void lp_pg_reader_predicates(const char *key,lp_idmap *into);
+lp_id lp_pg_locale_predicate(void);
 const PgGovernedBandDef *lp_pg_governed_bands(int *out_count);
 bool lp_pg_is_cili_code(const char *s, int len);
 void lp_pg_resolve_ili_labels_default(const lp_id *ili_ids, size_t n_ili,

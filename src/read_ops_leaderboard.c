@@ -10,45 +10,6 @@
 #include "utils/lsyscache.h"
 
 typedef struct {
-    int32 band;
-    const char *name;
-    const char *const *preds;
-    int npreds;
-} GovernedBandDef;
-
-static const char *const band1_preds[] = {
-    "definition", "definition of the synset",
-    "standard definition of the synset in the ILI",
-    "English definition", "example", "example usage"
-};
-static const char *const band2_preds[] = {
-    "hypernym", "instance_hypernym", "hyponym", "instance_hyponym",
-    "subclass of", "instance of", "IS_A"
-};
-static const char *const band3_preds[] = {
-    "lexical sense", "reference", "other form", "synonym",
-    "similar", "antonym", "also", "derivation", "pertainym"
-};
-static const char *const band4_preds[] = {
-    "meronym", "holonym", "mero_part", "holo_part",
-    "mero_member", "holo_member", "mero_substance", "holo_substance",
-    "PART_OF", "HAS_A"
-};
-static const char *const band5_preds[] = {
-    "Part1", "Part2b", "Part2t", "variety of language",
-    "pronunciation", "pronunciation of a form",
-    "emoji name", "CLDR short name of sequence"
-};
-
-static const GovernedBandDef governed_bands[5] = {
-    { 1, "definition",    band1_preds, (int)lengthof(band1_preds) },
-    { 2, "taxonomy",      band2_preds, (int)lengthof(band2_preds) },
-    { 3, "lexical",       band3_preds, (int)lengthof(band3_preds) },
-    { 4, "part_whole",    band4_preds, (int)lengthof(band4_preds) },
-    { 5, "language_code", band5_preds, (int)lengthof(band5_preds) }
-};
-
-typedef struct {
     lp_id id;
     uint32 run;
 } LbPart;
@@ -104,7 +65,7 @@ typedef struct {
     size_t direct_limit;
     int tier;
     uint32 populated;
-    size_t members[lengthof(governed_bands)];
+    size_t members[PG_BAND_CAP];
 } LbQualified;
 
 static bool lb_add_member(size_t ordinal, const lp_id *id, void *context)
@@ -157,28 +118,17 @@ static void lb_resolve_ili_labels(const lp_id *ili_ids, size_t n_ili,
 {
     if (!ili_ids || n_ili == 0) return;
 
-    lp_text *tx = lp_pg_text_context();
     /* When no caller language preference is provided, leave language neutral
      * so all attested languages compete solely on Glicko-2 standing and match count. */
     const RfPrefLang *pl = (caller_pl && caller_pl->active) ? caller_pl : NULL;
 
-    static const char *const ili_rel_names[] = {
-        "words in the synset", "synset containing lemma",
-        "definition", "English definition",
-        "standard definition of the synset in the ILI",
-        "skos:definition", "definition of the synset"
-    };
-    lp_id ili_rels[7];
-    int n_ili_rels = 0;
-    for (int i = 0; i < (int)lengthof(ili_rel_names); i++) {
-        if (lp_text_id(tx, ili_rel_names[i], strlen(ili_rel_names[i]), &ili_rels[n_ili_rels]))
-            n_ili_rels++;
-    }
-
-    lp_id id_words_in_syn = { { 0 } }, id_syn_lemma = { { 0 } }, id_language = { { 0 } };
-    bool has_words_in_syn = lp_text_id(tx, "words in the synset", 19, &id_words_in_syn);
-    bool has_syn_lemma = lp_text_id(tx, "synset containing lemma", 23, &id_syn_lemma);
-    bool has_id_language = lp_text_id(tx, "language", 8, &id_language);
+    lp_idmap *relations=lp_idmap_new();
+    lp_pg_reader_predicates("s/label",relations);
+    size_t nlabels=lp_idmap_count(relations);
+    lp_pg_reader_predicates("s/gloss",relations);
+    const lp_id *ili_rels=lp_idmap_keys(relations);
+    int n_ili_rels=(int)lp_idmap_count(relations);
+    lp_id id_language=lp_pg_locale_predicate();
 
     lp_idmap *desc_rels = lp_idmap_new();
     lp_idmap *lex_rels = lp_idmap_new();
@@ -194,7 +144,7 @@ static void lb_resolve_ili_labels(const lp_id *ili_ids, size_t n_ili,
         if (sc.hits.n > 0) {
             lp_idmap *tpaths = lp_idmap_sized(sizeof(lp_claim_parts));
             lp_pg_ro_score_strand_langs(sc.hits.v, sc.hits.n, pl, desc_rels, lex_rels,
-                                        &id_language, has_id_language, tpaths);
+                                        &id_language, true, tpaths);
 
             lp_idmap *best_map = lp_idmap_sized(sizeof(LbIliBest));
             for (size_t i = 0; i < sc.hits.n; i++) {
@@ -206,8 +156,8 @@ static void lb_resolve_ili_labels(const lp_id *ili_ids, size_t n_ili,
                 LbIliBest *b = lp_idmap_get(best_map, ili, &fresh);
                 if (fresh) memset(b, 0, sizeof(*b));
 
-                bool is_lemma_rel = (has_words_in_syn && lp_id_eq(&s->relation, &id_words_in_syn)) ||
-                                    (has_syn_lemma && lp_id_eq(&s->relation, &id_syn_lemma));
+                int rel=lp_idmap_find(relations,&s->relation);
+                bool is_lemma_rel=rel>=0 && (size_t)rel<nlabels;
                 if (is_lemma_rel) {
                     lp_id lem_id = s->target;
                     const lp_claim_parts *tp = lp_idmap_lookup(tpaths, &s->target);
@@ -294,14 +244,9 @@ static void lb_resolve_ili_labels(const lp_id *ili_ids, size_t n_ili,
         lp_vec_free(&sc.hits);
     }
 
+    lp_idmap_free(relations);
     lp_idmap_free(lex_rels);
     lp_idmap_free(desc_rels);
-}
-
-const PgGovernedBandDef *lp_pg_governed_bands(int *out_count)
-{
-    if (out_count) *out_count = 5;
-    return (const PgGovernedBandDef *)governed_bands;
 }
 
 bool lp_pg_is_cili_code(const char *s, int len)
@@ -441,7 +386,9 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
                         errmsg("laplace_leaderboard: target_tier must be >= 0 or NULL (got %d)", (int)target_tier)));
     }
 
-    int want_bands[5];
+    const PgGovernedBandDef *governed_bands=NULL;
+    int available=0;
+    int want_bands[PG_BAND_CAP];
     int n_bands = 0;
     bool has_band_filter = false;
     bool want_band0 = false;
@@ -454,7 +401,7 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
         }
         Datum *elems = NULL; bool *nulls = NULL; int nb = 0;
         deconstruct_array(ba, INT4OID, sizeof(int32), true, TYPALIGN_INT, &elems, &nulls, &nb);
-        bool seen_b[6] = { false };
+        bool seen_b[PG_BAND_CAP+1] = { false };
         for (int i = 0; i < nb; i++) {
             if (nulls[i]) {
                 pfree(elems); pfree(nulls);
@@ -463,11 +410,12 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
                                 errmsg("laplace_leaderboard: bands array cannot contain NULL")));
             }
             int32 b = DatumGetInt32(elems[i]);
-            if (b < 0 || b > 5) {
+            if (b>0 && !governed_bands) governed_bands=lp_pg_governed_bands(&available);
+            if (b < 0 || b > available) {
                 pfree(elems); pfree(nulls);
                 if (pref_lang_str) pfree(pref_lang_str);
                 ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                                errmsg("laplace_leaderboard: unknown relation band %d (valid bands are 0..5)", b)));
+                                errmsg("laplace_leaderboard: unknown relation band %d", b)));
             }
             if (b == 0) {
                 want_band0 = true;
@@ -555,15 +503,13 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
         }
         if (n_bands > 0) {
             /* Resolve governed predicate IDs for each requested band. */
-            lp_text *tx = lp_pg_text_context();
             lp_idmap *pred_to_mask = lp_idmap_sized(sizeof(uint32));
-            StandingRowVec band_rows[lengthof(governed_bands)] = { { 0 } };
+            StandingRowVec band_rows[PG_BAND_CAP] = { { 0 } };
 
             for (int bi = 0; bi < n_bands; bi++) {
-                const GovernedBandDef *def = &governed_bands[want_bands[bi] - 1];
+                const PgGovernedBandDef *def = &governed_bands[want_bands[bi] - 1];
                 for (int k = 0; k < def->npreds; k++) {
-                    lp_id pid;
-                    if (!lp_text_id(tx, def->preds[k], strlen(def->preds[k]), &pid)) continue;
+                    lp_id pid=def->preds[k];
                     bool fresh = false;
                     uint32 *bm = lp_idmap_get(pred_to_mask, &pid, &fresh);
                     if (fresh) *bm = 0;
@@ -642,7 +588,7 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
             /* Collect [off, off + lim) per requested band. */
             lp_pg_band_publish(frontier,band_rows,n_bands);
             for (int bi = 0; bi < n_bands; bi++) {
-                const GovernedBandDef *def = &governed_bands[want_bands[bi] - 1];
+                const PgGovernedBandDef *def = &governed_bands[want_bands[bi] - 1];
                 for (size_t i = (size_t)off; i < band_rows[bi].n && i < need; i++) {
                     LbFinalRow fr = { def->band, def->name, band_rows[bi].v[i] };
                     lp_push(&final_rows, fr);

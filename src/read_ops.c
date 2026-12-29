@@ -361,16 +361,6 @@ static void rf_iso_claim_hit(const PgClaimHit *hit, void *context)
     }
 }
 
-static void rf_add_text_id_list(lp_idmap *dst, const char *const *names, int n)
-{
-    lp_text *tx = lp_pg_text_context();
-    for (int i = 0; i < n; i++) {
-        lp_id id;
-        if (lp_text_id(tx, names[i], strlen(names[i]), &id))
-            lp_idmap_put(dst, &id, NULL);
-    }
-}
-
 void lp_pg_ro_pref_lang_init(RfPrefLang *pl, const char *raw_tag, int raw_len, MemoryContext ctx)
 {
     memset(pl, 0, sizeof(*pl));
@@ -417,16 +407,6 @@ void lp_pg_ro_pref_lang_init(RfPrefLang *pl, const char *raw_tag, int raw_len, M
     pl->lang_set = lp_idmap_new();
     lp_text *tx = lp_pg_text_context();
     lp_mask claim_mask = lp_pg_kind_mask(LP_KIND_CLAIM);
-
-    static const char *const hop1_rel_names[] = {
-        "iso 639-1", "iso 639-2", "iso 639-2b", "iso 639-2t", "iso 639-3",
-        "Part1", "Part2b", "Part2t", "The code(s) to replace it",
-        "name", "inverted name", "description"
-    };
-    static const char *const hop2_rel_names[] = {
-        "iso 639-1", "iso 639-2", "iso 639-2b", "iso 639-2t", "iso 639-3",
-        "Part1", "Part2b", "Part2t", "The code(s) to replace it"
-    };
 
     lp_vec(lp_id) seeds = { 0 };
     lp_vec(lp_id) cand_codes = { 0 };
@@ -502,8 +482,8 @@ void lp_pg_ro_pref_lang_init(RfPrefLang *pl, const char *raw_tag, int raw_len, M
     /* 3. Hop 1 & Hop 2 ISO-639 substrate thesaurus expansion. */
     lp_idmap *hop1_rels = lp_idmap_new();
     lp_idmap *hop2_rels = lp_idmap_new();
-    rf_add_text_id_list(hop1_rels, hop1_rel_names, (int)lengthof(hop1_rel_names));
-    rf_add_text_id_list(hop2_rels, hop2_rel_names, (int)lengthof(hop2_rel_names));
+    lp_pg_reader_predicates("s/locale_seed",hop1_rels);
+    lp_pg_reader_predicates("s/locale_expand",hop2_rels);
 
     lp_vec(lp_id) hop2_seeds = { 0 };
     for (int hop = 1; hop <= 2; hop++) {
@@ -577,21 +557,12 @@ void lp_pg_ro_pref_lang_free(RfPrefLang *pl)
 
 void lp_pg_ro_build_desc_rels(lp_idmap *dst)
 {
-    static const char *const names[] = {
-        "definition", "example", "example usage", "synset gloss",
-        "skos:definition", "definition of the synset",
-        "English definition", "standard definition of the synset in the ILI"
-    };
-    rf_add_text_id_list(dst, names, (int)lengthof(names));
+    lp_pg_reader_predicates("s/descriptions",dst);
 }
 
 void lp_pg_ro_build_lex_rels(lp_idmap *dst)
 {
-    static const char *const names[] = {
-        "lexical sense", "words in the synset", "sense", "synset containing lemma",
-        "antonym", "synonym", "similar", "derivation", "pertainym", "also"
-    };
-    rf_add_text_id_list(dst, names, (int)lengthof(names));
+    lp_pg_reader_predicates("s/lexical",dst);
 }
 
 void lp_pg_ro_target_path_visit(const lp_id *id, Datum path, Datum mask, void *context)
