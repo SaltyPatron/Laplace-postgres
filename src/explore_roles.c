@@ -90,6 +90,20 @@ void lp_pg_routes_free(PgRoutes *r)
     pfree(r);
 }
 
+/* Verify what this backend actually mapped after binding the highway
+ * and T0. An on-disk hash alone cannot detect a retained older mapping. */
+PG_FUNCTION_INFO_V1(laplace_routes_fingerprint);
+Datum laplace_routes_fingerprint(PG_FUNCTION_ARGS)
+{
+    PgRoutes *r=lp_pg_routes();
+    uint8 fp[32];
+    char hex[65];
+    lp_perfcache_fingerprint(r->cache,fp);
+    lp_pg_routes_free(r);
+    lp_hex(fp,sizeof fp,hex);
+    PG_RETURN_TEXT_P(cstring_to_text(hex));
+}
+
 PgRoutes *lp_pg_routes_optional(void)
 {
     const char *file=GetConfigOption("laplace.routes",true,false);
