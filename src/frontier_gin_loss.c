@@ -163,7 +163,7 @@ typedef struct {
     bool allowed;
 } LossRow;
 
-static void loss_reduce(lp_idmap *batch, lp_idmap *roots, const lp_id *scope, int nscope,
+static void loss_reduce(lp_idmap *batch, lp_idmap *roots, PgWitnessBatch *proofs, bool more,
                         bool already_scoped, double *win, double *loss)
 {
     int n = (int)lp_idmap_count(batch);
@@ -182,7 +182,7 @@ static void loss_reduce(lp_idmap *batch, lp_idmap *roots, const lp_id *scope, in
         r->loss += w * (1.0 - mean);
     }
     lp_vec_free(&rows);
-    if (nscope > 0 && !already_scoped) {
+    if (proofs && !already_scoped) {
         lp_id *check = palloc_array(lp_id, n);
         bool *allowed = palloc_array(bool, n);
         int m = 0;
@@ -191,14 +191,14 @@ static void loss_reduce(lp_idmap *batch, lp_idmap *roots, const lp_id *scope, in
             LossRow *r = lp_idmap_at(batch, i);
             if (r->p->scored && !r->trust) check[m++] = r->p->id;
         }
-        if (m) lp_pg_filter_witness_entities(check, (size_t)m, scope, nscope, allowed);
+        if (m) lp_pg_filter_witness_batch(proofs,check,(size_t)m,allowed,more);
         for (int i = 0; i < m; i++)
             ((LossRow *)lp_idmap_lookup(batch, &check[i]))->allowed = allowed[i];
     }
     for (int i = 0; i < n; i++) {
         CHECK_FOR_INTERRUPTS();
         LossRow *r = lp_idmap_at(batch, i);
-        if (nscope > 0 && !already_scoped && !r->trust && !r->allowed) continue;
+        if (proofs && !already_scoped && !r->trust && !r->allowed) continue;
         for (int j = 0; j < r->p->n; j++) {
             CHECK_FOR_INTERRUPTS();
             LossHit h = r->p->hits[j];
@@ -219,6 +219,7 @@ void lp_pg_loss_uncached(Oid phys, const lp_id *ids, int n, const int64 *df,
     MemoryContext work = AllocSetContextCreate(caller, "Salience evidence", ALLOCSET_DEFAULT_SIZES);
     MemoryContextSwitchTo(work);
     MemoryContext buf = AllocSetContextCreate(work, "Salience batch", ALLOCSET_DEFAULT_SIZES);
+    PgWitnessBatch *proofs=lp_pg_witness_batch(work,scope,nscope);
     LossScan s = {
         .work = work, .claim_endpoints = claim_endpoints,
         .sort = tuplesort_begin_datum(BYTEAOID, ByteaLessOperator, InvalidOid, false, work_mem, NULL, TUPLESORT_NONE),
@@ -279,13 +280,13 @@ void lp_pg_loss_uncached(Oid phys, const lp_id *ids, int n, const int64 *df,
             *r = (LossRow){.p = p};
             bytes += len + sizeof(LossRow) + sizeof(lp_id);
             if (bytes >= (size_t)work_mem * 1024 || lp_idmap_count(batch) == INT_MAX) {
-                loss_reduce(batch, roots, scope, nscope, already_scoped, win, loss);
+                loss_reduce(batch, roots, proofs, true, already_scoped, win, loss);
                 lp_idmap_clear(batch);
                 MemoryContextReset(buf);
                 bytes = 0;
             }
         }
-        if (lp_idmap_count(batch)) loss_reduce(batch, roots, scope, nscope, already_scoped, win, loss);
+        if (lp_idmap_count(batch)) loss_reduce(batch, roots, proofs, false, already_scoped, win, loss);
         for (int i = 0; i < n; i++) contrast[i] = (loss[i] - win[i]) / (loss[i] + win[i] + 1.0);
     } PG_FINALLY(); {
         MemoryContextSwitchTo(caller);

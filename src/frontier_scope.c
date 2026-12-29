@@ -342,20 +342,8 @@ bool lp_pg_scope_subgraph(const lp_id *scope,int nscope,size_t budget,
     return ready;
 }
 
-bool lp_pg_scope_filter_downward(const lp_id *entities,size_t count,
-                                 const lp_id *scope,int nscope,bool *allowed){
-    if (!entities || !allowed || !count || !scope || nscope<=0) return false;
+bool lp_pg_scope_downward_set(const lp_id *scope,int nscope,size_t count,lp_idmap *members){
     size_t budget=Max(count,(size_t)64);
     size_t cap=Min((size_t)work_mem*1024/(2*sizeof(lp_id)),MaxAllocSize/sizeof(lp_id));
-    lp_idmap *members=lp_idmap_new();
-    bool ready=false;
-    PG_TRY(); {
-        if (scope_closure(scope,nscope,Min(cap,budget),members)){
-            for (size_t i=0;i<count;i++) allowed[i]=lp_idmap_find(members,entities+i)>=0;
-            ready=true;
-        }
-    } PG_FINALLY(); {
-        lp_idmap_free(members);
-    } PG_END_TRY();
-    return ready;
+    return scope_closure(scope,nscope,Min(cap,budget),members);
 }

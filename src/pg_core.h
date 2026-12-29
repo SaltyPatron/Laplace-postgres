@@ -389,6 +389,12 @@ void lp_pg_claims_each_scoped_direct(const lp_id *ids, int count, int64 fan, lp_
                                      lp_pg_claim_visit visit, void *context);
 void lp_pg_solve_scoped_standings(const lp_id *claims, int n, Oid idarr,
                                   const lp_id *witnesses, int nwitnesses, lp_idmap *out);
+/* A proof batch belongs to one operator invocation and one scope. */
+typedef struct PgWitnessBatch PgWitnessBatch;
+PgWitnessBatch *lp_pg_witness_batch(MemoryContext owner,const lp_id *scope,int nscope);
+void lp_pg_filter_witness_batch(PgWitnessBatch *batch,const lp_id *entities,
+                                size_t count,bool *allowed,bool more);
+void lp_pg_witness_batch_end(PgWitnessBatch *batch);
 void lp_pg_filter_witness_entities(const lp_id *entities, size_t count,
                                    const lp_id *witnesses, int nwitnesses, bool *allowed);
 void lp_pg_filter_witness_ancestors(const lp_id *entities, size_t count,

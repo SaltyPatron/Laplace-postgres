@@ -88,20 +88,16 @@ void lp_pg_forward_seg_hit(const PgHolderHit *hit, void *context){
     MemoryContextSwitchTo(old);
 }
 
-static void filter_forward_held(Helds *groups, size_t ng, const lp_id *witnesses, int nwitnesses){
+static void filter_forward_held(Helds *groups,size_t ng,PgWitnessBatch *proofs,bool more){
     size_t total = 0;
     for (size_t g = 0; g < ng; g++) total += groups[g].n;
     if (!total) return;
-    if (nwitnesses <= 0) {
-        for (size_t g = 0; g < ng; g++) groups[g].n = 0;
-        return;
-    }
     lp_id *ids = palloc(total * sizeof *ids);
     bool *allowed = palloc(total * sizeof *allowed);
     size_t k = 0;
     for (size_t g = 0; g < ng; g++)
         for (size_t r = 0; r < groups[g].n; r++) ids[k++] = groups[g].v[r].entity;
-    lp_pg_filter_witness_entities(ids, total, witnesses, nwitnesses, allowed);
+    lp_pg_filter_witness_batch(proofs,ids,total,allowed,more);
     k = 0;
     for (size_t g = 0; g < ng; g++) {
         size_t kept = 0;
@@ -220,11 +216,10 @@ static void count_suffixes(SuffixScan *scan, const lp_id *entity, Datum path, in
     geo_free(&g);
 }
 
-static void flush_suffixes(SuffixScan *scan){
+static void flush_suffixes(SuffixScan *scan,bool more){
     if (!scan->pending.n) return;
     MemoryContext old=MemoryContextSwitchTo(scan->batch);
-    if (scan->nwitnesses)
-        filter_forward_held(&scan->pending,1,scan->witnesses,scan->nwitnesses);
+    if (scan->proofs) filter_forward_held(&scan->pending,1,scan->proofs,more);
     for (size_t k=0;k<scan->pending.n;k++) {
         CHECK_FOR_INTERRUPTS();
         Held *h=scan->pending.v+k;
@@ -240,7 +235,7 @@ static void suffix_observation(const PgHolderHit *hit,void *context){
     SuffixScan *scan=context;
     if (hit->hub || !hit->path)
         ereport(ERROR,(errmsg("laplace_forward_suffix: incomplete observation scan")));
-    if (!scan->nwitnesses) {
+    if (!scan->proofs) {
         CHECK_FOR_INTERRUPTS();
         count_suffixes(scan,&hit->entity,hit->path,hit->tier);
         return;
@@ -252,7 +247,7 @@ static void suffix_observation(const PgHolderHit *hit,void *context){
     lp_push(&scan->pending,((Held){hit->entity,PointerGetDatum(copy),hit->tier}));
     MemoryContextSwitchTo(old);
     if (scan->pending.n>=scan->window || scan->bytes>=(size_t)work_mem*1024)
-        flush_suffixes(scan);
+        flush_suffixes(scan,true);
 }
 
 void lp_pg_scan_suffixes(SuffixScan *scan,int16 floor){
@@ -260,12 +255,12 @@ void lp_pg_scan_suffixes(SuffixScan *scan,int16 floor){
     const lp_id *key=scan->ids+scan->start;
     lp_pg_holders_direct(key,1,key+1,scan->n-scan->start-1,false,floor,-1,2,0,0,
                          suffix_observation,scan);
-    flush_suffixes(scan);
+    flush_suffixes(scan,false);
 }
 
 static void forward_suffixes(FunctionCallInfo fcinfo,Tuplestorestate *ts,TupleDesc td,
                              const lp_id *ids,int n,const int16 *tiers,const int *w_at,
-                             const lp_id *witnesses,int nwitnesses,int64 fan,bool sources){
+                             PgWitnessBatch *proofs,int64 fan,bool sources){
     if (fan < -1) ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                                 errmsg("laplace_forward_suffix: invalid fan")));
     int start=n-1;
@@ -274,7 +269,7 @@ static void forward_suffixes(FunctionCallInfo fcinfo,Tuplestorestate *ts,TupleDe
     if (start<0) return;
     floor=Max(floor,tiers[start]);
     SuffixScan scan={.ids=ids,.tiers=tiers,.n=n,.start=start,.owner=CurrentMemoryContext,
-        .witnesses=witnesses,.nwitnesses=nwitnesses,.wanted=lp_idmap_sized(sizeof(uint64)),
+        .proofs=proofs,.wanted=lp_idmap_sized(sizeof(uint64)),
         .window=frontier_window_ids(),.suffix=palloc0(sizeof(SuffixCounts)*(size_t)(start+1))};
     if (fan>0 && (uint64)fan<scan.window) scan.window=(size_t)fan;
     scan.batch=AllocSetContextCreate(scan.owner,"laplace suffix witnesses",ALLOCSET_DEFAULT_SIZES);
@@ -337,6 +332,7 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only,bool sources
     lp_idmap *followed = lp_idmap_sized(sizeof(int64)); Followers out = { 0 };
     MemoryContext keepctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_forward held", ALLOCSET_DEFAULT_SIZES),
                   wordctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_forward words", ALLOCSET_DEFAULT_SIZES);
+    PgWitnessBatch *proofs=lp_pg_witness_batch(wordctx,witnesses,nwitnesses);
     lp_idmap *words_by_id=lp_idmap_new();
     int *w_at = palloc(sizeof(int) * (size_t)n), nw = 0;
     for (int i = 0; i < n; i++) {
@@ -352,11 +348,11 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only,bool sources
         ForwardBatchCtx bctx = { w_held, w_hub, nw, wordctx };
         if (!fan) memset(w_hub, true, sizeof(bool) * (size_t)nw);
         else lp_pg_holders_direct(w_ids, nw, NULL, 0, true, -1, fan, 2, 0, 0, forward_batch_hit, &bctx);
-        if (has_scope) filter_forward_held(w_held, (size_t)nw, witnesses, nwitnesses);
+        if (has_scope) filter_forward_held(w_held,(size_t)nw,proofs,true);
     }
     Helds held[2] = { { 0 }, { 0 } };
     if (suffix_only) {
-        forward_suffixes(fcinfo,ts,td,ids,n,tier,w_at,witnesses,nwitnesses,fan,sources);
+        forward_suffixes(fcinfo,ts,td,ids,n,tier,w_at,proofs,fan,sources);
     } else {
         for (int i = 0; i < n; i++) {
             CHECK_FOR_INTERRUPTS();
@@ -387,7 +383,7 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only,bool sources
                         for (int k = i; k <= j; k++) if (tier[k] == floor) { probe = k; break; }
                         ForwardSegCtx sctx = { &held[next], false, keepctx };
                         lp_pg_holders_direct(ids + probe, 1, ids + i, np, true, (int16)floor, -1, 2, 0, 0, lp_pg_forward_seg_hit, &sctx);
-                        if (has_scope) filter_forward_held(&held[next], 1, witnesses, nwitnesses);
+                        if (has_scope) filter_forward_held(&held[next],1,proofs,true);
                         have = 1;
                     }
                 } else

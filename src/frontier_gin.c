@@ -802,6 +802,7 @@ static bool holder_row(TupleTableSlot *slot,void *context)
  * together, and advance only authorized per-key counters. */
 typedef struct {
     HolderRead *read;
+    PgWitnessBatch *proofs;
     TupleTableSlot *slot;
     lp_id *ids;
     bool *allowed;
@@ -809,11 +810,11 @@ typedef struct {
     size_t n,capacity,bytes;
 } ScopeWindow;
 
-static bool flush_scope_window(ScopeWindow *w)
+static bool flush_scope_window(ScopeWindow *w,bool retain)
 {
     if (!w->n) return true;
     HolderRead *read=w->read;
-    lp_pg_filter_witness_entities(w->ids,w->n,read->scope,read->nscope,w->allowed);
+    lp_pg_filter_witness_batch(w->proofs,w->ids,w->n,w->allowed,retain);
     bool more=true;
     for (size_t i=0;i<w->n;i++) {
         if (more && w->allowed[i]) {
@@ -839,7 +840,7 @@ static bool queue_scoped_holder(TupleTableSlot *slot,void *context)
     MemoryContextSwitchTo(old);
     w->rows[w->n++]=row;
     w->bytes+=row->t_len;
-    if (w->n>=w->capacity || w->bytes>=(size_t)work_mem*1024) return flush_scope_window(w);
+    if (w->n>=w->capacity || w->bytes>=(size_t)work_mem*1024) return flush_scope_window(w,true);
     return true;
 }
 
@@ -907,13 +908,15 @@ void lp_pg_gin_run_holders_query(HolderRead *read,const lp_id *ids,int count,con
             read->scope_applied=true;
         }else if(read->scope && read->nscope>0 && read->cap>=0 && !read->count_only){
             ScopeWindow w={.read=read,.capacity=frontier_window_ids(),
+                .proofs=lp_pg_witness_batch(read->owner,read->scope,read->nscope),
                 .slot=MakeSingleTupleTableSlot(RelationGetDescr(parent),&TTSOpsMinimalTuple)};
             w.ids=palloc_array(lp_id,w.capacity);
             w.rows=palloc_array(MinimalTuple,w.capacity);
             w.allowed=palloc_array(bool,w.capacity);
             lp_pg_gin_scan_container_rows(parent,column,read->wanted,3,read->required,false,
                 read->endpoint,NULL,bits,false,h_cap,(int16)read->floor,(int16)read->ceil,queue_scoped_holder,&w);
-            flush_scope_window(&w);
+            flush_scope_window(&w,false);
+            lp_pg_witness_batch_end(w.proofs);
             ExecDropSingleTupleTableSlot(w.slot);
             pfree(w.allowed); pfree(w.rows); pfree(w.ids);
             read->scope_applied=true;

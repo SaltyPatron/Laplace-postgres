@@ -2,15 +2,103 @@
 #include "geo.h"
 #include "laplace/highway.h"
 #include <limits.h>
+#include "utils/hsearch.h"
+
+/* Repeated transfers of one physical operator can have the same parents.
+ * Keep only completed membership decisions under its own immutable scope,
+ * never a path, score or prefix of a still-unresolved frontier. The state
+ * cannot outlive the invocation or leak to a second caller's scope. */
+typedef struct { lp_id id; bool allowed; } WitnessDecision;
+struct PgWitnessBatch {
+    MemoryContext memory;
+    const lp_id *scope;
+    int nscope;
+    Snapshot snapshot;
+    CommandId command;
+    Oid role;
+    HTAB *known;
+    size_t declined;
+    bool complete,more;
+};
+
+PgWitnessBatch *lp_pg_witness_batch(MemoryContext owner,const lp_id *scope,int nscope)
+{
+    if (!scope && !nscope) return NULL;
+    if (!scope || nscope<=0)
+        elog(ERROR,"witness transfers require a nonempty scope or an unrestricted read");
+    MemoryContext ctx=AllocSetContextCreate(owner,"Laplace witness transfers",ALLOCSET_SMALL_SIZES);
+    PgWitnessBatch *batch=MemoryContextAllocZero(ctx,sizeof *batch);
+    batch->memory=ctx;
+    batch->scope=scope;
+    batch->nscope=nscope;
+    batch->snapshot=GetActiveSnapshot();
+    if (!batch->snapshot) elog(ERROR,"witness transfers require an active statement snapshot");
+    batch->command=batch->snapshot->curcid;
+    batch->role=GetUserId();
+    HASHCTL ctl={.keysize=sizeof(lp_id),.entrysize=sizeof(WitnessDecision),.hcxt=ctx};
+    batch->known=hash_create("Laplace witness membership",1,&ctl,HASH_ELEM|HASH_CONTEXT|HASH_BLOBS);
+    return batch;
+}
+
+void lp_pg_witness_batch_end(PgWitnessBatch *batch)
+{
+    if (batch) MemoryContextDelete(batch->memory);
+}
+
+static bool remember_decision(PgWitnessBatch *batch,const lp_id *id,bool allowed)
+{
+    if (MemoryContextMemAllocated(batch->memory,true)>=(Size)work_mem*1024) return false;
+    bool found;
+    WitnessDecision *decision=hash_search(batch->known,id,HASH_ENTER,&found);
+    if (found && decision->allowed!=allowed)
+        elog(ERROR,"conflicting scope proofs for one witness transfer");
+    decision->allowed=allowed;
+    return true;
+}
+
+static bool match_downward(const lp_id *entities,size_t count,const lp_id *scope,
+                           int nscope,bool *allowed,PgWitnessBatch *batch)
+{
+    if (batch && batch->complete) {
+        for (size_t i=0;i<count;i++){
+            CHECK_FOR_INTERRUPTS();
+            WitnessDecision *d=hash_search(batch->known,entities+i,HASH_FIND,NULL);
+            allowed[i]=d && d->allowed;
+        }
+        return true;
+    }
+    if (batch && count<=batch->declined) return false;
+    lp_idmap *members=lp_idmap_new();
+    bool ready=false;
+    PG_TRY(); {
+        if (lp_pg_scope_downward_set(scope,nscope,count,members)){
+            for (size_t i=0;i<count;i++) allowed[i]=lp_idmap_find(members,entities+i)>=0;
+            ready=true;
+            if (batch && batch->more) {
+                size_t i=0;
+                for (;i<lp_idmap_count(members);i++) {
+                    CHECK_FOR_INTERRUPTS();
+                    if (!remember_decision(batch,lp_idmap_key(members,i),true)) break;
+                }
+                batch->complete=i==lp_idmap_count(members);
+            }
+        } else if (batch) batch->declined=count;
+    } PG_FINALLY(); {
+        lp_idmap_free(members);
+    } PG_END_TRY();
+    return ready;
+}
 
 /* A witness proves a candidate directly, through an attested ancestor,
  * or through containment under the witness itself. Visit each unresolved
  * ID once. A downward walk from the witness alone cannot rule out an
  * independently attested ancestor elsewhere in the DAG. */
 typedef struct { size_t child, next; } WitnessLink;
-typedef struct { size_t first; bool allowed; } ProofNode;
+typedef struct { size_t first; bool allowed,settled; } ProofNode;
 typedef struct {
     lp_idmap *scope, *nodes, *front;
+    PgWitnessBatch *batch;
+    size_t reused;
     lp_vec(WitnessLink) links;
     lp_vec(lp_vertex) vertices;
     lp_vec(size_t) queue;
@@ -24,6 +112,10 @@ static size_t proof_node(WitnessProof *wf, const lp_id *id)
     if (fresh) {
         ProofNode *n = lp_idmap_at(wf->nodes, at);
         *n = (ProofNode){ .first = SIZE_MAX, .allowed = wf->scope && lp_idmap_find(wf->scope, id) >= 0 };
+        if (wf->batch) {
+            WitnessDecision *d=hash_search(wf->batch->known,id,HASH_FIND,NULL);
+            if (d) { n->allowed=d->allowed; n->settled=true; wf->reused++; }
+        }
     }
     return at;
 }
@@ -59,7 +151,7 @@ static void proof_unresolved(WitnessProof *wf, size_t begin, size_t end)
     lp_idmap_clear(wf->front);
     for (size_t i = begin; i < end; i++) {
         ProofNode *node = lp_idmap_at(wf->nodes, i);
-        if (!node->allowed)
+        if (!node->allowed && !node->settled)
             *(size_t *)lp_idmap_get(wf->front, lp_idmap_key(wf->nodes, i), NULL) = i;
     }
 }
@@ -86,16 +178,17 @@ static void witness_prove_frontier(WitnessProof *wf, size_t begin, size_t end)
 }
 
 static void prove_witness_scope(const lp_id *entities, size_t count, const lp_id *witnesses,
-                                int nwitnesses, bool direct_checked, bool *allowed)
+                                int nwitnesses, bool direct_checked, bool *allowed, PgWitnessBatch *batch)
 {
     if (!entities || !allowed || !count) return;
     memset(allowed, 0, count * sizeof *allowed);
     if (!witnesses || nwitnesses <= 0) return;
-    if (lp_pg_scope_filter_downward(entities, count, witnesses, nwitnesses, allowed)) return;
+    if (match_downward(entities, count, witnesses, nwitnesses, allowed,batch)) return;
     MemoryContext caller = CurrentMemoryContext;
     MemoryContext work = AllocSetContextCreate(caller, "Witness reachability", ALLOCSET_DEFAULT_SIZES);
     MemoryContextSwitchTo(work);
     WitnessProof *wf = palloc0(sizeof(*wf));
+    wf->batch=batch;
     wf->scope = lp_idmap_new();
     wf->nodes = lp_idmap_sized(sizeof(ProofNode));
     wf->front = lp_idmap_sized(sizeof(size_t));
@@ -130,6 +223,18 @@ static void prove_witness_scope(const lp_id *entities, size_t count, const lp_id
         }
         for (size_t i = 0; i < count; i++)
             allowed[i] = ((ProofNode *)lp_idmap_lookup(wf->nodes, entities+i))->allowed;
+        if (batch) {
+            if (wf->reused)
+                elog(DEBUG1,"Laplace witness reuse: %zu inputs, %zu nodes, %zu proofs reused",
+                     count,lp_idmap_count(wf->nodes),wf->reused);
+            /* Retain shared ancestors first. Reaching the memory budget
+             * only changes reuse; a missing entry always gets a full proof. */
+            if (batch->more) for (size_t i=lp_idmap_count(wf->nodes);i>0;i--){
+                CHECK_FOR_INTERRUPTS();
+                ProofNode *node=lp_idmap_at(wf->nodes,i-1);
+                if (!node->settled && !remember_decision(batch,lp_idmap_key(wf->nodes,i-1),node->allowed)) break;
+            }
+        }
     } PG_FINALLY(); {
         lp_idmap_free(wf->scope);
         lp_idmap_free(wf->nodes);
@@ -265,15 +370,25 @@ void lp_pg_container_sources(const lp_id *ids, size_t count, PgSourcePick *picks
     } PG_END_TRY();
 }
 
+void lp_pg_filter_witness_batch(PgWitnessBatch *batch,const lp_id *entities,
+                                size_t count,bool *allowed,bool more)
+{
+    if (!batch || GetActiveSnapshot()!=batch->snapshot ||
+        batch->snapshot->curcid!=batch->command || GetUserId()!=batch->role)
+        elog(ERROR,"witness transfers require a single scope and statement snapshot");
+    batch->more=more;
+    prove_witness_scope(entities,count,batch->scope,batch->nscope,false,allowed,batch);
+}
+
 void lp_pg_filter_witness_entities(const lp_id *entities, size_t count,
                                    const lp_id *witnesses, int nwitnesses, bool *allowed)
 {
-    prove_witness_scope(entities, count, witnesses, nwitnesses, false, allowed);
+    prove_witness_scope(entities, count, witnesses, nwitnesses, false, allowed,NULL);
 }
 
 /* Caller already read the complete scoped claim set for the seed IDs. */
 void lp_pg_filter_witness_ancestors(const lp_id *entities, size_t count,
                                     const lp_id *witnesses, int nwitnesses, bool *allowed)
 {
-    prove_witness_scope(entities, count, witnesses, nwitnesses, true, allowed);
+    prove_witness_scope(entities, count, witnesses, nwitnesses, true, allowed,NULL);
 }
