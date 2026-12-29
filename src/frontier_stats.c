@@ -13,6 +13,11 @@ typedef enum { MEMBERS, INTERSECTION, ALL_LOSS, ENDPOINT_LOSS, EMPTY_MEMBER } Me
 typedef struct { lp_id a, b; Measure kind; } StatKey;
 typedef struct { StatKey key; union { int64 n; double loss; uint64 partitions; } value; } Stat;
 typedef struct {
+    PgPeerScope scope;
+    size_t count;
+    struct { lp_id peer; int64 paths; } bins[FLEXIBLE_ARRAY_MEMBER];
+} Histogram;
+typedef struct {
     MemoryContext memory;
     HTAB *values;
     Oid relation, role;
@@ -21,9 +26,11 @@ typedef struct {
     uint64 binding;
     const lp_id *excluded;
     int nexcluded;
+    Histogram *hist;
 } FrontierStats;
 
 static FrontierStats stats;
+static uint64 generation;
 
 /* With empty in-progress lists and no local XID, visibility is the set
  * of committed transactions preceding xmax. Use its epoch as well, since
@@ -47,11 +54,48 @@ static bool current_stats(Oid rel)
         stats.xmin==s->xmin && FullTransactionIdEquals(stats.xmax,xmax) &&
         MemoryContextMemAllocated(stats.memory,true)<=(Size)work_mem*1024) return true;
     if (stats.memory) MemoryContextDelete(stats.memory);
+    generation++;
     stats=(FrontierStats){.relation=rel,.role=role,.binding=binding,.xmin=s->xmin,.xmax=xmax};
     stats.memory=AllocSetContextCreate(TopMemoryContext,"Laplace frontier statistics",ALLOCSET_SMALL_SIZES);
     HASHCTL ctl={.keysize=sizeof(StatKey),.entrysize=sizeof(Stat),.hcxt=stats.memory};
     stats.values=hash_create("Laplace measured postings",1,&ctl,HASH_ELEM|HASH_CONTEXT|HASH_BLOBS);
     return true;
+}
+
+/* Retain just the most recent complete histogram in the same visibility
+ * context as posting facts. Pagination, labels and ranking are downstream
+ * and never cached. Copy in scan order to preserve floating point reduction. */
+bool lp_pg_peer_counts_read(PgPeerScope *scope,lp_idmap *counts)
+{
+    if (!current_stats(lp_pg_relation("physicality"))) return false;
+    const Histogram *h=stats.hist;
+    if (!h || h->scope.ceiling!=scope->ceiling || h->scope.radius!=scope->radius ||
+        !lp_id_eq(&h->scope.target,&scope->target)) return false;
+    for (size_t i=0;i<h->count;i++) {
+        CHECK_FOR_INTERRUPTS();
+        PgPeerCount *p=lp_idmap_get(counts,&h->bins[i].peer,NULL);
+        *p=(PgPeerCount){.paths=h->bins[i].paths};
+    }
+    *scope=h->scope;
+    return true;
+}
+
+void lp_pg_peer_counts_store(const PgPeerScope *scope,const lp_idmap *counts)
+{
+    size_t n=lp_idmap_count(counts);
+    if (!current_stats(lp_pg_relation("physicality"))) return;
+    if (stats.hist) { pfree(stats.hist); stats.hist=NULL; }
+    Size bytes=add_size(offsetof(Histogram,bins),mul_size(n,sizeof(stats.hist->bins[0])));
+    if (bytes>MaxAllocSize || bytes+MemoryContextMemAllocated(stats.memory,true)>(Size)work_mem*1024) return;
+    Histogram *h=MemoryContextAlloc(stats.memory,bytes);
+    h->scope=*scope;
+    h->count=n;
+    for (size_t i=0;i<n;i++) {
+        CHECK_FOR_INTERRUPTS();
+        h->bins[i].peer=*lp_idmap_key(counts,i);
+        h->bins[i].paths=((const PgPeerCount *)lp_idmap_at(counts,i))->paths;
+    }
+    stats.hist=h;
 }
 
 static Stat *measure(Measure kind,const lp_id *a,const lp_id *b,HASHACTION action)
@@ -213,11 +257,12 @@ void lp_pg_salience_loss(Oid phys,const lp_id *ids,int n,const int64 *df,
     }
     if (m) {
         double *computed=palloc0_array(double,n);
+        uint64 initial=generation;
         lp_pg_loss_uncached(phys,ids,n,missing,NULL,0,exclude,nexclude,endpoints,computed);
         for (int i=0;i<n;i++) if (missing[i]) {
             CHECK_FOR_INTERRUPTS();
             contrast[i]=computed[i];
-            if (MemoryContextMemAllocated(stats.memory,true)<(Size)work_mem*1024)
+            if (generation==initial && MemoryContextMemAllocated(stats.memory,true)<(Size)work_mem*1024)
                 measure(kind,ids+i,&policy,HASH_ENTER)->value.loss=computed[i];
         }
         pfree(computed);

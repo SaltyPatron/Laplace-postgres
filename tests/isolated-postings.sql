@@ -39,3 +39,35 @@ SELECT bool_and(df=0 AND loss_contrast=0) AS expired FROM laplace_salience(:'ids
   DO $$ BEGIN RAISE EXCEPTION 'committed deletion left stale statistics'; END $$;
 \endif
 DELETE FROM entity WHERE id=:'key';
+
+-- Re-paging may reuse complete peer measurements, never the selected page.
+SELECT ARRAY[laplace_text_id('ab'),laplace_text_id('cd'),laplace_text_id('ef')] AS peers \gset
+SELECT laplace_compose(:'peers'::blake3[]) AS container,
+       decode((:'peers'::blake3[])[1]::text,'hex') AS anchor \gset
+BEGIN;
+INSERT INTO entity(id,coord,hilbert)
+  VALUES (:'container',laplace_coord('abcdef'),laplace_hilbert('abcdef'));
+INSERT INTO physicality(entity,tier,path)
+  VALUES (:'container',2,laplace_path(:'peers'::blake3[]));
+COMMIT;
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SELECT * FROM laplace_scan_counters(true);
+SELECT count(*)=1 AS first_page FROM laplace_entity_cooccurrence(:'anchor',1) \gset
+SELECT heap_visited>0 AS measured FROM laplace_scan_counters(true) \gset
+SELECT count(*)=2 AND sum(co_paths)=2 AS full_page
+  FROM laplace_entity_cooccurrence(:'anchor',2,45) \gset
+SELECT heap_visited=0 AS reused FROM laplace_scan_counters(true) \gset
+SELECT count(*)=1 AND bool_and(peer_id=decode((:'peers'::blake3[])[2]::text,'hex')) AS nearby
+  FROM laplace_entity_cooccurrence(:'anchor',2,45,4::smallint,1) \gset
+SELECT count(*)=0 AS below FROM laplace_entity_cooccurrence(:'anchor',2,45,1::smallint,1) \gset
+SELECT count(*)=2 AS restored FROM laplace_entity_cooccurrence(:'anchor',2) \gset
+COMMIT;
+DELETE FROM physicality WHERE entity=:'container';
+SELECT count(*)=0 AS expired FROM laplace_entity_cooccurrence(:'anchor',2) \gset
+DELETE FROM entity WHERE id=:'container';
+SELECT :'first_page'::boolean AND :'measured'::boolean AND :'full_page'::boolean AND :'reused'::boolean AND :'nearby'::boolean AND :'below'::boolean AND :'restored'::boolean AND :'expired'::boolean AS pass \gset
+\if :pass
+\else
+  \echo page=:first_page measured=:measured full=:full_page reused=:reused near=:nearby tier=:below restored=:restored expired=:expired
+  DO $$ BEGIN RAISE EXCEPTION 'peer measurement reused a stale page, tier, radius or snapshot'; END $$;
+\endif

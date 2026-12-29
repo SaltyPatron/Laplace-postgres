@@ -410,6 +410,15 @@ void lp_pg_salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope, 
 void lp_pg_posting_counts(const lp_id *ids, int count, PgSalience *out);
 void lp_pg_salience_df(const lp_id *ids, int count, PgSalience *out);
 void lp_pg_peer_salience(const lp_idmap *peers, PgSalience *out);
+typedef struct { int64 paths; uint64 last_seen; } PgPeerCount;
+typedef struct {
+    lp_id target;
+    int16 ceiling;
+    uint32 radius;
+    uint64 paths, clipped;
+} PgPeerScope;
+bool lp_pg_peer_counts_read(PgPeerScope *scope,lp_idmap *counts);
+void lp_pg_peer_counts_store(const PgPeerScope *scope,const lp_idmap *counts);
 
 typedef struct {
     char *text;

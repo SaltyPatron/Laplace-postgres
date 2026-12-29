@@ -1,6 +1,7 @@
 /* Zero-SPI Native C relation summary, adjacency, co-occurrence, and relation band operators. */
 #include "pg_core.h"
 #include "geo.h"
+#include "access/table.h"
 #include "catalog/pg_type.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
@@ -305,11 +306,6 @@ static int cmp_coocc_entry(const void *a, const void *b)
 }
 
 typedef struct {
-    int64 paths;
-    uint64 last_seen;
-} CooccPeer;
-
-typedef struct {
     lp_id target;
     const lp_tier0_record *t0;
     lp_idmap *counts;
@@ -343,7 +339,7 @@ static void coocc_side(CooccCollect *c, lp_path path, bool reverse)
         if (!left) continue;
         left = run >= left ? 0 : left - run;
         if (c->t0 && lp_tier0_codepoint(c->t0, &id) >= 0) continue;
-        CooccPeer *peer = lp_idmap_get(c->counts, &id, NULL);
+        PgPeerCount *peer = lp_idmap_get(c->counts, &id, NULL);
         if (peer->last_seen != c->generation) {
             peer->last_seen = c->generation;
             peer->paths++;
@@ -390,20 +386,31 @@ Datum laplace_entity_cooccurrence(PG_FUNCTION_ARGS)
                             errmsg("cooccurrence requires a positive max_tier and radius")));
     }
     MemoryContext cctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_entity_cooccurrence", ALLOCSET_DEFAULT_SIZES);
-    lp_idmap *counts = lp_idmap_sized(sizeof(CooccPeer));
+    lp_idmap *counts = lp_idmap_sized(sizeof(PgPeerCount));
     lp_idmap *lmap = lp_idmap_sized(sizeof(PgLabelEntry));
 
     PG_TRY();
     {
-        CooccCollect col = { .target=target, .t0=lp_pg_tier0(), .counts=counts, .radius=(uint32)radius };
-        lp_pg_holders_bounded_direct(&target, 1, NULL, 0, false, 0, ceiling, -1, 3, 0, 0, coocc_holder_hit, &col);
+        PgPeerScope scope={.target=target,.ceiling=ceiling,.radius=(uint32)radius};
+        const char *columns[]={"entity","path","tier","mask"}, *column=NULL;
+        Relation paths=lp_pg_read_parent(lp_pg_relation("physicality"),&column,columns,lengthof(columns));
+        bool reused=lp_pg_peer_counts_read(&scope,counts);
+        if (!reused) {
+            CooccCollect col={.target=target,.t0=lp_pg_tier0(),.counts=counts,.radius=(uint32)radius};
+            lp_pg_holders_bounded_direct(&target,1,NULL,0,false,0,ceiling,-1,3,0,0,coocc_holder_hit,&col);
+            scope.paths=col.generation;
+            scope.clipped=col.clipped;
+            lp_pg_peer_counts_store(&scope,counts);
+        }
+        table_close(paths,NoLock);
         size_t nc = lp_idmap_count(counts);
         /* Preserve the four-column ABI. Distinguish the requested scope,
          * clipped paths and output pagination, including empty pages. */
         ereport(NOTICE,
                 (errmsg("laplace_entity_cooccurrence: tiers=1..%d radius=%d paths=" UINT64_FORMAT
-                        " radius_clipped=" UINT64_FORMAT " peers=%zu omitted=%zu",
-                        ceiling,radius,col.generation,col.clipped,nc,nc>(size_t)lim?nc-(size_t)lim:0)));
+                        " radius_clipped=" UINT64_FORMAT " peers=%zu omitted=%zu histogram=%s",
+                        ceiling,radius,scope.paths,scope.clipped,nc,nc>(size_t)lim?nc-(size_t)lim:0,
+                        reused?"reused":"scanned")));
         if (nc > 0) {
             /* Frequency alone cannot bound the final information-weighted
              * score. Send the complete peer set through one salience probe. */
@@ -414,7 +421,7 @@ Datum laplace_entity_cooccurrence(PG_FUNCTION_ARGS)
             for (size_t i = 0; i < nc; i++) {
                 CHECK_FOR_INTERRUPTS();
                 arr[i].peer = *lp_idmap_key(counts, i);
-                arr[i].co_paths = ((const CooccPeer *)lp_idmap_at(counts, i))->paths;
+                arr[i].co_paths = ((const PgPeerCount *)lp_idmap_at(counts, i))->paths;
             }
             PgSalience *sals = (PgSalience *)palloc(sizeof(PgSalience) * nc);
             lp_pg_peer_salience(counts, sals);

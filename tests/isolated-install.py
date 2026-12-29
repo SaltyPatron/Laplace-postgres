@@ -127,7 +127,10 @@ def main():
                     if result.splitlines() != expected.splitlines()[1:]:
                         raise AssertionError(f"{case} regression output differs: {result[:450]}")
                     print(case, "passed", flush=True)
-                for probe in args.probe:
+                probes = dict.fromkeys(probe.resolve() for probe in args.probe)
+                if args.all:
+                    probes[HERE / "isolated-postings.sql"] = None
+                for probe in probes:
                     if probe.resolve() == misses:
                         continue
                     print(sql(probe.read_text(encoding="utf8")), end="")
