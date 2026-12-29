@@ -77,7 +77,7 @@ static bool lib_page_next(LibPagePartScan *sc, lp_mask file_mask, MemoryContext 
             memcpy(sc->cur_id.b, DatumGetPointer(de), sizeof(lp_id));
             sc->cur_tier = dt;
             sc->cur_path = PointerGetDatum(PG_DETOAST_DATUM_COPY(dp));
-            sc->cur_mask = lp_pg_entity_mask_sql(lp_pg_phys_mask_w0(dm));
+            sc->cur_mask = dm;
             MemoryContextSwitchTo(old);
             ExecClearTuple(sc->slot);
             sc->active = true;

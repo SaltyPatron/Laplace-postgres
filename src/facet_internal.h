@@ -52,7 +52,7 @@ static inline void facet_coord_visit(int64 ordinal, const lp_id *id, int16 tier,
 typedef struct {
     bool has_path;
     bool has_claim;
-    lp_mask mask;
+    lp_mask256 mask;
     int32 path_len;
     int32 nparts;
     lp_claim_parts claim;
@@ -69,7 +69,7 @@ static inline void facet_path_visit(const lp_id *id, Datum path, Datum mask, voi
     FacetPathCtx *c = (FacetPathCtx *)ctx;
     FacetPathEntry *pe = (FacetPathEntry *)lp_idmap_get(c->pmap, id, NULL);
     pe->has_path = true;
-    pe->mask = lp_pg_phys_mask_w0(mask);
+    pe->mask = lp_pg_phys_mask256(mask);
     if (path) {
         ScopedGeo g = geo_of(path);
         size_t plen = lp_path_len(g.p);

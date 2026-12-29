@@ -304,11 +304,6 @@ CREATE FUNCTION @extschema@.laplace_contained_series(trunks @extschema@.blake3[]
 
     AS 'MODULE_PATHNAME', 'laplace_contained_series';
 
-CREATE FUNCTION @extschema@.laplace_containers(parts @extschema@.blake3[], bits smallint[], OUT entity @extschema@.blake3, OUT path @extschema:postgis@.geometry, OUT tier smallint, OUT mask bigint) RETURNS SETOF record
-    LANGUAGE c STABLE STRICT ROWS 256 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
-
-    AS 'MODULE_PATHNAME', 'laplace_containers';
-
 CREATE FUNCTION @extschema@.laplace_coord_ewkb(text) RETURNS bytea
     LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_coord_ewkb';

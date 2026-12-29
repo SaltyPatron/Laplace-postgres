@@ -298,6 +298,47 @@ static Oid find_entity_browse_btree(Relation part, AttrNumber a_tier, AttrNumber
     return OidIsValid(tier_idx) ? tier_idx : id_idx;
 }
 
+static void emit_browse_page(FunctionCallInfo fcinfo,Tuplestorestate *ts,TupleDesc td,
+                             const BrowseCand *items,size_t n,int64 total_count,
+                             lp_idmap *labels,lp_idmap *meta)
+{
+    if (!n) return;
+    lp_id *ids=palloc_array(lp_id,n);
+    int16 *tiers=palloc_array(int16,n);
+    lp_mask256 *paths=palloc_array(lp_mask256,n);
+    bool *found=palloc_array(bool,n);
+    for (size_t i=0;i<n;i++) {
+        ids[i]=items[i].id;
+        tiers[i]=Max(items[i].tier,0);
+    }
+    lp_pg_read_path_masks(ids,tiers,n,paths,found);
+    lp_idmap_clear(meta);
+    lp_pg_lookup_entity_masks(ids,n,meta);
+    for (size_t i=0;i<n;i++) {
+        CHECK_FOR_INTERRUPTS();
+        const BrowseCand *bc=items+i;
+        const PgEntityMeta *em=lp_idmap_lookup(meta,&bc->id);
+        const PgLabelEntry *le=lp_idmap_lookup(labels,&bc->id);
+        char hex[33];
+        if (!le) lp_id_hex(&bc->id,hex);
+        text *label=le ? cstring_to_text_with_len(le->text,le->len) : cstring_to_text_with_len(hex,32);
+        text *kind=cstring_to_text(browse_kind_name(bc->match_kind));
+        Datum v[]={
+            lp_pg_ro_id_bytea_datum(&bc->id),Int16GetDatum(tiers[i]),
+            PointerGetDatum(paths+i),Float8GetDatum(bc->rating),
+            Float8GetDatum(bc->deviation),Float8GetDatum(bc->confidence),
+            Int64GetDatum(bc->has_standing ? bc->matches : 0),
+            PointerGetDatum(label),PointerGetDatum(kind),Int64GetDatum(total_count),
+            Int64GetDatum(em ? em->mask : 0)
+        };
+        bool nulls[]={false,false,!found[i],!bc->has_standing,!bc->has_standing,
+                      !bc->has_standing,false,false,false,false,!em};
+        set_put(fcinfo,ts,td,v,nulls);
+        pfree(DatumGetPointer(v[0]));pfree(label);pfree(kind);
+    }
+    pfree(found);pfree(paths);pfree(tiers);pfree(ids);
+}
+
 PG_FUNCTION_INFO_V1(laplace_browse_entities);
 Datum laplace_browse_entities(PG_FUNCTION_ARGS)
 {
@@ -512,34 +553,9 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
             }
 
             total_count = (int64)qualified.n;
-            for (size_t i = (size_t)off; i < qualified.n && i < need; i++) {
-                CHECK_FOR_INTERRUPTS();
-                const BrowseCand *bc = &qualified.v[i];
-                const PgLabelEntry *le = lp_idmap_lookup(label_map, &bc->id);
-                char hex[33];
-                text *t_lbl = NULL;
-                if (le) t_lbl = cstring_to_text_with_len(le->text, le->len);
-                else { lp_id_hex(&bc->id, hex); t_lbl = cstring_to_text_with_len(hex, 32); }
-                text *t_kind = cstring_to_text(browse_kind_name(bc->match_kind));
-
-                Datum v[10] = {
-                    lp_pg_ro_id_bytea_datum(&bc->id),
-                    Int16GetDatum(bc->tier),
-                    Int64GetDatum(bc->mask),
-                    bc->has_standing ? Float8GetDatum(bc->rating) : (Datum)0,
-                    bc->has_standing ? Float8GetDatum(bc->deviation) : (Datum)0,
-                    bc->has_standing ? Float8GetDatum(bc->confidence) : (Datum)0,
-                    Int64GetDatum(bc->has_standing ? bc->matches : 0),
-                    PointerGetDatum(t_lbl),
-                    PointerGetDatum(t_kind),
-                    Int64GetDatum(total_count)
-                };
-                bool nl[10] = { false, false, false, !bc->has_standing, !bc->has_standing, !bc->has_standing, false, false, false, false };
-                set_put(fcinfo, ts, td, v, nl);
-                pfree(DatumGetPointer(v[0]));
-                pfree(t_lbl);
-                pfree(t_kind);
-            }
+            if ((size_t)off<qualified.n)
+                emit_browse_page(fcinfo,ts,td,qualified.v+off,Min(need,qualified.n)-(size_t)off,
+                                 total_count,label_map,meta_map);
             lp_vec_free(&qualified);
         } else if (filter.has_mask) {
             /* ---- Path 2: entity_mask GIN (?|) bitmap scan across non-pruned entity partitions ---- */
@@ -649,34 +665,7 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                     lp_pg_realize_labels_map(lids, stop - start, max_text, false, bctx, label_map);
                     pfree(lids);
 
-                    for (size_t i = start; i < stop; i++) {
-                        CHECK_FOR_INTERRUPTS();
-                        const BrowseCand *bc = &pool.v[i];
-                        const PgLabelEntry *le = lp_idmap_lookup(label_map, &bc->id);
-                        char hex[33];
-                        text *t_lbl = NULL;
-                        if (le) t_lbl = cstring_to_text_with_len(le->text, le->len);
-                        else { lp_id_hex(&bc->id, hex); t_lbl = cstring_to_text_with_len(hex, 32); }
-                        text *t_kind = cstring_to_text(browse_kind_name(bc->match_kind));
-
-                        Datum v[10] = {
-                            lp_pg_ro_id_bytea_datum(&bc->id),
-                            Int16GetDatum(bc->tier),
-                            Int64GetDatum(bc->mask),
-                            bc->has_standing ? Float8GetDatum(bc->rating) : (Datum)0,
-                            bc->has_standing ? Float8GetDatum(bc->deviation) : (Datum)0,
-                            bc->has_standing ? Float8GetDatum(bc->confidence) : (Datum)0,
-                            Int64GetDatum(bc->has_standing ? bc->matches : 0),
-                            PointerGetDatum(t_lbl),
-                            PointerGetDatum(t_kind),
-                            Int64GetDatum(total_count)
-                        };
-                        bool nl[10] = { false, false, false, !bc->has_standing, !bc->has_standing, !bc->has_standing, false, false, false, false };
-                        set_put(fcinfo, ts, td, v, nl);
-                        pfree(DatumGetPointer(v[0]));
-                        pfree(t_lbl);
-                        pfree(t_kind);
-                    }
+                    emit_browse_page(fcinfo,ts,td,pool.v+start,stop-start,total_count,label_map,meta_map);
                 }
             }
             lp_vec_free(&pool);
@@ -779,7 +768,7 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                                         BrowseCand bc = {
                                             .id = id,
                                             .tier = tier,
-                                            .mask = nm ? 0 : (use_phys_for_tier ? (int64)lp_pg_phys_mask_w0(dm) : DatumGetInt64(dm)),
+                                            .mask = (nm || use_phys_for_tier) ? 0 : DatumGetInt64(dm),
                                             .match_kind = BROWSE_KIND_ENTITY
                                         };
                                         lp_push(&page, bc);
@@ -813,7 +802,7 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                                         BrowseCand bc = {
                                             .id = id,
                                             .tier = tier,
-                                            .mask = nm ? 0 : (use_phys_for_tier ? (int64)lp_pg_phys_mask_w0(dm) : DatumGetInt64(dm)),
+                                            .mask = (nm || use_phys_for_tier) ? 0 : DatumGetInt64(dm),
                                             .match_kind = BROWSE_KIND_ENTITY
                                         };
                                         lp_push(&page, bc);
@@ -848,34 +837,7 @@ Datum laplace_browse_entities(PG_FUNCTION_ARGS)
                 lp_pg_realize_labels_map(lids, stop - start, max_text, false, bctx, label_map);
                 pfree(lids);
 
-                for (size_t i = start; i < stop; i++) {
-                    CHECK_FOR_INTERRUPTS();
-                    const BrowseCand *bc = &page.v[i];
-                    const PgLabelEntry *le = lp_idmap_lookup(label_map, &bc->id);
-                    char hex[33];
-                    text *t_lbl = NULL;
-                    if (le) t_lbl = cstring_to_text_with_len(le->text, le->len);
-                    else { lp_id_hex(&bc->id, hex); t_lbl = cstring_to_text_with_len(hex, 32); }
-                    text *t_kind = cstring_to_text(browse_kind_name(bc->match_kind));
-
-                    Datum v[10] = {
-                        lp_pg_ro_id_bytea_datum(&bc->id),
-                        Int16GetDatum(bc->tier),
-                        Int64GetDatum(bc->mask),
-                        bc->has_standing ? Float8GetDatum(bc->rating) : (Datum)0,
-                        bc->has_standing ? Float8GetDatum(bc->deviation) : (Datum)0,
-                        bc->has_standing ? Float8GetDatum(bc->confidence) : (Datum)0,
-                        Int64GetDatum(bc->has_standing ? bc->matches : 0),
-                        PointerGetDatum(t_lbl),
-                        PointerGetDatum(t_kind),
-                        Int64GetDatum(total_count)
-                    };
-                    bool nl[10] = { false, false, false, !bc->has_standing, !bc->has_standing, !bc->has_standing, false, false, false, false };
-                    set_put(fcinfo, ts, td, v, nl);
-                    pfree(DatumGetPointer(v[0]));
-                    pfree(t_lbl);
-                    pfree(t_kind);
-                }
+                emit_browse_page(fcinfo,ts,td,page.v+start,stop-start,total_count,label_map,meta_map);
             }
             lp_idmap_free(seen_ids);
             lp_vec_free(&page);

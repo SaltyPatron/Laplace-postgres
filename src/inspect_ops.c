@@ -454,8 +454,8 @@ Datum laplace_slot_variations(PG_FUNCTION_ARGS)
 
 typedef struct {
     uint8 present_mask; /* bit 0 = A, bit 1 = B */
-    lp_mask mask_a;
-    lp_mask mask_b;
+    lp_mask256 mask_a;
+    lp_mask256 mask_b;
 } RoleDiffEntry;
 
 typedef lp_vec(lp_id) RoleIdVec;
@@ -470,11 +470,11 @@ typedef struct {
 static void role_walk_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
 {
     RoleWalkCtx *c = (RoleWalkCtx *)ctx;
-    lp_mask m0 = lp_pg_phys_mask_w0(mask);
+    lp_mask256 form = lp_pg_phys_mask256(mask);
     RoleDiffEntry *e = (RoleDiffEntry *)lp_idmap_get(c->diff, id, NULL);
     e->present_mask |= c->side_bit;
-    if (c->side_bit == 1u) e->mask_a |= m0;
-    else e->mask_b |= m0;
+    lp_mask256 *out = c->side_bit == 1u ? &e->mask_a : &e->mask_b;
+    for (int w=0;w<LP_MASK256_WORDS;w++) out->w[w] |= form.w[w];
 
     if (!path || lp_idmap_count(c->diff) >= c->node_limit) return;
     ScopedGeo g = geo_of(path);
@@ -493,7 +493,7 @@ static void role_walk_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
 typedef struct {
     lp_id entity;
     bool in_a, in_b;
-    lp_mask mask_a, mask_b;
+    lp_mask256 mask_a, mask_b;
 } RoleDiffRow;
 
 static int cmp_role_diff_row(const void *a, const void *b)
@@ -561,7 +561,7 @@ Datum laplace_witness_role_diff(PG_FUNCTION_ARGS)
             const RoleDiffEntry *e = (const RoleDiffEntry *)lp_idmap_at(diff, i);
             bool in_a = (e->present_mask & 1u) != 0;
             bool in_b = (e->present_mask & 2u) != 0;
-            if (in_a == in_b && e->mask_a == e->mask_b) continue;
+            if (in_a == in_b && memcmp(&e->mask_a,&e->mask_b,sizeof(lp_mask256)) == 0) continue;
             RoleDiffRow r = { *lp_idmap_key(diff, i), in_a, in_b, e->mask_a, e->mask_b };
             lp_push(&out, r);
         }
@@ -572,8 +572,8 @@ Datum laplace_witness_role_diff(PG_FUNCTION_ARGS)
                 id_datum(&out.v[i].entity),
                 BoolGetDatum(out.v[i].in_a),
                 BoolGetDatum(out.v[i].in_b),
-                Int64GetDatum((int64)out.v[i].mask_a),
-                Int64GetDatum((int64)out.v[i].mask_b)
+                PointerGetDatum(&out.v[i].mask_a),
+                PointerGetDatum(&out.v[i].mask_b)
             };
             bool nl[5] = { false, false, false, false, false };
             set_put(fcinfo, ts, td, v, nl);

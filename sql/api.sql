@@ -218,7 +218,7 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_holder_counts(ids @extschema@.bla
 
 CREATE OR REPLACE FUNCTION @extschema@.laplace_holders_with_standings(parts @extschema@.blake3[], required @extschema@.blake3[] DEFAULT '{}', per_part boolean DEFAULT false,
     floor smallint DEFAULT -1, cap bigint DEFAULT -1, kinds smallint DEFAULT 3, bits smallint[] DEFAULT NULL, endpoint smallint DEFAULT 0,
-    OUT ordinal bigint, OUT entity @extschema@.blake3, OUT path @extschema:postgis@.geometry, OUT tier smallint, OUT mask bigint, OUT kind smallint, OUT hub boolean,
+    OUT ordinal bigint, OUT entity @extschema@.blake3, OUT path @extschema:postgis@.geometry, OUT tier smallint, OUT mask @extschema@.mask256, OUT kind smallint, OUT hub boolean,
     OUT rating double precision, OUT deviation double precision, OUT volatility double precision, OUT matches bigint) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_holders_with_standings';
@@ -247,7 +247,7 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_present_trunks(ids @extschema@.bl
     AS 'MODULE_PATHNAME', 'laplace_present_trunks';
 
 CREATE OR REPLACE FUNCTION @extschema@.laplace_library_page(after_id @extschema@.blake3 DEFAULT NULL, page_limit integer DEFAULT 64,
-    OUT entity @extschema@.blake3, OUT tier smallint, OUT path @extschema:postgis@.geometry, OUT mask bigint) RETURNS SETOF record
+    OUT entity @extschema@.blake3, OUT tier smallint, OUT path @extschema:postgis@.geometry, OUT mask @extschema@.mask256) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_library_page';
 
@@ -446,7 +446,7 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_holders_with_standings(parts @ext
     required @extschema@.blake3[], per_part boolean, floor smallint, cap bigint, kinds smallint,
     bits smallint[], endpoint smallint, witnesses @extschema@.blake3[],
     OUT ordinal bigint, OUT entity @extschema@.blake3, OUT path @extschema:postgis@.geometry,
-    OUT tier smallint, OUT mask bigint, OUT kind smallint, OUT hub boolean,
+    OUT tier smallint, OUT mask @extschema@.mask256, OUT kind smallint, OUT hub boolean,
     OUT rating double precision, OUT deviation double precision, OUT volatility double precision,
     OUT matches bigint) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
@@ -469,7 +469,7 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_holders_with_standings(parts @ext
     required @extschema@.blake3[], per_part boolean, floor smallint, cap bigint, kinds smallint,
     bits smallint[], endpoint smallint, witnesses @extschema@.blake3[], min_distinct integer,
     OUT ordinal bigint, OUT entity @extschema@.blake3, OUT path @extschema:postgis@.geometry,
-    OUT tier smallint, OUT mask bigint, OUT kind smallint, OUT hub boolean,
+    OUT tier smallint, OUT mask @extschema@.mask256, OUT kind smallint, OUT hub boolean,
     OUT rating double precision, OUT deviation double precision, OUT volatility double precision,
     OUT matches bigint) RETURNS SETOF record
     LANGUAGE c STABLE SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
@@ -478,7 +478,7 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_holders_with_standings(parts @ext
 CREATE OR REPLACE FUNCTION @extschema@.laplace_forward_holders(parts @extschema@.blake3[],
     obs_fan bigint, witnesses @extschema@.blake3[] DEFAULT NULL,
     OUT ordinal bigint, OUT entity @extschema@.blake3, OUT path @extschema:postgis@.geometry,
-    OUT tier smallint, OUT mask bigint, OUT kind smallint, OUT hub boolean,
+    OUT tier smallint, OUT mask @extschema@.mask256, OUT kind smallint, OUT hub boolean,
     OUT rating double precision, OUT deviation double precision, OUT volatility double precision,
     OUT matches bigint) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
@@ -724,14 +724,14 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_browse_entities(
     max_text integer DEFAULT 160,
     OUT id bytea,
     OUT tier smallint,
-    OUT mask bigint,
+    OUT mask @extschema@.mask256,
     OUT rating double precision,
     OUT deviation double precision,
     OUT confidence double precision,
     OUT matches bigint,
     OUT label text,
     OUT match_kind text,
-    OUT total_count bigint) RETURNS SETOF record
+    OUT total_count bigint, OUT entity_mask bigint) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 50 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_browse_entities';
 
@@ -1028,7 +1028,7 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_facets(
     OUT present boolean,
     OUT tier smallint,
     OUT entity_mask bigint,
-    OUT path_mask bigint,
+    OUT path_mask @extschema@.mask256,
     OUT category text,
     OUT highway_list text,
     OUT highway_say text,
@@ -1607,8 +1607,8 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_witness_role_diff(
     OUT entity @extschema@.blake3,
     OUT in_a boolean,
     OUT in_b boolean,
-    OUT mask_a bigint,
-    OUT mask_b bigint) RETURNS SETOF record
+    OUT mask_a @extschema@.mask256,
+    OUT mask_b @extschema@.mask256) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 256 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_witness_role_diff';
 

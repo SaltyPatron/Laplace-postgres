@@ -644,11 +644,10 @@ static void container_row(TupleTableSlot *slot,const PresenceKey *key,void *cont
     MemoryContext previous=MemoryContextSwitchTo(out->tuple_context);
     Datum mask=slot_getattr(slot,out->mask,&missing);
     if(missing)ereport(ERROR,(errcode(ERRCODE_DATA_EXCEPTION),errmsg("Native physicality mask is null")));
-    lp_mask mask_w0=lp_pg_phys_mask_w0(mask);
     if(lp_pg_gin_mask_matches(mask,&out->bits)){
         Datum path=slot_getattr(slot,out->path,&missing);
         if(missing)ereport(ERROR,(errcode(ERRCODE_DATA_EXCEPTION),errmsg("Native physicality path is null")));
-        Datum values[]={id_datum(&key->id),path,tier,lp_pg_entity_mask_sql(mask_w0)};bool nulls[]={false,false,false,false};
+        Datum values[]={id_datum(&key->id),path,tier,mask};bool nulls[]={false,false,false,false};
         set_put(out->output.fcinfo,out->output.output,out->output.descriptor,values,nulls);
     }
     MemoryContextSwitchTo(previous);MemoryContextReset(out->tuple_context);
@@ -730,8 +729,7 @@ static bool holder_row(TupleTableSlot *slot,void *context)
     if(missing)ereport(ERROR,(errmsg("Native holder path is null")));
     /* Keep physicality's whole carrier for callbacks, including pending
      * rows replayed after per-origin admission. Project at legacy SQL only. */
-    Datum out_mask=read->emit_hit ? mask : lp_pg_entity_mask_sql(native_mask);
-    Datum values[]={Int64GetDatum(0),id,path,tier,out_mask,Int16GetDatum((int16)kind),BoolGetDatum(false)};
+    Datum values[]={Int64GetDatum(0),id,path,tier,mask,Int16GetDatum((int16)kind),BoolGetDatum(false)};
     bool nulls[lengthof(values)]={false};
     if(!read->per_part && !read->count_only && read->min_distinct<=1){holder_emit(read,0,values,nulls);return true;}
     ScopedGeo geometry=geo_of(path);

@@ -91,7 +91,7 @@ Datum laplace_replay_verify(PG_FUNCTION_ARGS)
     MemoryContext old_ctx = CurrentMemoryContext;
     MemoryContext row_ctx = AllocSetContextCreate(old_ctx, "laplace_replay_row", ALLOCSET_DEFAULT_SIZES);
     ReplayVerifyMaskCtx mctx = { valid_claims, old_ctx, row_ctx };
-    lp_pg_scan_claims_by_mask(claim_bit, replay_verify_collect_claim, &mctx);
+    lp_pg_scan_claims_by_mask((lp_mask256){.w={claim_bit}}, replay_verify_collect_claim, &mctx);
     MemoryContextDelete(row_ctx);
 
     PgEvaluatedSeries eval = {0};

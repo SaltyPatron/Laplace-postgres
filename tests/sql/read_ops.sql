@@ -709,7 +709,7 @@ BEGIN
 
   SELECT count(*) INTO n_mask
     FROM public.laplace_browse_entities(NULL, ARRAY[laplace_bank_bit('kind', 'claim')::int4], NULL, 25, 0, 160)
-   WHERE (mask & c_mask) <> 0;
+   WHERE (entity_mask & c_mask) <> 0;
   IF n_mask < 1 THEN
     RAISE EXCEPTION 'laplace_browse_entities mask_bits GIN scan returned 0 claim rows';
   END IF;

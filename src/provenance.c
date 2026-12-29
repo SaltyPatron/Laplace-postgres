@@ -714,7 +714,7 @@ Datum laplace_replay_export(PG_FUNCTION_ARGS)
         }
 
         ReplayExportMaskCtx mctx = { claim_set, old_ctx, row_ctx };
-        lp_pg_scan_claims_by_mask(claim_bit, replay_export_collect_claim, &mctx);
+        lp_pg_scan_claims_by_mask((lp_mask256){.w={claim_bit}}, replay_export_collect_claim, &mctx);
 
         size_t nclaims = lp_idmap_count(claim_set);
         if (nclaims > 0) {

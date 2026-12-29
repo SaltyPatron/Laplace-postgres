@@ -725,7 +725,7 @@ Relation lp_pg_presence_parent(Oid target, const char **column, int columns)
  * IDs have no row. Tier-0 cache entries remain virtual until admitted. */
 typedef struct {
     PresenceOutput output; AttrNumber attributes[6]; int columns;
-    const int16 *synth_tiers; bool synthesize_tier; bool legacy_mask;
+    const int16 *synth_tiers; bool synthesize_tier;
     bool bounded; int16 lo,hi;
 } StoredRows;
 
@@ -744,8 +744,6 @@ static void stored_row(TupleTableSlot *slot, const PresenceKey *key, void *conte
     } else {
         for (int i = 0; i < out->columns; i++) values[i + 1] = slot_getattr(slot, out->attributes[i], &nulls[i + 1]);
         if (out->bounded && (nulls[2] || DatumGetInt16(values[2])<out->lo || DatumGetInt16(values[2])>out->hi)) return;
-        if (out->legacy_mask && !nulls[4])
-            values[4] = lp_pg_entity_mask_sql(lp_pg_phys_mask_w0(values[4]));
     }
     set_put(out->output.fcinfo, out->output.output, out->output.descriptor, values, nulls);
 }
@@ -781,14 +779,95 @@ static Datum stored_rows(FunctionCallInfo fcinfo, int kind)
     }
     Relation parent = lp_pg_read_parent(target, &column, selected, out.columns);
     for (int i = 0; i < out.columns; i++) out.attributes[i] = get_attnum(target, selected[i]);
-    if (kind == 1 && get_atttype(target, out.attributes[3]) != INT8OID)
-        out.legacy_mask = TupleDescAttr(out.output.descriptor,4)->atttypid==INT8OID;
     PresenceKey *keys = palloc_extended((Size)count * sizeof(*keys), MCXT_ALLOC_HUGE);
     for (int i = 0; i < count; i++) keys[i] = (PresenceKey){.id = ids[i], .ordinal = (int64)i + 1};
     if (out.bounded) lp_pg_indexed_keys_tiers(parent,column,keys,(size_t)count,out.lo,out.hi,stored_row,&out);
     else lp_pg_fi_entity_rows(parent, column, keys, (size_t)count, synth_tiers, stored_row, &out);
     if (synth_tiers) pfree(synth_tiers);
     pfree(keys); pfree(ids); table_close(parent, NoLock); return (Datum)0;
+}
+
+/* A request can contain the same identity at several altitudes. Group
+ * probes by the supplied tier and scatter by the original ordinal. */
+static int path_tier_order(const void *a,const void *b,void *ctx)
+{
+    const PresenceKey *x=a,*y=b;
+    const int16 *tiers=ctx;
+    int delta=(int)tiers[x->ordinal-1]-(int)tiers[y->ordinal-1];
+    return delta ? delta : lp_pg_fi_presence_order(a,b);
+}
+
+typedef struct {
+    AttrNumber tier,mask;
+    const int16 *tiers;
+    lp_mask256 *masks;
+    bool *found;
+} PathMaskBatch;
+
+static void scatter_path_mask(TupleTableSlot *slot,const PresenceKey *key,void *context)
+{
+    PathMaskBatch *out=context;
+    size_t i=(size_t)key->ordinal-1;
+    bool missing;
+    Datum tier=slot_getattr(slot,out->tier,&missing);
+    if (missing || DatumGetInt16(tier)!=out->tiers[i]) return;
+    Datum mask=slot_getattr(slot,out->mask,&missing);
+    if (missing) elog(ERROR,"null physicality mask");
+    out->masks[i]=lp_pg_phys_mask256(mask);
+    out->found[i]=true;
+}
+
+void lp_pg_read_path_masks(const lp_id *ids,const int16 *tiers,size_t n,lp_mask256 *masks,bool *found)
+{
+    if (!n) return;
+    PresenceKey *keys=palloc_extended(n*sizeof(*keys),MCXT_ALLOC_HUGE);
+    for (size_t i=0;i<n;i++) {
+        if (tiers[i]<0)
+            ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                           errmsg("laplace_path_masks: negative tier at input %zu",i+1)));
+        keys[i]=(PresenceKey){.id=ids[i],.ordinal=(int64)i+1};
+        found[i]=false;
+    }
+    qsort_arg(keys,n,sizeof(*keys),path_tier_order,(void *)tiers);
+    Oid target=lp_pg_relation("physicality");
+    const char *column,*columns[]={"entity","tier","mask"};
+    Relation rel=lp_pg_read_parent(target,&column,columns,3);
+    PathMaskBatch out={get_attnum(target,"tier"),get_attnum(target,"mask"),tiers,masks,found};
+    for (size_t i=0;i<n;) {
+        CHECK_FOR_INTERRUPTS();
+        int16 t=tiers[keys[i].ordinal-1];
+        size_t end=i+1;
+        while (end<n && tiers[keys[end].ordinal-1]==t) end++;
+        lp_pg_indexed_keys_tiers(rel,column,keys+i,end-i,t,t,scatter_path_mask,&out);
+        i=end;
+    }
+    table_close(rel,NoLock);
+    pfree(keys);
+}
+
+PG_FUNCTION_INFO_V1(laplace_path_masks);
+Datum laplace_path_masks(PG_FUNCTION_ARGS)
+{
+    TupleDesc td;
+    Tuplestorestate *result=set_begin(fcinfo,"laplace_path_masks",&td);
+    int n;
+    lp_id *ids=ids_of(PG_GETARG_ARRAYTYPE_P(0),&n);
+    ArrayType *a=PG_GETARG_ARRAYTYPE_P(1);
+    if (ARR_NDIM(a)>1 || ARR_HASNULL(a) || ArrayGetNItems(ARR_NDIM(a),ARR_DIMS(a))!=n)
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                       errmsg("laplace_path_masks: expected a tier for every identity")));
+    int16 *tiers=(int16 *)ARR_DATA_PTR(a);
+    lp_mask256 *masks=palloc_array(lp_mask256,n);
+    bool *found=palloc_array(bool,n);
+    lp_pg_read_path_masks(ids,tiers,(size_t)n,masks,found);
+    for (int i=0;i<n;i++) {
+        if (!found[i]) continue;
+        Datum row[]={Int64GetDatum((int64)i+1),Int16GetDatum(tiers[i]),PointerGetDatum(masks+i)};
+        bool nulls[3]={false};
+        set_put(fcinfo,result,td,row,nulls);
+    }
+    pfree(masks);pfree(found);pfree(ids);
+    return (Datum)0;
 }
 
 PG_FUNCTION_INFO_V1(laplace_entities);

@@ -631,16 +631,16 @@ Datum laplace_claims(PG_FUNCTION_ARGS){return read_claims(fcinfo,false);}
 PG_FUNCTION_INFO_V1(laplace_claims_each);
 Datum laplace_claims_each(PG_FUNCTION_ARGS){return read_claims(fcinfo,true);}
 
-void lp_pg_scan_claims_by_mask(lp_mask bits, lp_pg_path_visit visit, void *context)
+void lp_pg_scan_claims_by_mask(lp_mask256 required, lp_pg_path_visit visit, void *context)
 {
-    if (!bits || !visit) return;
+    if (!visit) return;
     if (GinFuzzySearchLimit)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
             errmsg("Native containment requires exact GIN search (gin_fuzzy_search_limit=0)")));
 
-    lp_mask256 required = lp_pg_gin_low_mask(bits);
     Datum mask_values[LP_MASK256_BITS];
     int nbits = lp_pg_mask256_keys(&required, mask_values);
+    if (!nbits) return;
     ArrayType *mask_keys = construct_array(mask_values, nbits, INT2OID, 2, true, TYPALIGN_SHORT);
 
     const Oid *parts = NULL;
@@ -712,7 +712,7 @@ void lp_pg_scan_claims_by_mask(lp_mask bits, lp_pg_path_visit visit, void *conte
                         MemoryContext previous = MemoryContextSwitchTo(scratch);
                         bool m_null = true;
                         Datum d_mask = slot_getattr(slot, a_mask, &m_null);
-                        if (!m_null && (lp_pg_phys_mask_w0(d_mask) & bits) == bits) {
+                        if (!m_null && lp_pg_gin_mask_matches(d_mask,&required)) {
                             bool e_null = true, p_null = true;
                             Datum d_ent = slot_getattr(slot, a_ent, &e_null);
                             Datum d_path = slot_getattr(slot, a_path, &p_null);
@@ -738,7 +738,7 @@ void lp_pg_scan_claims_by_mask(lp_mask bits, lp_pg_path_visit visit, void *conte
                     MemoryContext previous = MemoryContextSwitchTo(scratch);
                     bool m_null = true;
                     Datum d_mask = slot_getattr(slot, a_mask, &m_null);
-                    if (!m_null && (lp_pg_phys_mask_w0(d_mask) & bits) == bits) {
+                    if (!m_null && lp_pg_gin_mask_matches(d_mask,&required)) {
                         bool e_null = true, p_null = true;
                         Datum d_ent = slot_getattr(slot, a_ent, &e_null);
                         Datum d_path = slot_getattr(slot, a_path, &p_null);

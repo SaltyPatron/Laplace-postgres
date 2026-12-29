@@ -222,7 +222,7 @@ Datum laplace_highway_audit(PG_FUNCTION_ARGS)
         }
 
         if (lp_idmap_count(attested_claims) > 0)
-            lp_pg_scan_claims_by_mask(UINT64_C(1), audit_visit_claim_path, &apctx);
+            lp_pg_scan_claims_by_mask((lp_mask256){.w={lp_pg_kind_mask(LP_KIND_CLAIM)}}, audit_visit_claim_path, &apctx);
 
         size_t n_slots = hw ? hw->nrec : 0;
         lp_vec(SlotRootPair) sr_pairs = {0};

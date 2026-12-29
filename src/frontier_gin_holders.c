@@ -187,8 +187,7 @@ static Datum run_holders_with_standings(FunctionCallInfo fcinfo, TupleDesc td, T
                     r->hit.hub?(Datum)0:id_datum(&r->hit.entity),
                     r->hit.path,
                     Int16GetDatum(r->hit.tier),
-                    TupleDescAttr(td,4)->atttypid==INT8OID
-                        ? lp_pg_entity_mask_sql(r->hit.form.w[0]) : PointerGetDatum(&r->hit.form),
+                    PointerGetDatum(&r->hit.form),
                     Int16GetDatum(r->hit.kind),
                     BoolGetDatum(r->hit.hub),
                     Float8GetDatum(r->rating),

@@ -75,11 +75,16 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_source_attribution(claims @extsch
     AS 'MODULE_PATHNAME', 'laplace_source_attribution';
 COMMENT ON FUNCTION @extschema@.laplace_source_attribution(@extschema@.blake3[],@extschema@.blake3[])
     IS 'Source royalties across distinct selected claims, from the same rooted posterior as standings. Empty scope selects all witnesses; otherwise scope is applied before solving. Dependence-root information saturates and is distributed by actual root observations. Positive information totals exactly 10000 basis points, with source-ID ties; zero information receives zero shares.';
+CREATE OR REPLACE FUNCTION @extschema@.laplace_containers(parts @extschema@.blake3[], bits smallint[], OUT entity @extschema@.blake3, OUT path @extschema:postgis@.geometry, OUT tier smallint, OUT mask @extschema@.mask256) RETURNS SETOF record
+    LANGUAGE c STABLE STRICT ROWS 256 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+
+    AS 'MODULE_PATHNAME', 'laplace_containers';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_holders(parts @extschema@.blake3[],
     required @extschema@.blake3[] DEFAULT '{}', per_part boolean DEFAULT false,
     floor smallint DEFAULT -1, cap bigint DEFAULT -1, kinds smallint DEFAULT 3,
     OUT ordinal bigint, OUT entity @extschema@.blake3, OUT path @extschema:postgis@.geometry,
-    OUT tier smallint, OUT mask bigint, OUT kind smallint, OUT hub boolean) RETURNS SETOF record
+    OUT tier smallint, OUT mask @extschema@.mask256, OUT kind smallint, OUT hub boolean) RETURNS SETOF record
     LANGUAGE c STABLE STRICT ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_holders';
 CREATE OR REPLACE FUNCTION @extschema@.laplace_holders(parts @extschema@.blake3[],
@@ -87,7 +92,7 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_holders(parts @extschema@.blake3[
     floor smallint, cap bigint, kinds smallint,
     bits smallint[], endpoint smallint DEFAULT 0,
     OUT ordinal bigint, OUT entity @extschema@.blake3, OUT path @extschema:postgis@.geometry,
-    OUT tier smallint, OUT mask bigint, OUT kind smallint, OUT hub boolean) RETURNS SETOF record
+    OUT tier smallint, OUT mask @extschema@.mask256, OUT kind smallint, OUT hub boolean) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_holders';
 COMMENT ON FUNCTION @extschema@.laplace_holders(@extschema@.blake3[],@extschema@.blake3[],boolean,smallint,bigint,smallint)
@@ -113,7 +118,7 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_entities(ids @extschema@.blake3[]
     AS 'MODULE_PATHNAME', 'laplace_entities';
 CREATE OR REPLACE FUNCTION @extschema@.laplace_physicalities(ids @extschema@.blake3[],
     OUT ordinal bigint, OUT entity @extschema@.blake3, OUT tier smallint,
-    OUT path @extschema:postgis@.geometry, OUT mask bigint) RETURNS SETOF record
+    OUT path @extschema:postgis@.geometry, OUT mask @extschema@.mask256) RETURNS SETOF record
     LANGUAGE c STABLE STRICT ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_physicalities';
 
@@ -122,6 +127,11 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_physicalities(ids @extschema@.bla
     OUT path @extschema:postgis@.geometry, OUT mask @extschema@.mask256) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_physicalities';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_path_masks(ids @extschema@.blake3[], tiers smallint[],
+    OUT ordinal bigint, OUT tier smallint, OUT mask @extschema@.mask256) RETURNS SETOF record
+    LANGUAGE c STABLE STRICT ROWS 64 PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_path_masks';
 
 CREATE OR REPLACE FUNCTION @extschema@.laplace_constituents(ids @extschema@.blake3[],
     OUT entity @extschema@.blake3, OUT ordinal integer, OUT child @extschema@.blake3,

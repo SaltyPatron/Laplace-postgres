@@ -268,7 +268,7 @@ Datum laplace_entity_facets(PG_FUNCTION_ARGS)
             lp_idmap_put(all_lbl_req, &ukeys[i], NULL);
             const FacetPathEntry *pe = (const FacetPathEntry *)lp_idmap_lookup(path_map, &ukeys[i]);
             const PgEntityMeta *em = (const PgEntityMeta *)lp_idmap_lookup(meta_map, &ukeys[i]);
-            lp_mask cm = (pe ? pe->mask : 0) | (em && em->present ? (lp_mask)em->mask : 0);
+            lp_mask cm = (pe ? pe->mask.w[0] : 0) | (em && em->present ? (lp_mask)em->mask : 0);
             if (pe && pe->has_path && ((cm & (claim_mask | tuple_mask)) != 0)) {
                 for (int32 k = 0; k < pe->nparts; k++) {
                     lp_idmap_put(all_lbl_req, &pe->parts[k].id, NULL);
@@ -349,7 +349,8 @@ Datum laplace_entity_facets(PG_FUNCTION_ARGS)
             bool present = (em && em->present) || (ce && ce->has_coord) || (cp >= 0);
             int16 tier = (em && em->present) ? em->tier : (cp >= 0 ? 0 : -1);
             int64 emask = (em && em->present) ? em->mask : 0;
-            int64 pmask = (pe && pe->has_path) ? (int64)pe->mask : 0;
+            lp_mask256 form = (pe && pe->has_path) ? pe->mask : (lp_mask256){0};
+            lp_mask pmask = form.w[0];
 
             double cx = 0, cy = 0, cz = 0, cm_val = 0;
             int64 hilbert = 0;
@@ -453,7 +454,7 @@ Datum laplace_entity_facets(PG_FUNCTION_ARGS)
             v[2]  = BoolGetDatum(present);
             v[3]  = present ? Int16GetDatum(tier) : (Datum)0;              nl[3]  = !present;
             v[4]  = Int64GetDatum(emask);
-            v[5]  = Int64GetDatum(pmask);
+            v[5]  = PointerGetDatum(&form);
             v[6]  = t_cat ? PointerGetDatum(t_cat) : (Datum)0;             nl[6]  = (t_cat == NULL);
             v[7]  = t_hwl ? PointerGetDatum(t_hwl) : (Datum)0;             nl[7]  = (t_hwl == NULL);
             v[8]  = t_hws ? PointerGetDatum(t_hws) : (Datum)0;             nl[8]  = (t_hws == NULL);

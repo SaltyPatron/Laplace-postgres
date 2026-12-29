@@ -118,6 +118,7 @@ char *lp_pg_sql(const char *sql);
 typedef void (*lp_pg_path_visit)(const lp_id *id,Datum path,Datum mask,void *context);
 void lp_pg_lookup_paths(const lp_id *ids,size_t count,bool masks,lp_pg_path_visit visit,void *context);
 void lp_pg_lookup_paths_until(const lp_id *ids,size_t count,bool masks,lp_pg_path_visit visit,void *context,const bool *done,lp_idmap *tiers);
+void lp_pg_read_path_masks(const lp_id *ids,const int16 *tiers,size_t n,lp_mask256 *masks,bool *found);
 void lp_pg_lookup_paths_tiers(const lp_id *ids,size_t count,bool masks,int16 min_tier,int16 max_tier,lp_pg_path_visit visit,void *context);
 /* Packed [text,language] and [lemma,language,concept] only. The output
  * maps the tuple ID to lp_claim_parts, with language checked in the ROM. */
@@ -141,7 +142,7 @@ bool lp_pg_scan_predicates(const lp_idmap *predicates, int tier_filter,
 void lp_pg_lookup_containers(const lp_id *ids,size_t count,bool masks,bool assertions,lp_pg_path_visit visit,void *context);
 /* Scan all canonical physicality partitions whose mask carries every bit in `bits`
  * via the composite GIN mask index (zero SPI, bitmap heap order, flat per-tuple memory). */
-void lp_pg_scan_claims_by_mask(lp_mask bits, lp_pg_path_visit visit, void *context);
+void lp_pg_scan_claims_by_mask(lp_mask256 required, lp_pg_path_visit visit, void *context);
 /* Assertion frontiers select actual CLAIM/RECORD vertices before acquiring
  * ordinary content parents. The path remains the authority for every edge. */
 bool lp_pg_path_has_roles(Datum path,uint8 roles);
