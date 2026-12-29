@@ -1782,3 +1782,6 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_scan_counters(
     OUT lossy_pages bigint) RETURNS record
     LANGUAGE c VOLATILE PARALLEL UNSAFE
     AS 'MODULE_PATHNAME', 'laplace_scan_counters';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_track_posting_population()
+RETURNS trigger AS 'MODULE_PATHNAME','laplace_track_posting_population' LANGUAGE C;

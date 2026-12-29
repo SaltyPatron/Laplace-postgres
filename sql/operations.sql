@@ -542,8 +542,6 @@ END $$;
 -- Extension bookkeeping for exact self-information. Only the first upgrade
 -- counts existing paths. Hold the write barrier from that snapshot through
 -- trigger installation so concurrent publication cannot escape accounting.
-CREATE OR REPLACE FUNCTION @extschema@.laplace_track_posting_population()
-RETURNS trigger AS 'MODULE_PATHNAME','laplace_track_posting_population' LANGUAGE C;
 REVOKE ALL ON FUNCTION @extschema@.laplace_track_posting_population() FROM PUBLIC;
 
 DO $population$
