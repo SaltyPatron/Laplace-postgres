@@ -7,6 +7,7 @@
 #include "commands/trigger.h"
 #include "storage/procnumber.h"
 #include "utils/tuplestore.h"
+#include "utils/fmgroids.h"
 #include "common/int.h"
 
 static Oid population_relation(void)
