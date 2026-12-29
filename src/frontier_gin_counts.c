@@ -418,6 +418,13 @@ static int64 count_postings(GinState *gin, int col, PostingVis *vis,
     return count_postings_capped(gin, col, vis, id, pending, 0);
 }
 
+/* Grow by at most one PostgreSQL batch of pages. No path pointer or leaf
+ * escapes this backend's partition-local arena. */
+static Size lp_pg_pair_block_size(void)
+{
+    return Max((Size)ALLOCSET_DEFAULT_INITSIZE,(Size)BLCKSZ*DEFAULT_IO_COMBINE_LIMIT);
+}
+
 /* Count a window of distinct keys after one routed descent per page at
  * each entry-tree level. Keep pending lists separate until MVCC recheck:
  * cleanup can move entries to the tree during the read. Choose the window
@@ -428,7 +435,17 @@ static void count_member_set(GinState *gin,int col,PostingVis *vis,lp_idmap *wan
 {
     size_t n=lp_idmap_count(wanted);
     size_t per=sizeof(PgGinPosting)+(BLCKSZ+1)*sizeof(ItemPointerData);
-    size_t width=Min(n,Min(frontier_window_ids(),Max((size_t)1,(size_t)work_mem*1024/2/per)));
+    /* The two posting-page levels reserve half the workspace. The other
+     * half is shared between detached entries and reusable leaves. Reserve
+     * only the actual transfer width, including worst-case inline TIDs. */
+    Size workspace=(Size)work_mem*1024/2;
+    Size entries_budget=series ? workspace/2 : workspace;
+    size_t width=Min(n,Min(frontier_window_ids(),Max((size_t)1,entries_budget/per)));
+    if (series) {
+        Size reserved=width*per+lp_pg_pair_block_size();
+        Size retained=workspace>reserved ? workspace-reserved : 0;
+        for (size_t i=0;i<n;i++) series[i].max_allocated=retained;
+    }
     PgGinPosting *entries=palloc_array(PgGinPosting,width);
     size_t trees=0,lists=0,replayed=0;
     for (size_t start=0;start<n;start+=width) {
@@ -1318,7 +1335,12 @@ int64 lp_pg_count_members_uncached(Oid phys_oid, const lp_id *ids,
             PgPairSeries *series=NULL;
             if (direct && npairs && !IsolationIsSerializable() &&
                 nkeys<=Min(MaxAllocSize,(Size)work_mem*1024/4)/sizeof *series) {
-                reuse=AllocSetContextCreate(CurrentMemoryContext,"Laplace GIN pair leaves",ALLOCSET_DEFAULT_SIZES);
+                /* Leaves live exactly as long as this partition. Bump
+                 * allocation packs their variable lengths without rounding
+                 * each to a power-of-two chunk. Reserve a block of growth
+                 * above the capture watermark in count_member_set. */
+                reuse=BumpContextCreate(CurrentMemoryContext,"Laplace GIN pair leaves",
+                                         0,ALLOCSET_DEFAULT_INITSIZE,lp_pg_pair_block_size());
                 series=MemoryContextAllocZero(reuse,nkeys*sizeof *series);
                 for (int i=0;i<npairs;i++) {
                     CHECK_FOR_INTERRUPTS();

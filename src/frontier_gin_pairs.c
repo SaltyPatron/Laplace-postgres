@@ -16,7 +16,7 @@ void lp_pg_pair_capture(PgPairSeries *s,GinPostingList *segments,Size bytes,bool
 {
     if (!s->memory) return;
     Size size=offsetof(PgPairLeaf,data)+bytes;
-    if (MemoryContextMemAllocated(s->memory,true)+size>(Size)work_mem*1024/4) {
+    if (MemoryContextMemAllocated(s->memory,true)+size>s->max_allocated) {
         s->memory=NULL;
         return;
     }

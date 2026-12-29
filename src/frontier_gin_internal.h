@@ -46,6 +46,7 @@ typedef struct PgPairLeaf PgPairLeaf;
 typedef struct {
     MemoryContext memory;
     PgPairLeaf *first, *last;
+    Size max_allocated;
     bool complete;
 } PgPairSeries;
 typedef bool (*PgPairVisible)(void *ctx,ItemPointer tid);
