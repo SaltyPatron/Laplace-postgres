@@ -254,7 +254,8 @@ typedef struct {
     RosterPlayerVec *roster;
 } UnfilteredFideCtx;
 
-void roster_played_pairs(const RosterConsts *rc, lp_idmap *witnesses, lp_idmap *pair_counts);
+void roster_played_pairs(const RosterConsts *rc, lp_idmap *witnesses, lp_idmap *pair_counts,
+                         const lp_idmap *names);
 void pair_to_seat_visit(const lp_id *id, Datum path, Datum mask, void *ctx);
 void seat_decode_visit(const lp_id *id, Datum path, Datum mask, void *ctx);
 void superstring_holder_hit(const PgHolderHit *hit, void *ctx);

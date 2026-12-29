@@ -4,9 +4,11 @@
  * The variant bank is not a completeness test: raw PGN has no board replay.
  * Keep only the pair ID, then join against the game and its active ancestry.
  * No label, filename, tier or sample size participates in discovery. */
+typedef struct { lp_id game, first, pair; int16 tier; } AlternateMeta;
 typedef struct {
     const RosterConsts *rc;
-    lp_idmap *pairs, *games;
+    lp_idmap *pairs, *games, *selected_pairs, *prior;
+    lp_vec(AlternateMeta) alternatives;
 } RosterMetas;
 typedef struct { int16 tier; lp_id pair; } RosterEntry;
 
@@ -26,7 +28,8 @@ static void collect_meta(const PgHolderHit *hit, void *ctx)
     if (!hit->path || hit->kind != 0 || hit->hub) return;
     ScopedGeo g = geo_of(hit->path);
     lp_id pair;
-    if (roster_meta_pair(g.p,m->rc,&pair))
+    if (roster_meta_pair(g.p,m->rc,&pair) && (!m->selected_pairs ||
+        ((hit->form.w[0] & lp_pg_kind_mask(LP_KIND_TUPLE)) && lp_idmap_find(m->selected_pairs,&pair)>=0)))
         *(RosterEntry *)lp_idmap_get(m->pairs,&hit->entity,NULL) = (RosterEntry){hit->tier,pair};
     geo_free(&g);
 }
@@ -99,6 +102,13 @@ static void roster_game(const PgHolderHit *hit, void *context)
     for (size_t i=0; i<n; i++) {
         const RosterEntry *pair = lp_idmap_lookup(m->pairs,metas+i);
         if (!pair) continue;
+        if (i && m->prior) {
+            /* The first valid metadata vertex wins even when its player
+             * falls outside the requested set. Validate it in one batch. */
+            lp_push(&m->alternatives,((AlternateMeta){hit->entity,metas[0],pair->pair,hit->tier}));
+            *(bool *)lp_idmap_get(m->prior,metas,NULL) = false;
+            break;
+        }
         *(RosterEntry *)lp_idmap_get(m->games,&hit->entity,NULL) = (RosterEntry){hit->tier,pair->pair};
         break;
     }
@@ -204,14 +214,80 @@ static void active_games(lp_idmap *games, lp_idmap *witnesses, lp_idmap *pair_co
     lp_vec_free(&t.links);
 }
 
-void roster_played_pairs(const RosterConsts *rc, lp_idmap *witnesses, lp_idmap *pair_counts)
+typedef struct { const lp_idmap *names; lp_idmap *seats, *pairs; } RosterFilter;
+
+static void selected_seat(const PgHolderHit *hit,void *ctx)
 {
-    const lp_id results[] = {rc->one,rc->zero,rc->eq,rc->star};
-    RosterMetas m = {rc,lp_idmap_sized(sizeof(RosterEntry)),lp_idmap_sized(sizeof(RosterEntry))};
-    lp_pg_holders_direct(results,lengthof(results),NULL,0,false,-1,-1,2,
-                         lp_pg_kind_mask(LP_KIND_TUPLE),0,collect_meta,&m);
+    if (hit->hub || hit->kind || !hit->path) return;
+    RosterFilter *f=ctx;
+    ScopedGeo g=geo_of(hit->path);
+    lp_id fields[3];
+    size_t n=roster_expand_small(g.p,fields,NULL,lengthof(fields));
+    if ((n==2 || n==3) && lp_idmap_find(f->names,fields+n-2)>=0)
+        *(int16 *)lp_idmap_get(f->seats,&hit->entity,NULL)=hit->tier;
+    geo_free(&g);
+}
+
+static void selected_pair(const PgHolderHit *hit,void *ctx)
+{
+    if (hit->hub || hit->kind || !hit->path) return;
+    RosterFilter *f=ctx;
+    ScopedGeo g=geo_of(hit->path);
+    lp_id seats[2];uint32 roles[2];
+    if (roster_expand_small(g.p,seats,roles,lengthof(seats))==2 &&
+        roles[0]==LP_SAID_TUPLE && roles[1]==LP_SAID_TUPLE &&
+        (lp_idmap_find(f->seats,seats)>=0 || lp_idmap_find(f->seats,seats+1)>=0))
+        *(int16 *)lp_idmap_get(f->pairs,&hit->entity,NULL)=hit->tier;
+    geo_free(&g);
+}
+
+static void check_prior(const lp_id *id,Datum path,Datum mask,void *ctx)
+{
+    RosterMetas *m=ctx;
+    if (!path || !(lp_pg_phys_mask256(mask).w[0] & lp_pg_kind_mask(LP_KIND_TUPLE))) return;
+    ScopedGeo g=geo_of(path);
+    lp_id pair;
+    if (roster_meta_pair(g.p,m->rc,&pair)) *(bool *)lp_idmap_get(m->prior,id,NULL)=true;
+    geo_free(&g);
+}
+
+void roster_played_pairs(const RosterConsts *rc, lp_idmap *witnesses, lp_idmap *pair_counts,
+                         const lp_idmap *names)
+{
+    RosterMetas m = {.rc=rc,.pairs=lp_idmap_sized(sizeof(RosterEntry)),.games=lp_idmap_sized(sizeof(RosterEntry))};
+    if (names) {
+        RosterFilter f={names,lp_idmap_sized(sizeof(int16)),lp_idmap_sized(sizeof(int16))};
+        if (lp_idmap_count(names)>INT_MAX) elog(ERROR,"Roster name set exceeds holder ordinal range");
+        lp_pg_holders_direct(lp_idmap_keys(names),(int)lp_idmap_count(names),NULL,0,false,-1,-1,2,
+                             0,0,selected_seat,&f);
+        roster_parents(f.seats,selected_pair,&f);
+        elog(DEBUG1,"Laplace roster: %zu requested names, %zu seats, %zu pairs",
+             lp_idmap_count(names),lp_idmap_count(f.seats),lp_idmap_count(f.pairs));
+        lp_idmap_free(f.seats);
+        m.selected_pairs=f.pairs;
+        m.prior=lp_idmap_sized(sizeof(bool));
+        roster_parents(f.pairs,collect_meta,&m);
+        lp_idmap_free(f.pairs);
+        m.selected_pairs=NULL;
+    } else {
+        const lp_id results[] = {rc->one,rc->zero,rc->eq,rc->star};
+        lp_pg_holders_direct(results,lengthof(results),NULL,0,false,-1,-1,2,
+                             lp_pg_kind_mask(LP_KIND_TUPLE),0,collect_meta,&m);
+    }
     roster_parents(m.pairs,roster_game,&m);
     lp_idmap_free(m.pairs);
+    if (m.prior) {
+        if (m.alternatives.n)
+            lp_pg_lookup_paths(lp_idmap_keys(m.prior),lp_idmap_count(m.prior),false,check_prior,&m);
+        for (size_t i=0;i<m.alternatives.n;i++) {
+            CHECK_FOR_INTERRUPTS();
+            AlternateMeta *a=m.alternatives.v+i;
+            if (!*(const bool *)lp_idmap_lookup(m.prior,&a->first))
+                *(RosterEntry *)lp_idmap_get(m.games,&a->game,NULL)=(RosterEntry){a->tier,a->pair};
+        }
+        lp_idmap_free(m.prior);
+        lp_vec_free(&m.alternatives);
+    }
     active_games(m.games,witnesses,pair_counts);
     lp_idmap_free(m.games);
 }
