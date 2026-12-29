@@ -15,6 +15,7 @@ DECLARE
   members blake3[] := ARRAY[laplace_cp_id(41021),laplace_cp_id(41022),laplace_cp_id(41023)];
   key_id blake3 := laplace_compose(members);
   epoch bigint := laplace_publication_epoch();
+  initial_generation blake3 := laplace_read_generation();
   wit blake3 := members[1];
   lineage blake3 := members[2];
   bits mask256 := laplace_mask256_merge(laplace_mask256_slot('kind','claim'),
@@ -45,6 +46,9 @@ BEGIN
   END IF;
   FOR attempt IN 1..2 LOOP
     SELECT * INTO STRICT result FROM laplace_publish_batch(entities,paths,registrations,observations);
+    IF laplace_read_generation()=initial_generation THEN
+      RAISE EXCEPTION 'native writer failed to change the visible generation';
+    END IF;
     IF (SELECT sum(delta) FROM laplace_posting_population) IS DISTINCT FROM
        (SELECT count(*) FROM physicality) THEN
       RAISE EXCEPTION 'posting population diverged during publication attempt %',attempt;

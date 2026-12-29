@@ -32,7 +32,9 @@ def concurrent_postings(psql, env, sql):
             stack.callback(process.stdin.close)
             return process
         guard, writer, reader = connect(), connect(), connect()
-        ask(guard, "BEGIN; SELECT pg_current_xact_id();")
+        generation = "SELECT laplace_read_generation();"
+        initial = ask(reader, generation)
+        ask(guard, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT pg_current_xact_id();")
         xid = ask(writer, """
             BEGIN;
             SAVEPOINT child;
@@ -49,12 +51,29 @@ def concurrent_postings(psql, env, sql):
             FROM pg_current_snapshot() s,laplace_posting_stats(ARRAY[laplace_cp_id(120)],false,true);
         """ % xid
         before = ask(reader, probe).split("|")
+        if ask(reader, generation) != initial:
+            raise AssertionError("Uncommitted publication or unrelated XID invalidated the reader")
+        if ask(guard, generation) != initial:
+            raise AssertionError("Writer leaked across snapshots")
         if before[2] != "f" or int(xid) >= int(before[1]):
             raise AssertionError(f"Writer absent from reader exclusion set: {before}")
         if ask(reader, probe).split("|") != before:
             raise AssertionError("Reader changed without commit")
         ask(writer, "COMMIT; SELECT 'done';")
         after = ask(reader, probe).split("|")
+        published = ask(reader, generation)
+        if published == initial:
+            raise AssertionError("Committed publication did not invalidate the reader")
+        if ask(guard, generation) != initial:
+            raise AssertionError("Later commit invalidated an older repeatable-read snapshot")
+        if ask(writer, "BEGIN; UPDATE entity SET mask=mask WHERE id=laplace_text_id('xy'); ROLLBACK; " + generation) != published:
+            raise AssertionError("Aborted write invalidated the reader")
+        for relation in ("entity", "consensus", "attestation"):
+            column = "mask" if relation == "entity" else "claim"
+            changed = ask(writer, f"UPDATE {relation} SET {column}={column} WHERE false; " + generation)
+            if changed == published or ask(reader, generation) != changed:
+                raise AssertionError(f"Read generation missed the {relation} statement")
+            published = changed
         if after[:2] != before[:2] or after[2] != "t" or int(after[3]) != int(before[3]) + 1:
             raise AssertionError(f"Changed visibility at identical bounds: {before} -> {after}")
         sql("DELETE FROM physicality WHERE entity=laplace_text_id('xy'); DELETE FROM entity WHERE id=laplace_text_id('xy');")

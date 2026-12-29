@@ -171,6 +171,9 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_publish_batch(entities bytea, pat
 CREATE OR REPLACE FUNCTION @extschema@.laplace_publication_epoch() RETURNS bigint
     LANGUAGE c STABLE PARALLEL SAFE AS 'MODULE_PATHNAME', 'laplace_publication_epoch';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_read_generation() RETURNS @extschema@.blake3
+    LANGUAGE c STABLE PARALLEL SAFE AS 'MODULE_PATHNAME', 'laplace_read_generation';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_publish_batch(entities bytea, paths bytea, witnesses bytea, observations bytea, observed_epoch bigint,
     OUT entity_rows bigint, OUT physicality_rows bigint, OUT updated_rows bigint,
     OUT admitted bigint, OUT consensus_rows bigint) RETURNS record

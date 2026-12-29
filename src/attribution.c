@@ -493,6 +493,7 @@ void lp_pg_attr_writer_flush_inserts(PgRelWriter *w)
 {
     if (w->batch_n <= 0) return;
     table_multi_insert(w->rel, w->batch_slots, w->batch_n, w->cid, 0, w->bistate);
+    w->changed=true;
     if (w->rri->ri_NumIndices > 0) {
         for (int i = 0; i < w->batch_n; i++) {
             List *recheck = ExecInsertIndexTuples(w->rri, w->batch_slots[i], w->estate, false, false, NULL, NIL, false);
@@ -556,6 +557,10 @@ void lp_pg_attr_writer_open(PgRelWriter *w, Oid relid, bool prepare_defaults)
 void lp_pg_attr_writer_close(PgRelWriter *w)
 {
     lp_pg_attr_writer_flush_inserts(w);
+    /* Table AM writes bypass executor triggers. Only the partitioned
+     * substrate writes need invalidation, never staging or the counter. */
+    bool changed=w->changed && w->rel && w->rel->rd_rel->relispartition &&
+        RelationGetNamespace(w->rel)==lp_pg_schema();
     if (w->did_bulk && w->rel) { table_finish_bulk_insert(w->rel, 0); w->did_bulk = false; }
     if (w->batch_slots) {
         for (int i = 0; i < PG_WRITER_BATCH; i++) ExecDropSingleTupleTableSlot(w->batch_slots[i]);
@@ -569,6 +574,7 @@ void lp_pg_attr_writer_close(PgRelWriter *w)
     if (w->rri) { ExecCloseIndices(w->rri); w->rri = NULL; }
     if (w->estate) { FreeExecutorState(w->estate); w->estate = NULL; }
     if (w->rel) { table_close(w->rel, NoLock); w->rel = NULL; }
+    if (changed) lp_pg_read_changed();
 }
 
 void lp_pg_attr_writer_fill_unset_slot(PgRelWriter *w, TupleTableSlot *slot, const bool *assigned)
@@ -598,6 +604,7 @@ void lp_pg_attr_writer_insert_new_slot(PgRelWriter *w)
 {
     if (w->rel->rd_att->constr) ExecConstraints(w->rri, w->new_slot, w->estate);
     table_tuple_insert(w->rel, w->new_slot, w->cid, 0, NULL);
+    w->changed=true;
     if (w->rri->ri_NumIndices > 0) {
         List *recheck = ExecInsertIndexTuples(w->rri, w->new_slot, w->estate, false, false, NULL, NIL, false);
         list_free(recheck);
@@ -658,6 +665,7 @@ retry:
         return false;
     }
     if (res == TM_Ok) {
+        w->changed=true;
         if (update_indexes != TU_None && w->rri->ri_NumIndices > 0) {
             List *recheck = ExecInsertIndexTuples(w->rri, w->new_slot, w->estate, true, false, NULL, NIL,
                                                   update_indexes == TU_Summarizing);
@@ -683,5 +691,6 @@ retry:
             goto retry;
         return false;
     }
+    if (res == TM_Ok) w->changed=true;
     return res == TM_Ok;
 }

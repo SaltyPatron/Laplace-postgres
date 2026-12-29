@@ -548,16 +548,30 @@ DO $population$
 DECLARE
   root regclass := '@extschema@.physicality'::regclass;
   part regclass;
+  source regclass;
 BEGIN
   IF pg_catalog.to_regclass('@extschema@.laplace_posting_population') IS NULL THEN
     LOCK TABLE @extschema@.physicality IN SHARE ROW EXCLUSIVE MODE;
     CREATE TABLE @extschema@.laplace_posting_population (
-      writer integer PRIMARY KEY, delta bigint NOT NULL
+      writer integer PRIMARY KEY, delta bigint NOT NULL, revision bigint NOT NULL DEFAULT 0
     );
     REVOKE ALL ON TABLE @extschema@.laplace_posting_population FROM PUBLIC;
-    INSERT INTO @extschema@.laplace_posting_population
+    INSERT INTO @extschema@.laplace_posting_population(writer,delta)
       SELECT -1, count(*) FROM @extschema@.physicality;
+  ELSE
+    ALTER TABLE @extschema@.laplace_posting_population
+      ADD COLUMN IF NOT EXISTS revision bigint NOT NULL DEFAULT 0;
   END IF;
+  -- Capture direct statements addressed to either the partitioned table or
+  -- a leaf. Physicality already advances the same counter with its deltas.
+  FOREACH source IN ARRAY ARRAY['@extschema@.entity'::regclass, '@extschema@.attestation'::regclass,
+                                '@extschema@.consensus'::regclass] LOOP
+    FOR part IN SELECT relid FROM pg_catalog.pg_partition_tree(source) ORDER BY level,relid LOOP
+      EXECUTE pg_catalog.format(
+        'CREATE OR REPLACE TRIGGER laplace_read_change AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON %s
+         FOR EACH STATEMENT EXECUTE FUNCTION @extschema@.laplace_track_posting_population()',part);
+    END LOOP;
+  END LOOP;
   FOR part IN SELECT relid FROM pg_catalog.pg_partition_tree(root) ORDER BY level, relid LOOP
     EXECUTE pg_catalog.format(
       'CREATE OR REPLACE TRIGGER laplace_population_insert AFTER INSERT ON %s

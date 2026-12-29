@@ -61,6 +61,7 @@ typedef struct {
     int batch_n;
     BulkInsertState bistate;
     bool did_bulk;
+    bool changed;
     ExprState **def_states;
     CommandId cid;
     Snapshot snap;

@@ -111,6 +111,7 @@ lp_pg_path_ends lp_pg_path_endpoints(bytea *ewkb);
 int64 lp_pg_posting_population(void);
 int64 lp_pg_publication_epoch(void);
 void lp_pg_posting_delta(int64 delta);
+void lp_pg_read_changed(void);
 Oid lp_pg_schema(void);
 Oid lp_pg_relation(const char *name);
 uint64 lp_pg_binding_generation(void);

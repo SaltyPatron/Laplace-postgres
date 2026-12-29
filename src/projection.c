@@ -249,6 +249,7 @@ static void recoord_update_partition(Oid part_oid, Snapshot snap,
     ExecCloseIndices(rri);
     FreeExecutorState(estate);
     table_close(part, NoLock);
+    if (nupds) lp_pg_read_changed();
 }
 
 PG_FUNCTION_INFO_V1(laplace_recoordinate);

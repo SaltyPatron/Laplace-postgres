@@ -443,6 +443,7 @@ uint64 lp_pg_enr_enrich_partition_rows(Oid partOid, Oid pkOid, Oid idtype, bool 
     index_close(idx, NoLock);
     table_close(part, NoLock);
     if (matched_unique) *matched_unique = matched;
+    if (updated) lp_pg_read_changed();
     return updated;
 }
 

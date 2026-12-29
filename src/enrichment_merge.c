@@ -897,6 +897,7 @@ static ArrayType *merge_records(Relation stage_e, Relation stage_p, bool defer_i
 
     CommandCounterIncrement();
     lp_pg_posting_delta((int64)physicality_rows);
+    if (!physicality_rows && entity_rows) lp_pg_read_changed();
     result->entities = (int64)entity_rows;
     result->paths = (int64)physicality_rows;
     result->updated = (int64)updated_rows;
