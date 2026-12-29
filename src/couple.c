@@ -176,8 +176,8 @@ typedef struct {
     const int *orig_idx;
     int group_n;
     ShapeSelection *selection;
-    const lp_id *witnesses, *exclude;
-    int nwitnesses;
+    const lp_id *exclude;
+    PgWitnessBatch *proofs;
     Helds pending;
     lp_vec(int) ord;
     MemoryContext owner, batch;
@@ -204,14 +204,14 @@ static void admit_container(ContainCollect *c, const Held *h, int ord){
     }
 }
 
-static void flush_containers(ContainCollect *c){
+static void flush_containers(ContainCollect *c,bool more){
     size_t n=c->pending.n;
     if (!n) return;
     MemoryContext old=MemoryContextSwitchTo(c->batch);
     lp_id *ids=palloc_array(lp_id,n);
     bool *allowed=palloc_array(bool,n);
     for (size_t i=0;i<n;i++) ids[i]=c->pending.v[i].entity;
-    lp_pg_filter_witness_entities(ids,n,c->witnesses,c->nwitnesses,allowed);
+    lp_pg_filter_witness_batch(c->proofs,ids,n,allowed,more);
     MemoryContextSwitchTo(c->owner);
     for (size_t i=0;i<n;i++) if (allowed[i]) admit_container(c,c->pending.v+i,c->ord.v[i]);
     c->pending.n=c->ord.n=c->bytes=0;
@@ -228,7 +228,7 @@ static void couple_contain_hit(const PgHolderHit *hit, void *context){
     int ord=c->orig_idx[idx]+1;
     Held h={hit->entity,hit->path,hit->tier};
     MemoryContext old=MemoryContextSwitchTo(c->owner);
-    if (!c->nwitnesses) admit_container(c,&h,ord);
+    if (!c->proofs) admit_container(c,&h,ord);
     else {
         /* The window bounds retained proof inputs only. Every batch and the
          * final partial batch pass through exactly the same scope check. */
@@ -242,7 +242,7 @@ static void couple_contain_hit(const PgHolderHit *hit, void *context){
         lp_push(&c->pending,h);
         lp_push(&c->ord,ord);
         if (c->pending.n>=frontier_window_ids() || c->bytes>=(size_t)work_mem*1024)
-            flush_containers(c);
+            flush_containers(c,true);
     }
     MemoryContextSwitchTo(old);
 }
@@ -377,6 +377,7 @@ static Datum read_coupling(FunctionCallInfo fcinfo, bool peers){
         if (layout) memcpy(done,layout,(size_t)nocc*sizeof(bool));
         lp_id *g_ids = palloc(sizeof(lp_id) * (size_t)nocc);
         int *g_orig = palloc(sizeof(int) * (size_t)nocc);
+        PgWitnessBatch *proofs=lp_pg_witness_batch(CurrentMemoryContext,witnesses,nwitnesses);
         MemoryContext cctx = has_scope ? AllocSetContextCreate(CurrentMemoryContext, "couple contain scope", ALLOCSET_DEFAULT_SIZES) : NULL;
         for (int i = 0; i < nocc; i++) {
             if (done[i] || occ_tier[i] < 0) continue;
@@ -391,7 +392,7 @@ static Datum read_coupling(FunctionCallInfo fcinfo, bool peers){
                 }
             }
             ContainCollect cc={.f=&f,.orig_idx=g_orig,.group_n=gn,.selection=selection.npa>=2?&selection:NULL,
-                .witnesses=witnesses,.nwitnesses=nwitnesses,.exclude=exclude,
+                .proofs=proofs,.exclude=exclude,
                 .owner=CurrentMemoryContext,.batch=cctx,.occ=occ,.nocc=nocc,.layout=layout,.projected=projected};
             int16 c_floor = has_min_tier ? Max(t, (int16)(req_min_tier - 1)) : t;
             int16 c_ceil = has_max_tier ? req_max_tier : -1;
@@ -402,10 +403,11 @@ static Datum read_coupling(FunctionCallInfo fcinfo, bool peers){
                                             has_req_mask ? &req_mask : NULL,
                                             has_forbid_mask ? &forbid_mask : NULL,
                                             0,couple_contain_hit,&cc);
-                flush_containers(&cc);
+                flush_containers(&cc,i+1<nocc);
             }
             lp_vec_free(&cc.pending); lp_vec_free(&cc.ord);
         }
+        lp_pg_witness_batch_end(proofs);
         if (cctx) MemoryContextDelete(cctx);
         lp_idmap_free(projected);
         if (layout) pfree(layout);

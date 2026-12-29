@@ -51,9 +51,10 @@ typedef struct {
 } SuffixCounts;
 
 typedef struct {
-    const lp_id *ids,*witnesses;
+    const lp_id *ids;
+    PgWitnessBatch *proofs;
     const int16 *tiers;
-    int n,start,nwitnesses;
+    int n,start;
     SuffixCounts *suffix;
     lp_idmap *wanted;
     uint64 epoch;

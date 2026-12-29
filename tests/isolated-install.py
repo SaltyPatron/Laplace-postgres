@@ -79,8 +79,7 @@ def main():
             elif run.returncode:
                 raise RuntimeError(run.stderr[-2000:])
             if required_diagnostic and required_diagnostic not in run.stderr:
-                details = [line for line in run.stderr.splitlines() if "member keys to scan" in line]
-                raise AssertionError(f"Missing {required_diagnostic!r}: {details[:20]}")
+                raise AssertionError(f"Missing {required_diagnostic!r}: {run.stderr[-1200:]}")
             return run.stdout
 
         try:
@@ -122,7 +121,8 @@ def main():
                 selected = (HERE / "regression_cases.txt").read_text().splitlines() if args.all else [
                     "function_bindings", *args.case]
                 for case in selected:
-                    result = sql((HERE / "sql" / (case + ".sql")).read_text(encoding="utf8"))
+                    script = (HERE / "sql" / (case + ".sql")).read_text(encoding="utf8")
+                    result = sql(script, required_diagnostic="Laplace witness reuse:" if case == "attestation" else None)
                     expected = (HERE / "expected" / (case + ".out")).read_text(encoding="utf8")
                     if result.splitlines() != expected.splitlines()[1:]:
                         raise AssertionError(f"{case} regression output differs: {result[:450]}")

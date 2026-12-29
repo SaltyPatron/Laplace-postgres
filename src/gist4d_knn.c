@@ -54,8 +54,7 @@ static void knn_insert_topk(KnnCand *top, int *count, int k, const KnnCand *cand
 /* Only fully qualified candidates may establish a stopping distance.
  * Delaying verification until a batch fills can only loosen the bound. */
 typedef struct {
-    const lp_id *witnesses;
-    int nwitnesses;
+    PgWitnessBatch *proofs;
     KnnCand *pending;
     lp_id *ids;
     bool *allowed;
@@ -63,7 +62,7 @@ typedef struct {
     size_t n, window;
 } KnnProof;
 
-static void knn_prove(KnnProof *proof, KnnCand *top, int *count, int k)
+static void knn_prove(KnnProof *proof, KnnCand *top, int *count, int k,bool more)
 {
     if (!proof || !proof->n) return;
     PgTierBatch *batch = proof->batch;
@@ -75,13 +74,13 @@ static void knn_prove(KnnProof *proof, KnnCand *top, int *count, int k)
             proof->pending[i].tier = batch->tiers[i];
         }
         proof->pending[n] = proof->pending[i];
-        if (proof->witnesses) proof->ids[n] = proof->pending[i].id;
+        if (proof->proofs) proof->ids[n] = proof->pending[i].id;
         n++;
     }
-    if (n && proof->witnesses)
-        lp_pg_filter_witness_entities(proof->ids, n, proof->witnesses, proof->nwitnesses, proof->allowed);
+    if (n && proof->proofs)
+        lp_pg_filter_witness_batch(proof->proofs,proof->ids,n,proof->allowed,more);
     for (size_t i = 0; i < n; i++)
-        if (!proof->witnesses || proof->allowed[i]) knn_insert_topk(top, count, k, &proof->pending[i]);
+        if (!proof->proofs || proof->allowed[i]) knn_insert_topk(top, count, k, &proof->pending[i]);
     proof->n = 0;
     proof->window = Min(batch->capacity, 2 * proof->window);
 }
@@ -119,7 +118,7 @@ static void knn_advance_partition(KnnPartScan *sc, const double query[4], const 
         if (proof) {
             batch->keys[proof->n].id = cand.id;
             proof->pending[proof->n++] = cand;
-            if (proof->n == proof->window) knn_prove(proof, top, count, k);
+            if (proof->n == proof->window) knn_prove(proof, top, count, k,true);
         } else knn_insert_topk(top, count, k, &cand);
     }
     ExecClearTuple(sc->slot);
@@ -383,7 +382,7 @@ static int lp_pg_knn4d_impl(const double query[4], int k, bool angular, int16 mi
                 if (!scans[best_p].active) active_count--;
             }
         }
-        knn_prove(proof, top, &found, k);
+        knn_prove(proof, top, &found, k,false);
     } PG_FINALLY(); {
         lp_pg_tier_batch_close(&batch);
         if (proof) {
@@ -434,9 +433,11 @@ int lp_pg_knn4d_scoped_masked(const double query[4], int k, int16 min_tier, bool
         return lp_pg_knn4d_impl(query, k, false, min_tier, has_max_tier, max_tier,
                                 has_mask_filter, req_mask, forbid_mask, exclude_id, out, CurrentMemoryContext, NULL);
     if (!nwitnesses || k <= 0) return 0;
-    KnnProof proof = { .witnesses = witnesses, .nwitnesses = nwitnesses };
-    return lp_pg_knn4d_impl(query, k, false, min_tier, has_max_tier, max_tier,
+    KnnProof proof = { .proofs=lp_pg_witness_batch(CurrentMemoryContext,witnesses,nwitnesses) };
+    int found=lp_pg_knn4d_impl(query, k, false, min_tier, has_max_tier, max_tier,
                              has_mask_filter, req_mask, forbid_mask, exclude_id, out, CurrentMemoryContext, &proof);
+    lp_pg_witness_batch_end(proof.proofs);
+    return found;
 }
 
 int lp_pg_knn4d_scoped(const double query[4], int k, int16 min_tier, bool has_max_tier, int16 max_tier,

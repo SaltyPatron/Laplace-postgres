@@ -1339,6 +1339,48 @@ BEGIN
   OR EXISTS(SELECT FROM laplace_couple(ARRAY[w_shared], 64::bigint, '{}'::blake3[], -1::smallint, 0.0::float8, 8, '{}'::blake3[],2.0,NULL,NULL,NULL,NULL,NULL)) THEN
     RAISE EXCEPTION 'laplace_couple failed witness isolation';
   END IF;
+
+  -- Force the upward proof for two observations with a shared parent.
+  -- A one-row transfer must reuse both successful and failed ancestor
+  -- proofs without treating a metadata edge as a content occurrence.
+  DECLARE
+    wa blake3:=md5('scoped broad parent')::blake3;
+    wb blake3:=md5('scoped one content parent')::blake3;
+    filler blake3[]:=ARRAY(SELECT laplace_cp_id(cp) FROM generate_series(400,480) cp);
+    va blake3[]:=ARRAY[obs_w1,obs_w2]||filler;
+    vb blake3[]:=ARRAY[obs_w2,obs_w1]||filler;
+    da blake3:=laplace_compose(va);
+    db blake3:=laplace_compose(vb);
+    metadata geometry:=laplace_path(vb);
+    v geometry:=ST_PointN(metadata,1);
+  BEGIN
+    IF current_setting('laplace_test.cluster',true)='isolated' THEN
+      PERFORM set_config('client_min_messages','debug1',true);
+    END IF;
+    metadata:=ST_SetPoint(metadata,0,ST_MakePoint(ST_X(v),ST_Y(v),ST_Z(v),
+               ((4::bigint<<30)|1)::float8));
+    INSERT INTO entity(id,coord,hilbert)
+    SELECT id,laplace_coord(lbl),laplace_hilbert(lbl) FROM (VALUES
+       (da,'scopeall'),(db,'scopecontent')) x(id,lbl);
+    INSERT INTO physicality(entity,tier,path,mask)
+    VALUES(da,3,laplace_path(va),0::bigint),(db,3,metadata,0::bigint);
+    INSERT INTO attestation(claim,witness,lineage,games,tokens,score,"position",trust)
+    VALUES(da,wa,NULL,1,1,1,NULL,0.9),(db,wb,NULL,1,1,1,NULL,0.9);
+    IF (SELECT count(*) FROM laplace_forward_suffix_sources(ARRAY[w_prefix,w_shared],1,ARRAY[wa])
+        WHERE paths=2 AND runs=2 AND times=1 AND trajectory IN (obs_w1,obs_w2))<>4
+       OR (SELECT count(*) FROM laplace_forward_suffix_sources(ARRAY[w_prefix,w_shared],1,ARRAY[wb])
+           WHERE paths=1 AND runs=1 AND times=1 AND trajectory=obs_w1 AND next=w_next1)<>2
+       OR EXISTS (SELECT FROM laplace_forward_suffix_sources(ARRAY[w_prefix,w_shared],1,ARRAY[wb])
+                  WHERE trajectory IS DISTINCT FROM obs_w1)
+       OR EXISTS (SELECT * FROM laplace_forward_suffix_sources(ARRAY[w_prefix,w_shared],1,ARRAY[wb,w2,wb])
+                  EXCEPT ALL SELECT * FROM laplace_forward_suffix_sources(ARRAY[w_prefix,w_shared],-1,ARRAY[wa]))
+       OR EXISTS (SELECT * FROM laplace_forward_suffix_sources(ARRAY[w_prefix,w_shared],-1,ARRAY[wa])
+                  EXCEPT ALL SELECT * FROM laplace_forward_suffix_sources(ARRAY[w_prefix,w_shared],1,ARRAY[w2,wb]))
+       OR EXISTS (SELECT FROM laplace_forward_suffix_sources(ARRAY[w_prefix,w_shared],1,ARRAY[w2])
+                  WHERE trajectory IS DISTINCT FROM obs_w2) THEN
+      RAISE EXCEPTION 'witness transfer mixed sources, admitted metadata, or lost a shared ancestor';
+    END IF;
+  END;
 END $$;
 SELECT 'attestation: witness trust reads one first-lineage row per witness';
 ROLLBACK;
