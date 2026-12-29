@@ -78,7 +78,7 @@ PgRoutes *lp_pg_routes(void)
         if (!strncmp(s->name,"g/",2)) {
             char *tail;
             unsigned long band=strtoul(s->name+2,&tail,10);
-            if (*tail!='/' || !tail[1] || !s->count || band!=r->nbands+1 || band>PG_BAND_CAP)
+            if (*tail!='/' || !tail[1] || !s->count || band!=(unsigned long)r->nbands+1 || band>PG_BAND_CAP)
                 ereport(ERROR,(errmsg("invalid governed band %s",s->name)));
             r->bands[r->nbands++]=s;
             continue;
