@@ -173,6 +173,48 @@ BEGIN
     INSERT INTO series_sources VALUES (source_name, pg_temp.series_node(ARRAY[source_meta,file_trunk], 'file', ARRAY[4294967296,5368709120]::bigint[]));
   END LOOP;
 END $$;
+-- Reconstruct the same claims under independent witness registrations.
+SAVEPOINT measurement_scope;
+DO $$
+DECLARE
+  a blake3 := (SELECT id FROM series_claims WHERE name='a');
+  b blake3 := (SELECT id FROM series_claims WHERE name='b');
+  w1 blake3 := (SELECT id FROM series_sources WHERE name='one');
+  w2 blake3 := (SELECT id FROM series_sources WHERE name='two');
+  w3 blake3 := (SELECT id FROM series_sources WHERE name='three');
+  roots blake3[] := ARRAY[w2,w1,w1,w3];
+  before_tids tid[];
+BEGIN
+  INSERT INTO attestation(claim,witness,lineage,games,tokens,score,"position",trust) VALUES
+    (w1,w1,NULL,0,0,0,NULL,0.85), (w2,w2,w1,0,0,0,NULL,0.85),
+    (a,w1,NULL,2,2,0,NULL,NULL), (b,w2,NULL,2,2,0,NULL,NULL);
+  IF (SELECT count(*) FROM laplace_measurement_batches(roots)
+      WHERE cardinality(witnesses)=2 AND witnesses @> ARRAY[w1,w2] AND stored_rows=2) <> 1
+     OR EXISTS (SELECT 1 FROM laplace_measurement_batches(ARRAY[]::blake3[]))
+     OR laplace_measure_witness_batch(ARRAY[]::blake3[]) <> 0 THEN
+    RAISE EXCEPTION 'incorrect registration selection or per-witness measurement';
+  END IF;
+  IF laplace_measure_witness_batch(roots) <> 4 THEN
+    RAISE EXCEPTION 'measurement did not reconstruct the complete shared claims';
+  END IF;
+  IF (SELECT count(*) FROM attestation WHERE claim=a AND witness IN(w1,w2) AND games=1000) <> 2
+     OR (SELECT count(*) FROM attestation WHERE claim=b AND witness IN(w1,w2) AND games=3) <> 2
+     OR EXISTS (SELECT 1 FROM attestation WHERE witness=w3)
+     OR NOT EXISTS (SELECT 1 FROM attestation WHERE claim=w2 AND witness=w2 AND lineage=w1)
+     OR EXISTS (SELECT 1 FROM consensus WHERE claim IN(a,b)) THEN
+    RAISE EXCEPTION 'measurement merged witnesses, lost RLE, or modified registration/standing';
+  END IF;
+  SELECT array_agg(ctid ORDER BY claim,witness) INTO before_tids FROM attestation WHERE witness IN(w1,w2);
+  IF laplace_measure_witness_batch(ARRAY[w1,w2]) <> 4 OR laplace_measure_witness(w2) <> 2 THEN
+    RAISE EXCEPTION 'measurement retry did not preserve single-root and multi-root cardinality';
+  END IF;
+  IF (SELECT array_agg(ctid ORDER BY claim,witness) FROM attestation WHERE witness IN(w1,w2))
+     IS DISTINCT FROM before_tids THEN
+    RAISE EXCEPTION 'replaying completed measurement rewrote unchanged testimony';
+  END IF;
+END $$;
+ROLLBACK TO measurement_scope;
+RELEASE measurement_scope;
 -- The same two roots physically contain both claims. Only one testimony
 -- has been admitted for a. Excluding it cannot promote a second container
 -- to a witness. The still unpublished b must keep its own fallback.

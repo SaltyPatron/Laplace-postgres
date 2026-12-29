@@ -6,9 +6,10 @@
  * qualify an endpoint or solve its standing. */
 #include "frontier_gin_internal.h"
 #include "utils/fmgroids.h"
+#include "access/visibilitymap.h"
 
 typedef struct {
-    lp_idmap *nodes, *claims;
+    lp_idmap *nodes, *claims, *by_witness;
     const lp_tier0_record *atoms;
     size_t remaining, pages;
     bool abandon;
@@ -88,6 +89,10 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
         ScanKeyEntryInitialize(&sk,SK_SEARCHARRAY,1,BTEqualStrategyNumber,type,
                                idx->rd_indcollation[0],get_opcode(eq),PointerGetDatum(wanted));
         IndexScanDesc scan=index_beginscan(tab,idx,GetActiveSnapshot(),NULL,1,0);
+        bool filter_registration=p->testimony_only && RelationGetIndexPredicate(idx)==NIL;
+        bool count_from_index=p->by_witness && !filter_registration && index_can_return(idx,1);
+        /* nbtree allocates its index tuple buffers on the first rescan. */
+        scan->xs_want_itup=count_from_index;
         index_rescan(scan,&sk,1,NULL,0);
         if (p->index_only) {
             /* Index entries include dead versions. Count only for planning,
@@ -114,7 +119,33 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
             continue;
         }
         TupleTableSlot *slot=table_slot_create(tab,NULL);
-        bool filter_registration=p->testimony_only && RelationGetIndexPredicate(idx)==NIL;
+        /* The registered set is already distinct. A single array scan per
+         * partition measures every matching row, including separate lineages.
+         * Use a visibility map hit only for a predicate known to imply games>0. */
+        if (count_from_index) {
+            Buffer vm=InvalidBuffer;
+            ItemPointer tid;
+            while ((tid=index_getnext_tid(scan,ForwardScanDirection))!=NULL) {
+                CHECK_FOR_INTERRUPTS();
+                if (!VM_ALL_VISIBLE(tab,ItemPointerGetBlockNumber(tid),&vm)) {
+                    if (!index_fetch_heap(scan,slot)) continue;
+                    ExecClearTuple(slot);
+                }
+                bool missing;
+                if (!scan->xs_itup || !scan->xs_itupdesc || scan->xs_recheck)
+                    elog(ERROR,"testimony scan requires exact witness index tuples");
+                Datum value=index_getattr(scan->xs_itup,1,scan->xs_itupdesc,&missing);
+                int64 *count=missing ? NULL : lp_idmap_lookup(p->by_witness,(const lp_id *)DatumGetPointer(value));
+                if (!count) elog(ERROR,"invalid witness in testimony index");
+                (*count)++;
+            }
+            if (BufferIsValid(vm)) ReleaseBuffer(vm);
+            ExecDropSingleTupleTableSlot(slot);
+            index_endscan(scan);
+            index_close(idx,NoLock);
+            table_close(tab,NoLock);
+            continue;
+        }
         lp_vec(ItemPointerData) tids={0};
         while (!p->abandon && index_getnext_slot(scan,ForwardScanDirection,slot)){
             CHECK_FOR_INTERRUPTS();
@@ -126,6 +157,14 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
                     ExecClearTuple(slot);
                     continue;
                 }
+            }
+            if (p->by_witness) {
+                Datum value=slot_getattr(slot,aw,&missing);
+                int64 *count=missing ? NULL : lp_idmap_lookup(p->by_witness,(const lp_id *)DatumGetPointer(value));
+                if (!count) elog(ERROR,"invalid witness in testimony heap");
+                (*count)++;
+                ExecClearTuple(slot);
+                continue;
             }
             Datum id=slot_getattr(slot,ac,&missing);
             if (missing) ereport(ERROR,(errmsg("null claim in witness index")));
@@ -145,6 +184,15 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
     pfree(wanted);
     table_close(parent,NoLock);
     return !p->abandon;
+}
+
+void lp_pg_count_testimony(lp_idmap *by_witness){
+    size_t count=lp_idmap_count(by_witness);
+    if (!count) return;
+    ScopeProbe probe={.by_witness=by_witness,.testimony_only=true};
+    if (count>(MaxAllocSize-ARR_OVERHEAD_NONULLS(1))/sizeof(lp_id) ||
+        !direct_claims(&probe,lp_idmap_keys(by_witness),(int)count))
+        ereport(ERROR,(errmsg("witness measurement requires a complete indexed testimony scan")));
 }
 
 /* SIZE_MAX asks the caller to keep its original join. The exact scan

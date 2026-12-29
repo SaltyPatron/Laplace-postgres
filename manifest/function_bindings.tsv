@@ -137,6 +137,8 @@ laplace_mask_triconsistent	false
 laplace_mask_valid	false
 laplace_mask_value	false
 laplace_measure_witness	false
+laplace_measure_witness_batch	false
+laplace_measurement_batches	false
 laplace_merge_diagnostics	false
 laplace_merge_stage	false
 laplace_middle_any	false

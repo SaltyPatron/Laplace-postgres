@@ -473,12 +473,13 @@ RETURNS SETOF record AS 'MODULE_PATHNAME','laplace_ordered_pair_counts' LANGUAGE
 -- registers another witness, changes a claim, or runs the standing solver.
 CREATE OR REPLACE PROCEDURE @extschema@.laplace_measure_attestations(roots @extschema@.blake3[] DEFAULT NULL)
 LANGUAGE plpgsql AS $$
-DECLARE selected record;
+-- Only transaction control lives here. Each batch reconstructs complete
+-- witness roots from one shared traversal and is safe to replay on restart.
+DECLARE batch record;
 BEGIN
-  FOR selected IN
-    SELECT witness AS id FROM @extschema@.laplace_witness_trust(roots)
+  FOR batch IN SELECT witnesses FROM @extschema@.laplace_measurement_batches(roots)
   LOOP
-    PERFORM @extschema@.laplace_measure_witness(selected.id);
+    PERFORM @extschema@.laplace_measure_witness_batch(batch.witnesses);
     COMMIT;
   END LOOP;
 END $$;

@@ -159,6 +159,15 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_measure_witness(witness @extschem
     LANGUAGE c VOLATILE STRICT
     AS 'MODULE_PATHNAME', 'laplace_measure_witness';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_measurement_batches(roots @extschema@.blake3[],
+    OUT witnesses @extschema@.blake3[], OUT stored_rows bigint) RETURNS SETOF record
+    LANGUAGE c STABLE PARALLEL RESTRICTED
+    AS 'MODULE_PATHNAME', 'laplace_measurement_batches';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_measure_witness_batch(roots @extschema@.blake3[]) RETURNS bigint
+    LANGUAGE c VOLATILE STRICT PARALLEL UNSAFE
+    AS 'MODULE_PATHNAME', 'laplace_measure_witness_batch';
+
 -- Audit, status, highway, and maintenance endpoints.
 CREATE OR REPLACE FUNCTION @extschema@.laplace_audit_admitted(probe text DEFAULT 'mississippi') RETURNS jsonb
     LANGUAGE c STABLE PARALLEL SAFE
