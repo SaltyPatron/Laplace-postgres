@@ -250,6 +250,14 @@ static void count_compressed(PostingCount *c, GinPostingList *seg, Size size, Bl
     }
 }
 
+static int64 measure_posting_leaf(void *ctx,GinPostingList *list,Size bytes,BlockNumber hi)
+{
+    Pending none={0};
+    PostingCount count={.vis=ctx,.pending=&none};
+    count_compressed(&count,list,bytes,hi);
+    return count.count;
+}
+
 static void sort_pending(Pending *pending)
 {
     if (pending->n>1) {
@@ -415,7 +423,7 @@ static void count_member_set(GinState *gin,int col,PostingVis *vis,lp_idmap *wan
 {
     size_t n=lp_idmap_count(wanted);
     size_t per=sizeof(PgGinPosting)+(BLCKSZ+1)*sizeof(ItemPointerData);
-    size_t width=Min(n,Min(frontier_window_ids(),Max((size_t)1,(size_t)work_mem*1024/per)));
+    size_t width=Min(n,Min(frontier_window_ids(),Max((size_t)1,(size_t)work_mem*1024/2/per)));
     PgGinPosting *entries=palloc_array(PgGinPosting,width);
     size_t trees=0,lists=0,replayed=0;
     for (size_t start=0;start<n;start+=width) {
@@ -429,6 +437,15 @@ static void count_member_set(GinState *gin,int col,PostingVis *vis,lp_idmap *wan
                 /* Never combine an incomplete routing with the new descent. */
                 for (size_t j=0;j<len;j++) if (entries[j].items) pfree(entries[j].items);
                 replayed+=len;
+            } else {
+                /* Pending cleanup can duplicate tree TIDs. Keep those
+                 * keys on the sorted merge with their pending list. */
+                for (size_t j=0;j<len;j++) if (BlockNumberIsValid(entries[j].root)) {
+                    int64 pos=lp_idmap_find(wanted,sorted+start+j);
+                    if (pos<0) elog(ERROR,"GIN tree lost member ordinal");
+                    entries[j].streamed=!pending[pos].n;
+                }
+                lp_pg_gin_measure_trees(gin->index,entries,len,measure_posting_leaf,vis);
             }
         }
         for (size_t j=0;j<len;j++) {
@@ -440,7 +457,8 @@ static void count_member_set(GinState *gin,int col,PostingVis *vis,lp_idmap *wan
                 PgGinPosting *entry=entries+j;
                 trees+=BlockNumberIsValid(entry->root);
                 lists+=entry->items!=NULL;
-                counts[pos]=count_detached_postings(gin,vis,pending+pos,0,entry->root,entry->items,entry->n);
+                counts[pos]=entry->streamed ? entry->measured :
+                    count_detached_postings(gin,vis,pending+pos,0,entry->root,entry->items,entry->n);
             } else counts[pos]=count_postings(gin,col,vis,id,pending+pos);
         }
     }

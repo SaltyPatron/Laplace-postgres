@@ -46,7 +46,13 @@ typedef struct {
     BlockNumber root;
     ItemPointer items;
     int n;
+    bool streamed;
+    int64 measured;
 } PgGinPosting;
+
+typedef int64 (*PgGinMeasureLeaf)(void *ctx,GinPostingList *list,Size size,BlockNumber hi);
+void lp_pg_gin_measure_trees(Relation index,PgGinPosting *entries,size_t count,
+                             PgGinMeasureLeaf measure,void *ctx);
 
 typedef struct {
     TIDBitmap *bitmap;
