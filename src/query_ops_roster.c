@@ -9,7 +9,7 @@ typedef struct {
     bool has_lineage;
 } RosterKey;
 
-typedef struct { QPath3 path; int64 games; } RosterRow;
+typedef struct { QPath3 path; int64 games; lp_id claim; } RosterRow;
 typedef lp_vec(RosterRow) RosterPage;
 
 static int roster_order(const void *a, const void *b)
@@ -36,7 +36,7 @@ static void qualify_roster(RosterPage *page, size_t limit, const RosterKey *rows
         for (size_t i = 0; i < count; i++) {
             const QPath3 *path = lp_idmap_lookup(paths, ids+i);
             if (!path || path->nparts < 2) continue;
-            RosterRow row = { *path, rows[pos+i].games };
+            RosterRow row = { *path, rows[pos+i].games, rows[pos+i].claim };
             lp_push(page, row);
         }
         pos += count;
@@ -132,6 +132,37 @@ static void roster_page(const lp_id *source, size_t limit, RosterPage *page)
     }
     qualify_roster(page, limit, rows, n);
     lp_vec_free(&series);
+}
+
+/* The binary reader exposes the witnessed claim and preserves the arity of
+ * [subject,object] records. There is no inferred predicate for such a row. */
+PG_FUNCTION_INFO_V1(laplace_source_roster_handles);
+Datum laplace_source_roster_handles(PG_FUNCTION_ARGS)
+{
+    TupleDesc td;
+    Tuplestorestate *ts = set_begin(fcinfo, "laplace_source_roster_handles", &td);
+    if (PG_ARGISNULL(0) || PG_ARGISNULL(1)) PG_RETURN_NULL();
+    const lp_id *source = (const lp_id *)PG_GETARG_POINTER(0);
+    int32 lim = PG_GETARG_INT32(1);
+    if (lim < 0) ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                                errmsg("Source roster requires a nonnegative page limit")));
+    if (!lim) PG_RETURN_NULL();
+    MemoryContext work = AllocSetContextCreate(CurrentMemoryContext, "source roster page", ALLOCSET_DEFAULT_SIZES);
+    MemoryContext caller = MemoryContextSwitchTo(work);
+    RosterPage page = {0};
+    roster_page(source, (size_t)lim, &page);
+    MemoryContextSwitchTo(caller);
+    for (size_t i=0;i<page.n;i++) {
+        const RosterRow *row = page.v+i;
+        const QPath3 *path = &row->path;
+        Datum values[] = {PointerGetDatum(&row->claim),PointerGetDatum(&path->p0),
+                          PointerGetDatum(&path->p1),PointerGetDatum(&path->p2),Int64GetDatum(row->games)};
+        bool nulls[] = {false,false,path->nparts<3,false,false};
+        set_put(fcinfo,ts,td,values,nulls);
+    }
+    lp_vec_free(&page);
+    MemoryContextDelete(work);
+    PG_RETURN_NULL();
 }
 
 PG_FUNCTION_INFO_V1(laplace_source_roster);

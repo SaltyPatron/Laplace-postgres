@@ -1648,6 +1648,14 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_forward_trace(
     LANGUAGE c STABLE ROWS 32 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_forward_trace';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_source_roster_handles(
+    source_id @extschema@.blake3, lim integer,
+    OUT claim_id @extschema@.blake3, OUT subject_id @extschema@.blake3,
+    OUT relation_id @extschema@.blake3, OUT object_id @extschema@.blake3,
+    OUT observations bigint) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 25 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_source_roster_handles';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_source_roster(
     source_id bytea,
     lim integer DEFAULT 25,
