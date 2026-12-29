@@ -168,6 +168,15 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_publish_batch(entities bytea, pat
     LANGUAGE c VOLATILE STRICT PARALLEL UNSAFE
     AS 'MODULE_PATHNAME', 'laplace_publish_batch';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_publication_epoch() RETURNS bigint
+    LANGUAGE c STABLE PARALLEL SAFE AS 'MODULE_PATHNAME', 'laplace_publication_epoch';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_publish_batch(entities bytea, paths bytea, witnesses bytea, observations bytea, observed_epoch bigint,
+    OUT entity_rows bigint, OUT physicality_rows bigint, OUT updated_rows bigint,
+    OUT admitted bigint, OUT consensus_rows bigint) RETURNS record
+    LANGUAGE c VOLATILE STRICT PARALLEL UNSAFE
+    AS 'MODULE_PATHNAME', 'laplace_publish_batch';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_merge_stage(entities regclass, paths regclass, defer_index boolean,
     OUT entity_rows bigint, OUT physicality_rows bigint, OUT updated_rows bigint, OUT pending_partitions oid[]) RETURNS record
     LANGUAGE c VOLATILE

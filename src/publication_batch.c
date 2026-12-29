@@ -130,6 +130,17 @@ Datum laplace_publish_batch(PG_FUNCTION_ARGS)
     LpBatchResult result = {0};
     bytea *streams[4];
     for (int i = 0; i < (int)lengthof(streams); i++) streams[i] = PG_GETARG_BYTEA_PP(i);
+    /* Use the same lock order as forget and both sweep kernels. Concurrent
+     * publishers share this lock. Reject a stale prune before writing. */
+    if (PG_NARGS()==5) {
+        DirectFunctionCall2(pg_advisory_xact_lock_shared_int4,Int32GetDatum(1279348803),Int32GetDatum(-2));
+        PushActiveSnapshot(GetLatestSnapshot());
+        int64 epoch=lp_pg_publication_epoch();
+        PopActiveSnapshot();
+        if (epoch!=PG_GETARG_INT64(4))
+            ereport(ERROR,(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+                           errmsg("physicality changed during publication, rebuild the presence frontier")));
+    }
     lock_targets(streams);
     PushActiveSnapshot(GetLatestSnapshot());
     lp_batch_merge(streams[0], streams[1], &result);

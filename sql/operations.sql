@@ -567,6 +567,10 @@ BEGIN
       'CREATE OR REPLACE TRIGGER laplace_population_delete AFTER DELETE ON %s
        REFERENCING OLD TABLE AS removed FOR EACH STATEMENT
        EXECUTE FUNCTION @extschema@.laplace_track_posting_population()',part);
+    EXECUTE pg_catalog.format(
+      'CREATE OR REPLACE TRIGGER laplace_population_update AFTER UPDATE ON %s
+       REFERENCING OLD TABLE AS changed FOR EACH STATEMENT
+       EXECUTE FUNCTION @extschema@.laplace_track_posting_population()',part);
     IF part<>root THEN
       EXECUTE pg_catalog.format(
         'CREATE OR REPLACE TRIGGER laplace_population_truncate BEFORE TRUNCATE ON %s
