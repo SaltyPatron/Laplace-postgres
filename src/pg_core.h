@@ -418,7 +418,7 @@ typedef struct {
     uint64 paths, clipped;
 } PgPeerScope;
 bool lp_pg_peer_counts_read(PgPeerScope *scope,lp_idmap *counts);
-void lp_pg_peer_counts_store(const PgPeerScope *scope,const lp_idmap *counts);
+void lp_pg_peer_counts_store(const PgPeerScope *scope,lp_idmap *counts);
 
 typedef struct {
     char *text;

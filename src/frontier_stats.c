@@ -80,7 +80,7 @@ bool lp_pg_peer_counts_read(PgPeerScope *scope,lp_idmap *counts)
     return true;
 }
 
-void lp_pg_peer_counts_store(const PgPeerScope *scope,const lp_idmap *counts)
+void lp_pg_peer_counts_store(const PgPeerScope *scope,lp_idmap *counts)
 {
     size_t n=lp_idmap_count(counts);
     if (!current_stats(lp_pg_relation("physicality"))) return;
