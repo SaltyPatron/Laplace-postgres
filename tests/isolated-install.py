@@ -34,6 +34,13 @@ def check_publication(engine, extension, roms, port, env, sql):
     # Introduce an older version label without changing the storage schema.
     older = extension / f"laplace--{version}--prior.sql"
     older.write_text("""
+        DROP FUNCTION @extschema@.laplace_physicalities(@extschema@.blake3[]);
+        CREATE FUNCTION @extschema@.laplace_physicalities(ids @extschema@.blake3[],
+            OUT ordinal bigint, OUT entity @extschema@.blake3, OUT tier smallint,
+            OUT path @extschema:postgis@.geometry, OUT mask bigint) RETURNS SETOF record
+            LANGUAGE plpgsql STABLE STRICT AS $ BEGIN
+              RAISE EXCEPTION 'obsolete physicality projection executed';
+            END $;
         ALTER INDEX @extschema@.attestation_testimony_by_witness RENAME TO isolated_install_cover;
         CREATE INDEX attestation_testimony_by_witness ON @extschema@.attestation(witness)
             WHERE games > 0;
@@ -55,13 +62,17 @@ def check_publication(engine, extension, roms, port, env, sql):
                       pg_get_functiondef('laplace_schema_indexes()'::regprocedure),
                       pg_get_functiondef('laplace_restore_function_bindings()'::regprocedure)
                FROM pg_extension e WHERE e.extname='laplace';"""
+    result_width = """SELECT proallargtypes[6]::regtype
+                      FROM pg_proc WHERE oid='laplace_physicalities(blake3[])'::regprocedure"""
+    if sql(result_width).strip() != 'bigint':
+        raise AssertionError("Prior path projection not installed")
     original = sql(state)
     failing = extension / f"laplace--prior--{version}.sql"
     failing.write_text("""SELECT @extschema@.laplace_schema_indexes();
         CREATE OR REPLACE FUNCTION @extschema@.laplace_schema_indexes() RETURNS void
         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'isolated index failure'; END $$;""", encoding="utf8")
     deploy(failure=True)
-    if sql(state) != original or sql(shape).strip() != "1|16":
+    if sql(state) != original or sql(shape).strip() != "1|16" or sql(result_width).strip() != 'bigint':
         raise AssertionError("Late deployment failure published a partial extension")
     failing.unlink()
     deploy()
@@ -69,6 +80,8 @@ def check_publication(engine, extension, roms, port, env, sql):
         raise AssertionError("Deployment did not migrate the installed version")
     if sql(shape).strip() != "2|16":
         raise AssertionError("Deployment did not migrate all testimony indexes")
+    if sql(result_width).strip() != 'mask256':
+        raise AssertionError("Deployment left a narrow path projection")
     restored = sql(state)
     deploy()
     if restored != sql(state) or sql(shape).strip() != "2|16":

@@ -157,6 +157,7 @@ laplace_path_ewkb	false
 laplace_path_has_roles	false
 laplace_path_joinsel	false
 laplace_path_length	false
+laplace_path_masks	false
 laplace_path_overlaps	false
 laplace_path_parts	false
 laplace_path_sel	false
