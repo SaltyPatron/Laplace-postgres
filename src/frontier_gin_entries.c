@@ -63,7 +63,10 @@ static bool read_role(GinState *gin,int column,const lp_id *ids,size_t count,uin
                         break;
                     }
                     if (leaf) {
-                        if (!tree.findItem(&tree,&parent)) continue;
+                        if (!tree.findItem(&tree,&parent)) {
+                            if (out->absent) out->absent[j]=true;
+                            continue;
+                        }
                         IndexTuple t=(IndexTuple)PageGetItem(page,PageGetItemId(page,parent.off));
                         if (GinIsPostingTree(t)) {
                             /* Read large posting trees after releasing the

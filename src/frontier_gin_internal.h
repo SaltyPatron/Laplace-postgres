@@ -46,7 +46,18 @@ typedef struct {
     uint64 nominated;
     lp_id *trees;
     size_t ntrees;
+    bool *absent;
 } PgGinUnion;
+
+typedef struct {
+    lp_id *ids;
+    bool *absent;
+    size_t count;
+    uint64 partition,binding;
+} PgGinEntryBatch;
+void lp_pg_gin_entry_batch(Relation index,int column,const lp_id *sorted,size_t count,
+                          PgGinEntryBatch *batch);
+void lp_pg_gin_entry_finish(PgGinEntryBatch *batch,bool complete);
 bool lp_pg_gin_union_leaves(GinState *gin,int column,const lp_id *ids,size_t count,PgGinUnion *out);
 bool lp_pg_gin_union_members(Relation index,int column,const lp_id *sorted,lp_idmap *wanted,
                              TIDBitmap *bitmap,uint64 *nominated);

@@ -701,11 +701,16 @@ bool lp_pg_gin_union_members(Relation index,int column,const lp_id *sorted,lp_id
     initGinState(&gin,index);
     PgGinUnion out={.bitmap=bitmap};
     if (!pending_members(&gin,column,wanted,NULL,NULL,&out)) return false;
-    out.trees=palloc_array(lp_id,width);
+    PgGinEntryBatch batch={0};
+    if (!out.nominated) lp_pg_gin_entry_batch(index,column,sorted,count,&batch);
+    if (batch.ids) { sorted=batch.ids; count=batch.count; }
+    out.trees=palloc_array(lp_id,Min(width,count));
     for (size_t pos=0;pos<count;pos+=width) {
         out.ntrees=0;
+        out.absent=batch.absent ? batch.absent+pos : NULL;
         if (!lp_pg_gin_union_leaves(&gin,column,sorted+pos,Min(width,count-pos),&out)) {
             pfree(out.trees);
+            lp_pg_gin_entry_finish(&batch,false);
             return false;
         }
         for (size_t i=0;i<out.ntrees;i++) {
@@ -723,6 +728,7 @@ bool lp_pg_gin_union_members(Relation index,int column,const lp_id *sorted,lp_id
         }
     }
     pfree(out.trees);
+    lp_pg_gin_entry_finish(&batch,true);
     *nominated=out.nominated;
     return true;
 }

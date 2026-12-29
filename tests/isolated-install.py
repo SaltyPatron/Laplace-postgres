@@ -70,7 +70,7 @@ def main():
         psql = [pg / "psql", "-XwAtq", "-h", "127.0.0.1", "-p", port, "-U", "postgres",
                 "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-f", "-"]
 
-        def sql(script, expected_error=None):
+        def sql(script, expected_error=None, required_diagnostic=None):
             run = subprocess.run(psql, cwd=HERE / 'sql', input=script, env=env, text=True, encoding="utf8",
                                  capture_output=True, timeout=180)
             if expected_error is not None:
@@ -78,6 +78,9 @@ def main():
                     raise AssertionError(f"Expected {expected_error}: {run.stderr[-1500:]}")
             elif run.returncode:
                 raise RuntimeError(run.stderr[-2000:])
+            if required_diagnostic and required_diagnostic not in run.stderr:
+                details = [line for line in run.stderr.splitlines() if "member keys to scan" in line]
+                raise AssertionError(f"Missing {required_diagnostic!r}: {details[:20]}")
             return run.stdout
 
         try:
@@ -107,6 +110,15 @@ def main():
                         print("Catalog matches clean install:", len(actual.splitlines()), "entries", flush=True)
                 sql((HERE / "isolated-rebind.sql").read_text(encoding="utf8"))
                 print("Module drift and missing API repair passed", flush=True)
+                misses = HERE / "isolated-entry-misses.sql"
+                if args.all or misses in {probe.resolve() for probe in args.probe}:
+                    # Run before other fixtures leave dead entries in GIN.
+                    # The second read in the same snapshot must probe the two
+                    # present entries again and skip all 147 proven misses.
+                    sql("SET client_min_messages=debug1;\n" +
+                        misses.read_text(encoding="utf8"),
+                        required_diagnostic=": 2/149 member keys to scan")
+                    print("Member miss reuse and invalidation passed", flush=True)
                 selected = (HERE / "regression_cases.txt").read_text().splitlines() if args.all else [
                     "function_bindings", *args.case]
                 for case in selected:
@@ -116,6 +128,8 @@ def main():
                         raise AssertionError(f"{case} regression output differs: {result[:450]}")
                     print(case, "passed", flush=True)
                 for probe in args.probe:
+                    if probe.resolve() == misses:
+                        continue
                     print(sql(probe.read_text(encoding="utf8")), end="")
                     print(probe, "passed", flush=True)
                 setup, verify = (HERE / "isolated-measurement.sql").read_text(encoding="utf8").split("-- Retry")

@@ -8,9 +8,9 @@
 #include "utils/hsearch.h"
 #include "utils/memutils.h"
 
-typedef enum { MEMBERS, INTERSECTION, ALL_LOSS, ENDPOINT_LOSS } Measure;
+typedef enum { MEMBERS, INTERSECTION, ALL_LOSS, ENDPOINT_LOSS, EMPTY_MEMBER } Measure;
 typedef struct { lp_id a, b; Measure kind; } StatKey;
-typedef struct { StatKey key; union { int64 n; double loss; } value; } Stat;
+typedef struct { StatKey key; union { int64 n; double loss; uint64 partitions; } value; } Stat;
 typedef struct {
     MemoryContext memory;
     HTAB *values;
@@ -57,6 +57,58 @@ static Stat *measure(Measure kind,const lp_id *a,const lp_id *b,HASHACTION actio
         else key.b=*b;
     }
     return hash_search(stats.values,&key,action,NULL);
+}
+
+/* A path may belong to a parent at an unexpected tier. Only an exact
+ * member-key miss in this partition can omit the lookup. Never publish
+ * misses from a partial index, a pending hit or an inconclusive descent.
+ * One partition bitmap per ID stores no paths, testimony or visibility
+ * decisions. The lookup still checks the current pending list first. */
+void lp_pg_gin_entry_batch(Relation index,int column,const lp_id *sorted,size_t count,
+                            PgGinEntryBatch *batch)
+{
+    if (count>frontier_window_ids() || column<1 || column>index->rd_index->indnkeyatts ||
+        RelationGetIndexPredicate(index)!=NIL) return;
+    Oid table=index->rd_index->indrelid;
+    if (index->rd_index->indkey.values[column-1]!=get_attnum(table,"path")) return;
+    const Oid *parts=NULL;
+    int n=lp_pg_canonical_partitions("physicality",&parts,NULL,NULL,NULL);
+    if (n<=0 || (size_t)n>sizeof(batch->partition)*CHAR_BIT) return;
+    int p=0;
+    while (p<n && parts[p]!=table) p++;
+    if (p==n || !current_stats(lp_pg_relation("physicality"))) return;
+    batch->partition=UINT64_C(1)<<p;
+    batch->binding=stats.binding;
+    batch->ids=palloc_array(lp_id,count);
+    for (size_t i=0;i<count;i++) {
+        CHECK_FOR_INTERRUPTS();
+        Stat *hit=measure(EMPTY_MEMBER,sorted+i,NULL,HASH_FIND);
+        if (!hit || !(hit->value.partitions & batch->partition))
+            batch->ids[batch->count++]=sorted[i];
+    }
+    batch->absent=palloc0_array(bool,batch->count);
+    elog(DEBUG1,"Laplace GIN absence %s: %zu/%zu member keys to scan",
+         RelationGetRelationName(index),batch->count,count);
+}
+
+void lp_pg_gin_entry_finish(PgGinEntryBatch *batch,bool complete)
+{
+    if (!batch->ids) return;
+    if (complete && stats.binding==batch->binding && lp_pg_binding_generation()==batch->binding) {
+        for (size_t i=0;i<batch->count;i++) {
+            CHECK_FOR_INTERRUPTS();
+            if (!batch->absent[i]) continue;
+            Stat *hit=measure(EMPTY_MEMBER,batch->ids+i,NULL,HASH_FIND);
+            if (!hit) {
+                if (MemoryContextMemAllocated(stats.memory,true)>=(Size)work_mem*1024) break;
+                hit=measure(EMPTY_MEMBER,batch->ids+i,NULL,HASH_ENTER);
+                hit->value.partitions=0;
+            }
+            hit->value.partitions|=batch->partition;
+        }
+    }
+    pfree(batch->absent);
+    pfree(batch->ids);
 }
 
 /* Reduce misses through the very same partition walk. A missing pair
