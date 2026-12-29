@@ -1664,9 +1664,16 @@ BEGIN
   SELECT count(*) INTO n FROM laplace_converse_intent(
     'reason', blake3_send(a), blake3_send(b), 'hypernym', NULL,NULL,NULL,1,1,10,false,false,NULL);
   IF n <> 1 THEN RAISE EXCEPTION 'reason lost direct one-hop evidence'; END IF;
-  -- A nearer dead end must not change the meaning or cost of the only
-  -- supported path. Two equally rated sources share a settled probe band.
-  UPDATE consensus SET rating=1600 WHERE claim=laplace_compose(ARRAY[a,rel,other]);
+  -- The default route image treats lateral relations as terminal in a walk.
+  IF EXISTS (SELECT FROM laplace_converse_intent(
+      'astar',blake3_send(a),blake3_send(c),depth=>2,breadth=>4,use_geometry=>true)) THEN
+    RAISE EXCEPTION 'astar extended a local relation';
+  END IF;
+  -- Add traversable edges. Two equally rated sources share a settled band,
+  -- and each reached neighbor now has both a local and a traversable link.
+  INSERT INTO consensus(claim, rating, deviation, volatility, matches)
+    SELECT pg_temp.put_node(ARRAY[x,pg_temp.put_text('reachpath'),y],bits),2400,50,0.06,2
+    FROM (VALUES (a,b),(b,c),(a,other)) edges(x,y);
   DECLARE plain record; geometric record;
   BEGIN
     SELECT * INTO STRICT plain FROM laplace_converse_intent(
