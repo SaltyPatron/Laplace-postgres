@@ -44,6 +44,10 @@ BEGIN
   END IF;
   FOR attempt IN 1..2 LOOP
     SELECT * INTO STRICT result FROM laplace_publish_batch(entities,paths,registrations,observations);
+    IF (SELECT sum(delta) FROM laplace_posting_population) IS DISTINCT FROM
+       (SELECT count(*) FROM physicality) THEN
+      RAISE EXCEPTION 'posting population diverged during publication attempt %',attempt;
+    END IF;
     IF result.entity_rows<>2-attempt OR result.physicality_rows<>2-attempt OR
        result.admitted<>2-attempt OR result.updated_rows<>0 OR
        NOT EXISTS (SELECT FROM physicality WHERE entity=key_id AND tier=1 AND mask256_send(mask)=mask256_send(bits)) OR

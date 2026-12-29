@@ -87,6 +87,8 @@ def check_publication(engine, extension, roms, port, env, sql):
     # Introduce an older version label without changing the storage schema.
     older = extension / f"laplace--{version}--prior.sql"
     older.write_text("""
+        DROP TABLE @extschema@.laplace_posting_population;
+        DROP FUNCTION @extschema@.laplace_track_posting_population() CASCADE;
         DROP FUNCTION @extschema@.laplace_physicalities(@extschema@.blake3[]);
         CREATE FUNCTION @extschema@.laplace_physicalities(ids @extschema@.blake3[],
             OUT ordinal bigint, OUT entity @extschema@.blake3, OUT tier smallint,
@@ -157,6 +159,11 @@ def check_publication(engine, extension, roms, port, env, sql):
         return run.stdout
 
     counts = "SELECT count(*),count(*) FILTER (WHERE claim<>witness) FROM attestation;"
+    def check_population():
+        if sql("""SELECT (SELECT count(*) FROM physicality) =
+                         (SELECT sum(delta) FROM laplace_posting_population);""").strip() != "t":
+            raise AssertionError("Inconsistent posting population after extension migration or publication")
+    check_population()
     initial = sql(counts)
     publish("said", "first observation", "first reply")
     after = sql(counts)
@@ -165,6 +172,7 @@ def check_publication(engine, extension, roms, port, env, sql):
     publish("turn", "--write", "second observation")
     if int(sql(counts).split("|")[1]) <= int(after.split("|")[1]) + 1:
         raise AssertionError("Incomplete turn or missing decision")
+    check_population()
     print("Interactive publication, session replay and decision passed with DDL rejected", flush=True)
 
 

@@ -17,6 +17,16 @@ SELECT :'key',1,ST_SetPoint(path,0,ST_MakePoint(ST_X(p),ST_Y(p),ST_Z(p),
        ((2::bigint<<33)|(2::bigint<<30)|1)::float8)),laplace_mask_slot('kind','claim')::mask256
 FROM (SELECT path,ST_PointN(path,1) p FROM (SELECT laplace_path(:'ids'::blake3[]) path) s) t;
 COMMIT;
+SELECT jsonb_agg(to_jsonb(s) ORDER BY ord)::text AS salience_before
+  FROM laplace_salience(:'ids'::blake3[]) s \gset
+ANALYZE physicality;
+SELECT jsonb_agg(to_jsonb(s) ORDER BY ord) = :'salience_before'::jsonb
+       AND min(total) = (SELECT count(*) FROM physicality) AS stable_total
+  FROM laplace_salience(:'ids'::blake3[]) s \gset
+\if :stable_total
+\else
+  DO $ BEGIN RAISE EXCEPTION 'ANALYZE changed salience or total disagrees with physicality'; END $;
+\endif
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SELECT * FROM laplace_scan_counters(true);
 SELECT count(*)=3 AND min(df)=1 AND min(loss_contrast)=0.5 AS measured
