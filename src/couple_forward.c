@@ -158,6 +158,13 @@ void lp_pg_observed_successor(SuffixScan *scan,const lp_id *id,int32 span,int64 
  * suffix. Read its observation posting set once. Mark membership once per
  * path, then extend left until a necessary constituent is absent. */
 static void count_suffixes(SuffixScan *scan, const lp_id *entity, Datum path, int16 tier){
+    if (scan->ordered) {
+        Datum values[]={path,Int16GetDatum(tier),id_datum(entity)};
+        bool nulls[]={false,false,false};
+        set_put(scan->ordered,scan->ordered_rows,scan->ordered_desc,values,nulls);
+        pfree(DatumGetPointer(values[2]));
+        return;
+    }
     ScopedGeo g=geo_of(path);
     ++scan->epoch;
     /* For a one-constituent suffix the membership walk already sees
@@ -235,6 +242,11 @@ static void suffix_observation(const PgHolderHit *hit,void *context){
     SuffixScan *scan=context;
     if (hit->hub || !hit->path)
         ereport(ERROR,(errmsg("laplace_forward_suffix: incomplete observation scan")));
+    if (scan->ordered) {
+        CHECK_FOR_INTERRUPTS();
+        ScopedGeo g=geo_of(hit->path);
+        if (!lp_path_follows(g.p,scan->ids,(size_t)scan->n,NULL,0)) return;
+    }
     if (!scan->proofs) {
         CHECK_FOR_INTERRUPTS();
         count_suffixes(scan,&hit->entity,hit->path,hit->tier);
@@ -248,6 +260,43 @@ static void suffix_observation(const PgHolderHit *hit,void *context){
     MemoryContextSwitchTo(old);
     if (scan->pending.n>=scan->window || scan->bytes>=(size_t)work_mem*1024)
         flush_suffixes(scan,true);
+}
+
+/* The Engine verifies longer, overlapping suffixes and lexical eligibility
+ * from the original path. Recheck the necessary ordered run before reading
+ * testimony, and never materialize standings for these observation rows. */
+PG_FUNCTION_INFO_V1(laplace_ordered_holders);
+Datum laplace_ordered_holders(PG_FUNCTION_ARGS){
+    SuffixScan scan={.ordered=fcinfo,.owner=CurrentMemoryContext,.window=frontier_window_ids()};
+    scan.ordered_rows=set_begin(fcinfo,"laplace_ordered_holders",&scan.ordered_desc);
+    if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2))
+        ereport(ERROR,(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),errmsg("ordered holders require ids, pivot and floor")));
+    lp_id *ids=ids_of(PG_GETARG_ARRAYTYPE_P(0),&scan.n);
+    scan.ids=ids;
+    int pivot=PG_GETARG_INT32(1);
+    int16 floor=PG_GETARG_INT16(2);
+    if (pivot<1 || pivot>scan.n || floor< -1)
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("invalid ordered holder pivot or tier")));
+    lp_id *scope=NULL;
+    int ns=0;
+    if (!PG_ARGISNULL(3)) {
+        scope=ids_of(PG_GETARG_ARRAYTYPE_P(3),&ns);
+        if (!ns) { pfree(ids); pfree(scope); PG_RETURN_NULL(); }
+    }
+    scan.proofs=lp_pg_witness_batch(scan.owner,scope,ns);
+    scan.batch=AllocSetContextCreate(scan.owner,"Laplace ordered holders",ALLOCSET_DEFAULT_SIZES);
+    lp_id *rest=palloc_array(lp_id,scan.n);
+    int m=0;
+    for (int i=0;i<scan.n;i++) if (i!=pivot-1) rest[m++]=ids[i];
+    lp_pg_holders_direct(ids+pivot-1,1,rest,m,false,floor,-1,2,0,0,suffix_observation,&scan);
+    flush_suffixes(&scan,false);
+    lp_pg_witness_batch_end(scan.proofs);
+    MemoryContextDelete(scan.batch);
+    lp_vec_free(&scan.pending);
+    if (scope) pfree(scope);
+    pfree(rest);
+    pfree(ids);
+    PG_RETURN_NULL();
 }
 
 void lp_pg_scan_suffixes(SuffixScan *scan,int16 floor){

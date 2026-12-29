@@ -549,6 +549,15 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_forward_suffix_sources(ids @extsc
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_forward_suffix_sources';
 
+-- Ordered observations with at least one successor. The pivot is a
+-- one-based access hint within the original, unmodified occurrence array.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_ordered_holders(
+    ids @extschema@.blake3[], pivot integer, floor_tier smallint, witnesses @extschema@.blake3[],
+    OUT path @extschema:postgis@.geometry, OUT tier smallint, OUT entity @extschema@.blake3)
+    RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_ordered_holders';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_salience(occ @extschema@.blake3[],
     scope @extschema@.blake3[] DEFAULT NULL,
     OUT ord integer, OUT id @extschema@.blake3, OUT tier smallint,

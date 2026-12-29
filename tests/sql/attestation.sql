@@ -1300,6 +1300,18 @@ BEGIN
     RAISE EXCEPTION 'suffix transfer size changed observation membership or witness scope';
   END IF;
 
+  IF (SELECT count(*) FROM laplace_ordered_holders(ARRAY[w_prefix,w_shared],1,(-1)::smallint,NULL)
+         WHERE entity IN (obs_w1,obs_w2))<>2
+     OR (SELECT count(*) FROM laplace_ordered_holders(ARRAY[w_prefix,w_shared],2,(-1)::smallint,ARRAY[w1])
+         WHERE entity=obs_w1)<>1
+     OR EXISTS(SELECT FROM laplace_ordered_holders(ARRAY[w_prefix,w_shared],2,(-1)::smallint,ARRAY[w1])
+               WHERE entity<>obs_w1)
+     OR EXISTS(SELECT FROM laplace_ordered_holders(ARRAY[w_shared,w_prefix],2,(-1)::smallint,NULL))
+     OR EXISTS(SELECT FROM laplace_ordered_holders(ARRAY[w_prefix,w_shared,w_next1],1,(-1)::smallint,NULL))
+     OR EXISTS(SELECT FROM laplace_ordered_holders(ARRAY[w_prefix,w_shared],1,(-1)::smallint,'{}'::blake3[])) THEN
+    RAISE EXCEPTION 'ordered holders lost direction, successor, pivot parity or scope';
+  END IF;
+
   IF (SELECT count(*) FROM laplace_forward_suffix_sources(ARRAY[w_prefix,w_shared],1)
       WHERE paths=2 AND runs=2 AND times=1 AND
             ((next=w_next1 AND trajectory=obs_w1) OR (next=w_next2 AND trajectory=obs_w2)))<>4
