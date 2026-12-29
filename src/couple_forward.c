@@ -242,18 +242,22 @@ static void suffix_observation(const PgHolderHit *hit,void *context){
     SuffixScan *scan=context;
     if (hit->hub || !hit->path)
         ereport(ERROR,(errmsg("laplace_forward_suffix: incomplete observation scan")));
+    /* Retain the flat carrier until transfer. A toasted observation may
+     * otherwise require a second set of reads after the order check. */
+    Datum path=hit->path;
+    CHECK_FOR_INTERRUPTS();
+    ScopedGeo ordered=scan->ordered ? geo_of(path) : (Geo){0};
     if (scan->ordered) {
-        CHECK_FOR_INTERRUPTS();
-        ScopedGeo g=geo_of(hit->path);
-        if (!lp_path_follows(g.p,scan->ids,(size_t)scan->n,NULL,0)) return;
+        if (!lp_path_follows(ordered.p,scan->ids,(size_t)scan->n,NULL,0)) return;
+        if (ordered.detoasted) path=PointerGetDatum(ordered.detoasted);
     }
     if (!scan->proofs) {
-        CHECK_FOR_INTERRUPTS();
-        count_suffixes(scan,&hit->entity,hit->path,hit->tier);
+        count_suffixes(scan,&hit->entity,path,hit->tier);
         return;
     }
     MemoryContext old=MemoryContextSwitchTo(scan->batch);
-    struct varlena *copy=PG_DETOAST_DATUM_COPY(hit->path);
+    struct varlena *copy=PG_DETOAST_DATUM_COPY(path);
+    geo_free(&ordered);
     scan->bytes+=VARSIZE(copy)+sizeof(Held);
     MemoryContextSwitchTo(scan->owner);
     lp_push(&scan->pending,((Held){hit->entity,PointerGetDatum(copy),hit->tier}));

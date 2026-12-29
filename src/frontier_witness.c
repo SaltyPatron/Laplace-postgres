@@ -94,11 +94,12 @@ static bool match_downward(const lp_id *entities,size_t count,const lp_id *scope
  * ID once. A downward walk from the witness alone cannot rule out an
  * independently attested ancestor elsewhere in the DAG. */
 typedef struct { size_t child, next; } WitnessLink;
-typedef struct { size_t first; bool allowed,settled; } ProofNode;
+typedef struct { size_t first; bool allowed,settled,scheduled,checked,expanded; } ProofNode;
 typedef struct {
     lp_idmap *scope, *nodes, *front, *registered;
     PgWitnessBatch *batch;
-    size_t reused;
+    size_t reused, seeds;
+    lp_vec(size_t) pending;
     lp_vec(WitnessLink) links;
     lp_vec(size_t) queue;
     PgAttrRows att;
@@ -117,6 +118,38 @@ static size_t proof_node(WitnessProof *wf, const lp_id *id)
         }
     }
     return at;
+}
+
+/* Only membership proofs are existential. The source inspector below still
+ * needs every parent for distance and trust comparisons. An unexpanded
+ * shared parent can acquire a new child in a later wave. Reschedule it
+ * then, even if all its former children have already been proved. */
+static void request_parent(WitnessProof *wf, size_t p)
+{
+    ProofNode *node=lp_idmap_at(wf->nodes,p);
+    if (node->allowed || node->settled || node->scheduled || node->expanded) return;
+    node->scheduled=true;
+    lp_push(&wf->pending,p);
+}
+
+static void accept_proof(WitnessProof *wf, size_t i)
+{
+    ProofNode *node=lp_idmap_at(wf->nodes,i);
+    if (node->allowed) return;
+    if (node->settled) elog(ERROR,"inconsistent inherited witness proof");
+    node->allowed=true;
+    lp_push(&wf->queue,i);
+}
+
+static void propagate_proofs(WitnessProof *wf)
+{
+    for (size_t i=0;i<wf->queue.n;i++) {
+        CHECK_FOR_INTERRUPTS();
+        ProofNode *p=lp_idmap_at(wf->nodes,wf->queue.v[i]);
+        for (size_t j=p->first;j!=SIZE_MAX;j=wf->links.v[j].next)
+            accept_proof(wf,wf->links.v[j].child);
+    }
+    wf->queue.n=0;
 }
 
 static void witness_filter_visit(const lp_id *parent, Datum path, Datum mask, void *context)
@@ -139,6 +172,11 @@ static void witness_filter_visit(const lp_id *parent, Datum path, Datum mask, vo
         if (!child) continue;
         if (p == SIZE_MAX) p = proof_node(wf, parent);
         ProofNode *node = lp_idmap_at(wf->nodes, p);
+        if (wf->scope) {
+            if (node->allowed) { accept_proof(wf,*child); continue; }
+            if (node->settled) continue;
+            request_parent(wf,p);
+        }
         WitnessLink link = { .child = *child, .next = node->first };
         node->first = wf->links.n;
         lp_push(&wf->links, link);
@@ -156,12 +194,36 @@ static void proof_unresolved(WitnessProof *wf, size_t begin, size_t end)
     }
 }
 
-static void witness_prove_frontier(WitnessProof *wf, size_t begin, size_t end)
+/* Recheck demand after the direct proofs in this wave. Skip a parent
+ * only when no input still needs it through a known child. This makes no
+ * assumption about the structural altitude of an independent trunk. */
+static void proof_frontier(WitnessProof *wf, bool expand)
 {
-    proof_unresolved(wf, begin, end);
+    lp_idmap_clear(wf->front);
+    for (size_t k=0;k<wf->pending.n;k++) {
+        CHECK_FOR_INTERRUPTS();
+        size_t i=wf->pending.v[k];
+        ProofNode *node=lp_idmap_at(wf->nodes,i);
+        if (expand) node->scheduled=false;
+        if (node->allowed || (!expand && node->checked)) continue;
+        bool needed=i<wf->seeds;
+        for (size_t j=node->first;!needed && j!=SIZE_MAX;j=wf->links.v[j].next) {
+            ProofNode *child=lp_idmap_at(wf->nodes,wf->links.v[j].child);
+            needed=!child->allowed;
+        }
+        if (!needed) continue;
+        *(size_t *)lp_idmap_get(wf->front,lp_idmap_key(wf->nodes,i),NULL)=i;
+        if (expand) node->expanded=true;
+        else node->checked=true;
+    }
+    if (expand) wf->pending.n=0;
+}
+
+static void witness_prove_frontier(WitnessProof *wf)
+{
+    proof_frontier(wf,false);
     size_t n = lp_idmap_count(wf->front);
     if (!n) return;
-    bool proved = false;
     for (size_t base = 0; base < n; ) {
         int count = (int)Min(n - base, (size_t)INT_MAX);
         if (!wf->registered) {
@@ -173,14 +235,12 @@ static void witness_prove_frontier(WitnessProof *wf, size_t begin, size_t end)
         lp_pg_attestation_proofs(lp_idmap_keys(wf->front)+base,count,wf->scope,wf->registered,allowed);
         for (int i=0; i<count; i++) if (allowed[i]) {
             size_t index = *(size_t *)lp_idmap_at(wf->front,base+i);
-            ProofNode *node = lp_idmap_at(wf->nodes,index);
-            node->allowed = true;
-            proved = true;
+            accept_proof(wf,index);
         }
         pfree(allowed);
         base += count;
     }
-    if (proved) proof_unresolved(wf, begin, end);
+    propagate_proofs(wf);
 }
 
 static void prove_witness_scope(const lp_id *entities, size_t count, const lp_id *witnesses,
@@ -201,32 +261,25 @@ static void prove_witness_scope(const lp_id *entities, size_t count, const lp_id
     PG_TRY(); {
         for (int i = 0; i < nwitnesses; i++) lp_idmap_put(wf->scope, witnesses+i, NULL);
         for (size_t i = 0; i < count; i++) proof_node(wf, entities+i);
-        size_t begin = 0;
-        while (begin < lp_idmap_count(wf->nodes)) {
+        wf->seeds=lp_idmap_count(wf->nodes);
+        for (size_t i=0;i<wf->seeds;i++) {
+            ProofNode *seed=lp_idmap_at(wf->nodes,i);
+            seed->checked=direct_checked;
+            request_parent(wf,i);
+        }
+        size_t expanded=0;
+        while (wf->pending.n) {
             CHECK_FOR_INTERRUPTS();
-            size_t end = lp_idmap_count(wf->nodes);
-            if (!begin && direct_checked) proof_unresolved(wf, begin, end);
-            else witness_prove_frontier(wf, begin, end);
+            witness_prove_frontier(wf);
+            proof_frontier(wf,true);
             if (!lp_idmap_count(wf->front)) break;
+            expanded+=lp_idmap_count(wf->front);
             lp_pg_lookup_containers(lp_idmap_keys(wf->front), lp_idmap_count(wf->front),
                                     false, false, witness_filter_visit, wf);
-            begin = end;
+            propagate_proofs(wf);
         }
-        /* Shared parents can be found at different depths. Propagate each
-         * proof once, after collecting all incident child links. */
-        for (size_t i = 0; i < lp_idmap_count(wf->nodes); i++)
-            if (((ProofNode *)lp_idmap_at(wf->nodes, i))->allowed) lp_push(&wf->queue, i);
-        for (size_t i = 0; i < wf->queue.n; i++) {
-            CHECK_FOR_INTERRUPTS();
-            ProofNode *p = lp_idmap_at(wf->nodes, wf->queue.v[i]);
-            for (size_t j = p->first; j != SIZE_MAX; j = wf->links.v[j].next) {
-                size_t c = wf->links.v[j].child;
-                ProofNode *child = lp_idmap_at(wf->nodes, c);
-                if (child->allowed) continue;
-                child->allowed = true;
-                lp_push(&wf->queue, c);
-            }
-        }
+        elog(DEBUG1,"Laplace witness search: %zu inputs, %zu nodes, %zu expanded",
+             count,lp_idmap_count(wf->nodes),expanded);
         for (size_t i = 0; i < count; i++)
             allowed[i] = ((ProofNode *)lp_idmap_lookup(wf->nodes, entities+i))->allowed;
         if (batch) {
@@ -238,6 +291,9 @@ static void prove_witness_scope(const lp_id *entities, size_t count, const lp_id
             if (batch->more) for (size_t i=lp_idmap_count(wf->nodes);i>0;i--){
                 CHECK_FOR_INTERRUPTS();
                 ProofNode *node=lp_idmap_at(wf->nodes,i-1);
+                /* A skipped branch can leave an ancestor unresolved. Only
+                 * requested seeds have a complete negative decision. */
+                if (!node->allowed && i>wf->seeds) continue;
                 if (!node->settled && !remember_decision(batch,lp_idmap_key(wf->nodes,i-1),node->allowed)) break;
             }
         }
@@ -248,6 +304,7 @@ static void prove_witness_scope(const lp_id *entities, size_t count, const lp_id
         lp_idmap_free(wf->front);
         lp_vec_free(&wf->att);
         lp_vec_free(&wf->links);
+        lp_vec_free(&wf->pending);
         lp_vec_free(&wf->queue);
         MemoryContextSwitchTo(caller);
         MemoryContextDelete(work);
