@@ -87,6 +87,32 @@ def check_publication(engine, extension, roms, port, env, sql):
     if restored != sql(state) or sql(shape).strip() != "2|16":
         raise AssertionError("Repeat deployment changed the restored definitions")
     print("Atomic deployment rollback, in-place migration and repeat deployment passed", flush=True)
+    if sql("SELECT to_regprocedure('laplace_publish_batch(bytea,bytea,bytea,bytea)') IS NOT NULL;").strip() != "t":
+        raise AssertionError("Migration did not publish the interactive writer")
+    sql("""
+        CREATE FUNCTION reject_interactive_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'unexpected interactive DDL: %',tg_tag; END $$;
+        CREATE EVENT TRIGGER interactive_ddl ON ddl_command_start
+            WHEN TAG IN ('CREATE TABLE','CREATE TABLE AS','DROP TABLE','ALTER TABLE','CREATE SCHEMA')
+            EXECUTE FUNCTION reject_interactive_ddl();
+    """)
+    def publish(command, *args):
+        run = subprocess.run([engine, command, "-d", endpoint, "--session", "isolated publication", *args],
+                             env=runtime, text=True, capture_output=True, timeout=120)
+        if run.returncode:
+            raise AssertionError(f"{command}: {run.stdout[-500:]} {run.stderr[-900:]}")
+        return run.stdout
+
+    counts = "SELECT count(*),count(*) FILTER (WHERE claim<>witness) FROM attestation;"
+    initial = sql(counts)
+    publish("said", "first observation", "first reply")
+    after = sql(counts)
+    if after == initial or "held by the session" not in publish("said", "first observation", "first reply") or sql(counts) != after:
+        raise AssertionError("Session replay missing or duplicated testimony")
+    publish("turn", "--write", "second observation")
+    if int(sql(counts).split("|")[1]) <= int(after.split("|")[1]) + 1:
+        raise AssertionError("Incomplete turn or missing decision")
+    print("Interactive publication, session replay and decision passed with DDL rejected", flush=True)
 
 
 def main():
@@ -209,6 +235,7 @@ def main():
                 probes = dict.fromkeys(probe.resolve() for probe in args.probe)
                 if args.all:
                     probes[HERE / "isolated-postings.sql"] = None
+                    probes[HERE / "isolated-publication.sql"] = None
                 for probe in probes:
                     if probe.resolve() == misses:
                         continue
