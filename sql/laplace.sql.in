@@ -651,6 +651,10 @@ CREATE FUNCTION @extschema@.laplace_project_path(@extschema@.blake3, @extschema:
     LANGUAGE c STABLE STRICT PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_project_path';
 
+CREATE FUNCTION @extschema@.laplace_routes_fingerprint() RETURNS text
+    LANGUAGE c STABLE PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_routes_fingerprint';
+
 CREATE FUNCTION @extschema@.laplace_said(integer, text) RETURNS text
     LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_cp_said';
