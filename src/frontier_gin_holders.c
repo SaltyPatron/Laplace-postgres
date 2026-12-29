@@ -235,7 +235,20 @@ Datum laplace_holders_with_standings(PG_FUNCTION_ARGS)
     if(read.kinds==1)read.bits.w[0]|=lp_pg_kind_mask(LP_KIND_CLAIM);
     if(read.cap<-1||(!read.per_part&&read.cap>=0)||read.kinds<1||read.kinds>3)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_holders_with_standings: invalid cap or kinds")));
-    if(PG_NARGS()>9){
+    if(PG_NARGS()==11){
+        /* Apply both predicates before retirement and scope evaluation.
+         * This projection is always bounded per part, for both kinds. */
+        if(!read.per_part || read.cap<1 || read.floor< -1)
+            ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                errmsg("laplace_holders_with_standings: tier-filtered reads require positive per-part cap")));
+        if(!PG_ARGISNULL(9)){
+            read.ceil=PG_GETARG_INT16(9);
+            if(read.ceil<1 || read.ceil<=read.floor)
+                ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                    errmsg("laplace_holders_with_standings: invalid tier range")));
+        }
+        if(!PG_ARGISNULL(10))lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(10),&read.forbid_bits);
+    }else if(PG_NARGS()==10){
         if(PG_ARGISNULL(9) || (read.min_distinct=PG_GETARG_INT32(9))<1 || read.per_part || read.endpoint)
             ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("minimum distinct parts requires a positive count and whole-path output")));
     }
