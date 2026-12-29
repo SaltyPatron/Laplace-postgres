@@ -94,13 +94,19 @@ static bool match_downward(const lp_id *entities,size_t count,const lp_id *scope
  * ID once. A downward walk from the witness alone cannot rule out an
  * independently attested ancestor elsewhere in the DAG. */
 typedef struct { size_t child, next; } WitnessLink;
-typedef struct { size_t first; bool allowed,settled,scheduled,checked,expanded; } ProofNode;
+typedef struct { size_t parent, next; } ProofParent;
+typedef struct {
+    size_t first, parents, demand;
+    bool allowed,settled,scheduled,checked,expanded;
+} ProofNode;
 typedef struct {
     lp_idmap *scope, *nodes, *front, *registered;
     PgWitnessBatch *batch;
-    size_t reused, seeds;
+    size_t reused, seeds, retired, resumed;
     lp_vec(size_t) pending;
     lp_vec(WitnessLink) links;
+    lp_vec(ProofParent) up;
+    lp_vec(size_t) changes;
     lp_vec(size_t) queue;
     PgAttrRows att;
 } WitnessProof;
@@ -111,7 +117,7 @@ static size_t proof_node(WitnessProof *wf, const lp_id *id)
     size_t at = lp_idmap_put(wf->nodes, id, &fresh);
     if (fresh) {
         ProofNode *n = lp_idmap_at(wf->nodes, at);
-        *n = (ProofNode){ .first = SIZE_MAX, .allowed = wf->scope && lp_idmap_find(wf->scope, id) >= 0 };
+        *n = (ProofNode){ .first = SIZE_MAX, .parents = SIZE_MAX, .allowed = wf->scope && lp_idmap_find(wf->scope, id) >= 0 };
         if (wf->batch) {
             WitnessDecision *d=hash_search(wf->batch->known,id,HASH_FIND,NULL);
             if (d) { n->allowed=d->allowed; n->settled=true; wf->reused++; }
@@ -132,12 +138,44 @@ static void request_parent(WitnessProof *wf, size_t p)
     lp_push(&wf->pending,p);
 }
 
+/* Each unresolved input requests one proof. A live child keeps one
+ * request per edge on its parents, independent of how many seeds need
+ * that child. When a sibling proves the last interested input, withdraw
+ * the request through the already expanded chain. A new incoming edge
+ * may reactivate it later without another read of an expanded path.
+ * These links live only for this scope and this statement. */
+static void proof_demand(WitnessProof *wf,size_t start,bool add)
+{
+    wf->changes.n=0;
+    lp_push(&wf->changes,start);
+    for (size_t i=0;i<wf->changes.n;i++) {
+        CHECK_FOR_INTERRUPTS();
+        size_t at=wf->changes.v[i];
+        ProofNode *node=lp_idmap_at(wf->nodes,at);
+        if (node->allowed || node->settled) continue;
+        if (add) {
+            if (node->demand++!=0) continue;
+            if (node->expanded) wf->resumed++;
+            request_parent(wf,at);
+        } else {
+            if (!node->demand) elog(ERROR,"unbalanced witness proof demand");
+            if (--node->demand) continue;
+            wf->retired++;
+        }
+        for (size_t j=node->parents;j!=SIZE_MAX;j=wf->up.v[j].next)
+            lp_push(&wf->changes,wf->up.v[j].parent);
+    }
+}
+
 static void accept_proof(WitnessProof *wf, size_t i)
 {
     ProofNode *node=lp_idmap_at(wf->nodes,i);
     if (node->allowed) return;
     if (node->settled) elog(ERROR,"inconsistent inherited witness proof");
     node->allowed=true;
+    if (node->demand)
+        for (size_t j=node->parents;j!=SIZE_MAX;j=wf->up.v[j].next)
+            proof_demand(wf,wf->up.v[j].parent,false);
     lp_push(&wf->queue,i);
 }
 
@@ -175,7 +213,12 @@ static void witness_filter_visit(const lp_id *parent, Datum path, Datum mask, vo
         if (wf->scope) {
             if (node->allowed) { accept_proof(wf,*child); continue; }
             if (node->settled) continue;
-            request_parent(wf,p);
+            ProofNode *from=lp_idmap_at(wf->nodes,*child);
+            if (from->allowed || from->settled) continue;
+            ProofParent up={.parent=p,.next=from->parents};
+            from->parents=wf->up.n;
+            lp_push(&wf->up,up);
+            if (from->demand) proof_demand(wf,p,true);
         }
         WitnessLink link = { .child = *child, .next = node->first };
         node->first = wf->links.n;
@@ -206,12 +249,7 @@ static void proof_frontier(WitnessProof *wf, bool expand)
         ProofNode *node=lp_idmap_at(wf->nodes,i);
         if (expand) node->scheduled=false;
         if (node->allowed || (!expand && node->checked)) continue;
-        bool needed=i<wf->seeds;
-        for (size_t j=node->first;!needed && j!=SIZE_MAX;j=wf->links.v[j].next) {
-            ProofNode *child=lp_idmap_at(wf->nodes,wf->links.v[j].child);
-            needed=!child->allowed;
-        }
-        if (!needed) continue;
+        if (!node->demand) continue;
         *(size_t *)lp_idmap_get(wf->front,lp_idmap_key(wf->nodes,i),NULL)=i;
         if (expand) node->expanded=true;
         else node->checked=true;
@@ -265,7 +303,7 @@ static void prove_witness_scope(const lp_id *entities, size_t count, const lp_id
         for (size_t i=0;i<wf->seeds;i++) {
             ProofNode *seed=lp_idmap_at(wf->nodes,i);
             seed->checked=direct_checked;
-            request_parent(wf,i);
+            proof_demand(wf,i,true);
         }
         size_t expanded=0;
         while (wf->pending.n) {
@@ -280,6 +318,8 @@ static void prove_witness_scope(const lp_id *entities, size_t count, const lp_id
         }
         elog(DEBUG1,"Laplace witness search: %zu inputs, %zu nodes, %zu expanded",
              count,lp_idmap_count(wf->nodes),expanded);
+        elog(DEBUG1,"Laplace witness demand: %zu retired, %zu expanded ancestors reused",
+             wf->retired,wf->resumed);
         for (size_t i = 0; i < count; i++)
             allowed[i] = ((ProofNode *)lp_idmap_lookup(wf->nodes, entities+i))->allowed;
         if (batch) {
@@ -305,6 +345,8 @@ static void prove_witness_scope(const lp_id *entities, size_t count, const lp_id
         lp_vec_free(&wf->att);
         lp_vec_free(&wf->links);
         lp_vec_free(&wf->pending);
+        lp_vec_free(&wf->up);
+        lp_vec_free(&wf->changes);
         lp_vec_free(&wf->queue);
         MemoryContextSwitchTo(caller);
         MemoryContextDelete(work);
