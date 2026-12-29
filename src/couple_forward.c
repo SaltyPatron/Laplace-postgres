@@ -116,8 +116,23 @@ static void filter_forward_held(Helds *groups, size_t ng, const lp_id *witnesses
 typedef struct {
     int32 i, j;
     int64 paths, runs, times;
-    lp_id next;
+    lp_id next,source;
 } ForwardSuffixRow;
+
+typedef struct { int64 times; lp_id source; } SuffixHit;
+
+/* Count every eligible occurrence. Retain a deterministic witness path
+ * for the successor without depending on heap order or transfer size. */
+static void suffix_credit(SuffixCounts *s,const lp_id *next,const lp_id *entity,int64 times){
+    if (!s->counts) s->counts=lp_idmap_sized(sizeof(SuffixHit));
+    bool fresh;
+    SuffixHit *hit=lp_idmap_get(s->counts,next,&fresh);
+    if (fresh) *hit=(SuffixHit){.source=*entity};
+    else if (memcmp(entity->b,hit->source.b,sizeof entity->b)<0) hit->source=*entity;
+    if (times>PG_INT64_MAX-hit->times)
+        ereport(ERROR,(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),errmsg("suffix count exceeds bigint")));
+    hit->times+=times;
+}
 
 static int cmp_forward_suffix(const void *a, const void *b){
     const ForwardSuffixRow *x = a, *y = b;
@@ -163,11 +178,10 @@ static void count_suffixes(SuffixScan *scan, const lp_id *entity, Datum path, in
         if (single && lp_id_eq(&id,scan->ids+first)) {
             size_t run=lp_path_run(g.p,k);
             if (run==1 && k+1==g.p.n) continue;
-            if (!terminal->counts) terminal->counts=lp_idmap_sized(sizeof(int64));
-            if (run>1) *(int64 *)lp_idmap_get(terminal->counts,&id,NULL)+=(int64)(run-1);
+            if (run>1) suffix_credit(terminal,&id,entity,(int64)(run-1));
             if (k+1<g.p.n) {
                 lp_id after=lp_path_id(g.p,k+1);
-                (*(int64 *)lp_idmap_get(terminal->counts,&after,NULL))++;
+                suffix_credit(terminal,&after,entity,1);
             }
             can_follow=true;
         }
@@ -200,8 +214,7 @@ static void count_suffixes(SuffixScan *scan, const lp_id *entity, Datum path, in
         size_t found=couple_path_successors(g.p,scan->ids+i,(size_t)(scan->n-i),NULL,&scan->out,NULL);
         if (!found) { can_follow=false; continue; }
         s->runs++;
-        if (!s->counts) s->counts=lp_idmap_sized(sizeof(int64));
-        for (size_t x=0;x<found;x++) (*(int64 *)lp_idmap_get(s->counts,scan->out.v+x,NULL))++;
+        for (size_t x=0;x<found;x++) suffix_credit(s,scan->out.v+x,entity,1);
     }
     MemoryContextSwitchTo(old);
     geo_free(&g);
@@ -252,7 +265,7 @@ void lp_pg_scan_suffixes(SuffixScan *scan,int16 floor){
 
 static void forward_suffixes(FunctionCallInfo fcinfo,Tuplestorestate *ts,TupleDesc td,
                              const lp_id *ids,int n,const int16 *tiers,const int *w_at,
-                             const lp_id *witnesses,int nwitnesses,int64 fan){
+                             const lp_id *witnesses,int nwitnesses,int64 fan,bool sources){
     if (fan < -1) ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                                 errmsg("laplace_forward_suffix: invalid fan")));
     int start=n-1;
@@ -280,8 +293,9 @@ static void forward_suffixes(FunctionCallInfo fcinfo,Tuplestorestate *ts,TupleDe
         if (!s->counts) continue;
         rows.n=0;
         for (size_t k=0;k<lp_idmap_count(s->counts);k++) {
-            ForwardSuffixRow row={i+1,n,s->paths,s->runs,*(int64 *)lp_idmap_at(s->counts,k),
-                                  *lp_idmap_key(s->counts,k)};
+            const SuffixHit *hit=lp_idmap_at(s->counts,k);
+            ForwardSuffixRow row={i+1,n,s->paths,s->runs,hit->times,
+                                  *lp_idmap_key(s->counts,k),hit->source};
             lp_push(&rows,row);
         }
         lp_idmap_free(s->counts);
@@ -289,18 +303,21 @@ static void forward_suffixes(FunctionCallInfo fcinfo,Tuplestorestate *ts,TupleDe
         for (size_t k=0;k<rows.n;k++) {
             ForwardSuffixRow *r=rows.v+k;
             Datum v[]={Int32GetDatum(r->i),Int32GetDatum(r->j),Int64GetDatum(r->paths),
-                       Int64GetDatum(r->runs),id_datum(&r->next),Int64GetDatum(r->times)};
-            bool nl[6]={false};
+                       Int64GetDatum(r->runs),id_datum(&r->next),Int64GetDatum(r->times),
+                       sources ? id_datum(&r->source) : (Datum)0};
+            bool nl[7]={false};
             set_put(fcinfo,ts,td,v,nl);
             pfree(DatumGetPointer(v[4]));
+            if (sources) pfree(DatumGetPointer(v[6]));
         }
     }
     lp_vec_free(&rows);
     pfree(scan.suffix);
 }
 
-static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
-    TupleDesc td; Tuplestorestate *ts = set_begin(fcinfo, suffix_only ? "laplace_forward_suffix" : "laplace_forward", &td);
+static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only,bool sources){
+    const char *name=sources ? "laplace_forward_suffix_sources" : suffix_only ? "laplace_forward_suffix" : "laplace_forward";
+    TupleDesc td; Tuplestorestate *ts = set_begin(fcinfo,name,&td);
     if (PG_ARGISNULL(0) || PG_ARGISNULL(1)) PG_RETURN_NULL();
     bool has_scope = PG_NARGS() > 2 && !PG_ARGISNULL(2);
     lp_id *witnesses = NULL; int nwitnesses = 0;
@@ -339,7 +356,7 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
     }
     Helds held[2] = { { 0 }, { 0 } };
     if (suffix_only) {
-        forward_suffixes(fcinfo,ts,td,ids,n,tier,w_at,witnesses,nwitnesses,fan);
+        forward_suffixes(fcinfo,ts,td,ids,n,tier,w_at,witnesses,nwitnesses,fan,sources);
     } else {
         for (int i = 0; i < n; i++) {
             CHECK_FOR_INTERRUPTS();
@@ -403,8 +420,10 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only){
 }
 
 PG_FUNCTION_INFO_V1(laplace_forward);
-Datum laplace_forward(PG_FUNCTION_ARGS){ return run_laplace_forward(fcinfo, false); }
+Datum laplace_forward(PG_FUNCTION_ARGS){ return run_laplace_forward(fcinfo, false,false); }
 
 PG_FUNCTION_INFO_V1(laplace_forward_suffix);
-Datum laplace_forward_suffix(PG_FUNCTION_ARGS){ return run_laplace_forward(fcinfo, true); }
+Datum laplace_forward_suffix(PG_FUNCTION_ARGS){ return run_laplace_forward(fcinfo, true,false); }
+PG_FUNCTION_INFO_V1(laplace_forward_suffix_sources);
+Datum laplace_forward_suffix_sources(PG_FUNCTION_ARGS){ return run_laplace_forward(fcinfo,true,true); }
 

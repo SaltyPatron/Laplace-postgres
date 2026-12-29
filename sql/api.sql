@@ -529,6 +529,13 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_forward_suffix(ids @extschema@.bl
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_forward_suffix';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_forward_suffix_sources(ids @extschema@.blake3[], fan bigint,
+    witnesses @extschema@.blake3[] DEFAULT NULL,
+    OUT i integer, OUT j integer, OUT paths bigint, OUT runs bigint,
+    OUT next @extschema@.blake3, OUT times bigint, OUT trajectory @extschema@.blake3) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_forward_suffix_sources';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_salience(occ @extschema@.blake3[],
     scope @extschema@.blake3[] DEFAULT NULL,
     OUT ord integer, OUT id @extschema@.blake3, OUT tier smallint,
