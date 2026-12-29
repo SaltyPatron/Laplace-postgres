@@ -142,7 +142,7 @@ add_library(laplace_pg MODULE
 )
 target_compile_definitions(laplace_pg PRIVATE LP_PG_VERSION_MAJOR=${PROJECT_VERSION_MAJOR} LP_PG_VERSION_MINOR=${PROJECT_VERSION_MINOR})
 include(manifest/exploration.cmake)
-target_compile_definitions(laplace_pg PRIVATE LP_COOCC_MAX_TIER=${LP_COOCC_MAX_TIER} LP_COOCC_RADIUS=${LP_COOCC_RADIUS})
+target_compile_definitions(laplace_pg PRIVATE LP_COOCC_MAX_TIER=${LP_COOCC_MAX_TIER} LP_COOCC_RADIUS=${LP_COOCC_RADIUS} LP_COOCC_PATHS=${LP_COOCC_PATHS})
 target_include_directories(laplace_pg PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(laplace_pg SYSTEM PRIVATE "${LAPLACE_ICU_DIR}/include")
 set_target_properties(laplace_pg PROPERTIES OUTPUT_NAME laplace PREFIX "" C_VISIBILITY_PRESET hidden

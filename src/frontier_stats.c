@@ -84,6 +84,7 @@ bool lp_pg_peer_counts_read(PgPeerScope *scope,lp_idmap *counts)
     if (!current_stats(lp_pg_relation("physicality"))) return false;
     const Histogram *h=stats.hist;
     if (!h || h->scope.ceiling!=scope->ceiling || h->scope.radius!=scope->radius ||
+        h->scope.budget!=scope->budget ||
         !lp_id_eq(&h->scope.target,&scope->target)) return false;
     for (size_t i=0;i<h->count;i++) {
         CHECK_FOR_INTERRUPTS();

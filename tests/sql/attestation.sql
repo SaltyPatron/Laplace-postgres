@@ -332,6 +332,12 @@ DECLARE a blake3 := (SELECT id FROM series_claims WHERE name='a');
         orphan blake3; before_row record; after_row record;
 BEGIN
   SELECT * INTO before_row FROM laplace_series_snapshot('stage.attestation_test',ARRAY[a]);
+  IF (SELECT count(*) FROM laplace_rivalry_slots(ARRAY[a,a])
+       WHERE claim=a AND (slot_key IS NULL)=(side IS NULL)
+       AND (slot_key IS NULL OR octet_length(slot_key)=33))<>1
+     OR EXISTS (SELECT FROM laplace_rivalry_slots('{}')) THEN
+    RAISE EXCEPTION 'Rivalry projection lost or duplicated a claim';
+  END IF;
   orphan := pg_temp.series_node(ARRAY[a,laplace_id('lpcheckxfile')],'record',ARRAY[1073741824,0]::bigint[]);
   FOR i IN 1..80 LOOP
     orphan := pg_temp.series_node(ARRAY[laplace_id('lpcheckxfile'),orphan],'file',ARRAY[4294967296,0]::bigint[]);
@@ -1297,6 +1303,18 @@ BEGIN
        WHERE paths=1 AND runs=1 AND times=1 AND next=w_next1) <> 2
   OR EXISTS(SELECT FROM laplace_forward_suffix(ARRAY[w_prefix, w_shared], 1, ARRAY[w1]) WHERE next<>w_next1) THEN
     RAISE EXCEPTION 'suffix transfer size changed observation membership or witness scope';
+  END IF;
+
+  IF (SELECT count(*) FROM laplace_ordered_holders(ARRAY[w_prefix,w_shared],1,(-1)::smallint,NULL)
+         WHERE entity IN (obs_w1,obs_w2))<>2
+     OR (SELECT count(*) FROM laplace_ordered_holders(ARRAY[w_prefix,w_shared],2,(-1)::smallint,ARRAY[w1])
+         WHERE entity=obs_w1)<>1
+     OR EXISTS(SELECT FROM laplace_ordered_holders(ARRAY[w_prefix,w_shared],2,(-1)::smallint,ARRAY[w1])
+               WHERE entity<>obs_w1)
+     OR EXISTS(SELECT FROM laplace_ordered_holders(ARRAY[w_shared,w_prefix],2,(-1)::smallint,NULL))
+     OR EXISTS(SELECT FROM laplace_ordered_holders(ARRAY[w_prefix,w_shared,w_next1],1,(-1)::smallint,NULL))
+     OR EXISTS(SELECT FROM laplace_ordered_holders(ARRAY[w_prefix,w_shared],1,(-1)::smallint,'{}'::blake3[])) THEN
+    RAISE EXCEPTION 'ordered holders lost direction, successor, pivot parity or scope';
   END IF;
 
   IF (SELECT count(*) FROM laplace_forward_suffix_sources(ARRAY[w_prefix,w_shared],1)

@@ -4,6 +4,8 @@
 #include "access/table.h"
 #include "catalog/pg_type.h"
 #include "lib/stringinfo.h"
+#include "lib/binaryheap.h"
+#include "utils/datum.h"
 #include "miscadmin.h"
 #include "utils/builtins.h"
 #include <math.h>
@@ -312,6 +314,10 @@ typedef struct {
     uint64 generation;
     uint32 radius;
     uint64 clipped;
+    MemoryContext memory;
+    binaryheap *selected;
+    uint32 budget;
+    uint64 candidates;
 } CooccCollect;
 
 /* Scan outwards in both directions, once per direction even for repeated
@@ -348,16 +354,45 @@ static void coocc_side(CooccCollect *c, lp_path path, bool reverse)
     if (!reverse && (clipped || gap > c->radius)) c->clipped++;
 }
 
-static void coocc_holder_hit(const PgHolderHit *hit, void *ctx)
+static void coocc_measure(CooccCollect *c, Datum path)
 {
-    CooccCollect *c = (CooccCollect *)ctx;
-    if (!hit->path) return;
-    ScopedGeo g = geo_of(hit->path);
-    if (g.p.n < 2) return;
-
+    ScopedGeo g = geo_of(path);
     c->generation++;
+    if (g.p.n < 2) return;
     coocc_side(c, g.p, false);
     coocc_side(c, g.p, true);
+}
+
+/* Select by full content identity. Physical order, partition, client
+ * pagination and the order of GIN pending-list cleanup have no vote.
+ * Copy the packed datum (including an external TOAST pointer as-is)
+ * while the slot is pinned. Only final winners open their trajectories. */
+typedef struct { lp_id id; Datum path; } CooccPath;
+static int coocc_later(bh_node_type a,bh_node_type b,void *arg)
+{
+    const CooccPath *x=(CooccPath *)DatumGetPointer(a), *y=(CooccPath *)DatumGetPointer(b);
+    return memcmp(x->id.b,y->id.b,sizeof x->id.b);
+}
+static void coocc_holder_hit(const PgHolderHit *hit, void *ctx)
+{
+    CooccCollect *c=ctx;
+    CHECK_FOR_INTERRUPTS();
+    if (!hit->path) return;
+    c->candidates++;
+    if (!c->budget) { coocc_measure(c,hit->path); return; }
+    CooccPath *item=NULL;
+    if (c->candidates>c->budget) {
+        item=(CooccPath *)DatumGetPointer(binaryheap_first(c->selected));
+        if (memcmp(hit->entity.b,item->id.b,sizeof item->id.b)>=0) return;
+        pfree(DatumGetPointer(item->path));
+    }
+    MemoryContext prior=MemoryContextSwitchTo(c->memory);
+    if (!item) item=palloc(sizeof *item);
+    item->id=hit->entity;
+    item->path=datumCopy(hit->path,false,-1);
+    if (c->candidates>c->budget) binaryheap_replace_first(c->selected,PointerGetDatum(item));
+    else binaryheap_add(c->selected,PointerGetDatum(item));
+    MemoryContextSwitchTo(prior);
 }
 
 PG_FUNCTION_INFO_V1(laplace_entity_cooccurrence);
@@ -379,6 +414,14 @@ Datum laplace_entity_cooccurrence(PG_FUNCTION_ARGS)
 
     int16 ceiling = LP_COOCC_MAX_TIER;
     int32 radius = LP_COOCC_RADIUS;
+    bool page = PG_NARGS()==4;
+    int32 budget=PG_NARGS()==5 ? 0 : LP_COOCC_PATHS;
+    if (page && !PG_ARGISNULL(3)) {
+        budget=PG_GETARG_INT32(3);
+        if (budget<=0 || budget>LP_COOCC_PATHS)
+            ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                           errmsg("path_budget must be in 1..%d",LP_COOCC_PATHS)));
+    }
     if (PG_NARGS() == 5) {
         if (PG_ARGISNULL(3) || PG_ARGISNULL(4) ||
             (ceiling = PG_GETARG_INT16(3)) <= 0 || (radius = PG_GETARG_INT32(4)) <= 0)
@@ -391,26 +434,48 @@ Datum laplace_entity_cooccurrence(PG_FUNCTION_ARGS)
 
     PG_TRY();
     {
-        PgPeerScope scope={.target=target,.ceiling=ceiling,.radius=(uint32)radius};
+        PgPeerScope scope={.target=target,.ceiling=ceiling,.radius=(uint32)radius,.budget=(uint32)budget};
         const char *columns[]={"entity","path","tier","mask"}, *column=NULL;
         Relation paths=lp_pg_read_parent(lp_pg_relation("physicality"),&column,columns,lengthof(columns));
         bool reused=lp_pg_peer_counts_read(&scope,counts);
         if (!reused) {
-            CooccCollect col={.target=target,.t0=lp_pg_tier0(),.counts=counts,.radius=(uint32)radius};
+            CooccCollect col={.target=target,.t0=lp_pg_tier0(),.counts=counts,.radius=(uint32)radius,
+                              .budget=scope.budget,.memory=cctx};
+            if (budget) col.selected=binaryheap_allocate(budget,coocc_later,NULL);
             lp_pg_holders_bounded_direct(&target,1,NULL,0,false,0,ceiling,-1,3,0,0,coocc_holder_hit,&col);
+            if (col.selected) {
+                while (!binaryheap_empty(col.selected)) {
+                    CHECK_FOR_INTERRUPTS();
+                    CooccPath *item=(CooccPath *)DatumGetPointer(binaryheap_remove_first(col.selected));
+                    coocc_measure(&col,item->path);
+                    pfree(DatumGetPointer(item->path));
+                    pfree(item);
+                }
+                binaryheap_free(col.selected);
+            }
             scope.paths=col.generation;
+            scope.candidates=col.candidates;
             scope.clipped=col.clipped;
             lp_pg_peer_counts_store(&scope,counts);
         }
         table_close(paths,NoLock);
         size_t nc = lp_idmap_count(counts);
+        bool truncated=scope.paths<scope.candidates || scope.clipped!=0;
         /* Preserve the four-column ABI. Distinguish the requested scope,
          * clipped paths and output pagination, including empty pages. */
         ereport(NOTICE,
                 (errmsg("laplace_entity_cooccurrence: tiers=1..%d radius=%d paths=" UINT64_FORMAT
-                        " radius_clipped=" UINT64_FORMAT " peers=%zu omitted=%zu histogram=%s",
-                        ceiling,radius,scope.paths,scope.clipped,nc,nc>(size_t)lim?nc-(size_t)lim:0,
+                        " total=" UINT64_FORMAT " budget=%u radius_clipped=" UINT64_FORMAT
+                        " truncated=%s peers=%zu omitted=%zu histogram=%s",
+                        ceiling,radius,scope.paths,scope.candidates,scope.budget,scope.clipped,
+                        truncated?"true":"false",nc,nc>(size_t)lim?nc-(size_t)lim:0,
                         reused?"reused":"scanned")));
+        Datum v[8]={0,0,0,0,Int64GetDatum(scope.paths),Int64GetDatum(scope.candidates),
+                    Int64GetDatum(scope.clipped),BoolGetDatum(truncated)};
+        if (page && !nc) {
+            bool empty[8]={true,true,true,true,false,false,false,false};
+            set_put(fcinfo,ts,td,v,empty);
+        }
         if (nc > 0) {
             /* Frequency alone cannot bound the final information-weighted
              * score. Send the complete peer set through one salience probe. */
@@ -451,11 +516,9 @@ Datum laplace_entity_cooccurrence(PG_FUNCTION_ARGS)
                 bytea *b_pr = bytes_datum(arr[i].peer.b, sizeof(lp_id));
                 text *t_lbl = (pl && pl->text && pl->len > 0) ? cstring_to_text_with_len(pl->text, pl->len) : cstring_to_text_with_len(phx, 32);
 
-                Datum v[4] = {
-                    PointerGetDatum(b_pr), PointerGetDatum(t_lbl),
-                    Int64GetDatum(arr[i].co_paths), Float8GetDatum(arr[i].salience)
-                };
-                bool nl[4] = { false };
+                v[0]=PointerGetDatum(b_pr); v[1]=PointerGetDatum(t_lbl);
+                v[2]=Int64GetDatum(arr[i].co_paths); v[3]=Float8GetDatum(arr[i].salience);
+                bool nl[8] = { false };
                 set_put(fcinfo, ts, td, v, nl);
                 pfree(b_pr); pfree(t_lbl);
             }

@@ -386,6 +386,42 @@ typedef struct {
     size_t claim_idx;
 } SlotMemberRef;
 
+/* Describe whole rivalry groups without expanding or publishing them.
+ * Return one row per distinct verified input. A NULL key is an isolated
+ * claim, never a shared slot. Use the same key bytes as publication. */
+PG_FUNCTION_INFO_V1(laplace_rivalry_slots);
+Datum laplace_rivalry_slots(PG_FUNCTION_ARGS)
+{
+    TupleDesc td;
+    Tuplestorestate *result = set_begin(fcinfo,"laplace_rivalry_slots",&td);
+    int n = 0;
+    lp_id *ids = ids_of(PG_GETARG_ARRAYTYPE_P(0),&n);
+    lp_idmap *claims = lp_idmap_new();
+    lp_idmap *slots = lp_idmap_sized(sizeof(PgClaimSlotInfo));
+    PG_TRY(); {
+        for (int i=0; i<n; i++) lp_idmap_put(claims,ids+i,NULL);
+        lp_pg_attr_prepare_rivalry_slots(claims,NULL,true,PG_RIVALRY_GROUP_ONLY,slots);
+        for (size_t i=0; i<lp_idmap_count(claims); i++) {
+            CHECK_FOR_INTERRUPTS();
+            const lp_id *id=lp_idmap_key(claims,i);
+            const PgClaimSlotInfo *slot=lp_idmap_lookup(slots,id);
+            Datum v[]={PointerGetDatum(id),0,0};
+            bool missing[]={false,!slot,!slot};
+            if (slot) {
+                v[1]=PointerGetDatum(bytes_datum(slot->key,sizeof slot->key));
+                v[2]=Int32GetDatum((int32)slot->side);
+            }
+            set_put(fcinfo,result,td,v,missing);
+            if (slot) pfree(DatumGetPointer(v[1]));
+        }
+    } PG_FINALLY(); {
+        lp_idmap_free(slots);
+        lp_idmap_free(claims);
+        pfree(ids);
+    } PG_END_TRY();
+    PG_RETURN_NULL();
+}
+
 static int slot_member_cmp(const void *a, const void *b)
 {
     const SlotMemberRef *x = (const SlotMemberRef *)a;

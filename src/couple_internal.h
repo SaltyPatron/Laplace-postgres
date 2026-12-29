@@ -64,6 +64,9 @@ typedef struct {
     size_t window,bytes;
     LexicalSkip *skip;
     lp_idmap *observed,*ascend,*direct;
+    FunctionCallInfo ordered;
+    Tuplestorestate *ordered_rows;
+    TupleDesc ordered_desc;
 } SuffixScan;
 
 void lp_pg_observed_successor(SuffixScan *scan, const lp_id *id, int32 span, int64 times);
