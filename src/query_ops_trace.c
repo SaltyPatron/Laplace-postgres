@@ -27,7 +27,7 @@ static int cmp_qtrace_order(const void *pa, const void *pb)
 
 /* ---------------------------------------------------------------- laplace_walk_trace */
 
-static int32 trace_sources(const lp_idmap *counts,const lp_id *claim)
+static int32 trace_sources(lp_idmap *counts,const lp_id *claim)
 {
     const int64 *n=claim ? lp_idmap_lookup(counts,claim) : NULL;
     if (n && *n>PG_INT32_MAX)
