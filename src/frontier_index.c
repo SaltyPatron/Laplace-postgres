@@ -2,6 +2,7 @@
  * stored row readers (laplace_entities, laplace_physicalities, laplace_standings,
  * laplace_standings_scoped), and path frontier lookup (lp_pg_lookup_paths). */
 #include "frontier_index_internal.h"
+#include "frontier_visibility.h"
 #include "frontier_gin_internal.h"
 typedef struct {
     const char *name;
@@ -313,7 +314,7 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
                     index_can_return(index, 2);
                 bool index_only = !masks && (presence_only || tier_key) && (!need_tier_recheck || tier_key) && index_can_return(index, 1);
                 TupleTableSlot *slot = table_slot_create(table, NULL);
-                Buffer vmbuffer = InvalidBuffer;
+                PgVisibilityPins vmbuffer = lp_pg_vm_pins(table,index_only && remaining>1);
                 IndexScanDesc scan = index_beginscan(table, index, snap, NULL, 1, 0);
                 if (index_only) scan->xs_want_itup = true;
 
@@ -340,7 +341,7 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
                         while ((!done || !*done) && (tid = index_getnext_tid(scan, ForwardScanDirection)) != NULL) {
                             CHECK_FOR_INTERRUPTS();
                             BlockNumber block = ItemPointerGetBlockNumber(tid);
-                            if (VM_ALL_VISIBLE(table, block, &vmbuffer)) {
+                            if (lp_pg_vm_visible(table, block, &vmbuffer)) {
                                 PredicateLockPage(table, block, snap);
                             } else {
                                 if (!index_fetch_heap(scan, slot)) continue;
@@ -408,7 +409,7 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
 
                 index_endscan(scan);
 
-                if (vmbuffer != InvalidBuffer) ReleaseBuffer(vmbuffer);
+                lp_pg_vm_end(&vmbuffer);
                 ExecDropSingleTupleTableSlot(slot);
                 if (projected) { ExecDropSingleTupleTableSlot(projected); free_conversion_map(conversion); }
                 index_close(index, NoLock);
@@ -479,7 +480,7 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
         if (index_only || covering_index) scan->xs_want_itup = true;
         TupleTableSlot *slot = table_slot_create(table, NULL);
         TupleTableSlot *vslot = covering_index ? MakeSingleTupleTableSlot(tdesc, &TTSOpsVirtual) : NULL;
-        Buffer vmbuffer = InvalidBuffer;
+        PgVisibilityPins vmbuffer = lp_pg_vm_pins(table,(index_only || covering_index) && p_end-p_begin>1);
         bool bitmap = unordered_standings && !index_only && !covering_index && p_end - p_begin > 1;
         if (bitmap)
             lp_pg_fi_batch_bitmap(table, index, snap, native_id, stored_attribute, keys + p_begin,
@@ -504,7 +505,7 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
                 ItemPointer tid;
                 while ((!done || !*done) && (tid = index_getnext_tid(scan, ForwardScanDirection)) != NULL) {
                     CHECK_FOR_INTERRUPTS();
-                    if (!VM_ALL_VISIBLE(table, ItemPointerGetBlockNumber(tid), &vmbuffer)) {
+                    if (!lp_pg_vm_visible(table, ItemPointerGetBlockNumber(tid), &vmbuffer)) {
                         if (!index_fetch_heap(scan, slot)) continue;
                         ExecClearTuple(slot);
                     }
@@ -524,7 +525,7 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
                 while ((!done || !*done) && (tid = index_getnext_tid(scan, ForwardScanDirection)) != NULL) {
                     CHECK_FOR_INTERRUPTS();
                     TupleTableSlot *use_slot;
-                    if (VM_ALL_VISIBLE(table, ItemPointerGetBlockNumber(tid), &vmbuffer)) {
+                    if (lp_pg_vm_visible(table, ItemPointerGetBlockNumber(tid), &vmbuffer)) {
                         vm_hits++;
                         ExecClearTuple(vslot);
                         for (int a = 0; a < tdesc->natts; a++) {
@@ -578,7 +579,7 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
             pfree(wanted);
             begin = end;
         }
-        if (vmbuffer != InvalidBuffer) ReleaseBuffer(vmbuffer);
+        lp_pg_vm_end(&vmbuffer);
         if (vslot) ExecDropSingleTupleTableSlot(vslot);
         if (cover_att) pfree(cover_att);
         ExecDropSingleTupleTableSlot(slot); index_endscan(scan);

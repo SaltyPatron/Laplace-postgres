@@ -6,7 +6,7 @@
  * qualify an endpoint or solve its standing. */
 #include "frontier_gin_internal.h"
 #include "utils/fmgroids.h"
-#include "access/visibilitymap.h"
+#include "frontier_visibility.h"
 
 typedef struct {
     lp_idmap *nodes, *claims, *by_witness;
@@ -123,11 +123,11 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
          * partition measures every matching row, including separate lineages.
          * Use a visibility map hit only for a predicate known to imply games>0. */
         if (count_from_index) {
-            Buffer vm=InvalidBuffer;
+            PgVisibilityPins vm=lp_pg_vm_pins(tab,true);
             ItemPointer tid;
             while ((tid=index_getnext_tid(scan,ForwardScanDirection))!=NULL) {
                 CHECK_FOR_INTERRUPTS();
-                if (!VM_ALL_VISIBLE(tab,ItemPointerGetBlockNumber(tid),&vm)) {
+                if (!lp_pg_vm_visible(tab,ItemPointerGetBlockNumber(tid),&vm)) {
                     if (!index_fetch_heap(scan,slot)) continue;
                     ExecClearTuple(slot);
                 }
@@ -139,7 +139,7 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
                 if (!count) elog(ERROR,"invalid witness in testimony index");
                 (*count)++;
             }
-            if (BufferIsValid(vm)) ReleaseBuffer(vm);
+            lp_pg_vm_end(&vm);
             ExecDropSingleTupleTableSlot(slot);
             index_endscan(scan);
             index_close(idx,NoLock);

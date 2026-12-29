@@ -5,7 +5,7 @@
 #include "frontier_gin_internal.h"
 #include "lib/binaryheap.h"
 #include "port/pg_bitutils.h"
-#include "access/visibilitymap.h"
+#include "frontier_visibility.h"
 #include "access/xact.h"
 
 /* A single posting list is already ordered by heap TID. Avoid building a
@@ -16,7 +16,7 @@ typedef lp_vec(ItemPointerData) Pending;
 typedef struct {
     Relation table;
     Snapshot snap;
-    Buffer vm;
+    PgVisibilityPins vm;
     BlockNumber vm_blk;
     bool vm_all_vis;
     IndexFetchTableData *fetch;
@@ -31,15 +31,11 @@ typedef struct {
     int64 limit;
 } PostingCount;
 
-#define LP_VM_MAPSIZE (BLCKSZ - MAXALIGN(SizeOfPageHeaderData))
-#define LP_VM_BLOCKS_PER_BYTE (BITS_PER_BYTE / BITS_PER_HEAPBLOCK)
-#define LP_VM_BLOCKS_PER_PAGE ((BlockNumber)(LP_VM_MAPSIZE * LP_VM_BLOCKS_PER_BYTE))
-
 static void posting_vis_end(PostingVis *vis)
 {
     if (vis->slot) { ExecDropSingleTupleTableSlot(vis->slot); vis->slot = NULL; }
     if (vis->fetch) { table_index_fetch_end(vis->fetch); vis->fetch = NULL; }
-    if (BufferIsValid(vis->vm)) { ReleaseBuffer(vis->vm); vis->vm = InvalidBuffer; }
+    lp_pg_vm_end(&vis->vm);
     vis->vm_blk = InvalidBlockNumber;
     vis->vm_all_vis = false;
 }
@@ -118,7 +114,7 @@ static inline bool posting_visible(PostingVis *vis, ItemPointer tid)
     BlockNumber blk = ItemPointerGetBlockNumber(tid);
     if (blk != vis->vm_blk) {
         vis->vm_blk = blk;
-        vis->vm_all_vis = VM_ALL_VISIBLE(vis->table, blk, &vis->vm);
+        vis->vm_all_vis = lp_pg_vm_visible(vis->table, blk, &vis->vm);
     }
     if (vis->vm_all_vis) return true;
     if (!vis->fetch) {
@@ -143,16 +139,17 @@ static bool vm_range_all_visible(PostingVis *vis, BlockNumber lo_blk, BlockNumbe
     vis->vm_all_vis = false;
     BlockNumber cur = lo_blk;
     while (cur <= hi_blk) {
-        uint8 st = visibilitymap_get_status(vis->table, cur, &vis->vm);
-        if (!(st & VISIBILITYMAP_ALL_VISIBLE) || !BufferIsValid(vis->vm))
+        Buffer *pin = lp_pg_vm_pin(&vis->vm,cur);
+        uint8 st = visibilitymap_get_status(vis->table, cur, pin);
+        if (!(st & VISIBILITYMAP_ALL_VISIBLE) || !BufferIsValid(*pin))
             return false;
         BlockNumber page_idx = cur / LP_VM_BLOCKS_PER_PAGE;
         BlockNumber page_end = (page_idx + 1) * LP_VM_BLOCKS_PER_PAGE - 1;
         if (page_end < cur) page_end = InvalidBlockNumber - 1;
         BlockNumber seg_hi = hi_blk < page_end ? hi_blk : page_end;
-        if (!visibilitymap_pin_ok(seg_hi, vis->vm))
+        if (!visibilitymap_pin_ok(seg_hi, *pin))
             return false;
-        const uint8 *map = (const uint8 *)PageGetContents(BufferGetPage(vis->vm));
+        const uint8 *map = (const uint8 *)PageGetContents(BufferGetPage(*pin));
         uint32 rel_lo = cur % LP_VM_BLOCKS_PER_PAGE;
         uint32 rel_hi = seg_hi % LP_VM_BLOCKS_PER_PAGE;
         uint32 b_lo = rel_lo >> 2;
@@ -382,7 +379,7 @@ bool lp_pg_gin_has_mask(Relation table, Relation index, AttrNumber column, int b
 {
     GinState gin;
     initGinState(&gin, index);
-    PostingVis vis = {.table=table, .snap=GetActiveSnapshot(), .vm=InvalidBuffer, .vm_blk=InvalidBlockNumber};
+    PostingVis vis = {.table=table, .snap=GetActiveSnapshot(), .vm_blk=InvalidBlockNumber};
     PendingMask mask = {.column=(OffsetNumber)column, .any_bit=true};
     while (!pending_members(&gin, 0, NULL, NULL, &mask, NULL)) {
         CHECK_FOR_INTERRUPTS();
@@ -1217,7 +1214,7 @@ int64 lp_pg_count_members_uncached(Oid phys_oid, const lp_id *ids,
                 ScanKeyEntryInitialize(&key,0,col,7,array_type,index->rd_indcollation[col-1],operation,(Datum)0);
             }
             int64 *here=palloc0_array(int64,nu ? nu : 1);
-            PostingVis vis={.table=table,.snap=snap,.vm=InvalidBuffer,.vm_blk=InvalidBlockNumber};
+            PostingVis vis={.table=table,.snap=snap,.vm=lp_pg_vm_pins(table,direct && nkeys>1),.vm_blk=InvalidBlockNumber};
             if (direct) count_member_set(&gin,col,&vis,wanted,sorted,entries,partition);
             for (int i=0;i<nu;i++) {
                 CHECK_FOR_INTERRUPTS();
@@ -1304,7 +1301,7 @@ void lp_pg_pre_retire_obs_hubs(Oid phys_oid, lp_idmap *wanted, int64 cap, bool b
         initGinState(&gin,index);
         Pending *entries=palloc0_array(Pending,nkeys);
         if (pending_members(&gin,col,wanted,entries,NULL,NULL)) {
-            PostingVis vis={.table=table,.snap=snap,.vm=InvalidBuffer,.vm_blk=InvalidBlockNumber};
+            PostingVis vis={.table=table,.snap=snap,.vm=lp_pg_vm_pins(table,nkeys>1),.vm_blk=InvalidBlockNumber};
             for (size_t i=0;i<nkeys;i++) {
                 HolderKey *hk=lp_idmap_at(wanted,i);
                 CHECK_FOR_INTERRUPTS();
