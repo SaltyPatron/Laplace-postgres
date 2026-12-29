@@ -122,6 +122,7 @@ add_library(laplace_pg MODULE
   src/aligned_readings.c
   src/chess_read.c
   src/chess_player.c
+  src/chess_player_cache.c
   src/chess_roster.c
   src/chess_roster_page.c
   src/chess_roster_query.c

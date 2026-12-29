@@ -10,6 +10,7 @@
 #include "geo.h"
 #include "catalog/pg_type.h"
 #include "lib/stringinfo.h"
+#include "storage/dsm.h"
 #include "utils/builtins.h"
 #include "utils/timestamp.h"
 #include <limits.h>
@@ -122,6 +123,7 @@ typedef struct {
     lp_id event_id;
     lp_id eco_id;
     uint32_t date_rank;
+    uint32_t date_off;
     const char *date_str;
     int16 tier;
     uint8_t has_date;
@@ -167,6 +169,7 @@ typedef struct {
     bool has_parts;
     char *str;
     uint32_t rank;
+    uint32_t blob_off;
 } ChessDateInfo;
 
 static inline bool decode_seat_ids(const lp_id *ids, size_t n, const lp_id *id_dash, ChessSeat *out)
@@ -284,5 +287,61 @@ typedef struct {
     size_t idx;
     const char *str;
 } DateSortItem;
+
+/* ---------------------------------------------------------------- DSM career cache */
+
+#define CG_FLAG_HAS_LINE  (1u << 0)
+#define CG_FLAG_REPLAYS   (1u << 1)
+#define CG_FLAG_HAS_WHITE (1u << 2)
+#define CG_FLAG_HAS_BLACK (1u << 3)
+#define CG_FLAG_HAS_EVENT (1u << 4)
+#define CG_FLAG_HAS_ECO   (1u << 5)
+#define CG_FLAG_HAS_DATE  (1u << 6)
+
+typedef struct {
+    lp_id rec;
+    lp_id line;
+    lp_id white_name;
+    lp_id black_name;
+    lp_id event_id;
+    lp_id eco_id;
+    uint32_t res_cp;
+    uint32_t date_off;
+    uint8_t flags;
+    uint8_t side;
+    uint8_t pad[6];
+} CachedChessGame;
+
+typedef struct {
+    lp_id generation;
+    lp_id query_hash;
+    Oid database;
+    Oid role;
+    Oid paths;
+} PlayerCacheKey;
+
+typedef struct {
+    ChessRecord overall;
+    ChessRecord by_side[2];
+    size_t n_elos;
+    size_t n_rivals;
+    size_t n_aliases;
+    size_t n_games;
+    size_t dates_bytes;
+} PlayerCacheBlob;
+
+bool chess_player_cache_key(const lp_id *unique_names, size_t n_names,
+                            bool has_fide, const lp_id *fide_node,
+                            PlayerCacheKey *out);
+dsm_segment *chess_player_cache_attach(const PlayerCacheKey *key,
+                                       const PlayerCacheBlob **blob_out);
+void chess_player_cache_publish(const PlayerCacheKey *key,
+                                const ChessRecord *overall,
+                                const ChessRecord by_side[2],
+                                const ChessElo *elos, size_t n_elos,
+                                const ChessRival *rivals, size_t n_rivals,
+                                const ChessAliasCount *aliases, size_t n_aliases,
+                                const CachedChessGame *games, size_t n_games,
+                                const char *dates, size_t dates_bytes);
 
 #endif

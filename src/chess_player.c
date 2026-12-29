@@ -1,5 +1,167 @@
 #include "chess_read_internal.h"
 
+/* Single shared JSON emitter used for both DSM cache hits and cold builds,
+ * ensuring bit-identical JSON across cached and uncached pages while realizing
+ * display labels live for the caller's authorized snapshot. */
+static text *emit_chess_player_json(const ChessRecord *overall,
+                                    const ChessRecord by_side[2],
+                                    const ChessElo *elos, size_t n_elos,
+                                    const ChessRival *rivals, size_t n_rivals,
+                                    const ChessAliasCount *aliases, size_t n_aliases,
+                                    const CachedChessGame *games, size_t n_games,
+                                    const char *dates, size_t dates_bytes,
+                                    int32 lim, int32 off, int32 opp_lim,
+                                    MemoryContext work_ctx, MemoryContext caller_ctx,
+                                    lp_idmap *emit_lbl_req, lp_idmap *emit_labels)
+{
+    size_t n_opp = n_rivals < (size_t)opp_lim ? n_rivals : (size_t)opp_lim;
+    for (size_t i = 0; i < n_opp; i++)
+        lp_idmap_put(emit_lbl_req, &rivals[i].name, NULL);
+
+    size_t from = (size_t)off < n_games ? (size_t)off : n_games;
+    size_t to = from + (size_t)lim < n_games ? from + (size_t)lim : n_games;
+    for (size_t i = from; i < to; i++) {
+        const CachedChessGame *g = &games[i];
+        if (g->flags & CG_FLAG_HAS_WHITE) lp_idmap_put(emit_lbl_req, &g->white_name, NULL);
+        if (g->flags & CG_FLAG_HAS_BLACK) lp_idmap_put(emit_lbl_req, &g->black_name, NULL);
+        if (g->flags & CG_FLAG_HAS_EVENT) lp_idmap_put(emit_lbl_req, &g->event_id, NULL);
+        if (g->flags & CG_FLAG_HAS_ECO)   lp_idmap_put(emit_lbl_req, &g->eco_id, NULL);
+    }
+    if (lp_idmap_count(emit_lbl_req) > 0) {
+        lp_pg_realize_text_map(lp_idmap_keys(emit_lbl_req), lp_idmap_count(emit_lbl_req),
+                               512, work_ctx, emit_labels);
+    }
+
+    StringInfoData out;
+    initStringInfo(&out);
+    appendStringInfoString(&out, "{\"games_complete\":true");
+    json_append_record(&out, "overall", overall);
+    json_append_record(&out, "as_white", &by_side[0]);
+    json_append_record(&out, "as_black", &by_side[1]);
+
+    if (n_elos > 0)
+        appendStringInfo(&out, ",\"peak_rating\":%d", elos[0].rating);
+    else
+        appendStringInfoString(&out, ",\"peak_rating\":null");
+
+    appendStringInfoString(&out, ",\"ratings\":[");
+    for (size_t i = 0; i < n_elos; i++) {
+        appendStringInfo(&out, "%s{\"rating\":%d,\"games\":" INT64_FORMAT "}",
+                         i ? "," : "", elos[i].rating, elos[i].games);
+    }
+
+    appendStringInfo(&out, "],\"opponents_total\":%zu,\"opponents\":[", n_rivals);
+    for (size_t i = 0; i < n_opp; i++) {
+        const PgLabelEntry *le = (const PgLabelEntry *)lp_idmap_lookup(emit_labels, &rivals[i].name);
+        const ChessRecord *rr = &rivals[i].r;
+        int64 scored = rr->wins + rr->draws + rr->losses;
+        appendStringInfoString(&out, i ? ",{\"name\":" : "{\"name\":");
+        if (le && le->text) json_append_cstr_len(&out, le->text, le->len);
+        else appendStringInfoString(&out, "\"\"");
+        appendStringInfo(&out, ",\"games\":" INT64_FORMAT ",\"wins\":" INT64_FORMAT
+                               ",\"draws\":" INT64_FORMAT ",\"losses\":" INT64_FORMAT
+                               ",\"unscored\":" INT64_FORMAT ",\"score\":",
+                         rr->games, rr->wins, rr->draws, rr->losses, rr->unscored);
+        if (scored > 0)
+            appendStringInfo(&out, "%.6g}", ((double)rr->wins + (double)rr->draws / 2.0) / (double)scored);
+        else
+            appendStringInfoString(&out, "null}");
+    }
+
+    appendStringInfoString(&out, "],\"alias_counts\":[");
+    for (size_t i = 0; i < n_aliases; i++) {
+        appendStringInfoString(&out, i ? ",{\"id\":" : "{\"id\":");
+        json_append_id_hex(&out, &aliases[i].id);
+        appendStringInfo(&out, ",\"games\":" INT64_FORMAT "}", aliases[i].games);
+    }
+
+    appendStringInfo(&out, "],\"total\":%zu,\"offset\":%d,\"games\":[", n_games, off);
+    for (size_t i = from; i < to; i++) {
+        if (((i - from) & 4095u) == 0) CHECK_FOR_INTERRUPTS();
+        const CachedChessGame *g = &games[i];
+
+        appendStringInfoString(&out, i > from ? ",{\"id\":" : "{\"id\":");
+        json_append_id_hex(&out, &g->rec);
+        appendStringInfoString(&out, ",\"line\":");
+        if (g->flags & CG_FLAG_HAS_LINE) json_append_id_hex(&out, &g->line);
+        else appendStringInfoString(&out, "null");
+        appendStringInfo(&out, ",\"replays\":%s", (g->flags & CG_FLAG_REPLAYS) ? "true" : "false");
+
+        appendStringInfoString(&out, ",\"white\":");
+        if (g->flags & CG_FLAG_HAS_WHITE) {
+            const PgLabelEntry *le = (const PgLabelEntry *)lp_idmap_lookup(emit_labels, &g->white_name);
+            if (le && le->text) json_append_cstr_len(&out, le->text, le->len);
+            else appendStringInfoString(&out, "null");
+        } else {
+            appendStringInfoString(&out, "null");
+        }
+
+        appendStringInfoString(&out, ",\"black\":");
+        if (g->flags & CG_FLAG_HAS_BLACK) {
+            const PgLabelEntry *le = (const PgLabelEntry *)lp_idmap_lookup(emit_labels, &g->black_name);
+            if (le && le->text) json_append_cstr_len(&out, le->text, le->len);
+            else appendStringInfoString(&out, "null");
+        } else {
+            appendStringInfoString(&out, "null");
+        }
+
+        appendStringInfoString(&out, ",\"result\":");
+        json_append_cstr(&out, chess_result_str(g->res_cp));
+
+        appendStringInfoString(&out, ",\"date\":");
+        const char *dstr = ((g->flags & CG_FLAG_HAS_DATE) && g->date_off > 0 && g->date_off < dates_bytes)
+            ? (dates + g->date_off)
+            : NULL;
+        json_append_cstr(&out, dstr);
+
+        appendStringInfoString(&out, ",\"event\":");
+        if (g->flags & CG_FLAG_HAS_EVENT) {
+            const PgLabelEntry *le = (const PgLabelEntry *)lp_idmap_lookup(emit_labels, &g->event_id);
+            if (le && le->text) json_append_cstr_len(&out, le->text, le->len);
+            else appendStringInfoString(&out, "null");
+        } else {
+            appendStringInfoString(&out, "null");
+        }
+
+        appendStringInfoString(&out, ",\"eco\":");
+        if (g->flags & CG_FLAG_HAS_ECO) {
+            const PgLabelEntry *le = (const PgLabelEntry *)lp_idmap_lookup(emit_labels, &g->eco_id);
+            if (le && le->text) json_append_cstr_len(&out, le->text, le->len);
+            else appendStringInfoString(&out, "null");
+        } else {
+            appendStringInfoString(&out, "null");
+        }
+
+        bool as_w = (g->side != 1u);
+        bool both_s = (g->side == 2u);
+        bool has_opp = (g->side == 1u) ? ((g->flags & CG_FLAG_HAS_WHITE) != 0) : ((g->flags & CG_FLAG_HAS_BLACK) != 0);
+        const lp_id *opp_name = (g->side == 1u) ? &g->white_name : &g->black_name;
+        appendStringInfo(&out, ",\"as_white\":%s,\"both_sides\":%s,\"opponent\":",
+                         as_w ? "true" : "false", both_s ? "true" : "false");
+        if (has_opp) {
+            const PgLabelEntry *le = (const PgLabelEntry *)lp_idmap_lookup(emit_labels, opp_name);
+            if (le && le->text) json_append_cstr_len(&out, le->text, le->len);
+            else appendStringInfoString(&out, "null");
+        } else {
+            appendStringInfoString(&out, "null");
+        }
+
+        int outcome = -1;
+        if (g->res_cp == '=') outcome = 1;
+        else if (!both_s && g->res_cp == '1') outcome = as_w ? 2 : 0;
+        else if (!both_s && g->res_cp == '0') outcome = as_w ? 0 : 2;
+        if (outcome >= 0) appendStringInfo(&out, ",\"outcome\":%d}", outcome);
+        else appendStringInfoString(&out, ",\"outcome\":null}");
+    }
+    appendStringInfoString(&out, "]}");
+
+    MemoryContext old = MemoryContextSwitchTo(caller_ctx);
+    text *result_text = cstring_to_text_with_len(out.data, out.len);
+    MemoryContextSwitchTo(old);
+    pfree(out.data);
+    return result_text;
+}
+
 /* ---------------------------------------------------------------- SQL entry point */
 
 PG_FUNCTION_INFO_V1(laplace_chess_player);
@@ -74,6 +236,8 @@ Datum laplace_chess_player(PG_FUNCTION_ARGS)
     lp_vec(ChessElo) elos = { 0 };
     lp_vec(ChessAliasCount) aliases = { 0 };
 
+    dsm_segment *cached_seg = NULL;
+    CachedChessGame *flat_games = NULL;
     text *result_text = NULL;
     const lp_mask tuple_bits = UINT64_C(1) << LP_KIND_TUPLE;
 
@@ -86,6 +250,35 @@ Datum laplace_chess_player(PG_FUNCTION_ARGS)
         }
         if (has_fide_node)
             lp_idmap_put(probe_keys, &fide_node, NULL);
+
+        PlayerCacheKey cache_key;
+        bool cache_eligible = chess_player_cache_key(
+            lp_idmap_keys(name_key_set), lp_idmap_count(name_key_set),
+            has_fide_node, has_fide_node ? &fide_node : NULL, &cache_key);
+
+        if (cache_eligible) {
+            const PlayerCacheBlob *blob = NULL;
+            cached_seg = chess_player_cache_attach(&cache_key, &blob);
+            if (cached_seg && blob) {
+                const char *base = (const char *)blob;
+                Size off_elos    = sizeof(PlayerCacheBlob);
+                Size off_rivals  = off_elos + blob->n_elos * sizeof(ChessElo);
+                Size off_aliases = off_rivals + blob->n_rivals * sizeof(ChessRival);
+                Size off_games   = off_aliases + blob->n_aliases * sizeof(ChessAliasCount);
+                Size off_dates   = off_games + blob->n_games * sizeof(CachedChessGame);
+
+                result_text = emit_chess_player_json(
+                    &blob->overall, blob->by_side,
+                    (const ChessElo *)(base + off_elos), blob->n_elos,
+                    (const ChessRival *)(base + off_rivals), blob->n_rivals,
+                    (const ChessAliasCount *)(base + off_aliases), blob->n_aliases,
+                    (const CachedChessGame *)(base + off_games), blob->n_games,
+                    base + off_dates, blob->dates_bytes,
+                    lim, off, opp_lim, work_ctx, caller_ctx,
+                    emit_lbl_req, emit_labels);
+                goto emit_done;
+            }
+        }
 
         TimestampTz t0 = GetCurrentTimestamp();
         /* ---- Wave 1: Seats ([name, elo] or [fide, name, elo], tiers 2..4) ---- */
@@ -402,159 +595,87 @@ Datum laplace_chess_player(PG_FUNCTION_ARGS)
         if (aliases.n > 1)
             lp_sort(aliases.v, aliases.n, sizeof(ChessAliasCount), cmp_chess_alias);
 
-        /* ---- Realize labels ONLY for emitted top opponents and current page games ---- */
-        size_t n_opp = rivals.n < (size_t)opp_lim ? rivals.n : (size_t)opp_lim;
-        for (size_t i = 0; i < n_opp; i++)
-            lp_idmap_put(emit_lbl_req, &rivals.v[i].name, NULL);
-
-        size_t from = (size_t)off < games.n ? (size_t)off : games.n;
-        size_t to = from + (size_t)lim < games.n ? from + (size_t)lim : games.n;
-        for (size_t i = from; i < to; i++) {
-            const ChessGame *g = &games.v[i];
-            const ChessMeta *mi = (const ChessMeta *)lp_idmap_at(meta_map, (size_t)g->meta_idx);
-            const ChessPair *pi = (const ChessPair *)lp_idmap_at(pair_map, (size_t)mi->pair_idx);
-            const ChessSeat *s0 = (const ChessSeat *)lp_idmap_lookup(all_seats, &pi->seat[0]);
-            const ChessSeat *s1 = (const ChessSeat *)lp_idmap_lookup(all_seats, &pi->seat[1]);
-            if (s0 && s0->has_name) lp_idmap_put(emit_lbl_req, &s0->name, NULL);
-            if (s1 && s1->has_name) lp_idmap_put(emit_lbl_req, &s1->name, NULL);
-            if (mi->has_event) lp_idmap_put(emit_lbl_req, &mi->event_id, NULL);
-            if (mi->has_eco)   lp_idmap_put(emit_lbl_req, &mi->eco_id, NULL);
-        }
-        if (lp_idmap_count(emit_lbl_req) > 0) {
-            lp_pg_realize_text_map(lp_idmap_keys(emit_lbl_req), lp_idmap_count(emit_lbl_req),
-                                   512, work_ctx, emit_labels);
-        }
-
-        /* ---- Emit JSON text ---- */
-        StringInfoData out;
-        initStringInfo(&out);
-        appendStringInfoString(&out, "{\"games_complete\":true");
-        json_append_record(&out, "overall", &overall);
-        json_append_record(&out, "as_white", &by_side[0]);
-        json_append_record(&out, "as_black", &by_side[1]);
-
-        if (elos.n > 0)
-            appendStringInfo(&out, ",\"peak_rating\":%d", elos.v[0].rating);
-        else
-            appendStringInfoString(&out, ",\"peak_rating\":null");
-
-        appendStringInfoString(&out, ",\"ratings\":[");
-        for (size_t i = 0; i < elos.n; i++) {
-            appendStringInfo(&out, "%s{\"rating\":%d,\"games\":" INT64_FORMAT "}",
-                             i ? "," : "", elos.v[i].rating, elos.v[i].games);
-        }
-
-        appendStringInfo(&out, "],\"opponents_total\":%zu,\"opponents\":[", rivals.n);
-        for (size_t i = 0; i < n_opp; i++) {
-            const PgLabelEntry *le = (const PgLabelEntry *)lp_idmap_lookup(emit_labels, &rivals.v[i].name);
-            const ChessRecord *rr = &rivals.v[i].r;
-            int64 scored = rr->wins + rr->draws + rr->losses;
-            appendStringInfoString(&out, i ? ",{\"name\":" : "{\"name\":");
-            if (le && le->text) json_append_cstr_len(&out, le->text, le->len);
-            else appendStringInfoString(&out, "\"\"");
-            appendStringInfo(&out, ",\"games\":" INT64_FORMAT ",\"wins\":" INT64_FORMAT
-                                   ",\"draws\":" INT64_FORMAT ",\"losses\":" INT64_FORMAT
-                                   ",\"unscored\":" INT64_FORMAT ",\"score\":",
-                             rr->games, rr->wins, rr->draws, rr->losses, rr->unscored);
-            if (scored > 0)
-                appendStringInfo(&out, "%.6g}", ((double)rr->wins + (double)rr->draws / 2.0) / (double)scored);
-            else
-                appendStringInfoString(&out, "null}");
-        }
-
-        appendStringInfoString(&out, "],\"alias_counts\":[");
-        for (size_t i = 0; i < aliases.n; i++) {
-            appendStringInfoString(&out, i ? ",{\"id\":" : "{\"id\":");
-            json_append_id_hex(&out, &aliases.v[i].id);
-            appendStringInfo(&out, ",\"games\":" INT64_FORMAT "}", aliases.v[i].games);
-        }
-
-        appendStringInfo(&out, "],\"total\":%zu,\"offset\":%d,\"games\":[", games.n, off);
-        for (size_t i = from; i < to; i++) {
-            const ChessGame *g = &games.v[i];
-            const ChessMeta *mi = (const ChessMeta *)lp_idmap_at(meta_map, (size_t)g->meta_idx);
-            const ChessPair *pi = (const ChessPair *)lp_idmap_at(pair_map, (size_t)mi->pair_idx);
-            const ChessSeat *s0 = (const ChessSeat *)lp_idmap_lookup(all_seats, &pi->seat[0]);
-            const ChessSeat *s1 = (const ChessSeat *)lp_idmap_lookup(all_seats, &pi->seat[1]);
-            const ChessSeat *opp = (g->side == 1u) ? s0 : s1;
-
-            appendStringInfoString(&out, i > from ? ",{\"id\":" : "{\"id\":");
-            json_append_id_hex(&out, &g->rec);
-            appendStringInfoString(&out, ",\"line\":");
-            if (g->has_line) json_append_id_hex(&out, &g->line);
-            else appendStringInfoString(&out, "null");
-            appendStringInfo(&out, ",\"replays\":%s", g->replays ? "true" : "false");
-
-            appendStringInfoString(&out, ",\"white\":");
-            if (s0 && s0->has_name) {
-                const PgLabelEntry *le = (const PgLabelEntry *)lp_idmap_lookup(emit_labels, &s0->name);
-                if (le && le->text) json_append_cstr_len(&out, le->text, le->len);
-                else appendStringInfoString(&out, "null");
-            } else {
-                appendStringInfoString(&out, "null");
+        /* ---- Pack unique date strings & flat game records for caching + emission ---- */
+        StringInfoData date_blob;
+        initStringInfo(&date_blob);
+        appendStringInfoChar(&date_blob, '\0'); /* offset 0 = NULL date */
+        for (size_t i = 0; i < ndates; i++) {
+            ChessDateInfo *di = (ChessDateInfo *)lp_idmap_at(date_map, i);
+            if (di->str) {
+                di->blob_off = (uint32_t)date_blob.len;
+                appendStringInfoString(&date_blob, di->str);
+                appendStringInfoChar(&date_blob, '\0');
             }
-
-            appendStringInfoString(&out, ",\"black\":");
-            if (s1 && s1->has_name) {
-                const PgLabelEntry *le = (const PgLabelEntry *)lp_idmap_lookup(emit_labels, &s1->name);
-                if (le && le->text) json_append_cstr_len(&out, le->text, le->len);
-                else appendStringInfoString(&out, "null");
-            } else {
-                appendStringInfoString(&out, "null");
-            }
-
-            appendStringInfoString(&out, ",\"result\":");
-            json_append_cstr(&out, chess_result_str(mi->res_cp));
-
-            appendStringInfoString(&out, ",\"date\":");
-            json_append_cstr(&out, mi->has_date ? mi->date_str : NULL);
-
-            appendStringInfoString(&out, ",\"event\":");
-            if (mi->has_event) {
-                const PgLabelEntry *le = (const PgLabelEntry *)lp_idmap_lookup(emit_labels, &mi->event_id);
-                if (le && le->text) json_append_cstr_len(&out, le->text, le->len);
-                else appendStringInfoString(&out, "null");
-            } else {
-                appendStringInfoString(&out, "null");
-            }
-
-            appendStringInfoString(&out, ",\"eco\":");
-            if (mi->has_eco) {
-                const PgLabelEntry *le = (const PgLabelEntry *)lp_idmap_lookup(emit_labels, &mi->eco_id);
-                if (le && le->text) json_append_cstr_len(&out, le->text, le->len);
-                else appendStringInfoString(&out, "null");
-            } else {
-                appendStringInfoString(&out, "null");
-            }
-
-            bool as_w = (g->side != 1u);
-            bool both_s = (g->side == 2u);
-            appendStringInfo(&out, ",\"as_white\":%s,\"both_sides\":%s,\"opponent\":",
-                             as_w ? "true" : "false", both_s ? "true" : "false");
-            if (opp && opp->has_name) {
-                const PgLabelEntry *le = (const PgLabelEntry *)lp_idmap_lookup(emit_labels, &opp->name);
-                if (le && le->text) json_append_cstr_len(&out, le->text, le->len);
-                else appendStringInfoString(&out, "null");
-            } else {
-                appendStringInfoString(&out, "null");
-            }
-
-            int outcome = -1;
-            if (mi->res_cp == '=') outcome = 1;
-            else if (!both_s && mi->res_cp == '1') outcome = as_w ? 2 : 0;
-            else if (!both_s && mi->res_cp == '0') outcome = as_w ? 0 : 2;
-            if (outcome >= 0) appendStringInfo(&out, ",\"outcome\":%d}", outcome);
-            else appendStringInfoString(&out, ",\"outcome\":null}");
         }
-        appendStringInfoString(&out, "]}");
+        if (ndates > 0) {
+            size_t nmetas = lp_idmap_count(meta_map);
+            for (size_t i = 0; i < nmetas; i++) {
+                ChessMeta *mi = (ChessMeta *)lp_idmap_at(meta_map, i);
+                if (!mi->has_date) continue;
+                const ChessDateInfo *di = (const ChessDateInfo *)lp_idmap_lookup(date_map, &mi->date_id);
+                if (di) mi->date_off = di->blob_off;
+            }
+        }
 
-        MemoryContext old = MemoryContextSwitchTo(caller_ctx);
-        result_text = cstring_to_text_with_len(out.data, out.len);
-        MemoryContextSwitchTo(old);
-        pfree(out.data);
+        if (games.n > 0) {
+            flat_games = (CachedChessGame *)malloc(games.n * sizeof(CachedChessGame));
+            if (!flat_games)
+                ereport(ERROR, (errcode(ERRCODE_OUT_OF_MEMORY), errmsg("out of memory")));
+            for (size_t i = 0; i < games.n; i++) {
+                if ((i & 4095u) == 0) CHECK_FOR_INTERRUPTS();
+                const ChessGame *g = &games.v[i];
+                const ChessMeta *mi = (const ChessMeta *)lp_idmap_at(meta_map, (size_t)g->meta_idx);
+                const ChessPair *pi = (const ChessPair *)lp_idmap_at(pair_map, (size_t)mi->pair_idx);
+                const ChessSeat *s0 = (const ChessSeat *)lp_idmap_lookup(all_seats, &pi->seat[0]);
+                const ChessSeat *s1 = (const ChessSeat *)lp_idmap_lookup(all_seats, &pi->seat[1]);
+
+                CachedChessGame *fg = &flat_games[i];
+                memset(fg, 0, sizeof(*fg));
+                fg->rec = g->rec;
+                fg->line = g->line;
+                fg->res_cp = mi->res_cp;
+                fg->date_off = mi->has_date ? mi->date_off : 0u;
+                fg->side = g->side;
+                uint8_t fl = 0;
+                if (g->has_line) fl |= CG_FLAG_HAS_LINE;
+                if (g->replays)  fl |= CG_FLAG_REPLAYS;
+                if (s0 && s0->has_name) { fg->white_name = s0->name; fl |= CG_FLAG_HAS_WHITE; }
+                if (s1 && s1->has_name) { fg->black_name = s1->name; fl |= CG_FLAG_HAS_BLACK; }
+                if (mi->has_event)      { fg->event_id = mi->event_id; fl |= CG_FLAG_HAS_EVENT; }
+                if (mi->has_eco)        { fg->eco_id = mi->eco_id; fl |= CG_FLAG_HAS_ECO; }
+                if (mi->has_date && mi->date_off > 0) fl |= CG_FLAG_HAS_DATE;
+                fg->flags = fl;
+            }
+        }
+
+        if (cache_eligible) {
+            chess_player_cache_publish(
+                &cache_key, &overall, by_side,
+                elos.v, elos.n,
+                rivals.v, rivals.n,
+                aliases.v, aliases.n,
+                flat_games, games.n,
+                date_blob.data, (size_t)date_blob.len);
+        }
+
+        result_text = emit_chess_player_json(
+            &overall, by_side,
+            elos.v, elos.n,
+            rivals.v, rivals.n,
+            aliases.v, aliases.n,
+            flat_games, games.n,
+            date_blob.data, (size_t)date_blob.len,
+            lim, off, opp_lim, work_ctx, caller_ctx,
+            emit_lbl_req, emit_labels);
+        pfree(date_blob.data);
+
+emit_done:
+        ;
     }
     PG_FINALLY();
     {
+        if (cached_seg) dsm_detach(cached_seg);
+        free(flat_games);
         lp_vec_free(&aliases);
         lp_vec_free(&elos);
         lp_vec_free(&rivals);

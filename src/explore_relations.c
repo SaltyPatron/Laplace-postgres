@@ -132,6 +132,7 @@ typedef struct {
     bool after;
     int64 occs;
     int64 paths;
+    uint64 last_seen;
 } AdjEntry;
 
 static int cmp_adj_entry(const void *a, const void *b)
@@ -145,23 +146,32 @@ static int cmp_adj_entry(const void *a, const void *b)
 
 typedef lp_vec(AdjEntry) AdjEntryVec;
 
+typedef struct { lp_id id; Datum path; } AdjPath;
+
+static int adj_later(bh_node_type a, bh_node_type b, void *arg)
+{
+    const AdjPath *x = (AdjPath *)DatumGetPointer(a), *y = (AdjPath *)DatumGetPointer(b);
+    return memcmp(x->id.b, y->id.b, sizeof x->id.b);
+}
+
 typedef struct {
     lp_id target;
     const lp_tier0_record *t0;
     lp_idmap *before_idx;
     lp_idmap *after_idx;
     AdjEntryVec *entries;
+    uint64 generation;
+    uint64 candidates;
+    uint32 budget;
+    MemoryContext memory;
+    binaryheap *selected;
 } AdjCollect;
 
-static void adj_holder_hit(const PgHolderHit *hit, void *ctx)
+static void adj_measure(AdjCollect *c, Datum path)
 {
-    AdjCollect *c = (AdjCollect *)ctx;
-    if (!hit->path) return;
-    ScopedGeo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(path);
+    c->generation++;
     if (g.p.n < 2) return;
-
-    lp_idmap *seen_b = lp_idmap_new();
-    lp_idmap *seen_a = lp_idmap_new();
 
     for (size_t i = 0; i < g.p.n; i++) {
         lp_id cur = lp_path_id(g.p, i);
@@ -176,14 +186,15 @@ static void adj_holder_hit(const PgHolderHit *hit, void *ctx)
                 size_t slot = lp_idmap_put(c->before_idx, &pid, &fr);
                 if (fr) {
                     *(size_t *)lp_idmap_at(c->before_idx, slot) = c->entries->n;
-                    AdjEntry ae = { pid, false, 0, 0 };
+                    AdjEntry ae = { pid, false, 0, 0, 0 };
                     lp_push(c->entries, ae);
                 }
                 size_t idx = *(size_t *)lp_idmap_at(c->before_idx, slot);
                 c->entries->v[idx].occs++;
-                bool pfr = false;
-                lp_idmap_put(seen_b, &pid, &pfr);
-                if (pfr) c->entries->v[idx].paths++;
+                if (c->entries->v[idx].last_seen != c->generation) {
+                    c->entries->v[idx].last_seen = c->generation;
+                    c->entries->v[idx].paths++;
+                }
             }
             break;
         }
@@ -196,20 +207,44 @@ static void adj_holder_hit(const PgHolderHit *hit, void *ctx)
                 size_t slot = lp_idmap_put(c->after_idx, &nid, &fr);
                 if (fr) {
                     *(size_t *)lp_idmap_at(c->after_idx, slot) = c->entries->n;
-                    AdjEntry ae = { nid, true, 0, 0 };
+                    AdjEntry ae = { nid, true, 0, 0, 0 };
                     lp_push(c->entries, ae);
                 }
                 size_t idx = *(size_t *)lp_idmap_at(c->after_idx, slot);
                 c->entries->v[idx].occs++;
-                bool pfr = false;
-                lp_idmap_put(seen_a, &nid, &pfr);
-                if (pfr) c->entries->v[idx].paths++;
+                if (c->entries->v[idx].last_seen != c->generation) {
+                    c->entries->v[idx].last_seen = c->generation;
+                    c->entries->v[idx].paths++;
+                }
             }
             break;
         }
     }
-    lp_idmap_free(seen_a);
-    lp_idmap_free(seen_b);
+}
+
+/* Deterministic content-ID budget matching laplace_entity_cooccurrence:
+ * copy packed datums only for the smallest LP_COOCC_PATHS holder IDs so
+ * high-frequency hubs never detoast millions of paths or allocate per-row maps. */
+static void adj_holder_hit(const PgHolderHit *hit, void *ctx)
+{
+    AdjCollect *c = (AdjCollect *)ctx;
+    CHECK_FOR_INTERRUPTS();
+    if (!hit->path) return;
+    c->candidates++;
+    if (!c->budget) { adj_measure(c, hit->path); return; }
+    AdjPath *item = NULL;
+    if (c->candidates > c->budget) {
+        item = (AdjPath *)DatumGetPointer(binaryheap_first(c->selected));
+        if (memcmp(hit->entity.b, item->id.b, sizeof item->id.b) >= 0) return;
+        pfree(DatumGetPointer(item->path));
+    }
+    MemoryContext prior = MemoryContextSwitchTo(c->memory);
+    if (!item) item = palloc(sizeof *item);
+    item->id = hit->entity;
+    item->path = datumCopy(hit->path, false, -1);
+    if (c->candidates > c->budget) binaryheap_replace_first(c->selected, PointerGetDatum(item));
+    else binaryheap_add(c->selected, PointerGetDatum(item));
+    MemoryContextSwitchTo(prior);
 }
 
 PG_FUNCTION_INFO_V1(laplace_entity_adjacency);
@@ -237,8 +272,31 @@ Datum laplace_entity_adjacency(PG_FUNCTION_ARGS)
 
     PG_TRY();
     {
-        AdjCollect col = { target, lp_pg_tier0(), b_idx, a_idx, &entries };
-        lp_pg_holders_direct(&target, 1, NULL, 0, false, -1, -1, 3, 0, 0, adj_holder_hit, &col);
+        AdjCollect col = {
+            .target = target,
+            .t0 = lp_pg_tier0(),
+            .before_idx = b_idx,
+            .after_idx = a_idx,
+            .entries = &entries,
+            .budget = LP_COOCC_PATHS,
+            .memory = actx,
+            .selected = binaryheap_allocate(LP_COOCC_PATHS, adj_later, NULL)
+        };
+        lp_pg_holders_bounded_direct(&target, 1, NULL, 0, false, 0, LP_COOCC_MAX_TIER, -1, 3, 0, 0, adj_holder_hit, &col);
+        while (!binaryheap_empty(col.selected)) {
+            CHECK_FOR_INTERRUPTS();
+            AdjPath *item = (AdjPath *)DatumGetPointer(binaryheap_remove_first(col.selected));
+            adj_measure(&col, item->path);
+            pfree(DatumGetPointer(item->path));
+            pfree(item);
+        }
+        binaryheap_free(col.selected);
+        bool truncated = col.generation < col.candidates;
+        ereport(NOTICE,
+                (errmsg("laplace_entity_adjacency: tiers=1..%d paths=" UINT64_FORMAT
+                        " total=" UINT64_FORMAT " budget=%u truncated=%s peers=%zu",
+                        LP_COOCC_MAX_TIER, col.generation, col.candidates, col.budget,
+                        truncated ? "true" : "false", entries.n)));
         if (entries.n > 0) {
             if (entries.n > 1)
                 lp_sort(entries.v, entries.n, sizeof(AdjEntry), cmp_adj_entry);
