@@ -38,9 +38,9 @@ def check_publication(engine, extension, roms, port, env, sql):
         CREATE FUNCTION @extschema@.laplace_physicalities(ids @extschema@.blake3[],
             OUT ordinal bigint, OUT entity @extschema@.blake3, OUT tier smallint,
             OUT path @extschema:postgis@.geometry, OUT mask bigint) RETURNS SETOF record
-            LANGUAGE plpgsql STABLE STRICT AS $ BEGIN
+            LANGUAGE plpgsql STABLE STRICT AS $obsolete$ BEGIN
               RAISE EXCEPTION 'obsolete physicality projection executed';
-            END $;
+            END $obsolete$;
         ALTER INDEX @extschema@.attestation_testimony_by_witness RENAME TO isolated_install_cover;
         CREATE INDEX attestation_testimony_by_witness ON @extschema@.attestation(witness)
             WHERE games > 0;
