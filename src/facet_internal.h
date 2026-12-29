@@ -94,4 +94,19 @@ static inline int cmp_facet_att_pair(const void *a, const void *b)
     return memcmp(x->trunk.b, y->trunk.b, sizeof(lp_id));
 }
 
+typedef struct {
+    int64 ord;
+    lp_id claim, subj, rel, obj;
+    uint32 nparts;
+    lp_mask mask;
+    double rating, deviation, confidence, priority;
+    int64 matches;
+} ParsedClaimRow;
+typedef lp_vec(ParsedClaimRow) ParsedClaimVec;
+
+/* NULL relations means unrestricted. Callers handle explicit empty sets. */
+void lp_pg_facet_select(const lp_id *ids, int n_ids, int16 direction, int32 lim,
+                        bool filter_meta, const lp_id *rel, int nrel,
+                        const lp_id *excl, int nexcl, const lp_id *member, ParsedClaimVec *kept);
+
 #endif

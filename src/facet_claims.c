@@ -4,15 +4,6 @@
 /* ---------------------------------------------------------------- 5. laplace_entity_claims & laplace_claim_testimony_labeled */
 
 typedef struct {
-    int64 ord;
-    lp_id claim, subj, rel, obj;
-    uint32 nparts;
-    lp_mask mask;
-    double rating, deviation, confidence, priority;
-    int64 matches;
-} ParsedClaimRow;
-
-typedef struct {
     lp_id id_member;
     PgRoutes *routes;
     const lp_highway *hw;
@@ -75,36 +66,10 @@ static int cmp_parsed_claim_desc(const void *a, const void *b)
     return memcmp(x->claim.b, y->claim.b, sizeof(lp_id));
 }
 
-PG_FUNCTION_INFO_V1(laplace_entity_claims);
-Datum laplace_entity_claims(PG_FUNCTION_ARGS)
+void lp_pg_facet_select(const lp_id *ids, int n_ids, int16 direction, int32 lim,
+                        bool filter_meta, const lp_id *rel, int nrel,
+                        const lp_id *excl, int nexcl, const lp_id *member, ParsedClaimVec *kept)
 {
-    TupleDesc td;
-    Tuplestorestate *ts = set_begin(fcinfo, "laplace_entity_claims", &td);
-    if (PG_ARGISNULL(0)) PG_RETURN_NULL();
-
-    int n_ids = 0;
-    lp_id *ids = facet_parse_bytea_ids(PG_GETARG_ARRAYTYPE_P(0), &n_ids, "laplace_entity_claims");
-    if (n_ids <= 0) {
-        pfree(ids);
-        PG_RETURN_NULL();
-    }
-    int16 direction = (PG_NARGS() > 1 && !PG_ARGISNULL(1)) ? PG_GETARG_INT16(1) : 0; /* 0=any, 1=out, 2=in */
-    int32 lim = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 64;
-    bool filter_meta = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_BOOL(3) : false;
-    bool with_sources = (PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? PG_GETARG_BOOL(4) : false;
-    int32 max_text = (PG_NARGS() > 5 && !PG_ARGISNULL(5)) ? PG_GETARG_INT32(5) : 160;
-    bool unbounded = (lim < 0);
-    if (lim == 0) { pfree(ids); PG_RETURN_NULL(); }
-
-    int nrel = 0, nexcl = 0;
-    lp_id *rel = NULL, *excl = NULL;
-    if (PG_NARGS() > 6 && !PG_ARGISNULL(6)) {
-        rel = lp_pg_parse_bytea_ids(PG_GETARG_ARRAYTYPE_P(6), &nrel, "claim relations", true, false);
-        if (!nrel) { if (rel) pfree(rel); pfree(ids); PG_RETURN_NULL(); }
-    }
-    if (PG_NARGS() > 7 && !PG_ARGISNULL(7))
-        excl = lp_pg_parse_bytea_ids(PG_GETARG_ARRAYTYPE_P(7), &nexcl, "excluded objects", true, false);
-    MemoryContext cctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_entity_claims", ALLOCSET_DEFAULT_SIZES);
     PgRoutes *routes = filter_meta ? lp_pg_routes_optional() : NULL;
     ParsedClaimCollect col = {
         .id_member = { { 0 } },
@@ -113,10 +78,7 @@ Datum laplace_entity_claims(PG_FUNCTION_ARGS)
         .filter_meta = filter_meta,
         .rows = { 0 }
     };
-    lp_text_id(lp_pg_text_context(), "member", 6, &col.id_member);
-    lp_idmap *lmap = lp_idmap_sized(sizeof(PgLabelEntry));
-    lp_idmap *wmap = lp_idmap_sized(sizeof(PgWitnessNameEntry));
-
+    if (member) col.id_member = *member;
     PG_TRY();
     {
         if (nrel) {
@@ -156,25 +118,73 @@ Datum laplace_entity_claims(PG_FUNCTION_ARGS)
             }
 
             /* Role/bank filter & per-ordinal limit BEFORE label realization. */
-            lp_vec(ParsedClaimRow) kept = { 0 };
             int32 *per_ord = (int32 *)palloc0(sizeof(int32) * (Size)(n_ids + 1));
             for (size_t i = 0; i < col.rows.n; i++) {
                 const ParsedClaimRow *r = &col.rows.v[i];
                 if (r->ord < 1 || r->ord > n_ids) continue;
-                if (!unbounded && per_ord[r->ord] >= lim) continue;
+                if (lim >= 0 && per_ord[r->ord] >= lim) continue;
                 if (filter_meta) {
                     if (r->nparts >= 3 && lp_pg_internal_head(routes, &r->rel)) continue;
                     if (lp_idmap_find(packaging, &r->subj) >= 0 || lp_idmap_find(packaging, &r->obj) >= 0) continue;
                     if (r->nparts == 2 && lp_idmap_find(feat_tuples, &r->obj) >= 0) continue;
                 }
                 per_ord[r->ord]++;
-                lp_push(&kept, *r);
+                lp_push(kept, *r);
             }
             pfree(per_ord);
             if (packaging) lp_idmap_free(packaging);
             if (feat_tuples) lp_idmap_free(feat_tuples);
+        }
+    }
+    PG_FINALLY();
+    {
+        if (col.relations) lp_idmap_free(col.relations);
+        if (col.excluded_objects) lp_idmap_free(col.excluded_objects);
+        if (routes) lp_pg_routes_free(routes);
+        lp_vec_free(&col.rows);
+    }
+    PG_END_TRY();
+}
 
-            if (kept.n > 0) {
+PG_FUNCTION_INFO_V1(laplace_entity_claims);
+Datum laplace_entity_claims(PG_FUNCTION_ARGS)
+{
+    TupleDesc td;
+    Tuplestorestate *ts = set_begin(fcinfo, "laplace_entity_claims", &td);
+    if (PG_ARGISNULL(0)) PG_RETURN_NULL();
+
+    int n_ids = 0;
+    lp_id *ids = facet_parse_bytea_ids(PG_GETARG_ARRAYTYPE_P(0), &n_ids, "laplace_entity_claims");
+    if (n_ids <= 0) {
+        pfree(ids);
+        PG_RETURN_NULL();
+    }
+    int16 direction = (PG_NARGS() > 1 && !PG_ARGISNULL(1)) ? PG_GETARG_INT16(1) : 0; /* 0=any, 1=out, 2=in */
+    int32 lim = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 64;
+    bool filter_meta = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_BOOL(3) : false;
+    bool with_sources = (PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? PG_GETARG_BOOL(4) : false;
+    int32 max_text = (PG_NARGS() > 5 && !PG_ARGISNULL(5)) ? PG_GETARG_INT32(5) : 160;
+    if (lim == 0) { pfree(ids); PG_RETURN_NULL(); }
+
+    int nrel = 0, nexcl = 0;
+    lp_id *rel = NULL, *excl = NULL;
+    if (PG_NARGS() > 6 && !PG_ARGISNULL(6)) {
+        rel = lp_pg_parse_bytea_ids(PG_GETARG_ARRAYTYPE_P(6), &nrel, "claim relations", true, false);
+        if (!nrel) { if (rel) pfree(rel); pfree(ids); PG_RETURN_NULL(); }
+    }
+    if (PG_NARGS() > 7 && !PG_ARGISNULL(7))
+        excl = lp_pg_parse_bytea_ids(PG_GETARG_ARRAYTYPE_P(7), &nexcl, "excluded objects", true, false);
+    MemoryContext cctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_entity_claims", ALLOCSET_DEFAULT_SIZES);
+    lp_id member;
+    lp_text_id(lp_pg_text_context(), "member", 6, &member);
+    ParsedClaimVec kept = { 0 };
+    lp_idmap *lmap = lp_idmap_sized(sizeof(PgLabelEntry));
+    lp_idmap *wmap = lp_idmap_sized(sizeof(PgWitnessNameEntry));
+    PG_TRY();
+    {
+        lp_pg_facet_select(ids, n_ids, direction, lim, filter_meta, rel, nrel, excl, nexcl, &member, &kept);
+        if (kept.n) {
+            {
                 lp_idmap *req = lp_idmap_new();
                 for (size_t i = 0; i < kept.n; i++) {
                     lp_idmap_put(req, &kept.v[i].subj, NULL);
@@ -284,19 +294,15 @@ Datum laplace_entity_claims(PG_FUNCTION_ARGS)
             }
             lp_idmap_free(wit_cnt_map);
             lp_idmap_free(src_csv_map);
-            lp_vec_free(&kept);
         }
     }
     PG_FINALLY();
     {
-        if (col.relations) lp_idmap_free(col.relations);
-        if (col.excluded_objects) lp_idmap_free(col.excluded_objects);
         if (rel) pfree(rel);
         if (excl) pfree(excl);
-        if (routes) lp_pg_routes_free(routes);
         lp_idmap_free(wmap);
         lp_idmap_free(lmap);
-        lp_vec_free(&col.rows);
+        lp_vec_free(&kept);
         MemoryContextDelete(cctx);
         pfree(ids);
     }

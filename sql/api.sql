@@ -1133,6 +1133,15 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_record(
     LANGUAGE c STABLE PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_entity_record';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_claim_subjects(
+    members @extschema@.blake3[], relations @extschema@.blake3[], excluded_objects @extschema@.blake3[],
+    lim integer, off integer,
+    OUT subject_id @extschema@.blake3, OUT tier smallint, OUT claim_id @extschema@.blake3,
+    OUT relation_id @extschema@.blake3, OUT object_id @extschema@.blake3,
+    OUT confidence double precision, OUT matches bigint)
+    RETURNS SETOF record LANGUAGE c STABLE ROWS 50 PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_claim_subjects';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_claims(
     ids bytea[],
     direction smallint DEFAULT 0,
