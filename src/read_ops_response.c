@@ -157,11 +157,10 @@ typedef struct {
     lp_vec(lp_id) bindings;
 } RfRoundSeed;
 
-PG_FUNCTION_INFO_V1(laplace_response_field);
-Datum laplace_response_field(PG_FUNCTION_ARGS)
+static Datum response_field(FunctionCallInfo fcinfo, bool shared)
 {
     TupleDesc td;
-    Tuplestorestate *ts = set_begin(fcinfo, "laplace_response_field", &td);
+    Tuplestorestate *ts = set_begin(fcinfo, shared ? "laplace_shared_targets" : "laplace_response_field", &td);
     if (PG_ARGISNULL(0)) PG_RETURN_NULL();
 
     /* Unspecified breadth must not discard a binding before the next
@@ -170,10 +169,10 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
     bool bounded = PG_NARGS() > 1 && !PG_ARGISNULL(1);
     int32 requested = bounded ? PG_GETARG_INT32(1) : 0;
     size_t keep = bounded ? (size_t)requested : SIZE_MAX;
-    int32 max_rounds = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 2;
+    int32 max_rounds = shared ? 1 : (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 2;
     int32 nearest = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_INT32(3) : 0;
     const bool handles = td->natts == 18;
-    const int lang_arg = handles ? 4 : 5;
+    const int lang_arg = shared ? 2 : handles ? 4 : 5;
     int32 max_text = (!handles && PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? PG_GETARG_INT32(4) : 160;
     char *pref_lang_str = NULL;
     int pref_lang_len = 0;
@@ -309,8 +308,26 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
         }
         lp_vec_free(&sc1.hits);
 
-        /* ---- Round 1: containment (route 1) ---- */
-        {
+        /* Direct common targets can only come from seeded strands.
+         * Containment has no claim, shape has no source, and later
+         * rounds never expand an already expanded source. */
+        if (shared) {
+            lp_idmap *origins=lp_idmap_sized(sizeof(RfOrigins));
+            for (size_t i=0;i<rows.n;i++){
+                RfRow *r=rows.v+i;
+                bool fresh;
+                RfOrigins *seen=lp_idmap_get(origins,&r->target,&fresh);
+                if(fresh)*seen=(RfOrigins){0};
+                rf_origins_add(seen,r->occ,rfctx);
+            }
+            size_t kept=0;
+            for(size_t i=0;i<rows.n;i++){
+                const RfOrigins *seen=lp_idmap_lookup(origins,&rows.v[i].target);
+                if(seen->n>1)rows.v[kept++]=rows.v[i];
+            }
+            rows.n=kept;
+            lp_idmap_free(origins);
+        } else {
             int16 *occ_tier = palloc(sizeof(int16) * (Size)nocc);
             lp_pg_lookup_entity_tiers(seeds, (size_t)nocc, occ_tier);
             bool *done = palloc0(sizeof(bool) * (Size)nocc);
@@ -756,3 +773,8 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
     PG_END_TRY();
     PG_RETURN_NULL();
 }
+
+PG_FUNCTION_INFO_V1(laplace_response_field);
+Datum laplace_response_field(PG_FUNCTION_ARGS){ return response_field(fcinfo,false); }
+PG_FUNCTION_INFO_V1(laplace_shared_targets);
+Datum laplace_shared_targets(PG_FUNCTION_ARGS){ return response_field(fcinfo,true); }

@@ -362,6 +362,24 @@ BEGIN
   INSERT INTO consensus(claim, rating, deviation, volatility, matches)
     VALUES (cl, 1880.0, 50.0, 0.06, 3) ON CONFLICT DO NOTHING;
 
+  IF EXISTS (
+    WITH full_field AS (
+      SELECT occ,source,target,claim,relation,rating,deviation,matches,witnesses,outbound
+        FROM public.laplace_response_field(ARRAY[w_a,w_b,w_a],8,2,0,NULL::text)
+        WHERE round=1 AND route=0
+    ), eligible AS (
+      SELECT * FROM full_field f WHERE EXISTS
+        (SELECT FROM full_field g WHERE g.target=f.target AND g.occ<>f.occ)
+    ), projected AS (
+      SELECT occ,source,target,claim,relation,rating,deviation,matches,witnesses,outbound
+        FROM public.laplace_shared_targets(ARRAY[w_a,w_b,w_a],8,NULL::text)
+    )
+    (SELECT * FROM eligible EXCEPT ALL SELECT * FROM projected)
+    UNION ALL (SELECT * FROM projected EXCEPT ALL SELECT * FROM eligible)
+  ) OR EXISTS(SELECT FROM public.laplace_shared_targets(ARRAY[w_a],8,NULL::text)) THEN
+    RAISE EXCEPTION 'shared targets differ from the seeded relation field';
+  END IF;
+
   -- 1. laplace_response_field: balanced R2, honest claim ID, witnesses, outbound, targets, max_text
   SELECT count(*) FILTER (WHERE round = 2 AND occ = 1),
          count(*) FILTER (WHERE round = 2 AND occ = 2),

@@ -24,6 +24,18 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_response_field(
     RETURNS SETOF record LANGUAGE c STABLE ROWS 256 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_response_field';
 
+-- Direct strands with a second origin. Qualification and the per-origin
+-- ordering are identical to the first relation round of the full field.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_shared_targets(
+    seeds @extschema@.blake3[], keep integer, preferred_lang text,
+    OUT round integer, OUT occ integer, OUT source @extschema@.blake3, OUT target @extschema@.blake3,
+    OUT route smallint, OUT claim @extschema@.blake3, OUT relation @extschema@.blake3,
+    OUT rating double precision, OUT deviation double precision, OUT volatility double precision,
+    OUT matches bigint, OUT witnesses bigint, OUT tier smallint, OUT distance double precision,
+    OUT outbound boolean, OUT origins integer[], OUT targets integer[], OUT binding_claims @extschema@.blake3[])
+    RETURNS SETOF record LANGUAGE c STABLE ROWS 256 PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_shared_targets';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_code_symbols(
     files @extschema@.blake3[], include_text boolean, declaration @extschema@.blake3,
     OUT file_ord integer, OUT file @extschema@.blake3, OUT decl_ord integer,
