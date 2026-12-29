@@ -134,7 +134,7 @@ bool lp_pg_route_lateral(const PgRoutes *r,const lp_id *id)
 static void typed_head(const lp_id *id,Datum path,Datum mask,void *context)
 {
     PgRoutes *r=context;
-    Geo g=geo_of(path);
+    ScopedGeo g=geo_of(path);
     lp_id parts[4];
     size_t n=lp_path_expand(g.p,parts,lengthof(parts));
     if ((n==2 || (n==3 && lp_tier0_codepoint(r->t0,parts+1)==':')) &&
@@ -198,7 +198,7 @@ static void classify_target_visit(const lp_id *id, Datum path, Datum mask, void 
 {
     TargetClassifyCtx *ctx = (TargetClassifyCtx *)context;
     if (!path) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     if (ctx->packaging && lp_pg_path_is_packaging(g.p)) {
         lp_idmap_put(ctx->packaging, id, NULL);
     }

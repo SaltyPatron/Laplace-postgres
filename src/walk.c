@@ -26,7 +26,7 @@ static void walk_root_visit(const lp_id *id, const lp_id *lineage, double trust,
 }
 static void walk_path(const lp_id *id, Datum geometry, Datum mask, void *context)
 {
-    WitnessWalk *walk = context; Geo path = geo_of(geometry);
+    WitnessWalk *walk = context; ScopedGeo path = geo_of(geometry);
     walk->visit(id, path.p, mask, walk->context);
     for (size_t i = 0; i < path.p.n; i++) {
         lp_id child = lp_path_id(path.p, i);
@@ -69,7 +69,7 @@ static void walk_claim_visit(const PgClaimHit *hit, void *context){
     if (!hit->path) return;
     if (c->check_cap && ++c->seen > c->cap)
         ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED), errmsg("laplace_chains: paths exceed the admitted frontier; no partial path was returned")));
-    Geo g = geo_of(hit->path); lp_id part[4];
+    ScopedGeo g = geo_of(hit->path); lp_id part[4];
     if (lp_path_len(g.p) != 3 || lp_path_expand(g.p, part, 4) != 3) return;
     WalkClaim *wc = lp_vec_add(&c->rows);
     wc->i = hit->i;

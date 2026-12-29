@@ -77,7 +77,7 @@ static void read_edge(const PgClaimHit *hit, void *ctx)
         defer_edges(s, at, page->end, Min(next,s->fan), cost);
         return;
     }
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_claim_parts c;
     if (!lp_claim_decode(g.p, &c) || c.arity != 3)
         ereport(ERROR, (errmsg("invalid pull edge")));

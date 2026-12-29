@@ -595,11 +595,7 @@ Datum laplace_enrich_stage(PG_FUNCTION_ARGS)
         if ((has_proof || paths) && a_carrier != InvalidAttrNumber) {
             Datum cd = slot_getattr(slot, a_carrier, &r.carrier_null);
             if (!r.carrier_null) {
-                bytea *raw = (bytea *)PG_DETOAST_DATUM(cd);
-                Size sz = VARSIZE_ANY(raw);
-                bytea *cp = MemoryContextAlloc(batch_ctx, sz);
-                memcpy(cp, raw, sz);
-                r.carrier = PointerGetDatum(cp);
+                r.carrier = geo_copy_to(batch_ctx, cd);
             }
         }
         rows[used++] = r;

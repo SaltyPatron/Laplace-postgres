@@ -308,7 +308,7 @@ void lp_pg_ro_strand_hit(const PgClaimHit *hit, void *context)
     RfStrandCollect *c = context;
     int idx = (int)hit->i - 1;
     if (idx < 0 || idx >= c->nanchors || !hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_claim_parts claim;
     if (!lp_claim_decode(g.p, &claim)) { geo_free(&g); return; }
     bool outbound = lp_id_eq(&claim.subj, &c->anchors[idx]);
@@ -408,7 +408,7 @@ static void rf_iso_claim_hit(const PgClaimHit *hit, void *context)
     RfIsoCollect *c = context;
     int idx = (int)hit->i - 1;
     if (idx < 0 || idx >= c->nseeds || !hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_id part[8];
     size_t np = lp_path_expand(g.p, part, 8);
     if (np == 2) {
@@ -664,7 +664,7 @@ void lp_pg_ro_target_path_visit(const lp_id *id, Datum path, Datum mask, void *c
     tp->v = NULL;
     tp->nv = 0;
     if (!path) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     size_t n = lp_path_len(g.p);
     if (n == 0) return;
     /* lp_path_expand returns the full length even for a short buffer. */
@@ -686,7 +686,7 @@ static void rf_explicit_lang_hit(const PgClaimHit *hit, void *context)
     RfExplicitLangCollect *c = context;
     int idx = (int)hit->i - 1;
     if (idx < 0 || idx >= c->ntargets || !hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_claim_parts parts;
     bool valid=lp_claim_decode(g.p,&parts) && parts.arity==3 &&
                lp_id_eq(&parts.subj,&c->targets[idx]);
@@ -712,7 +712,7 @@ static void rf_language_slot(const lp_id *id,Datum path,Datum mask,void *context
 {
     RfLanguageSlots *batch=context;
     if (!(lp_pg_phys_mask_w0(mask) & batch->tuple_mask)) return;
-    Geo g=geo_of(path);
+    ScopedGeo g=geo_of(path);
     lp_claim_parts parts;
     if (g.p.n<=3 && lp_claim_decode(g.p,&parts) && (parts.arity==2 || parts.arity==3)) {
         const lp_id *code=parts.arity==2 ? &parts.obj : &parts.rel;

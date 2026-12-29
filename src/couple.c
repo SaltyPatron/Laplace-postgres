@@ -44,7 +44,7 @@ static double *curve_scratch(const Curves *curves){
 }
 static void nominate(Curves *cv, lp_idmap *seen, const lp_id *id, Datum path){
     bool fresh; lp_idmap_put(seen, id, &fresh); if (!fresh) return;
-    Geo g = geo_of(path); size_t n=curve_length(g.p); if (n<2) { geo_free(&g); return; }
+    ScopedGeo g = geo_of(path); size_t n=curve_length(g.p); if (n<2) { geo_free(&g); return; }
     Curve *c = lp_vec_add(cv); c->id = *id; c->v = palloc(sizeof(lp_id) * n); c->nv = (int)lp_path_expand(g.p, c->v, n);
     geo_free(&g);
 }
@@ -140,7 +140,7 @@ static void couple_strand_hit(const PgClaimHit *hit, void *context){
     int idx=(int)hit->i-1;
     if (idx<0 || idx>=c->nocc || !hit->path)
         elog(ERROR,"laplace_couple: missing ranked strand");
-    Geo g=geo_of(hit->path);
+    ScopedGeo g=geo_of(hit->path);
     lp_claim_parts claim;
     if (!lp_claim_decode(g.p,&claim)) elog(ERROR,"laplace_couple: invalid ranked strand");
     lp_id ends[]={claim.subj,claim.obj};
@@ -186,7 +186,7 @@ static void admit_container(ContainCollect *c, const Held *h, int ord){
         bool first=false;
         lp_idmap_put(c->projected,&h->entity,&first);
         if (!first) return;
-        Geo g=geo_of(h->path);
+        ScopedGeo g=geo_of(h->path);
         for (int i=0;i<c->nocc;i++) {
             if (c->layout[i] && lp_path_holds(g.p,c->occ+i,1,true))
                 emit(c->f,&h->entity,i+1,ROUTE_CONTAIN,NULL,NULL,NULL,h->tier,0.0,NULL,0);
@@ -450,7 +450,7 @@ typedef struct { lp_id *v; int nv; } CurveSlot;
 typedef struct { lp_idmap *slots; MemoryContext keep; } CurveRead;
 static void curve_path(const lp_id *id, Datum path, Datum mask, void *context){
     (void)mask; CurveRead *r = context; CurveSlot *s = lp_idmap_lookup(r->slots, id); if (!s || s->v) return;
-    Geo g = geo_of(path); size_t n=curve_length(g.p); if (n<2) { geo_free(&g); return; }
+    ScopedGeo g = geo_of(path); size_t n=curve_length(g.p); if (n<2) { geo_free(&g); return; }
     MemoryContext previous = MemoryContextSwitchTo(r->keep);
     s->v = palloc(sizeof(lp_id) * n); s->nv = (int)lp_path_expand(g.p, s->v, n);
     geo_free(&g);

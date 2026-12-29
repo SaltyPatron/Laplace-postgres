@@ -32,7 +32,7 @@ static HeldNode *held_node(HeldWalk *walk,const lp_id *id,bool *fresh)
  * of the walk with the times the holder says it (its runs, summed over the vertices that name it). */
 static void held_holder(HeldWalk *walk,const lp_id *holder,Datum value)
 {
-    Geo geometry=geo_of(value);size_t count=geometry.p.n;if(!count)return;
+    ScopedGeo geometry=geo_of(value);size_t count=geometry.p.n;if(!count)return;
     lp_vec_reserve(&walk->vertices,count);lp_vertex *v=walk->vertices.v;
     if(lp_path_decode(geometry.p,v,count)!=count)
         ereport(ERROR,(errcode(ERRCODE_DATA_EXCEPTION),errmsg("laplace_held_files: invalid stored path")));
@@ -78,7 +78,7 @@ static bool held_first(TupleTableSlot *slot,void *context)
     if(missing)ereport(ERROR,(errmsg("Native holder ID is null")));
     Datum path=slot_getattr(slot,walk->path,&missing);
     if(missing)ereport(ERROR,(errmsg("Native holder path is null")));
-    Geo geometry=geo_of(path);
+    ScopedGeo geometry=geo_of(path);
     if(++walk->epoch==0){
         for(size_t i=0;i<lp_idmap_count(walk->keys);i++)((HeldKey *)lp_idmap_at(walk->keys,i))->epoch=0;
         walk->epoch=1;
@@ -102,7 +102,7 @@ static bool held_first(TupleTableSlot *slot,void *context)
 typedef struct { lp_idmap *files,*next;const lp_id *trunk; } HeldScope;
 static void held_scope_row(const lp_id *id,Datum value,Datum mask,void *context)
 {
-    (void)mask;HeldScope *scope=context;Geo geometry=geo_of(value);
+    (void)mask;HeldScope *scope=context;ScopedGeo geometry=geo_of(value);
     size_t count=geometry.p.n;if(!count)return;
     lp_vertex *v=palloc(sizeof(lp_vertex)*count);
     if(lp_path_decode(geometry.p,v,count)!=count)
@@ -201,7 +201,7 @@ static uint32 held_excerpt(const HeldWalk *walk,const HeldDown *down,uint32 unit
 typedef struct { lp_idmap *length; } HeldLength;
 static void held_length_row(const lp_id *id,Datum value,Datum mask,void *context)
 {
-    (void)mask;HeldLength *read=context;Geo geometry=geo_of(value);bool fresh;
+    (void)mask;HeldLength *read=context;ScopedGeo geometry=geo_of(value);bool fresh;
     *(int64 *)lp_idmap_get(read->length,id,&fresh)=(int64)lp_path_len(geometry.p);
 }
 /* File metadata is never general search content. Only a retained source
@@ -453,7 +453,7 @@ static void held_closure_seed_path(const lp_id *id, Datum path, Datum mask, void
     HeldClosureWalk *w = context;
     int32 *pidx = lp_idmap_lookup(w->by_id, id);
     if (!pidx) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     if (g.p.n == 0) return;
     lp_vec_reserve(&w->vbuf, g.p.n);
     if (lp_path_decode(g.p, w->vbuf.v, g.p.n) != g.p.n) return;
@@ -480,7 +480,7 @@ static void held_closure_hit(const PgHolderHit *hit, void *context){
     lp_idmap_get(w->level_seen, &hit->entity, &fresh_level);
     if (!fresh_level) return;
 
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     size_t nv = g.p.n;
     if (nv == 0) return;
     lp_vec_reserve(&w->vbuf, nv);

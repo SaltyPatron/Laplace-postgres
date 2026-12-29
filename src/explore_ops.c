@@ -67,7 +67,7 @@ static void mesh_claim_hit(const PgClaimHit *hit, void *ctx)
 {
     MeshClaimCtx *c = (MeshClaimCtx *)ctx;
     if (!hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     if (lp_path_len(g.p) < 2) return;
     MeshLink ml;
     ml.dir = c->dir;
@@ -464,7 +464,7 @@ static void web_claim_visit(const PgClaimHit *hit, void *ctx)
 {
     WebRead *w=ctx;
     const lp_id *source=w->sources.v+hit->i-1;
-    Geo g=geo_of(hit->path);
+    ScopedGeo g=geo_of(hit->path);
     lp_claim_parts claim;
     bool decoded=lp_claim_decode(g.p,&claim);
     geo_free(&g);
@@ -606,7 +606,7 @@ static void induced_claim_hit(const PgClaimHit *hit, void *ctx)
     lp_idmap_put(c->seen_claims, &hit->entity, &fresh);
     if (!fresh) return;
 
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_claim_parts claim;
     if (!lp_claim_decode(g.p, &claim)) return;
     if (lp_idmap_find(c->node_set, &claim.subj) < 0 || lp_idmap_find(c->node_set, &claim.obj) < 0)

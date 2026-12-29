@@ -40,7 +40,7 @@ static inline void facet_coord_visit(int64 ordinal, const lp_id *id, int16 tier,
     ce->tier = tier;
     ce->hilbert = hilbert;
     if (coord) {
-        Geo g = geo_of(coord);
+        ScopedGeo g = geo_of(coord);
         if (g.p.n >= 1) {
             double pts[4] = { 0 };
             memcpy(pts, g.p.v, sizeof(pts));
@@ -71,7 +71,7 @@ static inline void facet_path_visit(const lp_id *id, Datum path, Datum mask, voi
     pe->has_path = true;
     pe->mask = lp_pg_phys_mask_w0(mask);
     if (path) {
-        Geo g = geo_of(path);
+        ScopedGeo g = geo_of(path);
         size_t plen = lp_path_len(g.p);
         pe->has_claim = lp_claim_decode(g.p, &pe->claim);
         if (c->parts_ctx) {

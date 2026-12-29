@@ -25,7 +25,7 @@ static void parsed_claim_hit(const PgClaimHit *hit, void *ctx)
 {
     ParsedClaimCollect *c = (ParsedClaimCollect *)ctx;
     if (!hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_claim_parts claim;
     bool decoded = lp_claim_decode(g.p, &claim);
     /* GIN can nominate a qualifier in a longer tuple. Only the decoded

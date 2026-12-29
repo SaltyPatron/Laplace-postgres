@@ -97,11 +97,7 @@ static bool stage_load_and_validate(Relation stage_e, Relation stage_p, Oid ent_
             lp_mask256_from64(mask, &row.mask);
             memcpy(row.id.b, DatumGetPointer(di), sizeof(lp_id));
             if (!nc) {
-                bytea *raw = (bytea *)PG_DETOAST_DATUM(dc);
-                Size sz = VARSIZE_ANY(raw);
-                bytea *cp = MemoryContextAlloc(ctx, sz);
-                memcpy(cp, raw, sz);
-                row.carrier = PointerGetDatum(cp);
+                row.carrier = geo_copy_to(ctx, dc);
             }
             bool fresh = false;
             size_t at = lp_idmap_put(pairs, &row.id, &fresh);
@@ -152,11 +148,7 @@ static bool stage_load_and_validate(Relation stage_e, Relation stage_p, Oid ent_
             };
             memcpy(row.id.b, DatumGetPointer(di), sizeof(lp_id));
             if (!nc) {
-                bytea *raw = (bytea *)PG_DETOAST_DATUM(dc);
-                Size sz = VARSIZE_ANY(raw);
-                bytea *cp = MemoryContextAlloc(ctx, sz);
-                memcpy(cp, raw, sz);
-                row.carrier = PointerGetDatum(cp);
+                row.carrier = geo_copy_to(ctx, dc);
             }
             int64 found = lp_idmap_find(pairs, &row.id);
             if (found < 0) { invalid = true; ExecClearTuple(pslot); break; }

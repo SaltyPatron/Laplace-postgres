@@ -31,7 +31,7 @@ static void tax_step_hit(const PgClaimHit *hit, void *context)
     TaxStepCollect *c = context;
     int idx = (int)hit->i - 1;
     if (idx < 0 || idx >= c->nfrontier || !hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_id part[4];
     if (lp_path_len(g.p) != 3 || lp_path_expand(g.p, part, 4) != 3) return;
 
@@ -197,7 +197,7 @@ static void ili_member_hit(const PgClaimHit *hit, void *context)
     IliMemberCollect *c = context;
     int idx = (int)hit->i - 1;
     if (idx < 0 || idx >= c->nili || !hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     if (lp_pg_path_is_packaging(g.p)) { geo_free(&g); return; }
     lp_id part[4];
     if (lp_path_len(g.p) != 2 || lp_path_expand(g.p, part, 4) != 2) { geo_free(&g); return; }
@@ -215,7 +215,7 @@ static void ili_synlemma_hit(const PgClaimHit *hit, void *context)
     IliMemberCollect *c = context;
     int idx = (int)hit->i - 1;
     if (idx < 0 || idx >= c->nili || !hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     if (lp_pg_path_is_packaging(g.p)) { geo_free(&g); return; }
     lp_id part[4];
     if (lp_path_len(g.p) != 3 || lp_path_expand(g.p, part, 4) != 3) { geo_free(&g); return; }

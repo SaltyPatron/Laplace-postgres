@@ -172,7 +172,7 @@ static void scope_path(const lp_id *parent,Datum path,Datum mask,void *context){
     ScopeProbe *p=context;
     (void)parent; (void)mask;
     if (p->abandon || !path) return;
-    Geo g=geo_of(path);
+    ScopedGeo g=geo_of(path);
     for (size_t i=0;i<g.p.n && !p->abandon;i++){
         int role=lp_path_said(g.p,i);
         if (role==LP_SAID_METADATA || role==LP_SAID_DEPENDENCE) continue;
@@ -235,7 +235,7 @@ static void scope_filter_path(const lp_id *parent,Datum path,Datum mask,void *co
     ScopeProbe *p=context;
     (void)parent; (void)mask;
     if (p->abandon || !path) return;
-    Geo g=geo_of(path);
+    ScopedGeo g=geo_of(path);
     for (size_t i=0;i<g.p.n && !p->abandon;i++){
         int role=lp_path_said(g.p,i);
         if (role==LP_SAID_METADATA || role==LP_SAID_DEPENDENCE) continue;

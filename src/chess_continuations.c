@@ -48,7 +48,7 @@ static bool chess_cont_gin_visit(TupleTableSlot *slot, void *ctx)
     if (missing) return true;
     Datum dp=slot_getattr(slot,c->a_path,&missing);
     if (missing) return true;
-    Geo g=geo_of(dp);
+    ScopedGeo g=geo_of(dp);
     for (size_t k=0;k<g.p.n;k++) {
         lp_id id=lp_path_id(g.p,k);
         if (!lp_id_eq(&id,&c->parent)) continue;

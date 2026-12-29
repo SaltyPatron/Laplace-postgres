@@ -38,7 +38,7 @@
 PG_FUNCTION_INFO_V1(laplace_project_path);
 Datum laplace_project_path(PG_FUNCTION_ARGS){
     const lp_id *expected = (const lp_id *)PG_GETARG_POINTER(0);
-    Geo path = geo_of(PG_GETARG_DATUM(1));
+    ScopedGeo path = geo_of(PG_GETARG_DATUM(1));
     ArrayType *keys = PG_GETARG_ARRAYTYPE_P(2), *points = PG_GETARG_ARRAYTYPE_P(3);
     Datum *ids, *coords; bool *id_nulls, *coord_nulls; int ni, nc;
     int16 point_len; bool point_byval; char point_align;
@@ -59,7 +59,7 @@ Datum laplace_project_path(PG_FUNCTION_ARGS){
         const lp_tier0_record *atom = lp_tier0_find(floor, id);
         if (atom) { memcpy(ref->c.m, atom->m, sizeof ref->c.m); continue; }
         if (coord_nulls[i]) ereport(ERROR, (errcode(ERRCODE_FOREIGN_KEY_VIOLATION), errmsg("laplace_project_path: missing non-Tier0 child")));
-        Geo point = geo_of(coords[i]); double value[4];
+        ScopedGeo point = geo_of(coords[i]); double value[4];
         if (point.type != 1 || point.p.n != 1)
             ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("laplace_project_path: child coordinate must be POINT ZM")));
         memcpy(value, point.p.v, sizeof value);
@@ -138,9 +138,9 @@ static uint32 recoord_extra_tier0(lp_idmap *extra_map, LpRefVec *extra_refs,
 
 static bool recoord_coord_ok(Datum coord_d, lp_coord *out_c)
 {
-    const uint8 *raw = (const uint8 *)PG_DETOAST_DATUM(coord_d);
+    ScopedGeo eg = geo_of(coord_d);
+    const uint8 *raw = eg.detoasted ? (const uint8 *)eg.detoasted : (const uint8 *)DatumGetPointer(coord_d);
     bool ext = (raw[7] & G2_EXTENDED) != 0;
-    Geo eg = geo_of(PointerGetDatum(raw));
     if (eg.type != 1 || eg.p.n != 1)
         return false;
     const double *v = xyzm(&eg);
@@ -374,7 +374,7 @@ Datum laplace_recoordinate(PG_FUNCTION_ARGS)
 
                 node->flags |= RECOORD_HAS_PATH;
 
-                Geo g = geo_of(d_path);
+                ScopedGeo g = geo_of(d_path);
                 if (node->tier == 0) {
                     const lp_tier0_record *atom = lp_tier0_find(floor, &id);
                     lp_id v0 = g.p.n == 1 ? lp_path_id(g.p, 0) : (lp_id){{0}};

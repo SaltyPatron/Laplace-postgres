@@ -55,7 +55,7 @@ typedef struct {
 static void forget_bfs_visit(const lp_id *id, Datum path, Datum mask, void *context)
 {
     ForgetBfsCtx *c = context;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     for (size_t i = 0; i < g.p.n; i++) {
         lp_id child = lp_path_id(g.p, i);
         bool fresh = false;

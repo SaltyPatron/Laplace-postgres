@@ -31,7 +31,7 @@ static void rel_sum_hit(const PgClaimHit *hit, void *ctx)
 {
     RelSumBest *b = (RelSumBest *)ctx;
     if (!hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     if (lp_path_len(g.p) < 2) return;
     b->found = true;
     b->rel = relation_label_id(g.p, b->id_member);
@@ -153,7 +153,7 @@ static void adj_holder_hit(const PgHolderHit *hit, void *ctx)
 {
     AdjCollect *c = (AdjCollect *)ctx;
     if (!hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     if (g.p.n < 2) return;
 
     lp_idmap *seen_b = lp_idmap_new();
@@ -313,7 +313,7 @@ static void coocc_holder_hit(const PgHolderHit *hit, void *ctx)
 {
     CooccCollect *c = (CooccCollect *)ctx;
     if (!hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     if (g.p.n < 2) return;
 
     lp_idmap *path_seen = lp_idmap_new();

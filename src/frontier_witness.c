@@ -32,7 +32,7 @@ static void witness_filter_visit(const lp_id *parent, Datum path, Datum mask, vo
 {
     WitnessProof *wf = context;
     (void)mask;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     if (!g.p.n) { geo_free(&g); return; }
     lp_vec_reserve(&wf->vertices, g.p.n);
     if (lp_path_decode(g.p, wf->vertices.v, g.p.n) != g.p.n)

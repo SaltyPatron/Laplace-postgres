@@ -443,13 +443,13 @@ Datum laplace_vertex_ids(PG_FUNCTION_ARGS){ bytea *ewkb = lp_pg_path_ewkb(PG_GET
 
 PG_FUNCTION_INFO_V1(laplace_path_length);
 Datum laplace_path_length(PG_FUNCTION_ARGS){
-    Geo g = geo_of(PG_GETARG_DATUM(0)); size_t n = lp_path_len(g.p);
+    ScopedGeo g = geo_of(PG_GETARG_DATUM(0)); size_t n = lp_path_len(g.p);
     geo_free(&g);
     if (n > PG_INT64_MAX) ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE), errmsg("laplace_path_length: run count exceeds bigint")));
     PG_RETURN_INT64((int64)n);
 }
 lp_id *lp_pg_ordered_parts(Datum path,int *count){
-    Geo g=geo_of(path);size_t n=lp_path_len(g.p);
+    ScopedGeo g=geo_of(path);size_t n=lp_path_len(g.p);
     if(n>INT_MAX || n>MaxAllocSize/sizeof(lp_id)){
         geo_free(&g);
         ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("laplace_parts: expanded path exceeds array capacity")));
@@ -571,7 +571,7 @@ static void path_end_visit(const lp_id *id, Datum path, Datum mask, void *contex
     (void)mask;
     PathEndEntry *e = lp_idmap_lookup((lp_idmap *)context, id);
     if (!e) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     if (g.p.n == 0) return;
     size_t len = lp_path_len(g.p);
     if (len > PG_INT64_MAX)
@@ -674,14 +674,14 @@ Datum laplace_series(PG_FUNCTION_ARGS){
  * refuses with it, before their fan: a restriction is applied before the sort (Sequence 15.5). */
 PG_FUNCTION_INFO_V1(laplace_middle_any);
 Datum laplace_middle_any(PG_FUNCTION_ARGS){
-    Geo g = geo_of(PG_GETARG_DATUM(0)); int nr; lp_id *refuse = ids_of(PG_GETARG_ARRAYTYPE_P(1), &nr);
+    ScopedGeo g = geo_of(PG_GETARG_DATUM(0)); int nr; lp_id *refuse = ids_of(PG_GETARG_ARRAYTYPE_P(1), &nr);
     PG_RETURN_BOOL(lp_path_middle_any(g.p, refuse, (size_t)nr));
 }
 
 /* Run length can greatly exceed vertex count. Size the SQL result from
  * actual matches before converting to the PostgreSQL array representation. */
 static Datum path_neighbours(FunctionCallInfo fcinfo, bool before){
-    Geo g=geo_of(PG_GETARG_DATUM(0));
+    ScopedGeo g=geo_of(PG_GETARG_DATUM(0));
     int np;
     lp_id *phrase=ids_of(PG_GETARG_ARRAYTYPE_P(1),&np);
     size_t (*find)(lp_path,const lp_id *,size_t,lp_id *,size_t)=before ? lp_path_precedes : lp_path_follows;
@@ -701,14 +701,14 @@ Datum laplace_precedes(PG_FUNCTION_ARGS){ return path_neighbours(fcinfo,true); }
 /* ---------------------------------------------------------------- 4D geometry on real coordinates */
 PG_FUNCTION_INFO_V1(laplace_distance4d);
 Datum laplace_distance4d(PG_FUNCTION_ARGS){
-    Geo a = geo_of(PG_GETARG_DATUM(0)), b = geo_of(PG_GETARG_DATUM(1));
+    ScopedGeo a = geo_of(PG_GETARG_DATUM(0)), b = geo_of(PG_GETARG_DATUM(1));
     if (a.type != 1 || b.type != 1) ereport(ERROR, (errmsg("laplace_distance4d: expected two POINT ZM")));
     PG_RETURN_FLOAT8(lp_distance4(xyzm(&a), xyzm(&b)));
 }
 
 PG_FUNCTION_INFO_V1(laplace_frechet4d);
 Datum laplace_frechet4d(PG_FUNCTION_ARGS){
-    Geo a = geo_of(PG_GETARG_DATUM(0)), b = geo_of(PG_GETARG_DATUM(1));
+    ScopedGeo a = geo_of(PG_GETARG_DATUM(0)), b = geo_of(PG_GETARG_DATUM(1));
     PG_RETURN_FLOAT8(lp_frechet4(xyzm(&a), a.p.n, xyzm(&b), b.p.n));
 }
 
@@ -719,17 +719,17 @@ static lp_coord coord_of(const Geo *g){
 }
 
 PG_FUNCTION_INFO_V1(laplace_hilbert4);
-Datum laplace_hilbert4(PG_FUNCTION_ARGS){ Geo g = geo_of(PG_GETARG_DATUM(0)); lp_coord c = coord_of(&g); PG_RETURN_INT64(lp_hilbert_key(lp_hilbert4(&c))); }
+Datum laplace_hilbert4(PG_FUNCTION_ARGS){ ScopedGeo g = geo_of(PG_GETARG_DATUM(0)); lp_coord c = coord_of(&g); PG_RETURN_INT64(lp_hilbert_key(lp_hilbert4(&c))); }
 
 PG_FUNCTION_INFO_V1(laplace_inside);
-Datum laplace_inside(PG_FUNCTION_ARGS){ Geo g = geo_of(PG_GETARG_DATUM(0)); lp_coord c = coord_of(&g); PG_RETURN_BOOL(lp_coord_inside(&c)); }
+Datum laplace_inside(PG_FUNCTION_ARGS){ ScopedGeo g = geo_of(PG_GETARG_DATUM(0)); lp_coord c = coord_of(&g); PG_RETURN_BOOL(lp_coord_inside(&c)); }
 
 /* Exact 4D centroid aggregate: Native's one centroid, its sums the aggregate's state, one division at the end. */
 PG_FUNCTION_INFO_V1(laplace_centroid4d_step);
 Datum laplace_centroid4d_step(PG_FUNCTION_ARGS){
     MemoryContext agg; if (!AggCheckCallContext(fcinfo, &agg)) ereport(ERROR, (errmsg("laplace_centroid4d_step called outside an aggregate")));
     lp_coord_sum *st = PG_ARGISNULL(0) ? MemoryContextAllocZero(agg, sizeof *st) : (lp_coord_sum *)PG_GETARG_POINTER(0);
-    if (!PG_ARGISNULL(1)) { Geo g = geo_of(PG_GETARG_DATUM(1)); lp_coord c = coord_of(&g); lp_coord_add(st, c.m); }
+    if (!PG_ARGISNULL(1)) { ScopedGeo g = geo_of(PG_GETARG_DATUM(1)); lp_coord c = coord_of(&g); lp_coord_add(st, c.m); }
     PG_RETURN_POINTER(st);
 }
 
@@ -874,14 +874,14 @@ Datum laplace_fingerprint(PG_FUNCTION_ARGS){ uint8 h[32]; lp_tier0_fingerprint(l
 /* ---------------------------------------------------------------- shape measures on real coordinates */
 PG_FUNCTION_INFO_V1(laplace_frechet4d_outliers);
 Datum laplace_frechet4d_outliers(PG_FUNCTION_ARGS){
-    Geo a = geo_of(PG_GETARG_DATUM(0)), b = geo_of(PG_GETARG_DATUM(1)); int32 k = PG_GETARG_INT32(2);
+    ScopedGeo a = geo_of(PG_GETARG_DATUM(0)), b = geo_of(PG_GETARG_DATUM(1)); int32 k = PG_GETARG_INT32(2);
     if (k < 0 || k > 8) ereport(ERROR, (errmsg("laplace_frechet4d: between 0 and 8 vertices can be skipped")));
     PG_RETURN_FLOAT8(lp_frechet4_outliers(xyzm(&a), a.p.n, xyzm(&b), b.p.n, (unsigned)k));
 }
 PG_FUNCTION_INFO_V1(laplace_dtw4d);
-Datum laplace_dtw4d(PG_FUNCTION_ARGS){ Geo a = geo_of(PG_GETARG_DATUM(0)), b = geo_of(PG_GETARG_DATUM(1)); PG_RETURN_FLOAT8(lp_dtw4(xyzm(&a), a.p.n, xyzm(&b), b.p.n, NULL)); }
+Datum laplace_dtw4d(PG_FUNCTION_ARGS){ ScopedGeo a = geo_of(PG_GETARG_DATUM(0)), b = geo_of(PG_GETARG_DATUM(1)); PG_RETURN_FLOAT8(lp_dtw4(xyzm(&a), a.p.n, xyzm(&b), b.p.n, NULL)); }
 PG_FUNCTION_INFO_V1(laplace_edr4d);
-Datum laplace_edr4d(PG_FUNCTION_ARGS){ Geo a = geo_of(PG_GETARG_DATUM(0)), b = geo_of(PG_GETARG_DATUM(1)); PG_RETURN_INT64((int64)lp_edr4(xyzm(&a), a.p.n, xyzm(&b), b.p.n, PG_GETARG_FLOAT8(2))); }
+Datum laplace_edr4d(PG_FUNCTION_ARGS){ ScopedGeo a = geo_of(PG_GETARG_DATUM(0)), b = geo_of(PG_GETARG_DATUM(1)); PG_RETURN_INT64((int64)lp_edr4(xyzm(&a), a.p.n, xyzm(&b), b.p.n, PG_GETARG_FLOAT8(2))); }
 
 /* How hard a strand tugs back, from a standing. */
 PG_FUNCTION_INFO_V1(laplace_confidence);

@@ -7,7 +7,7 @@ void wave1_seat_hit(const PgHolderHit *hit, void *context)
 {
     Wave1SeatCtx *c = (Wave1SeatCtx *)context;
     if (hit->hub || hit->kind != 0 || !hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_id ids[3];
     uint32 saids[3];
     size_t n = expand_small_path(g.p, ids, saids, 3);
@@ -37,7 +37,7 @@ void wave2_pair_hit(const PgHolderHit *hit, void *context)
 {
     Wave2PairCtx *c = (Wave2PairCtx *)context;
     if (hit->hub || hit->kind != 0 || !hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_id ids[2];
     uint32 saids[2];
     if (expand_small_path(g.p, ids, saids, 2) != 2) return;
@@ -73,7 +73,7 @@ void opp_seat_visit(const lp_id *id, Datum path, Datum mask, void *context)
     (void)mask;
     OppSeatCtx *c = (OppSeatCtx *)context;
     if (!path) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     lp_id ids[3];
     size_t n = expand_small_path(g.p, ids, NULL, 3);
     if (n != 2 && n != 3) return;
@@ -86,7 +86,7 @@ void wave3_meta_hit(const PgHolderHit *hit, void *context)
 {
     Wave3MetaCtx *c = (Wave3MetaCtx *)context;
     if (hit->hub || hit->kind != 0 || !hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_id ids[10];
     uint32 saids[10];
     if (expand_small_path(g.p, ids, saids, 10) != 10) return;
@@ -123,7 +123,7 @@ void wave4_game_hit(const PgHolderHit *hit, void *context)
 {
     Wave4GameCtx *c = (Wave4GameCtx *)context;
     if (hit->hub || hit->kind != 0 || !hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_id ids[4];
     uint32 saids[4];
     size_t n = expand_small_path(g.p, ids, saids, 4);
@@ -181,7 +181,7 @@ void date_path_visit(const lp_id *id, Datum path, Datum mask, void *context)
     if (!path) return;
     ChessDateInfo *di = (ChessDateInfo *)lp_idmap_lookup(c->date_map, id);
     if (!di) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     lp_id parts[3];
     if (expand_small_path(g.p, parts, NULL, 3) == 3) {
         di->has_parts = true;

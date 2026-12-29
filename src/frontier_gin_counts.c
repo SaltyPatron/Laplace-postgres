@@ -952,7 +952,7 @@ static int64 recheck_bitmap(Relation table, AttrNumber path, TIDBitmap *bitmap,
             bool missing=false;
             Datum path_datum=slot_getattr(slot,path,&missing);
             if (missing) elog(ERROR,"salience: missing physicality path");
-            Geo g=geo_of(path_datum);
+            ScopedGeo g=geo_of(path_datum);
             if (lp_path_holds(g.p,ids,(size_t)n,true)) count++;
             geo_free(&g);
         }

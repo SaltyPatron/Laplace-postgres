@@ -16,7 +16,7 @@ static void text_frontier_row(const lp_id *id,Datum path,Datum mask,void *contex
     bool tuple=(carrier&front->tuple)!=0,opaque=!tuple && (carrier&front->opaque)!=0;
     bool claim=(carrier&front->claim)!=0,file=(carrier&front->file)!=0;
     bool inspect=claim && front->inspect && lp_idmap_find(front->inspect,id)>=0;
-    Geo geometry=geo_of(path);lp_path p=geometry.p;
+    ScopedGeo geometry=geo_of(path);lp_path p=geometry.p;
     /* A row role is not an exclusive modality. The same scalar composition
      * can also have been used as a record, claim, or tuple (for example, "en" or "01").
      * Its actual Unicode surface remains readable in every containing path. */
@@ -552,7 +552,7 @@ Datum laplace_paths(PG_FUNCTION_ARGS){
  * carrier. Generic PostGIS/legacy mantissa decoders do not share this layout. */
 typedef struct { PathOutput output; int32 depth; lp_idmap *expanded; lp_vec(lp_id) next; } BelowOutput;
 static void constituent_rows(PathOutput *output,const lp_id *id,Datum path,Datum mask,BelowOutput *below){
-    Geo geometry=geo_of(path);lp_path p=geometry.p;
+    ScopedGeo geometry=geo_of(path);lp_path p=geometry.p;
     bool is_tuple=(lp_pg_phys_mask_w0(mask)&lp_pg_kind_mask(LP_KIND_TUPLE))!=0;
     if(p.n>PG_INT32_MAX)ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),errmsg("too many packed constituents")));
     for(size_t i=0;i<p.n;i++){
@@ -633,7 +633,7 @@ static void witness_trunk_path(const lp_id *id, Datum path, Datum mask, void *co
     WitnessNamedCollect *c = context;
     size_t *pidx = lp_idmap_lookup(c->by_w, id);
     if (!pidx) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     if (g.p.n == 0) return;
     WitnessNamedRow *r = &c->rows.v[*pidx];
     r->record_id = lp_path_id(g.p, 0);

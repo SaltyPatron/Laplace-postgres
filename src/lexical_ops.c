@@ -92,7 +92,7 @@ static void bridge_hit(const PgClaimHit *hit,void *context){
     LexBatch *b=context;
     int pos=lex_position(hit,b);
     int root=b->origins ? b->origins[pos].root : pos;
-    Geo g=geo_of(hit->path);
+    ScopedGeo g=geo_of(hit->path);
     lp_claim_parts parts;
     bool ok=lp_claim_decode(g.p,&parts);
     geo_free(&g);
@@ -235,7 +235,7 @@ static void lex_claim_hit(const PgClaimHit *hit, void *context)
     LexBatch *batch = context;
     int pos = lex_position(hit, batch);
     int root = batch->origins ? batch->origins[pos].root : pos;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_claim_parts parts;
     bool ok = lp_claim_decode(g.p, &parts);
     geo_free(&g);

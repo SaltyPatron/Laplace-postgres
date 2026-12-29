@@ -13,7 +13,7 @@ static void spectral_claim_hit(const PgClaimHit *hit, void *context){
     SpectralClaimCtx *c = context;
     int src = (int)hit->i - 1;
     if (src < 0 || src >= c->n || !hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     if (lp_path_len(g.p) < 2) return;
     lp_rating rt = { hit->rating, hit->deviation, hit->volatility };
     double conf = lp_confidence(&rt, 2.0);
@@ -84,7 +84,7 @@ Datum laplace_spectral_anchors(PG_FUNCTION_ARGS){
         int *hit_idx = palloc_array(int, n);
         size_t *seen_at = palloc0_array(size_t, n);
         for (size_t r = 0; r < ch.n; r++) {
-            Geo g = geo_of(ch.v[r].path);
+            ScopedGeo g = geo_of(ch.v[r].path);
             size_t plen = lp_path_len(g.p);
             if (plen < 2) continue;
             /* A co-containment pair contributes once per path. There can

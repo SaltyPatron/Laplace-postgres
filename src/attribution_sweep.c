@@ -193,7 +193,7 @@ static void sweep_dag_path_visit(const lp_id *id, Datum path, Datum mask, void *
     SweepDagCtx *c = context;
     int64 upos = lp_idmap_find(c->cand, id);
     if (upos < 0) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     if (g.p.n == 0) { geo_free(&g); return; }
     lp_vec(uint32) uniq = {0};
     for (size_t i = 0; i < g.p.n; i++) {
@@ -471,7 +471,7 @@ int64 lp_pg_attr_sweep_orphan_map(lp_idmap *cand, Oid native_id)
                             }
                         }
                         MemoryContextSwitchTo(row_ctx);
-                        Geo g = geo_of(dp);
+                        ScopedGeo g = geo_of(dp);
                         if (upos < 0) {
                             for (size_t k = 0; k < g.p.n; k++) {
                                 lp_id child = lp_path_id(g.p, k);

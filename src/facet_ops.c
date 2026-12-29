@@ -127,7 +127,7 @@ static void witness_load_path(const lp_id *id, Datum path, Datum mask, void *ctx
     WitnessLoadCollect *c = (WitnessLoadCollect *)ctx;
     const size_t *pidx = (const size_t *)lp_idmap_lookup(c->by_w_idx, id);
     if (!pidx || !path) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     if (g.p.n) c->rows.v[*pidx].record_id = lp_path_id(g.p, 0);
     geo_free(&g);
 }

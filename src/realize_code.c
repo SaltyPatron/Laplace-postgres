@@ -16,7 +16,7 @@ static void code_ast_visit(const lp_id *id, Datum path, Datum mask, void *contex
     bool fresh;
     CodeAstNode *entry = lp_idmap_get(c->nodes, id, &fresh);
     if (!fresh) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     entry->n = g.p.n;
     entry->v = NULL;
     if (!g.p.n) return;

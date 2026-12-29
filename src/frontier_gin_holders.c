@@ -76,9 +76,7 @@ static void collect_holder_row(const PgHolderHit *hit,Datum mask,void *ctx)
     MemoryContext old=MemoryContextSwitchTo(c->ctx);
     HolderStandingRow r={.hit=*hit};
     if(!hit->hub){
-        bytea *p=(bytea *)PG_DETOAST_DATUM(hit->path);
-        Size ps=VARSIZE_ANY(p);
-        r.path_copy=palloc(ps);memcpy(r.path_copy,p,ps);
+        r.path_copy=(bytea *)PG_DETOAST_DATUM_COPY(hit->path);
         r.hit.path=PointerGetDatum(r.path_copy);
         (void)mask;
     }

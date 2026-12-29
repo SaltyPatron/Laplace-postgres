@@ -370,8 +370,7 @@ static inline double box_gap2(const Box4 *b, const double q[4]){
     }
     return ((g[0] * g[0] + g[1] * g[1]) + g[2] * g[2]) + g[3] * g[3];
 }
-static Geo path_of(Datum d){
-    Geo g = geo_of(d);
+static Geo require_path(Geo g){
     if (g.p.n == 0) ereport(ERROR, (errmsg("laplace_path4d_ops: expected a LINESTRING ZM or POINT ZM with a vertex")));
     return g;
 }
@@ -389,7 +388,7 @@ PG_FUNCTION_INFO_V1(laplace_path4d_gist_compress);
 Datum laplace_path4d_gist_compress(PG_FUNCTION_ARGS){
     GISTENTRY *e = (GISTENTRY *)PG_GETARG_POINTER(0);
     if (!e->leafkey) PG_RETURN_POINTER(e);
-    Geo g = path_of(e->key); const double *x = xyzm(&g); size_t n = g.p.n;
+    ScopedGeo g = require_path(geo_of(e->key)); const double *x = xyzm(&g); size_t n = g.p.n;
     GISTENTRY *r = palloc(sizeof *r); PathKey *k = palloc(sizeof *k);
     box_of_point(&k->box, x);
     for (size_t i = 1; i < n; i++) { Box4 v; box_of_point(&v, x + 4 * i); box_join(&k->box, &v); }
@@ -419,7 +418,7 @@ Datum laplace_path4d_gist_distance(PG_FUNCTION_ARGS){
     StrategyNumber strategy = (StrategyNumber)PG_GETARG_UINT16(2); bool *recheck = (bool *)PG_GETARG_POINTER(4);
     if (strategy != LAPLACE_KNN && strategy != LAPLACE_KNN_HAUSDORFF) ereport(ERROR, (errmsg("laplace_path4d_ops: unknown strategy %u", strategy)));
     const PathKey *k = (const PathKey *)DatumGetPointer(e->key);
-    Geo q = path_of(PG_GETARG_DATUM(1)); const double *x = xyzm(&q); size_t n = q.p.n;
+    ScopedGeo q = require_path(geo_of(PG_GETARG_DATUM(1))); const double *x = xyzm(&q); size_t n = q.p.n;
     double b2 = 0;
     for (size_t i = 0; i < n; i++) { double g = box_gap2(&k->box, x + 4 * i); if (g > b2) b2 = g; }
     if (strategy == LAPLACE_KNN && GIST_LEAF(e)) {   /* the ends pair up under Fréchet only */
@@ -433,7 +432,7 @@ Datum laplace_path4d_gist_distance(PG_FUNCTION_ARGS){
 
 PG_FUNCTION_INFO_V1(laplace_hausdorff4d);
 Datum laplace_hausdorff4d(PG_FUNCTION_ARGS){
-    Geo a = path_of(PG_GETARG_DATUM(0)), b = path_of(PG_GETARG_DATUM(1));
+    ScopedGeo a = require_path(geo_of(PG_GETARG_DATUM(0))), b = require_path(geo_of(PG_GETARG_DATUM(1)));
     PG_RETURN_FLOAT8(lp_hausdorff4(xyzm(&a), a.p.n, xyzm(&b), b.p.n));
 }
 
@@ -442,7 +441,7 @@ Datum laplace_subtrajectory_frechet4d(PG_FUNCTION_ARGS){
     TupleDesc desc;
     if (get_call_result_type(fcinfo, NULL, &desc) != TYPEFUNC_COMPOSITE)
         ereport(ERROR, (errmsg("laplace_subtrajectory_frechet4d requires composite result")));
-    Geo a = path_of(PG_GETARG_DATUM(0)), b = path_of(PG_GETARG_DATUM(1));
+    ScopedGeo a = require_path(geo_of(PG_GETARG_DATUM(0))), b = require_path(geo_of(PG_GETARG_DATUM(1)));
     size_t ms = 0, me = 0;
     double dist = lp_frechet4_sub(xyzm(&a), a.p.n, xyzm(&b), b.p.n, &ms, &me);
     Datum vals[3] = { Float8GetDatum(dist), Int32GetDatum((int32)ms + 1), Int32GetDatum((int32)me + 1) };

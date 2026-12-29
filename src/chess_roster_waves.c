@@ -24,7 +24,7 @@ static void collect_meta(const PgHolderHit *hit, void *ctx)
 {
     RosterMetas *m = ctx;
     if (!hit->path || hit->kind != 0 || hit->hub) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_id pair;
     if (roster_meta_pair(g.p,m->rc,&pair))
         *(RosterEntry *)lp_idmap_get(m->pairs,&hit->entity,NULL) = (RosterEntry){hit->tier,pair};
@@ -93,7 +93,7 @@ static void roster_game(const PgHolderHit *hit, void *context)
 {
     RosterMetas *m = context;
     if (!hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_id metas[2];
     size_t n = roster_game_metas(g.p,metas);
     for (size_t i=0; i<n; i++) {
@@ -129,7 +129,7 @@ static void trace_parent(const PgHolderHit *hit, void *context)
     RosterTrace *t = context;
     if (!hit->path) return;
     const lp_id *id = &hit->entity;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     bool wrapper = roster_wrapper(g.p);
     for (size_t i=0; i<g.p.n; i++) {
         lp_id child = lp_path_id(g.p,i);
@@ -223,7 +223,7 @@ void pair_to_seat_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
     if (!path) return;
     const int64 *pc = (const int64 *)lp_idmap_lookup(c->pair_counts, id);
     if (!pc || *pc <= 0) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     lp_id ids[2];
     uint32 saids[2];
     if (roster_expand_small(g.p, ids, saids, 2) != 2 ||
@@ -240,7 +240,7 @@ void seat_decode_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
     (void)mask;
     SeatDecodeCtx *c = (SeatDecodeCtx *)ctx;
     if (!path) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     lp_id ids[3];
     size_t n = roster_expand_small(g.p, ids, NULL, 3);
     if (n != 2 && n != 3) return;
@@ -259,7 +259,7 @@ void superstring_holder_hit(const PgHolderHit *hit, void *ctx)
 {
     SuperstringCollect *c = (SuperstringCollect *)ctx;
     if (hit->hub || hit->kind != 0 || !hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     if (g.p.n < 2) return;
     for (size_t j = 0; j < g.p.n; j++) {
         if (lp_path_said(g.p, j) != 0) return;
@@ -275,7 +275,7 @@ void fide_reverse_hit(const PgClaimHit *hit, void *ctx)
     FideReverseCollect *c = (FideReverseCollect *)ctx;
     int src = (int)hit->i - 1;
     if (src < 0 || src >= c->n_base || !hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_id ids[3]; uint32 saids[3];
     if (roster_expand_small(g.p, ids, saids, 3) != 3) return;
     if ((saids[0] == 0 || saids[0] == LP_SAID_TUPLE) && saids[1] == 0 && saids[2] == 0 &&
@@ -292,7 +292,7 @@ void verify_fnode_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
     (void)mask;
     VerifyFnodeCtx *c = (VerifyFnodeCtx *)ctx;
     if (!path) return;
-    Geo g = geo_of(path);
+    ScopedGeo g = geo_of(path);
     lp_id ids[2];
     if (roster_expand_small(g.p, ids, NULL, 2) == 2 && lp_id_eq(&ids[0], &c->fide_tag)) {
         *(lp_id *)lp_idmap_get(c->valid_fn, id, NULL) = ids[1];
@@ -305,7 +305,7 @@ void fnode_expand_hit(const PgClaimHit *hit, void *ctx)
     FnodeExpandCtx *c = (FnodeExpandCtx *)ctx;
     int src = (int)hit->i - 1;
     if (src < 0 || src >= c->n_fnodes || !hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_id ids[3]; uint32 saids[3];
     if (roster_expand_small(g.p, ids, saids, 3) != 3) return;
     if ((saids[0] == 0 || saids[0] == LP_SAID_TUPLE) && saids[1] == 0 && saids[2] == 0 &&
@@ -342,7 +342,7 @@ void page_fide_cand_hit(const PgClaimHit *hit, void *ctx)
     PageFideCandCtx *c = (PageFideCandCtx *)ctx;
     int src = (int)hit->i - 1;
     if (src < 0 || src >= c->nnames || !hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_id ids[3]; uint32 saids[3];
     if (roster_expand_small(g.p, ids, saids, 3) != 3) return;
     if ((saids[0] == 0 || saids[0] == LP_SAID_TUPLE) && saids[1] == 0 && saids[2] == 0 &&
@@ -359,7 +359,7 @@ void page_title_hit(const PgClaimHit *hit, void *ctx)
     PageTitleCtx *c = (PageTitleCtx *)ctx;
     int src = (int)hit->i - 1;
     if (src < 0 || src >= c->n_ufnodes || !hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_id ids[2]; uint32 saids[2];
     if (roster_expand_small(g.p, ids, saids, 2) != 2) return;
     if ((saids[0] == 0 || saids[0] == LP_SAID_TUPLE) && saids[1] == 0 && lp_id_eq(&ids[0], &c->u_fnodes[src])) {
@@ -387,7 +387,7 @@ void unfiltered_fide_hit(const PgClaimHit *hit, void *ctx)
 {
     UnfilteredFideCtx *c = (UnfilteredFideCtx *)ctx;
     if (!hit->path) return;
-    Geo g = geo_of(hit->path);
+    ScopedGeo g = geo_of(hit->path);
     lp_id ids[3]; uint32 saids[3];
     if (roster_expand_small(g.p, ids, saids, 3) != 3) return;
     if ((saids[0] == 0 || saids[0] == LP_SAID_TUPLE) && saids[1] == 0 && saids[2] == 0 &&
