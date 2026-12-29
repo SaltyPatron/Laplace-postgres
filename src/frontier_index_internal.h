@@ -59,6 +59,7 @@ static inline size_t lp_pg_fi_array_ids(void)
     return Min((MaxAllocSize - ARR_OVERHEAD_NONULLS(1)) / sizeof(lp_id), (size_t)65536u);
 }
 
+void lp_pg_fi_read_ahead(Relation index, const PresenceKey *keys, const lp_id *ids, size_t count);
 void lp_pg_fi_batch_bitmap(Relation table, Relation index, Snapshot snap, Oid native_id,
                            AttrNumber attr, PresenceKey *keys, size_t count, PgTierScatter *tiers,
                            TupleConversionMap *conversion, TupleTableSlot *projected,

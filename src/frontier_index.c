@@ -327,6 +327,7 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
                 }
                 for (size_t c0 = 0; !bitmap && c0 < remaining && (!done || !*done);) {
                     size_t c1 = Min(remaining, c0 + array_ids);
+                    lp_pg_fi_read_ahead(index, NULL, rem_ids + c0, c1 - c0);
                     Datum *values = palloc((Size)(c1 - c0) * sizeof(Datum));
                     for (size_t i = c0; i < c1; i++) values[i - c0] = PointerGetDatum(&rem_ids[i]);
                     ArrayType *wanted = construct_array(values, (int)(c1 - c0), native_id, sizeof(lp_id), false, TYPALIGN_CHAR);
@@ -488,6 +489,7 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
         for (size_t begin = p_begin; !bitmap && begin < p_end && (!done || !*done);) {
             CHECK_FOR_INTERRUPTS();
             size_t end = Min(p_end, begin + array_ids);
+            lp_pg_fi_read_ahead(index, keys + begin, NULL, end - begin);
             Datum *values = palloc((Size)(end - begin) * sizeof(Datum));
             int nvals = 0;
             for (size_t i = begin; i < end; i++) {

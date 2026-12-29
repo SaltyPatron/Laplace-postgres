@@ -25,6 +25,7 @@ void lp_pg_fi_batch_bitmap(Relation table, Relation index, Snapshot snap, Oid na
     size_t arrays = 0;
     for (size_t i = 0; i < count;) {
         CHECK_FOR_INTERRUPTS();
+        lp_pg_fi_read_ahead(index, tiers ? NULL : keys + i, tiers ? tiers->ids + i : NULL, Min(width, count-i));
         int n = 0;
         while (i < count && (size_t)n < width) {
             const lp_id *id = bitmap_id(keys, tiers, i++);
