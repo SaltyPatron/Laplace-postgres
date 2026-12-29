@@ -548,8 +548,8 @@ void lp_pg_collect_continuations(const lp_id *ids, int n, lp_idmap *acc);
 void lp_pg_append_json_escaped(StringInfo out, const char *s, int len);
 typedef struct {
     text *pathname, *filename, *syntax;
-    lp_id original;
-    bool is_file, has_original;
+    lp_id original, pathname_id, filename_id, syntax_id;
+    bool is_file, has_original, has_pathname, has_filename, has_syntax;
 } PgFileMetadata;
 void lp_pg_file_originals(const lp_id *ids, int n, PgFileMetadata *out);
 /* Results are indexed by input occurrence, in the caller's memory context. */

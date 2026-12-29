@@ -3,6 +3,39 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_routes_fingerprint() RETURNS text
     LANGUAGE c STABLE PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_routes_fingerprint';
 
+-- Native readers use handle projections. Keep existing text signatures for
+-- SQL consumers which explicitly request the legacy display columns.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_response_field(
+    seeds @extschema@.blake3[], keep integer, max_rounds integer, nearest integer, preferred_lang text,
+    OUT round integer, OUT occ integer, OUT source @extschema@.blake3, OUT target @extschema@.blake3,
+    OUT route smallint, OUT claim @extschema@.blake3, OUT relation @extschema@.blake3,
+    OUT rating double precision, OUT deviation double precision, OUT volatility double precision,
+    OUT matches bigint, OUT witnesses bigint, OUT tier smallint, OUT distance double precision,
+    OUT outbound boolean, OUT origins integer[], OUT targets integer[], OUT binding_claims @extschema@.blake3[])
+    RETURNS SETOF record LANGUAGE c STABLE ROWS 256 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_response_field';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_code_symbols(
+    files @extschema@.blake3[], include_text boolean, declaration @extschema@.blake3,
+    OUT file_ord integer, OUT file @extschema@.blake3, OUT decl_ord integer,
+    OUT kind_id @extschema@.blake3, OUT name_id @extschema@.blake3, OUT source_id @extschema@.blake3,
+    OUT part_ord integer, OUT part_id @extschema@.blake3, OUT runs bigint)
+    RETURNS SETOF record LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_code_symbols';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_file_handles(
+    ids @extschema@.blake3[], OUT entity @extschema@.blake3,
+    OUT pathname @extschema@.blake3, OUT filename @extschema@.blake3, OUT syntax @extschema@.blake3,
+    OUT is_file boolean, OUT original @extschema@.blake3)
+    RETURNS SETOF record LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_file_metadata';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_search_code(
+    terms @extschema@.blake3[], page_size integer, page_offset integer,
+    OUT file @extschema@.blake3, OUT unit @extschema@.blake3, OUT unit_tier smallint,
+    OUT matched_keys bigint, OUT total_hits bigint, OUT excerpt @extschema@.blake3)
+    RETURNS SETOF record LANGUAGE c STABLE ROWS 20 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_search_code';
 -- Planner support and operator selectivity hooks must come before functions and operators that reference them.
 CREATE OR REPLACE FUNCTION @extschema@.laplace_claim_predicate(@extschema:postgis@.geometry)
     RETURNS @extschema@.blake3 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE

@@ -61,16 +61,19 @@ Datum laplace_code_symbols(PG_FUNCTION_ARGS){
     if (nf <= 0) { pfree(files); return (Datum)0; }
     bool include_text = PG_NARGS() > 1 && !PG_ARGISNULL(1) ? PG_GETARG_BOOL(1) : true;
 
-    lp_text *tx = lp_pg_text_context();
+    const bool handles = PG_NARGS() == 3;
     lp_id id_declared = {0};
-    if (!lp_text_id(tx, "declared identifier", 19, &id_declared))
+    if (handles) {
+        if (PG_ARGISNULL(2)) ereport(ERROR, (errmsg("laplace_code_symbols requires a declaration predicate")));
+        memcpy(&id_declared, PG_GETARG_POINTER(2), sizeof(lp_id));
+    } else if (!lp_text_id(lp_pg_text_context(), "declared identifier", 19, &id_declared))
         ereport(ERROR, (errmsg("laplace_code_symbols: tier0 lacks ASCII lookup atoms")));
 
     MemoryContext caller = CurrentMemoryContext;
     MemoryContext symctx = AllocSetContextCreate(caller, "laplace_code_symbols", ALLOCSET_DEFAULT_SIZES);
     lp_idmap *nodes = lp_idmap_sized(sizeof(CodeAstNode));
-    lp_idmap *text_tree = lp_idmap_sized(sizeof(TNode));
-    lp_realizer *walk = lp_realizer_new();
+    lp_idmap *text_tree = handles ? NULL : lp_idmap_sized(sizeof(TNode));
+    lp_realizer *walk = handles ? NULL : lp_realizer_new();
 
     typedef struct { lp_id kind, name, source; } DeclIds;
     typedef struct { lp_id file; bool present;
@@ -93,7 +96,8 @@ Datum laplace_code_symbols(PG_FUNCTION_ARGS){
          * traversal and run-aware rendering as laplace_file_metadata. */
         collect.record_roles = false; collect.meta_next = NULL;
         PgFileMetadata *meta = palloc0_array(PgFileMetadata, nf);
-        lp_pg_file_metadata(files, nf, meta);
+        if (!handles) lp_pg_file_metadata(files, nf, meta);
+        else if (include_text) lp_pg_file_originals(files, nf, meta);
 
         FileSym *fsyms = MemoryContextAllocZero(symctx, sizeof(FileSym) * (size_t)nf);
         RealizeIdVec all_claims = {0}, all_subjects = {0};
@@ -145,7 +149,7 @@ Datum laplace_code_symbols(PG_FUNCTION_ARGS){
             if (include_text && meta[i].has_original) {
                 lp_push(&fs->text_parts, meta[i].original);
                 lp_push(&fs->text_runs, 1);
-                tnode(text_tree, &meta[i].original);
+                if (!handles) tnode(text_tree, &meta[i].original);
             } else if (include_text) {
                 for (size_t k = 0; k < fn->n; k++) {
                     uint32 sd = fn->v[k].said;
@@ -158,7 +162,7 @@ Datum laplace_code_symbols(PG_FUNCTION_ARGS){
                     }
                     lp_push(&fs->text_parts, fn->v[k].id);
                     lp_push(&fs->text_runs, fn->v[k].run ? fn->v[k].run : 1);
-                    tnode(text_tree, &fn->v[k].id);
+                    if (!handles) tnode(text_tree, &fn->v[k].id);
                 }
             }
             lp_push(&raw_claims, fclaims);
@@ -184,19 +188,44 @@ Datum laplace_code_symbols(PG_FUNCTION_ARGS){
                 if (!sn || sn->n != 2) continue;
                 DeclIds d = { sn->v[0].id, cn->v[2].id, sn->v[1].id };
                 lp_push(&fs->decls, d);
-                tnode(text_tree, &d.kind);
-                tnode(text_tree, &d.name);
-                tnode(text_tree, &d.source);
+                if (!handles) tnode(text_tree, &d.kind);
+                if (!handles) tnode(text_tree, &d.name);
+                if (!handles) tnode(text_tree, &d.source);
             }
             lp_vec_free(fclaims);
         }
 
         /* Realize all needed leaves in one shared text frontier */
-        read_levels(text_tree, symctx, false, NULL);
+        if (!handles) read_levels(text_tree, symctx, false, NULL);
 
         for (int i = 0; i < nf; i++) {
             FileSym *fs = &fsyms[i];
             if (!fs->present) continue;
+            if (handles) {
+                /* Two independent ordered spans, never a declarations × parts join.
+                 * Emit an empty row for a present file with no declarations or source. */
+                size_t length = Max((size_t)1, Max(fs->decls.n, fs->text_parts.n));
+                if (length > PG_INT32_MAX)
+                    ereport(ERROR, (errmsg("laplace_code_symbols: span exceeds ordinal range")));
+                for (size_t k = 0; k < length; k++) {
+                    CHECK_FOR_INTERRUPTS();
+                    const DeclIds *d = k < fs->decls.n ? &fs->decls.v[k] : NULL;
+                    bool part = k < fs->text_parts.n;
+                    Datum values[] = {
+                        Int32GetDatum(i + 1), PointerGetDatum(&fs->file), Int32GetDatum(d ? (int32)k + 1 : 0),
+                        d ? PointerGetDatum(&d->kind) : 0, d ? PointerGetDatum(&d->name) : 0,
+                        d ? PointerGetDatum(&d->source) : 0, Int32GetDatum(part ? (int32)k + 1 : 0),
+                        part ? PointerGetDatum(&fs->text_parts.v[k]) : 0,
+                        Int64GetDatum(part ? (int64)fs->text_runs.v[k] : 0)
+                    };
+                    bool missing[] = {false, false, false, !d, !d, !d, false, !part, false};
+                    set_put(fcinfo, ts, td, values, missing);
+                }
+                lp_vec_free(&fs->text_parts);
+                lp_vec_free(&fs->text_runs);
+                lp_vec_free(&fs->decls);
+                continue;
+            }
             text *fp_t = meta[i].pathname ? meta[i].pathname : meta[i].filename;
             if (!fp_t) fp_t = cstring_to_text("");
             StringInfoData stxt; initStringInfo(&stxt);
@@ -261,8 +290,8 @@ Datum laplace_code_symbols(PG_FUNCTION_ARGS){
         lp_vec_free(&all_claims); lp_vec_free(&all_subjects);
         lp_vec_free(&raw_claims); lp_vec_free(&pend);
     } PG_FINALLY(); {
-        lp_realizer_free(walk);
-        lp_idmap_free(text_tree);
+        if (walk) lp_realizer_free(walk);
+        if (text_tree) lp_idmap_free(text_tree);
         lp_idmap_free(nodes);
         MemoryContextDelete(symctx);
         pfree(files);
@@ -351,6 +380,11 @@ Datum laplace_search_code(PG_FUNCTION_ARGS){
     if (PG_ARGISNULL(0)) PG_RETURN_NULL();
 
     ArrayType *arr = PG_GETARG_ARRAYTYPE_P(0);
+    const bool handles = PG_NARGS() == 3;
+    int nt = 0;
+    lp_id *terms = NULL;
+    if (handles) terms = ids_of(arr, &nt);
+    else {
     Datum *elems = NULL; bool *nulls = NULL; int raw_n = 0;
     deconstruct_array(arr, BYTEAOID, -1, false, TYPALIGN_INT, &elems, &nulls, &raw_n);
     if (raw_n <= 0) {
@@ -358,8 +392,7 @@ Datum laplace_search_code(PG_FUNCTION_ARGS){
         if (nulls) pfree(nulls);
         PG_RETURN_NULL();
     }
-    lp_id *terms = palloc(sizeof(lp_id) * (Size)raw_n);
-    int nt = 0;
+    terms = palloc(sizeof(lp_id) * (Size)raw_n);
     for (int i = 0; i < raw_n; i++) {
         if (nulls[i]) continue;
         bytea *b = DatumGetByteaPP(elems[i]);
@@ -370,11 +403,12 @@ Datum laplace_search_code(PG_FUNCTION_ARGS){
     }
     if (elems) pfree(elems);
     if (nulls) pfree(nulls);
+    }
     if (nt <= 0) { pfree(terms); PG_RETURN_NULL(); }
     nt = (int)lp_ids_unique(terms, (size_t)nt);
 
     const char *filter_ptr = NULL; int filter_len = 0;
-    if (PG_NARGS() > 1 && !PG_ARGISNULL(1)) {
+    if (!handles && PG_NARGS() > 1 && !PG_ARGISNULL(1)) {
         text *ft = PG_GETARG_TEXT_PP(1);
         const char *s = VARDATA_ANY(ft);
         int sl = VARSIZE_ANY_EXHDR(ft);
@@ -382,9 +416,12 @@ Datum laplace_search_code(PG_FUNCTION_ARGS){
         while (sl > 0 && (s[sl - 1] == ' ' || s[sl - 1] == '\t' || s[sl - 1] == '\r' || s[sl - 1] == '\n')) sl--;
         if (sl > 0) { filter_ptr = s; filter_len = sl; }
     }
-    bool paged = PG_NARGS() > 2 && !PG_ARGISNULL(2);
-    int32 lim = paged ? PG_GETARG_INT32(2) : 0;
-    int32 off = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_INT32(3) : 0;
+    int page_arg = handles ? 1 : 2;
+    bool paged = !PG_ARGISNULL(page_arg);
+    int32 lim = paged ? PG_GETARG_INT32(page_arg) : 0;
+    int32 off = !PG_ARGISNULL(page_arg + 1) ? PG_GETARG_INT32(page_arg + 1) : 0;
+    if (handles && !paged)
+        ereport(ERROR, (errmsg("laplace_search_code: binary search requires a page size")));
     if (lim < 0 || off < 0)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("laplace_search_code: lim and off must be non-negative")));
@@ -393,7 +430,7 @@ Datum laplace_search_code(PG_FUNCTION_ARGS){
     MemoryContext caller = CurrentMemoryContext;
     MemoryContext sctx = AllocSetContextCreate(caller, "laplace_search_code", ALLOCSET_DEFAULT_SIZES);
     CodeSearchVec cands = {0};
-    lp_idmap *unit_texts = lp_idmap_sized(sizeof(PgLabelEntry));
+    lp_idmap *unit_texts = handles ? NULL : lp_idmap_sized(sizeof(PgLabelEntry));
 
     PG_TRY(); {
         /* This SQL result has no partial-result flags. Unlike held_files it
@@ -402,7 +439,22 @@ Datum laplace_search_code(PG_FUNCTION_ARGS){
         lp_pg_held_files_direct(terms, nt, NULL, 0, -1, PG_INT64_MAX, true, NULL, NULL, &cut, code_search_hit, &cands);
         if (cut) ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
                                 errmsg("laplace_search_code: containment walk exceeded index capacity")));
-        if (cands.n > 0) {
+        if (handles && cands.n > (size_t)off) {
+            /* Stable ID order inside complete score groups. The client filters
+             * paths and orders equal scores by pathname before pagination. */
+            lp_sort(cands.v, cands.n, sizeof(CodeSearchCand), cmp_code_cand_final);
+            size_t end = Min(cands.n, (size_t)off + (size_t)lim);
+            while (end < cands.n && !cmp_code_cand_score(cands.v + end - 1, cands.v + end)) end++;
+            for (size_t i = (size_t)off; i < end; i++) {
+                CHECK_FOR_INTERRUPTS();
+                CodeSearchCand *cs = cands.v + i;
+                Datum v[] = {PointerGetDatum(&cs->file), PointerGetDatum(&cs->unit),
+                             Int16GetDatum(cs->unit_tier), Int64GetDatum((int64)cs->keys),
+                             Int64GetDatum(cs->total_hits), PointerGetDatum(&cs->excerpt)};
+                bool nl[6] = {false};
+                set_put(fcinfo, ts, td, v, nl);
+            }
+        } else if (!handles && cands.n > 0) {
             /* When no path filter is active, primary ordering is strictly
              * (matched_key_count DESC, total_hits DESC) with file_path only
              * breaking ties. Trim below the tie group straddling (off + lim)
@@ -502,7 +554,7 @@ Datum laplace_search_code(PG_FUNCTION_ARGS){
             }
         }
     } PG_FINALLY(); {
-        lp_idmap_free(unit_texts);
+        if (unit_texts) lp_idmap_free(unit_texts);
         lp_vec_free(&cands);
         MemoryContextDelete(sctx);
         pfree(terms);

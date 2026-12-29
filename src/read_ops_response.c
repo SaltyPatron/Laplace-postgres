@@ -172,11 +172,13 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
     size_t keep = bounded ? (size_t)requested : SIZE_MAX;
     int32 max_rounds = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 2;
     int32 nearest = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_INT32(3) : 0;
-    int32 max_text = (PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? PG_GETARG_INT32(4) : 160;
+    const bool handles = td->natts == 18;
+    const int lang_arg = handles ? 4 : 5;
+    int32 max_text = (!handles && PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? PG_GETARG_INT32(4) : 160;
     char *pref_lang_str = NULL;
     int pref_lang_len = 0;
-    if (PG_NARGS() > 5 && !PG_ARGISNULL(5)) {
-        text *pt = PG_GETARG_TEXT_PP(5);
+    if (PG_NARGS() > lang_arg && !PG_ARGISNULL(lang_arg)) {
+        text *pt = PG_GETARG_TEXT_PP(lang_arg);
         pref_lang_len = VARSIZE_ANY_EXHDR(pt);
         if (pref_lang_len > 0)
             pref_lang_str = pnstrdup(VARDATA_ANY(pt), (Size)pref_lang_len);
@@ -204,7 +206,8 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
     }
 
     int nocc = 0;
-    lp_id *seeds = lp_pg_ro_bytea_array_to_ids(PG_GETARG_ARRAYTYPE_P(0), "laplace_response_field", &nocc);
+    ArrayType *input = PG_GETARG_ARRAYTYPE_P(0);
+    lp_id *seeds = handles ? ids_of(input, &nocc) : lp_pg_ro_bytea_array_to_ids(input, "laplace_response_field", &nocc);
     if (nocc <= 0) {
         pfree(seeds);
         if (pref_lang_str) pfree(pref_lang_str);
@@ -224,7 +227,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
     lp_idmap *expanded_anchors = lp_idmap_new();
     lp_idmap *entity_origins = lp_idmap_sized(sizeof(RfOrigins));
     lp_idmap *witness_counts = lp_idmap_sized(sizeof(int64));
-    lp_idmap *label_map = lp_idmap_sized(sizeof(PgLabelEntry));
+    lp_idmap *label_map = handles ? NULL : lp_idmap_sized(sizeof(PgLabelEntry));
 
     PG_TRY();
     {
@@ -592,12 +595,14 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
         }
 
         /* ---- Build entity -> all origins map and collect all label IDs ---- */
-        lp_idmap *label_ids = lp_idmap_new();
+        lp_idmap *label_ids = handles ? NULL : lp_idmap_new();
         for (size_t i = 0; i < rows.n; i++) {
             const RfRow *r = &rows.v[i];
-            if (r->has_source) lp_idmap_put(label_ids, &r->source, NULL);
-            lp_idmap_put(label_ids, &r->target, NULL);
-            if (r->has_relation) lp_idmap_put(label_ids, &r->relation, NULL);
+            if (!handles) {
+                if (r->has_source) lp_idmap_put(label_ids, &r->source, NULL);
+                lp_idmap_put(label_ids, &r->target, NULL);
+                if (r->has_relation) lp_idmap_put(label_ids, &r->relation, NULL);
+            }
 
             /* The mask can coincide on two unrelated subjects. Its two
              * attestations remain visible, but that equality is not an edge. */
@@ -608,20 +613,16 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                 rf_origins_merge(eo, &r->origins, rfctx);
             }
         }
-        if (lp_idmap_count(label_ids) > 0) {
+        if (!handles && lp_idmap_count(label_ids) > 0) {
             lp_pg_realize_labels_map(lp_idmap_keys(label_ids), lp_idmap_count(label_ids),
                                      max_text, false, rfctx, label_map);
         }
-        lp_idmap_free(label_ids);
+        if (label_ids) lp_idmap_free(label_ids);
 
         /* ---- Emit final typed rows ---- */
         for (size_t i = 0; i < rows.n; i++) {
             CHECK_FOR_INTERRUPTS();
             const RfRow *r = &rows.v[i];
-
-            const PgLabelEntry *src_lbl = r->has_source ? lp_idmap_lookup(label_map, &r->source) : NULL;
-            const PgLabelEntry *tgt_lbl = lp_idmap_lookup(label_map, &r->target);
-            const PgLabelEntry *rel_lbl = r->has_relation ? lp_idmap_lookup(label_map, &r->relation) : NULL;
 
             int64 wits = r->witnesses;
             if (r->has_claim) {
@@ -655,6 +656,32 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                 }
             }
 
+            ArrayType *a_orig = lp_pg_ro_int32_vec_to_array(r->origins.v, (size_t)r->origins.n);
+            ArrayType *a_tgts = lp_pg_ro_int32_vec_to_array(tgt_occs.v, (size_t)tgt_occs.n);
+            if (handles) {
+                ArrayType *bindings = id_array_of(ARR_ELEMTYPE(input), r->bindings, r->nbindings);
+                bool unrated = r->route != 0;
+                Datum v[] = {
+                    Int32GetDatum(r->round), Int32GetDatum(r->occ),
+                    PointerGetDatum(&r->source), PointerGetDatum(&r->target),
+                    Int16GetDatum(r->route), PointerGetDatum(&r->claim), PointerGetDatum(&r->relation),
+                    Float8GetDatum(r->rating), Float8GetDatum(r->deviation), Float8GetDatum(r->volatility),
+                    Int64GetDatum(r->matches), Int64GetDatum(wits), Int16GetDatum(r->tier),
+                    Float8GetDatum(r->distance), BoolGetDatum(r->outbound),
+                    PointerGetDatum(a_orig), PointerGetDatum(a_tgts), PointerGetDatum(bindings)
+                };
+                bool nl[] = {false, false, !r->has_source, false, false, !r->has_claim, !r->has_relation,
+                             unrated, unrated, unrated, unrated, unrated, false,
+                             !r->has_distance, !r->has_outbound, false, false, false};
+                set_put(fcinfo, ts, td, v, nl);
+                pfree(a_orig); pfree(a_tgts); pfree(bindings);
+                continue;
+            }
+
+            /* Only the historical bytea[] signatures have display columns. */
+            const PgLabelEntry *src_lbl = r->has_source ? lp_idmap_lookup(label_map, &r->source) : NULL;
+            const PgLabelEntry *tgt_lbl = lp_idmap_lookup(label_map, &r->target);
+            const PgLabelEntry *rel_lbl = r->has_relation ? lp_idmap_lookup(label_map, &r->relation) : NULL;
             char fallback_hex[33];
             text *t_src = src_lbl ? cstring_to_text_with_len(src_lbl->text, src_lbl->len) : NULL;
             text *t_tgt = NULL;
@@ -670,8 +697,6 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
                 else { lp_id_hex(&r->relation, fallback_hex); t_rel = cstring_to_text_with_len(fallback_hex, 32); }
             }
 
-            ArrayType *a_orig = lp_pg_ro_int32_vec_to_array(r->origins.v, (size_t)r->origins.n);
-            ArrayType *a_tgts = lp_pg_ro_int32_vec_to_array(tgt_occs.v, (size_t)tgt_occs.n);
             ArrayType *a_bind = lp_pg_ro_id_vec_to_bytea_array(r->bindings, (size_t)r->nbindings);
 
             Datum v[21];
@@ -716,7 +741,7 @@ Datum laplace_response_field(PG_FUNCTION_ARGS)
         lp_idmap_free(lex_rels);
         lp_idmap_free(desc_rels);
         lp_pg_routes_free(properties);
-        lp_idmap_free(label_map);
+        if (label_map) lp_idmap_free(label_map);
         lp_idmap_free(witness_counts);
         lp_idmap_free(entity_origins);
         lp_idmap_free(expanded_anchors);

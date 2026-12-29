@@ -185,6 +185,17 @@ static void file_metadata(const lp_id *ids, int n, PgFileMetadata *out, bool ren
         }
         lp_vec_free(&level);
 
+        for (int i = 0; i < n; i++) {
+            PgFileMetadata *m = out + i;
+            m->is_file = st[i].is_file || st[i].has_pathname || st[i].has_filename;
+            m->has_pathname = st[i].has_pathname;
+            m->has_filename = st[i].has_filename;
+            m->has_syntax = st[i].has_syntax;
+            if (m->has_pathname) m->pathname_id = st[i].pathname_id;
+            if (m->has_filename) m->filename_id = st[i].filename_id;
+            if (m->has_syntax) m->syntax_id = st[i].syntax_id;
+        }
+
         if (render) {
         /* Look up physicality of pathname_id when distinct from filename_id so
          * multi-segment pathnames [dir1, dir2, ..., filename] join with '/'. */
@@ -270,9 +281,6 @@ static void file_metadata(const lp_id *ids, int n, PgFileMetadata *out, bool ren
                 const PgLabelEntry *e = (const PgLabelEntry *)lp_idmap_lookup(tmap, &st[i].syntax_id);
                 if (e && e->text) { m->syntax = cstring_to_text_with_len(e->text, e->len); }
             }
-            /* Witness trunks also carry metadata. A label on its own is
-             * insufficient evidence that a trunk represents a file. */
-            m->is_file = st[i].is_file || st[i].has_pathname || st[i].has_filename;
         }
         }
     }
@@ -314,9 +322,18 @@ Datum laplace_file_metadata(PG_FUNCTION_ARGS)
         PG_RETURN_NULL();
     }
     PgFileMetadata *metadata = palloc0_array(PgFileMetadata, n);
-    lp_pg_file_metadata(ids, n, metadata);
+    const bool handles = td->natts == 6;
+    file_metadata(ids, n, metadata, !handles);
     for (int i = 0; i < n; i++) {
         PgFileMetadata *m = metadata + i;
+        if (handles) {
+            Datum keys[] = {PointerGetDatum(ids + i), PointerGetDatum(&m->pathname_id),
+                            PointerGetDatum(&m->filename_id), PointerGetDatum(&m->syntax_id),
+                            BoolGetDatum(m->is_file), PointerGetDatum(&m->original)};
+            bool missing[] = {false, !m->has_pathname, !m->has_filename, !m->has_syntax, false, !m->has_original};
+            set_put(fcinfo, ts, td, keys, missing);
+            continue;
+        }
         Datum v[] = {id_datum(ids + i), PointerGetDatum(m->pathname), PointerGetDatum(m->filename),
                      PointerGetDatum(m->syntax), BoolGetDatum(m->is_file)};
         bool nl[] = {false, !m->pathname, !m->filename, !m->syntax, false};
