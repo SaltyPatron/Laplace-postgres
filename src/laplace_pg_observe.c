@@ -424,6 +424,7 @@ Datum laplace_srf_support(PG_FUNCTION_ARGS) {
                     est = arr_n * 16.0;
                     matched = true;
                 } else if (has_arr && (strcmp(fn, "laplace_forward") == 0 || strcmp(fn, "laplace_forward_suffix") == 0 ||
+                                       strcmp(fn, "laplace_forward_suffix_sources") == 0 ||
                                        strcmp(fn, "laplace_claims_each") == 0 || strcmp(fn, "laplace_fills") == 0)) {
                     est = arr_n * 8.0;
                     matched = true;

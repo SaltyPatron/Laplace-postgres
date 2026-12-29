@@ -1294,6 +1294,17 @@ BEGIN
     RAISE EXCEPTION 'suffix transfer size changed observation membership or witness scope';
   END IF;
 
+  IF (SELECT count(*) FROM laplace_forward_suffix_sources(ARRAY[w_prefix,w_shared],1)
+      WHERE paths=2 AND runs=2 AND times=1 AND
+            ((next=w_next1 AND trajectory=obs_w1) OR (next=w_next2 AND trajectory=obs_w2)))<>4
+     OR (SELECT count(*) FROM laplace_forward_suffix_sources(ARRAY[w_prefix,w_shared],64,ARRAY[w1])
+         WHERE paths=1 AND runs=1 AND times=1 AND next=w_next1 AND trajectory=obs_w1)<>2
+     OR EXISTS(SELECT FROM laplace_forward_suffix_sources(ARRAY[w_prefix,w_shared],1,ARRAY[w2])
+               WHERE next<>w_next2 OR trajectory IS DISTINCT FROM obs_w2)
+     OR EXISTS(SELECT FROM laplace_forward_suffix_sources(ARRAY[w_prefix,w_shared],1,'{}'::blake3[])) THEN
+    RAISE EXCEPTION 'suffix source lost observation provenance or crossed witness scope';
+  END IF;
+
   DECLARE
     repeated blake3[]:=array_fill(w_extra,ARRAY[4097]);
     composite blake3:=laplace_compose(repeated);
@@ -1308,6 +1319,8 @@ BEGIN
       RAISE EXCEPTION 'sparse parent matching lost multiplicities or counted a repeated key twice';
     END IF;
     IF NOT EXISTS (SELECT FROM laplace_forward_suffix(ARRAY[w_extra],1) WHERE next=w_extra AND times=4096)
+       OR NOT EXISTS (SELECT FROM laplace_forward_suffix_sources(ARRAY[w_extra],1)
+                     WHERE next=w_extra AND times=4096 AND trajectory=composite)
        OR NOT EXISTS (SELECT FROM laplace_forward(ARRAY[w_extra,w_extra],-1) WHERE next=w_extra AND times=4095) THEN
       RAISE EXCEPTION 'forward scan lost run-compressed successors';
     END IF;
