@@ -3,6 +3,7 @@
  * nominations, selected rows or prompts are retained. */
 #include "frontier_gin_internal.h"
 #include "access/parallel.h"
+#include "access/transam.h"
 #include "access/xact.h"
 #include "miscadmin.h"
 #include "utils/hsearch.h"
@@ -15,34 +16,38 @@ typedef struct {
     MemoryContext memory;
     HTAB *values;
     Oid relation, role;
-    TransactionId xmin, xmax;
-    uint64 completion, binding;
+    TransactionId xmin;
+    FullTransactionId xmax;
+    uint64 binding;
     const lp_id *excluded;
     int nexcluded;
 } FrontierStats;
 
 static FrontierStats stats;
 
-/* GetSnapshotData's completion counter changes on transaction completion,
- * including abort. Do not share with writers, snapshots with in-flight
- * transactions, imported snapshots, recovery, SSI or parallel plans. The
- * latter must still perform all scans to register their predicate locks.
- * Catalog invalidation also expires measurements (e.g. TRUNCATE). */
+/* With empty in-progress lists and no local XID, visibility is the set
+ * of committed transactions preceding xmax. Use its epoch as well, since
+ * this backend can survive an XID wrap. The active snapshot protects its
+ * lower bound while we read nextXid. A copied executor snapshot need not
+ * retain the backend's GetSnapshotData reuse counter. Writers, recovery,
+ * SSI and parallel scans must perform their own complete reads. */
 static bool current_stats(Oid rel)
 {
     Snapshot s=GetActiveSnapshot();
     if (!s || s->snapshot_type!=SNAPSHOT_MVCC || s->takenDuringRecovery ||
-        !s->snapXactCompletionCount || s->xcnt || s->subxcnt || s->suboverflowed ||
+        s->xcnt || s->subxcnt || s->suboverflowed || !TransactionIdIsNormal(s->xmax) ||
         TransactionIdIsValid(GetTopTransactionIdIfAny()) || IsolationIsSerializable() ||
         IsInParallelMode() || IsParallelWorker() || GinFuzzySearchLimit) return false;
+    FullTransactionId xmax=FullTransactionIdFromAllowableAt(ReadNextFullTransactionId(),s->xmax);
+    elog(DEBUG2,"Laplace measurement snapshot: xmin=%u xmax=" UINT64_FORMAT " completion=" UINT64_FORMAT,
+         s->xmin,U64FromFullTransactionId(xmax),s->snapXactCompletionCount);
     Oid role=GetUserId();
     uint64 binding=lp_pg_binding_generation();
     if (stats.values && stats.relation==rel && stats.role==role && stats.binding==binding &&
-        stats.xmin==s->xmin && stats.xmax==s->xmax && stats.completion==s->snapXactCompletionCount &&
+        stats.xmin==s->xmin && FullTransactionIdEquals(stats.xmax,xmax) &&
         MemoryContextMemAllocated(stats.memory,true)<=(Size)work_mem*1024) return true;
     if (stats.memory) MemoryContextDelete(stats.memory);
-    stats=(FrontierStats){.relation=rel,.role=role,.binding=binding,.completion=s->snapXactCompletionCount,
-                          .xmin=s->xmin,.xmax=s->xmax};
+    stats=(FrontierStats){.relation=rel,.role=role,.binding=binding,.xmin=s->xmin,.xmax=xmax};
     stats.memory=AllocSetContextCreate(TopMemoryContext,"Laplace frontier statistics",ALLOCSET_SMALL_SIZES);
     HASHCTL ctl={.keysize=sizeof(StatKey),.entrysize=sizeof(Stat),.hcxt=stats.memory};
     stats.values=hash_create("Laplace measured postings",1,&ctl,HASH_ELEM|HASH_CONTEXT|HASH_BLOBS);
