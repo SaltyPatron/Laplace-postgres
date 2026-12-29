@@ -315,6 +315,7 @@ typedef struct {
     lp_idmap *counts;
     uint64 generation;
     uint32 radius;
+    uint64 clipped;
 } CooccCollect;
 
 /* Scan outwards in both directions, once per direction even for repeated
@@ -323,16 +324,23 @@ typedef struct {
 static void coocc_side(CooccCollect *c, lp_path path, bool reverse)
 {
     uint32 left = 0;
+    uint64 gap = 0;
+    bool seen_target = false, clipped = false;
     for (size_t k = 0; k < path.n; k++) {
         CHECK_FOR_INTERRUPTS();
         size_t i = reverse ? path.n - 1 - k : k;
         lp_id id = lp_path_id(path, i);
         if (lp_id_eq(&id, &c->target)) {
+            if (!reverse && gap > (seen_target ? 2 * (uint64)c->radius : c->radius))
+                clipped = true;
+            gap = 0;
+            seen_target = true;
             left = c->radius;
             continue;
         }
-        if (!left) continue;
         uint32 run = lp_path_run(path, i);
+        if (!reverse) gap += run;
+        if (!left) continue;
         left = run >= left ? 0 : left - run;
         if (c->t0 && lp_tier0_codepoint(c->t0, &id) >= 0) continue;
         CooccPeer *peer = lp_idmap_get(c->counts, &id, NULL);
@@ -341,6 +349,7 @@ static void coocc_side(CooccCollect *c, lp_path path, bool reverse)
             peer->paths++;
         }
     }
+    if (!reverse && (clipped || gap > c->radius)) c->clipped++;
 }
 
 static void coocc_holder_hit(const PgHolderHit *hit, void *ctx)
@@ -386,9 +395,15 @@ Datum laplace_entity_cooccurrence(PG_FUNCTION_ARGS)
 
     PG_TRY();
     {
-        CooccCollect col = { target, lp_pg_tier0(), counts, 0, (uint32)radius };
-        lp_pg_holders_bounded_direct(&target, 1, NULL, 0, false, -1, ceiling, -1, 3, 0, 0, coocc_holder_hit, &col);
+        CooccCollect col = { .target=target, .t0=lp_pg_tier0(), .counts=counts, .radius=(uint32)radius };
+        lp_pg_holders_bounded_direct(&target, 1, NULL, 0, false, 0, ceiling, -1, 3, 0, 0, coocc_holder_hit, &col);
         size_t nc = lp_idmap_count(counts);
+        /* Preserve the four-column ABI. Distinguish the requested scope,
+         * clipped paths and output pagination, including empty pages. */
+        ereport(NOTICE,
+                (errmsg("laplace_entity_cooccurrence: tiers=1..%d radius=%d paths=" UINT64_FORMAT
+                        " radius_clipped=" UINT64_FORMAT " peers=%zu omitted=%zu",
+                        ceiling,radius,col.generation,col.clipped,nc,nc>(size_t)lim?nc-(size_t)lim:0)));
         if (nc > 0) {
             /* Frequency alone cannot bound the final information-weighted
              * score. Send the complete peer set through one salience probe. */

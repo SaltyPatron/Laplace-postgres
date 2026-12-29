@@ -231,16 +231,20 @@ END $$;
 CREATE TEMP TABLE scoped_containers AS
  SELECT tier, ARRAY[pg_temp.leaf(40000),pg_temp.leaf(40001),pg_temp.leaf(40002),
                     pg_temp.leaf(40001),pg_temp.leaf(40002),pg_temp.leaf(40003),
-                    pg_temp.leaf(40004+tier)] parts FROM (VALUES (6),(7),(8)) x(tier);
+                    pg_temp.leaf(40004+tier)] parts FROM generate_series(1,8) x(tier);
 INSERT INTO entity(id,coord,hilbert)
  SELECT laplace_compose(parts),laplace_coord('abcdefg'),laplace_hilbert('abcdefg') FROM scoped_containers;
 INSERT INTO physicality(entity,tier,path)
  SELECT laplace_compose(parts),tier,laplace_path(parts) FROM scoped_containers;
 DO $$ DECLARE anchor bytea:=decode(pg_temp.leaf(40002)::text,'hex');
 BEGIN
- IF (SELECT sum(co_paths) FROM laplace_entity_cooccurrence(anchor,10)) IS DISTINCT FROM 4::numeric
+ IF (SELECT sum(co_paths) FROM laplace_entity_cooccurrence(anchor,10)) IS DISTINCT FROM 16::numeric
+ OR (SELECT sum(co_paths) FROM laplace_entity_cooccurrence(anchor,10,160,1::smallint,2048)) IS DISTINCT FROM 4::numeric
+ OR (SELECT sum(co_paths) FROM laplace_entity_cooccurrence(anchor,10,160,6::smallint,2048)) IS DISTINCT FROM 24::numeric
+ OR EXISTS (SELECT 1 FROM laplace_entity_cooccurrence(anchor,10)
+            WHERE peer_id IN (decode(pg_temp.leaf(40009)::text,'hex'),decode(pg_temp.leaf(40010)::text,'hex')))
  OR (SELECT count(*) FROM laplace_entity_cooccurrence(anchor,10,160,8::smallint,1)
-     WHERE co_paths=3 AND peer_id IN (decode(pg_temp.leaf(40001)::text,'hex'),
+     WHERE co_paths=8 AND peer_id IN (decode(pg_temp.leaf(40001)::text,'hex'),
                                       decode(pg_temp.leaf(40003)::text,'hex')))<>2
  OR (SELECT count(*) FROM laplace_entity_cooccurrence(anchor,10,160,8::smallint,1))<>2 THEN
   RAISE EXCEPTION 'cooccurrence tier, radius or within-path multiplicity mismatch';
