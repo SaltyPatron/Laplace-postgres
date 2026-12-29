@@ -3,6 +3,7 @@
 #include "pg_core.h"
 #include "geo.h"
 #include "utils/guc.h"
+#include "utils/builtins.h"
 
 typedef struct {
     const lp_section *section;
