@@ -1,4 +1,5 @@
 #include "couple_internal.h"
+#include "frontier_gin_internal.h"
 
 /* ---------------------------------------------------------------- fills
  * laplace_fills(keys): every path above the lowest key that holds any of them, with the times each key is held by
@@ -557,6 +558,28 @@ static void sorted_suffix_rows(SuffixCounts *s,SuffixRows *rows){
     s->counts=NULL;
 }
 
+static int separator_order(const void *a,const void *b){
+    const ForwardSuffixRow *x=a,*y=b;
+    return memcmp(x->next.b,y->next.b,sizeof(lp_id));
+}
+
+/* Prefer the source index alone if its entire posting upper bound
+ * fits one transfer. A small seed list can have a very large alphabet.
+ * Both plans apply the same successor restriction before returning. */
+static bool suffix_joint_scan(lp_idmap *heads){
+    int n=(int)lp_idmap_count(heads);
+    int64 *df=palloc0_array(int64,n);
+    lp_pg_member_counts(lp_pg_relation("physicality"),lp_idmap_keys(heads),n,df,NULL,0,NULL,NULL,0);
+    size_t room=frontier_window_ids();
+    bool joint=false;
+    for(int i=0;i<n;i++){
+        if(df[i]<0 || (uint64)df[i]>room){joint=true;break;}
+        room-=(size_t)df[i];
+    }
+    pfree(df);
+    return joint;
+}
+
 PG_FUNCTION_INFO_V1(laplace_forward_batch);
 Datum laplace_forward_batch(PG_FUNCTION_ARGS){
     TupleDesc td;
@@ -598,7 +621,7 @@ Datum laplace_forward_batch(PG_FUNCTION_ARGS){
         b.scans[i]=(SuffixScan){.tiers=tiers+i,.skip=&layout,
             .suffix=direct+i,.via_layout=lp_idmap_sized(sizeof(SuffixCounts))};
     }
-    if(floor!=PG_INT16_MAX && targets){
+    if(floor!=PG_INT16_MAX && targets && suffix_joint_scan(b.heads)){
         lp_idmap *members=lp_idmap_new();
         for(size_t j=0;j<lp_idmap_count(targets);j++)lp_idmap_put(members,lp_idmap_key(targets,j),NULL);
         for(size_t j=0;j<lp_idmap_count(b.heads);j++)lp_idmap_put(members,lp_idmap_key(b.heads,j),NULL);
@@ -615,14 +638,16 @@ Datum laplace_forward_batch(PG_FUNCTION_ARGS){
         SuffixScan *s=b.scans+i;
         if(!s->suffix)continue;
         sorted_suffix_rows(s->suffix,&first);
-        /* Preserve direct frequency order, then separator frequency order,
-         * then successor frequency order, including the binary tie breaks. */
+        /* Direct and via-layout successor counts are exact in both plans.
+         * Closed alphabets order separator groups by identity because
+         * irrelevant one-member paths can also end in a separator. */
         for(size_t j=0;j<first.n;j++){
             if(targets && (lp_id_eq(ids+i,&first.v[j].next) || lp_idmap_find(targets,&first.v[j].next)<0))continue;
             Datum v[]={Int32GetDatum(i+1),0,PointerGetDatum(&first.v[j].next),Int64GetDatum(first.v[j].times)};
             bool nl[]={false,true,false,false};
             set_put(fcinfo,ts,td,v,nl);
         }
+        if(targets && first.n>1)lp_sort(first.v,first.n,sizeof *first.v,separator_order);
         for(size_t j=0;j<first.n;j++){
             lp_id *via=&first.v[j].next;
             SuffixCounts *pair=lp_idmap_lookup(s->via_layout,via);
