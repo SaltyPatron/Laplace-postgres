@@ -187,34 +187,12 @@ static bool vm_range_all_visible(PostingVis *vis, BlockNumber lo_blk, BlockNumbe
     return true;
 }
 
-/* Exact item count of a compressed GIN posting-tree leaf page without
- * allocating or unpacking TIDs: each GinPostingList segment stores its
- * unpacked first TID followed by varbyte-encoded deltas whose terminating
- * byte has high bit 0. */
-static int64 gin_compressed_leaf_count(Page page, ItemPointerData *first_out)
-{
-    GinPostingList *seg = GinDataLeafPageGetPostingList(page);
-    Size size = GinDataLeafPageGetPostingListSize(page);
-    GinPostingList *end = (GinPostingList *)((char *)seg + size);
-    if (seg >= end) return 0;
-    *first_out = seg->first;
-    int64 items = 0;
-    while (seg < end) {
-        items++;
-        const unsigned char *p = seg->bytes;
-        uint16 nb = seg->nbytes;
-        for (uint16 j = 0; j < nb; j++)
-            items += ((p[j] & 0x80u) == 0);
-        seg = GinNextPostingListSegment(seg);
-    }
-    return items;
-}
-
 static void merge_postings(PostingCount *c, ItemPointer items, int n)
 {
     Pending *p=c->pending;
     for (int i=0;i<n;i++) {
         while (c->next<p->n && ginCompareItemPointers(p->v+c->next,items+i)<=0) {
+            CHECK_FOR_INTERRUPTS();
             ItemPointer tid=p->v+c->next++;
             if (!ItemPointerEquals(tid,items+i) && posting_visible(c->vis,tid)) {
                 c->count++;
@@ -228,12 +206,58 @@ static void merge_postings(PostingCount *c, ItemPointer items, int n)
     }
 }
 
+/* For a leaf disjoint from pending TIDs, the next segment's first
+ * block bounds the preceding segment. A single recently modified heap
+ * page must not force per-TID visibility probes for the whole leaf.
+ * Decode only runs of segments whose visibility is not proved. */
+static void count_compressed(PostingCount *c, GinPostingList *seg, Size size, BlockNumber hi)
+{
+    GinPostingList *end = (GinPostingList *)((char *)seg + size);
+    bool all = vm_range_all_visible(c->vis, GinItemPointerGetBlockNumber(&seg->first), hi);
+    GinPostingList *unverified = NULL;
+    while (seg < end) {
+        CHECK_FOR_INTERRUPTS();
+        GinPostingList *next = GinNextPostingListSegment(seg);
+        BlockNumber upper = next < end ? GinItemPointerGetBlockNumber(&next->first) : hi;
+        bool visible = all || vm_range_all_visible(c->vis, GinItemPointerGetBlockNumber(&seg->first), upper);
+        if (visible) {
+            /* The initial TID is stored in full. Each varbyte delta
+             * contributes exactly one byte with its high bit clear. */
+            int n = 1;
+            for (uint16 j=0;j<seg->nbytes;j++) n += (seg->bytes[j] & 0x80u) == 0;
+            c->count += n;
+            if (c->limit > 0 && c->count >= c->limit) {
+                c->count = c->limit;
+                return;
+            }
+        } else {
+            if (!unverified) unverified = seg;
+            if (next < end) {
+                seg = next;
+                continue;
+            }
+        }
+        if (unverified) {
+            GinPostingList *until = visible ? seg : next;
+            int n;
+            ItemPointer items = ginPostingListDecodeAllSegments(unverified,
+                                     (int)((char *)until - (char *)unverified), &n);
+            merge_postings(c, items, n);
+            pfree(items);
+            unverified = NULL;
+            if (c->limit > 0 && c->count >= c->limit) return;
+        }
+        seg = next;
+    }
+}
+
 static void sort_pending(Pending *pending)
 {
     if (pending->n>1) {
         lp_sort(pending->v,pending->n,sizeof(ItemPointerData),tid_order);
         size_t unique=1;
         for (size_t i=1;i<pending->n;i++) {
+            CHECK_FOR_INTERRUPTS();
             if (!ItemPointerEquals(pending->v+unique-1,pending->v+i))
                 pending->v[unique++]=pending->v[i];
         }
@@ -273,31 +297,34 @@ static int64 count_postings_capped(GinState *gin, int col, PostingVis *vis,
         IncrBufferRefCount(buf);
         freeGinBtreeStack(stack);
         ItemPointerData last;
+        GinPostingList *scratch = NULL;
         ItemPointerSetMin(&last);
         for (;;) {
             CHECK_FOR_INTERRUPTS();
             Page page=BufferGetPage(buf);
             if (!GinPageIsDeleted(page) && GinPageIsCompressed(page) && !GinPageRightMost(page)) {
-                ItemPointerData first_tid;
-                int64 page_items=gin_compressed_leaf_count(page,&first_tid);
-                if (page_items==0) {
+                GinPostingList *list=GinDataLeafPageGetPostingList(page);
+                Size size=GinDataLeafPageGetPostingListSize(page);
+                if (size>GinDataPageMaxDataSize) elog(ERROR,"salience: invalid posting leaf size");
+                if (!size) {
                     buf=ginStepRight(buf,gin->index,GIN_SHARE);
                     continue;
                 }
-                ItemPointer rb=GinDataPageGetRightBound(page);
-                BlockNumber lo_blk=GinItemPointerGetBlockNumber(&first_tid);
-                BlockNumber hi_blk=GinItemPointerGetBlockNumber(rb);
-                bool after_last=ItemPointerIsMin(&last) || ginCompareItemPointers(&first_tid,&last)>0;
+                ItemPointerData bound=*GinDataPageGetRightBound(page);
+                BlockNumber hi_blk=GinItemPointerGetBlockNumber(&bound);
+                bool after_last=ItemPointerIsMin(&last) || ginCompareItemPointers(&list->first,&last)>0;
                 bool pending_disjoint=(count.next>=pending->n) ||
-                                      (ginCompareItemPointers(pending->v+count.next,rb)>0);
-                if (after_last && pending_disjoint && hi_blk!=InvalidBlockNumber &&
-                    vm_range_all_visible(vis,lo_blk,hi_blk)) {
-                    last=*rb;
-                    if (count.limit>0 && count.count+page_items>=count.limit) {
-                        count.count=count.limit;
-                        break;
-                    }
-                    count.count+=page_items;
+                                      (ginCompareItemPointers(pending->v+count.next,&bound)>0);
+                if (after_last && pending_disjoint && hi_blk!=InvalidBlockNumber) {
+                    /* Hold no GIN buffer lock during VM or heap reads.
+                     * Retain the pin and the inclusive fence across splits. */
+                    if (!scratch) scratch=palloc(GinDataPageMaxDataSize);
+                    memcpy(scratch,list,size);
+                    LockBuffer(buf,GIN_UNLOCK);
+                    count_compressed(&count,scratch,size,hi_blk);
+                    last=bound;
+                    LockBuffer(buf,GIN_SHARE);
+                    if (count.limit>0 && count.count>=count.limit) break;
                     buf=ginStepRight(buf,gin->index,GIN_SHARE);
                     continue;
                 }
@@ -308,8 +335,14 @@ static int64 count_postings_capped(GinState *gin, int col, PostingVis *vis,
                 /* Hold the pin, not the index lock, across visibility
                  * checks. Resume past the last TID even after a split. */
                 LockBuffer(buf,GIN_UNLOCK);
-                merge_postings(&count,items,n);
-                if (n) last=items[n-1];
+                /* Compression can return the surrounding segment when
+                 * a concurrent split overlaps the previously read leaf. */
+                int start=0;
+                while (start<n && ginCompareItemPointers(items+start,&last)<=0) start++;
+                if (start<n) {
+                    merge_postings(&count,items+start,n-start);
+                    last=items[n-1];
+                }
                 pfree(items);
                 LockBuffer(buf,GIN_SHARE);
                 if (count.limit>0 && count.count>=count.limit) break;
@@ -318,9 +351,12 @@ static int64 count_postings_capped(GinState *gin, int col, PostingVis *vis,
             buf=ginStepRight(buf,gin->index,GIN_SHARE);
         }
         UnlockReleaseBuffer(buf);
+        if (scratch) pfree(scratch);
     }
-    while (count.next<pending->n && !(count.limit>0 && count.count>=count.limit))
+    while (count.next<pending->n && !(count.limit>0 && count.count>=count.limit)) {
+        CHECK_FOR_INTERRUPTS();
         if (posting_visible(vis,pending->v+count.next++)) count.count++;
+    }
     return count.count;
 }
 
@@ -432,6 +468,8 @@ static void posting_stream_load_tree(PostingStream *s, PostingVis *vis,
             s->items = items;
             s->nitems = n;
             s->idx = 0;
+            while (s->idx < n && ginCompareItemPointers(items+s->idx, &s->last_leaf) <= 0)
+                s->idx++;
             s->last_leaf = items[n - 1];
             s->rightmost = rm;
             if (rm) { ReleaseBuffer(s->buf); s->buf = InvalidBuffer; }
@@ -459,8 +497,10 @@ static void posting_stream_advance(PostingStream *s, PostingVis *vis, const Item
         CHECK_FOR_INTERRUPTS();
         if (seek_target) {
             while (s->pnext < s->pending->n &&
-                   ginCompareItemPointers(s->pending->v + s->pnext, (ItemPointer)seek_target) < 0)
+                   ginCompareItemPointers(s->pending->v + s->pnext, (ItemPointer)seek_target) < 0) {
+                CHECK_FOR_INTERRUPTS();
                 s->pnext++;
+            }
         }
         while (!s->tree_done) {
             if (!s->items || s->idx >= s->nitems) {
@@ -851,6 +891,7 @@ static int64 count_pair_postings(GinState *gin, int col, PostingVis *vis,
     posting_stream_begin(&sb, gin, col, vis, id_b, pend_b);
     int64 matches = 0;
     while (!sa.done && !sb.done) {
+        CHECK_FOR_INTERRUPTS();
         /* Fast bit-identical leaf-vs-leaf 64-bit integer merge when no pending
          * entries remain on either stream. Eliminates per-TID stream dispatch
          * and external ginCompareItemPointers calls on multi-million posting trees. */

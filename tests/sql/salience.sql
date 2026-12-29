@@ -273,6 +273,36 @@ BEGIN
     ) THEN RAISE EXCEPTION 'scoped endpoint evidence changed role policy'; END IF;
   END;
 
+  -- A claim bearing an interior loss appears in both the claim and
+  -- assertion indexes. Count it once and keep a separate non-claim
+  -- assertion. A scoped call can see only the first of these two.
+  DECLARE
+    anchor blake3 := pg_temp.make_word('saloverlapanchor');
+    relation_id blake3 := pg_temp.make_word('saloverlaprelation');
+    tail blake3 := pg_temp.make_word('saloverlaptail');
+    evidence double precision[];
+  BEGIN
+    claim_id := pg_temp.put_node(ARRAY[anchor,relation_id,tail],ARRAY[1,m_loss,1],c_mask);
+    INSERT INTO attestation(claim,witness,lineage,games,tokens,score,"position",trust)
+      VALUES (claim_id,w_tc,NULL,1,1,1.0,0,1.0);
+    PERFORM pg_temp.put_node(ARRAY[tail,anchor],ARRAY[m_loss,1]);
+    SELECT array_agg(loss_contrast ORDER BY ord) INTO evidence
+      FROM laplace_prompt_salience(ARRAY[anchor,relation_id,anchor],NULL,'{}'::blake3[],true);
+    IF evidence IS DISTINCT FROM ARRAY[2.0::float8/3,0,2.0::float8/3] THEN
+      RAISE EXCEPTION 'duplicate or missing endpoint outcome (%)',evidence;
+    END IF;
+    SELECT array_agg(loss_contrast ORDER BY ord) INTO evidence
+      FROM laplace_prompt_salience(ARRAY[anchor,relation_id,anchor],NULL,'{}'::blake3[],false);
+    IF evidence IS DISTINCT FROM ARRAY[2.0::float8/3,0.5,2.0::float8/3] THEN
+      RAISE EXCEPTION 'duplicate or missing full-path outcome (%)',evidence;
+    END IF;
+    SELECT array_agg(loss_contrast ORDER BY ord) INTO evidence
+      FROM laplace_prompt_salience(ARRAY[anchor,relation_id,anchor],ARRAY[w_tc],'{}'::blake3[],true);
+    IF evidence IS DISTINCT FROM ARRAY[0.5,0,0.5]::float8[] THEN
+      RAISE EXCEPTION 'scope or interior mark lost in endpoint projection (%)',evidence;
+    END IF;
+  END;
+
   SELECT loss_contrast INTO lc_iso FROM laplace_salience(ARRAY[w_fn_y, w_bad], ARRAY[w_empty]) WHERE id = w_bad;
   IF lc_iso <> 0.0 THEN
     RAISE EXCEPTION 'empty witness scope leaked loss_contrast=%', lc_iso;
@@ -402,6 +432,14 @@ BEGIN
   END IF;
   SELECT array_agg(loss_contrast ORDER BY id) INTO losses
     FROM laplace_salience(ARRAY[common,rare], ARRAY[target]);
+  -- Each preceding claim contributes one win. The last claim is a
+  -- loss for both keys. A prefix limit or DF retirement changes these
+  -- rational contrasts even if the scoped access path still passes.
+  SELECT array_agg(loss_contrast ORDER BY ord) INTO resident
+    FROM laplace_prompt_salience(ARRAY[common,rare,common],NULL,'{}'::blake3[],true);
+  IF resident IS DISTINCT FROM ARRAY[-4095::float8/4098,-63::float8/66,-4095::float8/4098] THEN
+    RAISE EXCEPTION 'high DF or spill lost signed testimony (%)',resident;
+  END IF;
   PERFORM set_config('work_mem','16MB',true);
   IF (SELECT array_agg(df ORDER BY ord) FROM laplace_salience_df(ARRAY[common,rare,common]))
       IS DISTINCT FROM measured THEN
