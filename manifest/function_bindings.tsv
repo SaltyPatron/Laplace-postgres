@@ -45,6 +45,7 @@ laplace_chess_player	false
 laplace_chess_records_ewkb	false
 laplace_claim_predicate	false
 laplace_claim_preview	false
+laplace_claim_subjects	false
 laplace_claims	false
 laplace_claims_each	false
 laplace_claims_each_to_goal	false
