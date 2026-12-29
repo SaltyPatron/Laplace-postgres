@@ -119,18 +119,22 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
     int npairs = 0;
     SalPair *pairs = palloc(sizeof(SalPair) * (size_t)(ng > 1 ? ng - 1 : 1));
     int *step_pair = palloc(sizeof(int) * (size_t)(ng > 1 ? ng - 1 : 1));
+    bool *stored = palloc0_array(bool,ng > 1 ? ng - 1 : 1);
     /* The unordered posting intersection is shared by forward/reverse
      * spans. Each occurrence still has its own lift and stored-span probe. */
     lp_strmap *pair_ids = ng > 1 ? lp_strmap_sized(0) : NULL;
     for (int k = 0; k < ng - 1; k++) {
         CHECK_FOR_INTERRUPTS();
         int ua = occ_to_u[ng_pos[k]], ub = occ_to_u[ng_pos[k + 1]];
-        if (ua == ub) { step_pair[k] = -1; continue; }
+        if (ua == ub || (sentences && sentences[ng_pos[k]] != sentences[ng_pos[k + 1]])) {
+            step_pair[k] = -1;
+            continue;
+        }
         int lo = ua < ub ? ua : ub, hi = ua < ub ? ub : ua;
         int key[] = {lo, hi};
         bool fresh;
         int found = (int)lp_strmap_put(pair_ids, key, sizeof(key), &fresh);
-        if (fresh) pairs[npairs++] = (SalPair){lo, hi, 0, false};
+        if (fresh) pairs[npairs++] = (SalPair){lo, hi, 0};
         step_pair[k] = found;
     }
     if (pair_ids) lp_strmap_free(pair_ids);
@@ -145,6 +149,7 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
             CHECK_FOR_INTERRUPTS();
             if (step_pair[k] < 0 && !windows) continue;
             int pa = ng_pos[k], pb = ng_pos[k + 1];
+            if (sentences && sentences[pa]!=sentences[pb]) continue;
             lp_id full_id;
             lp_id_compose(&occ[pa], (size_t)(pb - pa + 1), &full_id);
             cand_ids[ncand] = full_id;
@@ -165,9 +170,8 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
             for (int c=0;c<ncand;c++) {
                 if (cand_tiers[c]<0) continue;
                 int k=cand_step[c]>=0 ? cand_step[c] : ~cand_step[c];
-                if (step_pair[k]>=0) pairs[step_pair[k]].stored=true;
-                if (windows && cand_step[c]>=0 && sentences[ng_pos[k]]==sentences[ng_pos[k+1]])
-                    verified[k]=true;
+                stored[k]=true;
+                if (windows && cand_step[c]>=0) verified[k]=true;
             }
         }
         pfree(cand_step); pfree(cand_tiers); pfree(cand_ids);
@@ -196,7 +200,7 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
     int64 *ng_df = palloc0(sizeof(int64) * (size_t)(n_ng_u ? n_ng_u : 1));
     SalPair *ng_pairs = palloc(sizeof(SalPair) * (size_t)(npairs ? npairs : 1));
     for (int j = 0; j < npairs; j++) {
-        ng_pairs[j] = (SalPair){ u_to_ng[pairs[j].ua], u_to_ng[pairs[j].ub], 0, pairs[j].stored };
+        ng_pairs[j] = (SalPair){ u_to_ng[pairs[j].ua], u_to_ng[pairs[j].ub], 0 };
     }
 
     Oid phys_oid = lp_pg_relation("physicality");
@@ -251,7 +255,7 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
         int ua = occ_to_u[ng_pos[k]], ub = occ_to_u[ng_pos[k + 1]];
         int64 co = pairs[pidx].co;
         double la = 0.0, lb = 0.0;
-        if (co > 0 || pairs[pidx].stored) {
+        if (co > 0 || stored[k]) {
             double i_co = -log2((double)(co + 1) / (double)(total + 1));
             double pmi = eff_info[ua] + eff_info[ub] - i_co;
             double pmi_lift = pmi - log2(1.0 + (double)co / scale_denom);
@@ -260,7 +264,7 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
             double base_lift = (max_cond < 0.5)
                 ? log2(2.0 * max_cond)
                 : (pmi_lift < 0.0 ? pmi_lift : pmi_lift * max_cond);
-            if (pairs[pidx].stored) base_lift += 1.0;
+            if (stored[k]) base_lift += 1.0;
 
             double sa = 1.0 / (double)(eff_df[ua] + 1), sb = 1.0 / (double)(eff_df[ub] + 1);
             double sh_a = sa / (sa + sb), sh_b = sb / (sa + sb);
@@ -318,7 +322,7 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
     pfree(eff_info); pfree(eff_df);
     if (windows) { pfree(verified); pfree(windows); }
     pfree(loss_c); pfree(info_bits); pfree(df);
-    pfree(step_pair); pfree(pairs); pfree(ng_pos);
+    pfree(stored); pfree(step_pair); pfree(pairs); pfree(ng_pos);
     pfree(u_glue); pfree(u_tiers);
     lp_idmap_free(umap);
     pfree(occ_to_u); pfree(is_glue); pfree(occ_tiers);

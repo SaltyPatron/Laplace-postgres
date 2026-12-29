@@ -6,7 +6,7 @@
  * qualify an endpoint or solve its standing. */
 #include "frontier_gin_internal.h"
 #include "utils/fmgroids.h"
-#include "access/visibilitymap.h"
+#include "frontier_visibility.h"
 #include "storage/predicate.h"
 
 typedef struct {
@@ -127,14 +127,14 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
         TupleTableSlot *slot=table_slot_create(tab,NULL);
         lp_vec(ItemPointerData) tids={0};
         if (!p->visit) {
-            Buffer vm=InvalidBuffer;
+            PgVisibilityPins vm=lp_pg_vm_pins(tab,true);
             ItemPointer tid;
             lp_id previous={0};
             bool have_previous=false;
             while (!p->abandon && (tid=index_getnext_tid(scan,ForwardScanDirection))!=NULL) {
                 CHECK_FOR_INTERRUPTS();
                 BlockNumber block=ItemPointerGetBlockNumber(tid);
-                if (!VM_ALL_VISIBLE(tab,block,&vm)) {
+                if (!lp_pg_vm_visible(tab,block,&vm)) {
                     if (!index_fetch_heap(scan,slot)) continue;
                     ExecClearTuple(slot);
                 } else {
@@ -162,7 +162,7 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
                     have_previous=true;
                 } else remember(p,p->claims,id);
             }
-            if (BufferIsValid(vm)) ReleaseBuffer(vm);
+            lp_pg_vm_end(&vm);
         } else while (!p->abandon && index_getnext_slot(scan,ForwardScanDirection,slot)) {
             CHECK_FOR_INTERRUPTS();
             bool missing;

@@ -59,8 +59,7 @@ SELECT shape, r.* FROM (VALUES(false),(true)) q(shape)
 CROSS JOIN LATERAL laplace_converse_intent('astar',decode(:'dog','hex'),decode(:'animal','hex'),
                                           depth=>2,breadth=>8,use_geometry=>shape) r;
 \else
-\echo 'Unknown operator probe'
-\quit 1
+DO $$ BEGIN RAISE EXCEPTION 'Unknown operator probe'; END $$;
 \endif
 SELECT * FROM laplace_scan_counters();
 ROLLBACK;

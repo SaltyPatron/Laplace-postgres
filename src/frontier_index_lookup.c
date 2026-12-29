@@ -1,6 +1,7 @@
 /* ID-addressed witness, presence, coordinate, tier, metadata, standing, and
  * attestation primary-key frontier lookups. */
 #include "frontier_index_internal.h"
+#include "frontier_visibility.h"
 
 static bool witness_read_slot(TupleTableSlot *slot, AttrNumber ac, AttrNumber al, AttrNumber at, WitnessPick *out)
 {
@@ -145,7 +146,7 @@ static void scan_one_partition_sorted_keys(Relation parent, const char *column, 
     int nkeys=tier_key ? 2 : 1;
     bool index_only = !need_slot && !recheck && index_can_return(index, 1);
     TupleTableSlot *slot = table_slot_create(table, NULL);
-    Buffer vmbuffer = InvalidBuffer;
+    PgVisibilityPins vmbuffer = lp_pg_vm_pins(table,index_only && nu>1);
     Snapshot snap = GetActiveSnapshot();
     IndexScanDesc scan = index_beginscan(table, index, snap, NULL, nkeys, 0);
     if (index_only) scan->xs_want_itup = true;
@@ -172,7 +173,7 @@ static void scan_one_partition_sorted_keys(Relation parent, const char *column, 
                 ItemPointer tid;
                 while ((tid = index_getnext_tid(scan, ForwardScanDirection)) != NULL) {
                     CHECK_FOR_INTERRUPTS();
-                    if (!VM_ALL_VISIBLE(table, ItemPointerGetBlockNumber(tid), &vmbuffer)) {
+                    if (!lp_pg_vm_visible(table, ItemPointerGetBlockNumber(tid), &vmbuffer)) {
                         if (!index_fetch_heap(scan, slot)) continue;
                         ExecClearTuple(slot);
                     }
@@ -211,7 +212,7 @@ static void scan_one_partition_sorted_keys(Relation parent, const char *column, 
         }
     } PG_FINALLY(); {
         index_endscan(scan);
-        if (vmbuffer != InvalidBuffer) ReleaseBuffer(vmbuffer);
+        lp_pg_vm_end(&vmbuffer);
         ExecDropSingleTupleTableSlot(slot);
         if (projected) { ExecDropSingleTupleTableSlot(projected); free_conversion_map(conversion); }
         index_close(index, NoLock);
@@ -985,7 +986,7 @@ void lp_pg_attestation_proofs(const lp_id *claims, int n, const lp_idmap *roots,
         AttrNumber trust = get_attnum(oid, "trust");
         Oid eq = get_opfamily_member(index->rd_opfamily[0],type,type,BTEqualStrategyNumber);
         TupleTableSlot *slot = table_slot_create(table, NULL);
-        Buffer vm = InvalidBuffer;
+        PgVisibilityPins vm = lp_pg_vm_pins(table,end-first>1);
         IndexScanDesc scan = index_beginscan(table, index, snapshot, NULL, 1, 0);
         scan->xs_want_itup = true;
         for (size_t base = first; base < end;) {
@@ -1015,7 +1016,7 @@ void lp_pg_attestation_proofs(const lp_id *claims, int n, const lp_idmap *roots,
                     ereport(ERROR,(errmsg("unexpected claim in attestation proof")));
                 bool needs_trust = lp_idmap_find(registered,witness)<0;
                 BlockNumber block = ItemPointerGetBlockNumber(tid);
-                if (!needs_trust && VM_ALL_VISIBLE(table,block,&vm)) {
+                if (!needs_trust && lp_pg_vm_visible(table,block,&vm)) {
                     PredicateLockPage(table,block,snapshot);
                     covered++;
                 } else {
@@ -1031,7 +1032,7 @@ void lp_pg_attestation_proofs(const lp_id *claims, int n, const lp_idmap *roots,
             pfree(ids);
             base = limit;
         }
-        if (BufferIsValid(vm)) ReleaseBuffer(vm);
+        lp_pg_vm_end(&vm);
         index_endscan(scan);
         ExecDropSingleTupleTableSlot(slot);
         index_close(index, NoLock);

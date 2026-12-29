@@ -40,8 +40,17 @@ void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const int64 *df,
                          const lp_id *scope, int nscope, const lp_id *exclude, int nexclude,
                          bool claim_endpoints, double *contrast);
 
+/* Detached entry data. A copied inline list and a posting tree root are
+ * mutually exclusive. No GIN page pointer escapes the entry lock. */
+typedef struct {
+    BlockNumber root;
+    ItemPointer items;
+    int n;
+} PgGinPosting;
+
 typedef struct {
     TIDBitmap *bitmap;
+    PgGinPosting *postings;
     uint64 nominated;
     lp_id *trees;
     size_t ntrees;
@@ -118,7 +127,7 @@ static inline bool lp_pg_gin_mask_allowed(Datum datum, const lp_mask256 *forbidd
         if((stored->w[w] & forbidden->w[w])!=0)return false;
     return true;
 }
-typedef struct { int ua, ub; int64 co; bool stored; } SalPair;
+typedef struct { int ua, ub; int64 co; } SalPair;
 int64 lp_pg_count_members_uncached(Oid phys_oid, const lp_id *ids,
                           int nu, int64 *df, const lp_id *variants, int nv, int64 *variant_df,
                           SalPair *pairs, int npairs);
