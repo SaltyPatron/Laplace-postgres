@@ -217,7 +217,7 @@ int64 lp_pg_member_counts(Oid phys,const lp_id *ids,int n,int64 *df,const lp_id 
         }
     }
     for (int i=0;i<npairs;i++) if (pair_slot[i]>=0)
-        needed[pair_slot[i]]=(SalPair){slot[pairs[i].ua],slot[pairs[i].ub],0,pairs[i].stored};
+        needed[pair_slot[i]]=(SalPair){slot[pairs[i].ua],slot[pairs[i].ub],0};
     int64 total=lp_pg_count_members_uncached(phys,remaining,m,counts,NULL,0,NULL,needed,k);
     /* Publish only completed measurements. Errors and cancellation leave
      * no partial count. Do not exceed the backend's working memory budget. */

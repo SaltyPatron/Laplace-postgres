@@ -127,7 +127,7 @@ static inline bool lp_pg_gin_mask_allowed(Datum datum, const lp_mask256 *forbidd
         if((stored->w[w] & forbidden->w[w])!=0)return false;
     return true;
 }
-typedef struct { int ua, ub; int64 co; bool stored; } SalPair;
+typedef struct { int ua, ub; int64 co; } SalPair;
 int64 lp_pg_count_members_uncached(Oid phys_oid, const lp_id *ids,
                           int nu, int64 *df, const lp_id *variants, int nv, int64 *variant_df,
                           SalPair *pairs, int npairs);
