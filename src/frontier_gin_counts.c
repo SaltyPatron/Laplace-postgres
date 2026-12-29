@@ -703,19 +703,33 @@ static ItemPointer next_overlap(binaryheap *active,binaryheap *other)
     return tid_u64(&a->cur)>tid_u64(&b->cur) ? &a->cur : &b->cur;
 }
 
-static void masked_slice(GinState *gin, int path_col, int mask_col, Datum mask_key,
+static bool masked_slice(GinState *gin, int path_col, int mask_col, Datum mask_key,
                          int endpoint, const lp_id *ids, size_t count, Pending *entries,
                          size_t first, size_t primary, const lp_id *other_ids, Pending *other_entries,
                          size_t partners, uint8 partner_role, Pending *mask_tids,
-                         TIDBitmap *bitmap, uint64 *nominated)
+                         TIDBitmap *bitmap, uint64 *nominated, size_t recheck_keys)
 {
     size_t n = primary + partners;
     PostingStream *paths = palloc_array(PostingStream, n);
     PostingStream gate;
     binaryheap *active=binaryheap_allocate((int)primary,earlier_posting,NULL);
-    binaryheap *other=partners ? binaryheap_allocate((int)partners,earlier_posting,NULL) : NULL;
+    binaryheap *other=NULL;
+    bool packed_recheck=false;
+    uint64 upper=0;
     for (size_t k = 0; k < n; k++) {
         CHECK_FOR_INTERRUPTS();
+        if (k==primary) {
+            /* An opposite key needs at least one entry lookup. If even the
+             * unmasked upper bound costs fewer heap visits, intersect the
+             * entire primary union with the mask once. The visitor verifies
+             * the opposite packed vertex against the full map before rank. */
+            if (upper<recheck_keys) {
+                packed_recheck=true;
+                n=primary;
+                break;
+            }
+            other=binaryheap_allocate((int)partners,earlier_posting,NULL);
+        }
         uint8 role=endpoint==3 ? (first+k<count ? PATH_FIRST : PATH_LAST) : (uint8)endpoint;
         bool partner=k>=primary;
         if (partner) role=partner_role;
@@ -723,6 +737,13 @@ static void masked_slice(GinState *gin, int path_col, int mask_col, Datum mask_k
         posting_stream_key(paths+k,gin,path_col,NULL,key,
                            partner ? other_entries+(k-primary) : entries+first+k);
         pfree(DatumGetPointer(key));
+        if (!partner && upper<recheck_keys) {
+            /* The first loaded leaf is an upper bound only when it is
+             * also the last. Count pending duplicates conservatively. */
+            const PostingStream *s=paths+k;
+            if (!s->rightmost && !s->tree_done) upper=recheck_keys;
+            else upper+=(uint64)s->nitems+s->pending->n;
+        }
         if (!paths[k].done) binaryheap_add_unordered(partner?other:active,PointerGetDatum(paths+k));
     }
     binaryheap_build(active);
@@ -764,6 +785,7 @@ static void masked_slice(GinState *gin, int path_col, int mask_col, Datum mask_k
     if (other) binaryheap_free(other);
     for (size_t k=0;k<n;k++) posting_stream_end(paths+k);
     pfree(paths);
+    return packed_recheck;
 }
 
 /* Distribute intersection over union when a posting frontier is wider
@@ -772,7 +794,7 @@ static void masked_slice(GinState *gin, int path_col, int mask_col, Datum mask_k
  * MVCC and packed-position rechecks. No slice determines rank or fan. */
 bool lp_pg_gin_masked_paths(Relation index, int path_col, int mask_col, Datum mask_key,
                             int endpoint, lp_idmap *wanted, lp_idmap *partners_map, uint8 partner_role,
-                            TIDBitmap *bitmap, uint64 *nominated)
+                            TIDBitmap *bitmap, uint64 *nominated, bool *packed_recheck)
 {
     size_t count=lp_idmap_count(wanted);
     size_t primary=count*(endpoint==3 ? 2 : 1);
@@ -803,10 +825,14 @@ bool lp_pg_gin_masked_paths(Relation index, int path_col, int mask_col, Datum ma
         for (size_t at=0;at<total;at+=width) {
             size_t len=Min(width,total-at);
             size_t off=split_other ? at : 0;
-            masked_slice(&gin,path_col,mask_col,mask_key,endpoint,lp_idmap_keys(wanted),count,entries,
+            /* Only the first slice with every primary key may retire the
+             * partner union. Required member postings remain conjunctive. */
+            size_t recheck_keys=!at && split_other && partner_role!=PATH_MEMBER ? partners : 0;
+            *packed_recheck=masked_slice(&gin,path_col,mask_col,mask_key,endpoint,lp_idmap_keys(wanted),count,entries,
                          split_other ? 0 : at,split_other ? primary : len,
                          other ? other+off : NULL,entries+primary+off,
-                         split_other ? len : partners,partner_role,&mask.tids,bitmap,nominated);
+                         split_other ? len : partners,partner_role,&mask.tids,bitmap,nominated,recheck_keys);
+            if (*packed_recheck) break;
         }
     }
     lp_vec_free(&mask.tids);

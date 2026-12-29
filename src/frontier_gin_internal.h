@@ -53,7 +53,7 @@ bool lp_pg_gin_union_members(Relation index,int column,const lp_id *sorted,lp_id
 void lp_pg_gin_read_entries(Relation index,int column,const lp_id *ids,size_t count,int endpoint);
 bool lp_pg_gin_masked_paths(Relation index, int path_col, int mask_col, Datum mask_key,
                             int endpoint, lp_idmap *wanted, lp_idmap *partners, uint8 partner_role,
-                            TIDBitmap *bitmap, uint64 *nominated);
+                            TIDBitmap *bitmap, uint64 *nominated, bool *packed_recheck);
 
 enum { PATH_MEMBER, PATH_FIRST, PATH_LAST };
 

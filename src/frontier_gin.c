@@ -381,10 +381,11 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             bool members=endpoint && required_keys && required_any;
             lp_idmap *partners=members ? required : paired ? opposite : NULL;
             uint8 partner_role=members ? PATH_MEMBER : endpoint==PATH_FIRST ? PATH_LAST : PATH_FIRST;
+            bool packed_recheck=false;
             bool streamed = !nom_buf && (endpoint || (!separate && nomination==3 && unique<=window)) &&
                 (!required_keys || members) && nkeys==(partners?3:2) && mask_key==nkeys-1 && nbits==1 &&
                 lp_pg_gin_masked_paths(index,index_column,key[mask_key].sk_attno,mask_values[0],
-                                       endpoint,wanted,partners,partner_role,bitmap,&nominated);
+                                       endpoint,wanted,partners,partner_role,bitmap,&nominated,&packed_recheck);
             if(!streamed && separate && !anchor_side_first){
                 qualifier=qualifying_postings(index,snapshot,key+1,nkeys-1,bm_mem);
                 bitmap_scans++;
@@ -462,7 +463,7 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             /* Each role key costs at least one lookup. With fewer
              * candidate TIDs, the full opposite map is already available
              * for direct recheck without another tree traversal. */
-            bool partners_scanned=paired;
+            bool partners_scanned=paired && !packed_recheck;
             if(!paired && nopposite && nominated>nopposite && !tbm_is_empty(bitmap)){
                 partners_scanned=true;
                 TIDBitmap *partners=tbm_create(bm_mem,NULL);
