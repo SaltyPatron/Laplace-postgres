@@ -96,7 +96,7 @@ static bool match_downward(const lp_id *entities,size_t count,const lp_id *scope
 typedef struct { size_t child, next; } WitnessLink;
 typedef struct { size_t first; bool allowed,settled; } ProofNode;
 typedef struct {
-    lp_idmap *scope, *nodes, *front;
+    lp_idmap *scope, *nodes, *front, *registered;
     PgWitnessBatch *batch;
     size_t reused;
     lp_vec(WitnessLink) links;
@@ -164,14 +164,20 @@ static void witness_prove_frontier(WitnessProof *wf, size_t begin, size_t end)
     bool proved = false;
     for (size_t base = 0; base < n; ) {
         int count = (int)Min(n - base, (size_t)INT_MAX);
-        wf->att.n = 0;
-        lp_pg_read_attestation_pk(lp_idmap_keys(wf->front) + base, count, wf->scope, &wf->att, NULL);
-        for (size_t i = 0; i < wf->att.n; i++) {
-            ProofNode *node = lp_idmap_lookup(wf->nodes, &wf->att.v[i].claim);
-            if (!node) ereport(ERROR, (errmsg("Unexpected claim in witness frontier")));
+        if (!wf->registered) {
+            wf->registered = lp_idmap_sized(sizeof(PgSeriesWitness));
+            lp_pg_lookup_witnesses(lp_idmap_keys(wf->scope), lp_idmap_count(wf->scope),
+                                   true, lp_pg_witness_metadata, wf->registered);
+        }
+        bool *allowed = palloc0_array(bool, count);
+        lp_pg_attestation_proofs(lp_idmap_keys(wf->front)+base,count,wf->scope,wf->registered,allowed);
+        for (int i=0; i<count; i++) if (allowed[i]) {
+            size_t index = *(size_t *)lp_idmap_at(wf->front,base+i);
+            ProofNode *node = lp_idmap_at(wf->nodes,index);
             node->allowed = true;
             proved = true;
         }
+        pfree(allowed);
         base += count;
     }
     if (proved) proof_unresolved(wf, begin, end);
@@ -236,6 +242,7 @@ static void prove_witness_scope(const lp_id *entities, size_t count, const lp_id
             }
         }
     } PG_FINALLY(); {
+        if (wf->registered) lp_idmap_free(wf->registered);
         lp_idmap_free(wf->scope);
         lp_idmap_free(wf->nodes);
         lp_idmap_free(wf->front);

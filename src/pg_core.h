@@ -314,6 +314,8 @@ void lp_pg_coords_load(lp_idmap *at);
 const lp_tier0_record *lp_pg_atom_point(const lp_tier0_record *floor, const lp_id *id, double point[4]);
 size_t lp_pg_curve_points(lp_idmap *coords, const lp_id *ids, size_t count, double *points);
 void lp_pg_lookup_entity_tiers(const lp_id *ids, size_t count, int16 *tiers);
+void lp_pg_attestation_proofs(const lp_id *claims, int n, const lp_idmap *roots,
+                              const lp_idmap *registered, bool *allowed);
 void lp_pg_read_attestation_pk(const lp_id *claims, int n, const lp_idmap *roots, PgAttrRows *out, lp_idmap *witnesses);
 void lp_pg_read_attestation_pk_present(const lp_id *claims, int n, const lp_idmap *roots, PgAttrRows *out, lp_idmap *witnesses, lp_idmap *published);
 

@@ -288,6 +288,9 @@ def main():
                 probes = dict.fromkeys(probe.resolve() for probe in args.probe)
                 if args.all:
                     concurrent_postings(psql, env, sql)
+                    sql((HERE / "isolated-proof.sql").read_text(encoding="utf8"),
+                        required_diagnostic="78 covered, 1 heap checks")
+                    print("Covering testimony proof and heap recheck passed", flush=True)
                     probes[HERE / "isolated-postings.sql"] = None
                     probes[HERE / "isolated-publication.sql"] = None
                 for probe in probes:
