@@ -1,6 +1,7 @@
 /* Batch the random entry reads of a sorted set at each GIN level.
  * For an ordinary member union also consume the inline postings while the
- * exact leaf is locked. A split that invalidates any routed range forces
+ * exact leaf is locked. Counts retain the per-key lists separately until
+ * MVCC verification. A split that invalidates any routed range forces
  * a complete access-method rescan. Other callers only request read-ahead. */
 #include "frontier_gin_internal.h"
 #include "storage/read_stream.h"
@@ -68,7 +69,12 @@ static bool read_role(GinState *gin,int column,const lp_id *ids,size_t count,uin
                             continue;
                         }
                         IndexTuple t=(IndexTuple)PageGetItem(page,PageGetItemId(page,parent.off));
-                        if (GinIsPostingTree(t)) {
+                        if (out->postings) {
+                            PgGinPosting *posting=out->postings+j;
+                            if (GinIsPostingTree(t)) posting->root=GinGetPostingTree(t);
+                            else if (GinGetNPosting(t))
+                                posting->items=ginReadTuple(gin,(OffsetNumber)column,t,&posting->n);
+                        } else if (GinIsPostingTree(t)) {
                             /* Read large posting trees after releasing the
                              * entry page. Retain the key, never a page pointer. */
                             out->trees[out->ntrees++]=ids[j];

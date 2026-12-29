@@ -4,6 +4,7 @@
  * TIDs. Page predictions and planner row counts are not evidence. */
 #include "frontier_gin_internal.h"
 #include "lib/binaryheap.h"
+#include "port/pg_bitutils.h"
 #include "access/visibilitymap.h"
 #include "access/xact.h"
 
@@ -225,8 +226,7 @@ static void count_compressed(PostingCount *c, GinPostingList *seg, Size size, Bl
         if (visible) {
             /* The initial TID is stored in full. Each varbyte delta
              * contributes exactly one byte with its high bit clear. */
-            int n = 1;
-            for (uint16 j=0;j<seg->nbytes;j++) n += (seg->bytes[j] & 0x80u) == 0;
+            int n=1+seg->nbytes-(int)pg_popcount_masked((const char *)seg->bytes,seg->nbytes,0x80);
             c->count += n;
             if (c->limit > 0 && c->count >= c->limit) {
                 c->count = c->limit;
@@ -267,25 +267,11 @@ static void sort_pending(Pending *pending)
     }
 }
 
-static int64 count_key_postings(GinState *gin, int col, PostingVis *vis,
-                                Datum key, Pending *pending, int64 limit)
+static int64 count_detached_postings(GinState *gin,PostingVis *vis,Pending *pending,int64 limit,
+                                      BlockNumber root,ItemPointer items,int n)
 {
     sort_pending(pending);
     PostingCount count={.vis=vis,.pending=pending,.limit=limit};
-    GinBtreeData entry;
-    ginPrepareEntryScan(&entry,(OffsetNumber)col,key,GIN_CAT_NORM_KEY,gin);
-    GinBtreeStack *es=ginFindLeafPage(&entry,true,false);
-    BlockNumber root=InvalidBlockNumber;
-    ItemPointer items=NULL;
-    int n=0;
-    if (entry.findItem(&entry,es)) {
-        Page page=BufferGetPage(es->buffer);
-        IndexTuple tuple=(IndexTuple)PageGetItem(page,PageGetItemId(page,es->off));
-        if (GinIsPostingTree(tuple)) root=GinGetPostingTree(tuple);
-        else if (GinGetNPosting(tuple)) items=ginReadTuple(gin,(OffsetNumber)col,tuple,&n);
-    }
-    LockBuffer(es->buffer,GIN_UNLOCK);
-    freeGinBtreeStack(es);
     if (items) {
         merge_postings(&count,items,n);
         pfree(items);
@@ -360,6 +346,26 @@ static int64 count_key_postings(GinState *gin, int col, PostingVis *vis,
     return count.count;
 }
 
+static int64 count_key_postings(GinState *gin, int col, PostingVis *vis,
+                                Datum key, Pending *pending, int64 limit)
+{
+    GinBtreeData entry;
+    ginPrepareEntryScan(&entry,(OffsetNumber)col,key,GIN_CAT_NORM_KEY,gin);
+    GinBtreeStack *es=ginFindLeafPage(&entry,true,false);
+    BlockNumber root=InvalidBlockNumber;
+    ItemPointer items=NULL;
+    int n=0;
+    if (entry.findItem(&entry,es)) {
+        Page page=BufferGetPage(es->buffer);
+        IndexTuple tuple=(IndexTuple)PageGetItem(page,PageGetItemId(page,es->off));
+        if (GinIsPostingTree(tuple)) root=GinGetPostingTree(tuple);
+        else if (GinGetNPosting(tuple)) items=ginReadTuple(gin,(OffsetNumber)col,tuple,&n);
+    }
+    LockBuffer(es->buffer,GIN_UNLOCK);
+    freeGinBtreeStack(es);
+    return count_detached_postings(gin,vis,pending,limit,root,items,n);
+}
+
 static int64 count_postings_capped(GinState *gin, int col, PostingVis *vis,
                                    const lp_id *id, Pending *pending, int64 limit)
 {
@@ -401,6 +407,49 @@ static int64 count_postings(GinState *gin, int col, PostingVis *vis,
                             const lp_id *id, Pending *pending)
 {
     return count_postings_capped(gin, col, vis, id, pending, 0);
+}
+
+/* Count a window of distinct keys after one routed descent per page at
+ * each entry-tree level. Keep pending lists separate until MVCC recheck:
+ * cleanup can move entries to the tree during the read. Choose the window
+ * from the worst case of one uncompressed TID per encoded delta byte. */
+static void count_member_set(GinState *gin,int col,PostingVis *vis,lp_idmap *wanted,
+                             const lp_id *sorted,Pending *pending,int64 *counts)
+{
+    size_t n=lp_idmap_count(wanted);
+    size_t per=sizeof(PgGinPosting)+(BLCKSZ+1)*sizeof(ItemPointerData);
+    size_t width=Min(n,Min(frontier_window_ids(),Max((size_t)1,(size_t)work_mem*1024/per)));
+    PgGinPosting *entries=palloc_array(PgGinPosting,width);
+    size_t trees=0,lists=0,replayed=0;
+    for (size_t start=0;start<n;start+=width) {
+        size_t len=Min(width,n-start);
+        bool routed=false;
+        if (len>1 && !IsolationIsSerializable()) {
+            PgGinUnion read={.postings=entries};
+            for (size_t j=0;j<len;j++) entries[j]=(PgGinPosting){.root=InvalidBlockNumber};
+            routed=lp_pg_gin_union_leaves(gin,col,sorted+start,len,&read);
+            if (!routed) {
+                /* Never combine an incomplete routing with the new descent. */
+                for (size_t j=0;j<len;j++) if (entries[j].items) pfree(entries[j].items);
+                replayed+=len;
+            }
+        }
+        for (size_t j=0;j<len;j++) {
+            CHECK_FOR_INTERRUPTS();
+            const lp_id *id=sorted+start+j;
+            int64 pos=lp_idmap_find(wanted,id);
+            if (pos<0) elog(ERROR,"GIN count lost member ordinal");
+            if (routed) {
+                PgGinPosting *entry=entries+j;
+                trees+=BlockNumberIsValid(entry->root);
+                lists+=entry->items!=NULL;
+                counts[pos]=count_detached_postings(gin,vis,pending+pos,0,entry->root,entry->items,entry->n);
+            } else counts[pos]=count_postings(gin,col,vis,id,pending+pos);
+        }
+    }
+    pfree(entries);
+    elog(DEBUG1,"Laplace GIN counts %s keys=%zu trees=%zu inline=%zu replayed=%zu",
+         RelationGetRelationName(gin->index),n,trees,lists,replayed);
 }
 
 /* Lock-free (between leaf loads) sorted TID stream over one GIN key's
@@ -1128,6 +1177,11 @@ int64 lp_pg_count_members_uncached(Oid phys_oid, const lp_id *ids,
         CHECK_FOR_INTERRUPTS();
         lp_idmap_put(wanted,variants+i,NULL);
     }
+    size_t nkeys=lp_idmap_count(wanted);
+    lp_id *sorted=nkeys ? palloc_array(lp_id,nkeys) : NULL;
+    int64 *partition=nkeys ? palloc_array(int64,nkeys) : NULL;
+    if (nkeys) memcpy(sorted,lp_idmap_keys(wanted),nkeys*sizeof *sorted);
+    if (nkeys>1) lp_sort(sorted,nkeys,sizeof *sorted,lp_id_cmp);
     int64 total=0;
     for (int p=0;p<(ncanon?ncanon:1);p++) {
         CHECK_FOR_INTERRUPTS();
@@ -1151,7 +1205,6 @@ int64 lp_pg_count_members_uncached(Oid phys_oid, const lp_id *ids,
         /* This normalization estimate is separate from every measured df
          * and intersection. Its population is independent of prompt order. */
         total+=lp_pg_gin_part_rows(table,part,ncanon && pks?pks[p]:InvalidOid,pending,snap);
-        size_t nkeys=lp_idmap_count(wanted);
         if (nkeys > 0) {
             IndexScanDesc scan=NULL;
             ScanKeyData key;
@@ -1165,17 +1218,18 @@ int64 lp_pg_count_members_uncached(Oid phys_oid, const lp_id *ids,
             }
             int64 *here=palloc0_array(int64,nu ? nu : 1);
             PostingVis vis={.table=table,.snap=snap,.vm=InvalidBuffer,.vm_blk=InvalidBlockNumber};
+            if (direct) count_member_set(&gin,col,&vis,wanted,sorted,entries,partition);
             for (int i=0;i<nu;i++) {
                 CHECK_FOR_INTERRUPTS();
                 /* Tier belongs to a physicality path. A single observed tier
                  * is not a global bound on other uses of this identity. */
-                here[i]=direct ? count_postings(&gin,col,&vis,ids+i,entries+lp_idmap_find(wanted,ids+i))
+                here[i]=direct ? partition[lp_idmap_find(wanted,ids+i)]
                                : count_members(table,path,scan,&key,element,ids+i,1);
                 df[i]+=here[i];
             }
             for (int i=0;i<nv;i++) {
                 CHECK_FOR_INTERRUPTS();
-                variant_df[i]+=direct ? count_postings(&gin,col,&vis,variants+i,entries+lp_idmap_find(wanted,variants+i))
+                variant_df[i]+=direct ? partition[lp_idmap_find(wanted,variants+i)]
                                       : count_members(table,path,scan,&key,element,variants+i,1);
             }
             for (int i=0;i<npairs;i++) {
@@ -1206,6 +1260,8 @@ int64 lp_pg_count_members_uncached(Oid phys_oid, const lp_id *ids,
         index_close(index,NoLock);
         table_close(table,NoLock);
     }
+    if (partition) pfree(partition);
+    if (sorted) pfree(sorted);
     lp_idmap_free(wanted);
     return total;
 }
