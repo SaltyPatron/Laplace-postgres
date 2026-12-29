@@ -12,6 +12,9 @@ SELECT laplace_text_id('dog') AS root, laplace_text_id('a dog') AS phrase,
 -- Cost the parent before pruning. A partitioned GIN index has no storage.
 EXPLAIN (COSTS OFF) SELECT entity FROM physicality
 WHERE path @> ARRAY[:'question'::blake3] LIMIT 1;
+-- Join costing also requests estimates against partitioned parent indexes.
+EXPLAIN (COSTS OFF) SELECT p.entity FROM physicality p JOIN consensus c ON c.claim=p.entity
+WHERE p.path @> ARRAY[:'question'::blake3] LIMIT 1;
 WITH source AS MATERIALIZED (
     SELECT entity,tier,0::smallint AS kind FROM physicality WHERE entity=:'root'::blake3
     UNION ALL
