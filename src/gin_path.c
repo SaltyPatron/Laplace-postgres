@@ -404,6 +404,64 @@ static inline float8 clamp_sel(float8 v, float8 lo, float8 hi)
     return v;
 }
 
+/* A single constant key can have two postings in a hundred-million-row
+ * partition. A fixed fraction there makes EXISTS and LIMIT plan a sequential
+ * scan. Consult one entry tuple in an applicable, nonpartial GIN index.
+ * Physical postings are a planning estimate only. Never use them for
+ * salience, visibility or deciding whether the executor may omit a row. */
+static double inline_posting_estimate(VariableStatData *var,Node *other,Oid op)
+{
+    if (!var->acl_ok || !var->rel || !var->var || !IsA(var->var,Var) ||
+        !other || !IsA(other,Const) || ((Const *)other)->constisnull) return -1;
+    const Var *path=(const Var *)var->var;
+    const Const *key=(const Const *)other;
+    ListCell *cell;
+    foreach(cell,var->rel->indexlist) {
+        IndexOptInfo *idx=lfirst_node(IndexOptInfo,cell);
+        if (idx->relam!=GIN_AM_OID || idx->indpred!=NIL || idx->hypothetical) continue;
+        for (int i=0;i<idx->nkeycolumns;i++) {
+            if (idx->indexkeys[i]!=path->varattno || idx->indexkeys[i]<=0) continue;
+            int strategy=get_op_opfamily_strategy(op,idx->opfamily[i]);
+            uint8 role;
+            lp_id id;
+            if (strategy==LP_STRAT_CONTAINS || strategy==LP_STRAT_OVERLAPS) {
+                if (key->constbyval || !OidIsValid(get_element_type(key->consttype))) continue;
+                ArrayType *array=DatumGetArrayTypeP(key->constvalue);
+                if (ARR_HASNULL(array) || ArrayGetNItems(ARR_NDIM(array),ARR_DIMS(array))!=1 ||
+                    get_typlen(ARR_ELEMTYPE(array))!=sizeof(lp_id)) return -1;
+                memcpy(&id,ARR_DATA_PTR(array),sizeof id);
+                role=PATH_MEMBER;
+            } else if (strategy==LP_STRAT_FIRST || strategy==LP_STRAT_LAST) {
+                if (key->constbyval || key->constlen!=sizeof id) continue;
+                memcpy(&id,DatumGetPointer(key->constvalue),sizeof id);
+                role=strategy==LP_STRAT_FIRST?PATH_FIRST:PATH_LAST;
+            } else continue;
+            Relation index=index_open(idx->indexoid,AccessShareLock);
+            GinStatsData stats;
+            ginGetStats(index,&stats);
+            double estimate=-1;
+            if (!stats.nPendingPages) {
+                GinState gin;GinBtreeData entry;
+                initGinState(&gin,index);
+                Datum value=lp_pg_gin_path_key(&id,role);
+                ginPrepareEntryScan(&entry,(OffsetNumber)(i+1),value,GIN_CAT_NORM_KEY,&gin);
+                GinBtreeStack *leaf=ginFindLeafPage(&entry,true,false);
+                if (entry.findItem(&entry,leaf)) {
+                    Page page=BufferGetPage(leaf->buffer);
+                    IndexTuple tuple=(IndexTuple)PageGetItem(page,PageGetItemId(page,leaf->off));
+                    if (!GinIsPostingTree(tuple))estimate=GinGetNPosting(tuple);
+                } else estimate=0;
+                LockBuffer(leaf->buffer,GIN_UNLOCK);
+                freeGinBtreeStack(leaf);
+                pfree(DatumGetPointer(value));
+            }
+            index_close(index,AccessShareLock);
+            return estimate;
+        }
+    }
+    return -1;
+}
+
 PG_FUNCTION_INFO_V1(laplace_path_sel);
 Datum laplace_path_sel(PG_FUNCTION_ARGS)
 {
@@ -419,8 +477,10 @@ Datum laplace_path_sel(PG_FUNCTION_ARGS)
     bool is_null = false;
     int k = path_sel_array_len(other, &is_null);
     double tuples = (has_var && vardata.rel && vardata.rel->tuples > 100.0) ? vardata.rel->tuples : 1e6;
+    double postings=has_var && varonleft && k==1 ? inline_posting_estimate(&vardata,other,operatorid) : -1;
     if (has_var) ReleaseVariableStats(vardata);
     if (is_null) PG_RETURN_FLOAT8(0.0);
+    if (postings>=0) PG_RETURN_FLOAT8(Min(1.0,Max(postings,1.0)/tuples));
 
     char *opname = get_opname(operatorid);
     float8 sel = 0.005;
