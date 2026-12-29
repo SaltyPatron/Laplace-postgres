@@ -18,6 +18,7 @@ typedef struct {
     lp_mask256 required;
     int16 tier;
     bool filter_mask;
+    size_t width;
 } LeaderWindow;
 
 static void read_leader_path(const lp_id *id, Datum path, Datum mask, void *arg)
@@ -29,6 +30,9 @@ static void read_leader_path(const lp_id *id, Datum path, Datum mask, void *arg)
     row->mask = lp_pg_phys_mask256(mask);
     row->tier = *(const int16 *)lp_idmap_lookup(w->tiers,id);
     row->path = true;
+    /* A word, sentence or file with a second vertex is not a claim.
+     * Use the same occurrence eligibility as physicality_predicates. */
+    if (!(row->mask.w[0] & lp_pg_kind_mask(LP_KIND_CLAIM))) return;
     ScopedGeo g = geo_of(path);
     row->decoded = lp_claim_decode(g.p,&row->parts);
 }
@@ -52,6 +56,53 @@ static int compare_leaders(const void *a, const void *b)
     if (x->standing.matches != y->standing.matches)
         return x->standing.matches > y->standing.matches ? -1 : 1;
     return lp_pg_ro_cmp_standing_row_desc(&x->standing,&y->standing);
+}
+
+static int compare_confidence(const void *a,const void *b)
+{
+    const Leader *x=a,*y=b;
+    return lp_pg_ro_cmp_standing_row_desc(&x->standing,&y->standing);
+}
+
+/* A nonexistent or sparse predicate must not walk all of consensus.
+ * Collect at most one transfer window from the ordered predicate index.
+ * If there is another candidate the prefix proves nothing: discard it
+ * and stream all eligible standings in rank order instead. */
+static bool collect_if_small(size_t ordinal,const lp_id *claim,void *context)
+{
+    LeaderWindow *w=context;
+    if (lp_idmap_count(w->ranks)>=w->width) return false;
+    lp_idmap_put(w->ranks,claim,NULL);
+    return true;
+}
+
+static bool small_projection(LeaderWindow *w,int64 minimum)
+{
+    if (!w->predicates) return false;
+    const char *columns[]={"entity","path","tier","mask"},*key=NULL;
+    Relation paths=lp_pg_read_parent(lp_pg_relation("physicality"),&key,columns,lengthof(columns));
+    /* A tier filter inside the probe could walk an entire dense posting
+     * list just to disprove a tier. Recheck tier on the bounded rows. */
+    bool complete=lp_pg_scan_predicates(w->predicates,-1,collect_if_small,w);
+    table_close(paths,NoLock);
+    size_t n=lp_idmap_count(w->ranks);
+    if (!complete || !n) return complete;
+    const lp_id *ids=lp_idmap_keys(w->ranks);
+    lp_idmap *ratings=lp_idmap_sized(sizeof(PgStandingEntry));
+    PG_TRY(); {
+        lp_pg_lookup_standings(ids,n,ratings);
+        lp_pg_lookup_paths_until(ids,n,true,read_leader_path,w,NULL,w->tiers);
+        for (size_t i=0;i<n;i++) {
+            const PgStandingEntry *entry=lp_idmap_lookup(ratings,ids+i);
+            if (!entry || !entry->present || entry->matches<minimum) continue;
+            w->rows[i].standing=(StandingRow){.claim=ids[i],.rating=entry->rating,
+                .deviation=entry->deviation,.volatility=entry->volatility,.matches=entry->matches,
+                .confidence=lp_pg_ro_standing_confidence(entry->rating,entry->deviation)};
+        }
+    } PG_FINALLY(); {
+        lp_idmap_free(ratings);
+    } PG_END_TRY();
+    return true;
 }
 
 static void emit_leader(FunctionCallInfo fcinfo, Tuplestorestate *ts, TupleDesc td, Leader *row)
@@ -88,7 +139,7 @@ Datum laplace_leader_handles(PG_FUNCTION_ARGS)
     if (!PG_ARGISNULL(0) && !np) PG_RETURN_NULL();
     size_t need = (size_t)off + lim;
     size_t width = Min(frontier_window_ids(), Max(need, (size_t)BLCKSZ/sizeof(Leader)));
-    LeaderWindow w = {.tier=tier, .filter_mask=!PG_ARGISNULL(1)};
+    LeaderWindow w = {.tier=tier, .width=width, .filter_mask=!PG_ARGISNULL(1)};
     if (w.filter_mask) w.required = lp_pg_phys_mask256(PG_GETARG_DATUM(1));
     w.rows = palloc0_array(Leader,width);
     w.ranks = lp_idmap_new();
@@ -99,9 +150,17 @@ Datum laplace_leader_handles(PG_FUNCTION_ARGS)
     uint64 scanned = 0;
     PG_TRY(); {
         for (int i=0; i<np; i++) lp_idmap_put(w.predicates,predicates+i,NULL);
-        if (by_matches) lp_pg_ro_matches_merge_open(&merge,minimum);
+        bool done=small_projection(&w,minimum);
+        if (done) {
+            scanned=lp_idmap_count(w.ranks);
+            for (size_t i=0;i<scanned;i++)
+                if (w.rows[i].standing.matches>=minimum && leader_eligible(&w,w.rows+i))
+                    lp_push(&best,w.rows[i]);
+            if (best.n>1) lp_sort(best.v,best.n,sizeof(Leader),
+                                  by_matches ? compare_leaders : compare_confidence);
+            if (best.n>need) best.n=need;
+        } else if (by_matches) lp_pg_ro_matches_merge_open(&merge,minimum);
         else lp_pg_ro_standing_merge_open(&merge,minimum);
-        bool done = false;
         while (!done) {
             CHECK_FOR_INTERRUPTS();
             lp_idmap_clear(w.ranks);
