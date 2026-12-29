@@ -1,6 +1,7 @@
 /* Zero-SPI best-first rated beam walk trace (laplace_walk_trace) and
  * route + emit forward trace inspection (laplace_forward_trace). */
 #include "query_ops_internal.h"
+#include "graph_proof.h"
 
 static ArrayType *q_ids_to_hex_text_array(const lp_id *ids, int n)
 {
@@ -35,44 +36,106 @@ static int32 trace_sources(lp_idmap *counts,const lp_id *claim)
     return n ? (int32)*n : 0;
 }
 
+/* One original trajectory per settled destination. The predecessor order
+ * shares prefixes instead of sending an array of every prior hop per row. */
+static void walk_proofs(FunctionCallInfo fcinfo,Tuplestorestate *ts,TupleDesc td,
+                        lp_idmap *meta,const QTraceOrder *order,size_t n,bool truncated)
+{
+    PgGraphBatch b={lp_idmap_sized(sizeof(PgGraphProof)),
+        AllocSetContextCreate(CurrentMemoryContext,"Laplace walk proofs",ALLOCSET_SMALL_SIZES)};
+    lp_idmap *counts=lp_idmap_sized(sizeof(int64));
+    size_t window=frontier_window_ids();
+    PG_TRY(); {
+        for (size_t base=0;base<n;base+=window) {
+            CHECK_FOR_INTERRUPTS();
+            size_t end=Min(n,base+window);
+            lp_idmap_clear(b.claims);
+            lp_idmap_clear(counts);
+            MemoryContextReset(b.context);
+            for (size_t i=base;i<end;i++) {
+                const QPullMeta *m=lp_idmap_lookup(meta,&order[i].id);
+                if (!m) elog(ERROR,"Missing walk predecessor");
+                *(PgGraphProof *)lp_idmap_get(b.claims,&m->claim,NULL)=(PgGraphProof){0};
+            }
+            lp_pg_claim_witness_counts(b.claims,counts,NULL);
+            lp_pg_lookup_paths(lp_idmap_keys(b.claims),lp_idmap_count(b.claims),true,graph_proof_path,&b);
+            for (size_t i=base;i<end;i++) {
+                CHECK_FOR_INTERRUPTS();
+                const QPullMeta *m=lp_idmap_lookup(meta,&order[i].id);
+                const PgGraphProof *p=lp_idmap_lookup(b.claims,&m->claim);
+                const int64 *w=lp_idmap_lookup(counts,&m->claim);
+                if (!p || !p->path || !w) elog(ERROR,"Missing settled walk proof");
+                Datum v[]={Int32GetDatum(order[i].hops),PointerGetDatum(&order[i].id),
+                    PointerGetDatum(&m->from),PointerGetDatum(&m->claim),PointerGetDatum(&m->rel),
+                    BoolGetDatum(m->forward_edge),Float8GetDatum(m->chain_confidence),Float8GetDatum(order[i].cost),
+                    Int64GetDatum(*w),Float8GetDatum(m->rating),Float8GetDatum(m->deviation),
+                    Float8GetDatum(m->volatility),Int64GetDatum(m->matches),p->path,
+                    PointerGetDatum(&p->mask),BoolGetDatum(truncated)};
+                bool missing[lengthof(v)]={0};
+                missing[4]=!m->has_relation;
+                set_put(fcinfo,ts,td,v,missing);
+            }
+        }
+    } PG_FINALLY(); {
+        lp_idmap_free(counts);
+        lp_idmap_free(b.claims);
+        MemoryContextDelete(b.context);
+    } PG_END_TRY();
+}
+
 PG_FUNCTION_INFO_V1(laplace_walk_trace);
 Datum laplace_walk_trace(PG_FUNCTION_ARGS)
 {
     TupleDesc td;
     Tuplestorestate *ts = set_begin(fcinfo, "laplace_walk_trace", &td);
 
-    lp_id seed = { { 0 } };
-    bool has_seed = false;
-    if (PG_NARGS() > 1 && !PG_ARGISNULL(1)) {
-        text *eh = PG_GETARG_TEXT_PP(1);
-        if (lp_pg_q_hex_to_id(VARDATA_ANY(eh), VARSIZE_ANY_EXHDR(eh), &seed))
-            has_seed = true;
-    }
-    if (!has_seed && PG_NARGS() > 0 && !PG_ARGISNULL(0)) {
-        text *pt = PG_GETARG_TEXT_PP(0);
-        if (VARSIZE_ANY_EXHDR(pt) > 0 && lp_pg_resolve_ref_id(pt, &seed))
-            has_seed = true;
-    }
-    if (!has_seed) PG_RETURN_NULL();
-
-    lp_id mid_id = { { 0 } };
-    int nmids = 0;
-    if (PG_NARGS() > 2 && !PG_ARGISNULL(2)) {
-        text *rt = PG_GETARG_TEXT_PP(2);
-        int rlen = VARSIZE_ANY_EXHDR(rt);
-        if (rlen > 0) {
-            if (!lp_text_id(lp_pg_text_context(), VARDATA_ANY(rt), (size_t)rlen, &mid_id))
-                PG_RETURN_NULL();
-            nmids = 1;
+    bool binary=PG_NARGS()==7, directed=false;
+    lp_id seed={{0}},mid_id={{0}},*mids=NULL;
+    int nmids=0;
+    int32 depth,breadth,lim;
+    double tax=LP_LEGACY_PULL_TAX;
+    if (binary) {
+        for (int i=0;i<7;i++) if (i!=1 && PG_ARGISNULL(i))
+            ereport(ERROR,(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),errmsg("missing binary walk argument %d",i+1)));
+        seed=*(const lp_id *)PG_GETARG_POINTER(0);
+        depth=PG_GETARG_INT32(2);
+        breadth=PG_GETARG_INT32(3);
+        lim=PG_GETARG_INT32(4);
+        directed=PG_GETARG_BOOL(5);
+        tax=PG_GETARG_FLOAT8(6);
+        if (!PG_ARGISNULL(1)) mids=ids_of(PG_GETARG_ARRAYTYPE_P(1),&nmids);
+    } else {
+        bool has_seed = false;
+        if (PG_NARGS() > 1 && !PG_ARGISNULL(1)) {
+            text *eh = PG_GETARG_TEXT_PP(1);
+            if (lp_pg_q_hex_to_id(VARDATA_ANY(eh), VARSIZE_ANY_EXHDR(eh), &seed))
+                has_seed = true;
         }
+        if (!has_seed && PG_NARGS() > 0 && !PG_ARGISNULL(0)) {
+            text *pt = PG_GETARG_TEXT_PP(0);
+            if (VARSIZE_ANY_EXHDR(pt) > 0 && lp_pg_resolve_ref_id(pt, &seed))
+                has_seed = true;
+        }
+        if (!has_seed) PG_RETURN_NULL();
+
+        if (PG_NARGS() > 2 && !PG_ARGISNULL(2)) {
+            text *rt = PG_GETARG_TEXT_PP(2);
+            int rlen = VARSIZE_ANY_EXHDR(rt);
+            if (rlen > 0) {
+                if (!lp_text_id(lp_pg_text_context(), VARDATA_ANY(rt), (size_t)rlen, &mid_id))
+                    PG_RETURN_NULL();
+                nmids = 1;
+            }
+        }
+
+        depth = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_INT32(3) : 3;
+        breadth = (PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? PG_GETARG_INT32(4) : 8;
+        lim = (PG_NARGS() > 5 && !PG_ARGISNULL(5)) ? PG_GETARG_INT32(5) : 100;
+        if (nmids) mids=&mid_id;
     }
-
-    int32 depth = (PG_NARGS() > 3 && !PG_ARGISNULL(3)) ? PG_GETARG_INT32(3) : 3;
-    int32 breadth = (PG_NARGS() > 4 && !PG_ARGISNULL(4)) ? PG_GETARG_INT32(4) : 8;
-    int32 lim = (PG_NARGS() > 5 && !PG_ARGISNULL(5)) ? PG_GETARG_INT32(5) : 100;
-
-    if (depth < 1 || breadth < 1 || lim < 1)
-        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("walk depth, breadth and limit must be positive")));
+    if (depth<1 || breadth<1 || lim<1 || !isfinite(tax) || tax<0)
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("invalid walk budget or hop tax")));
+    if (binary && !PG_ARGISNULL(1) && !nmids) PG_RETURN_NULL();
     MemoryContext wctx = AllocSetContextCreate(CurrentMemoryContext, "laplace_walk_trace", ALLOCSET_DEFAULT_SIZES);
     lp_idmap *lmap = lp_idmap_sized(sizeof(PgLabelEntry));
     lp_idmap *ili_map = lp_idmap_sized(sizeof(PgLabelEntry));
@@ -81,13 +144,10 @@ Datum laplace_walk_trace(PG_FUNCTION_ARGS)
     PG_TRY();
     {
         lp_pg_q_run_frontier_pull(&seed, 1, NULL, 0, depth, breadth, false,
-                                  nmids > 0 ? &mid_id : NULL, nmids, false,
+                                  mids, nmids, directed, tax,
                                   &f, &meta, &closed, &nclosed);
         if (nclosed > 0) {
-            lp_idmap *req = lp_idmap_new();
-            for (int64 i = 0; i < nclosed; i++) lp_idmap_put(req, &closed[i], NULL);
-            lp_pg_q_resolve_labels_with_ili(lp_idmap_keys(req), lp_idmap_count(req), NULL, 0, 256, wctx, lmap, ili_map);
-            lp_idmap_free(req);
+            /* Rank using handles before reading any text or proof carriers. */
 
             lp_vec(QTraceOrder) ord = { 0 };
             for (int64 i = 0; i < nclosed; i++) {
@@ -99,38 +159,51 @@ Datum laplace_walk_trace(PG_FUNCTION_ARGS)
             if (ord.n > 1)
                 lp_sort(ord.v, ord.n, sizeof(QTraceOrder), cmp_qtrace_order);
 
-            size_t nout = Min(ord.n, (size_t)lim);
-            for (size_t i = 0; i < nout; i++) {
-                lp_id *chain, *clms;
-                double mr = 1500.0, md = 350.0; int64 lm = 1;
-                int nn = lp_pg_q_reconstruct_chain(f, meta, &ord.v[i].id, &chain, &clms, NULL, &mr, &md, &lm);
-                int ncl = nn > 0 ? nn - 1 : 0;
+            size_t nout=Min(ord.n,(size_t)lim);
+            if (binary) {
+                while (nout<ord.n && ord.v[nout].hops==ord.v[nout-1].hops &&
+                       ord.v[nout].cost==ord.v[nout-1].cost) nout++;
+                walk_proofs(fcinfo,ts,td,meta,ord.v,nout,nout<ord.n);
+            } else {
+                /* The order is by depth before cost. Every predecessor
+                 * of a selected node is the seed or another selected node. */
+                lp_idmap *req=lp_idmap_new();
+                lp_idmap_put(req,&seed,NULL);
+                for (size_t i=0;i<nout;i++) lp_idmap_put(req,&ord.v[i].id,NULL);
+                lp_pg_q_resolve_labels_with_ili(lp_idmap_keys(req),lp_idmap_count(req),NULL,0,256,wctx,lmap,ili_map);
+                lp_idmap_free(req);
+                for (size_t i = 0; i < nout; i++) {
+                    lp_id *chain, *clms;
+                    double mr = 1500.0, md = 350.0; int64 lm = 1;
+                    int nn = lp_pg_q_reconstruct_chain(f, meta, &ord.v[i].id, &chain, &clms, NULL, &mr, &md, &lm);
+                    int ncl = nn > 0 ? nn - 1 : 0;
 
-                ArrayType *a_path = q_ids_to_hex_text_array(chain, nn);
-                ArrayType *a_clms = q_ids_to_hex_text_array(clms, ncl);
-                int clen = 0;
-                char *cstr = lp_pg_q_format_chain_string(chain, nn, lmap, ili_map, wctx, &clen);
-                text *t_chain = cstring_to_text_with_len(cstr, clen);
-                bytea *b_eid = bytes_datum(ord.v[i].id.b, sizeof(lp_id));
-                char ehx[33]; int elen = 0;
-                const char *elbl = lp_pg_q_best_label(&ord.v[i].id, lmap, ili_map, ehx, &elen);
-                text *t_elbl = cstring_to_text_with_len(elbl, elen);
+                    ArrayType *a_path = q_ids_to_hex_text_array(chain, nn);
+                    ArrayType *a_clms = q_ids_to_hex_text_array(clms, ncl);
+                    int clen = 0;
+                    char *cstr = lp_pg_q_format_chain_string(chain, nn, lmap, ili_map, wctx, &clen);
+                    text *t_chain = cstring_to_text_with_len(cstr, clen);
+                    bytea *b_eid = bytes_datum(ord.v[i].id.b, sizeof(lp_id));
+                    char ehx[33]; int elen = 0;
+                    const char *elbl = lp_pg_q_best_label(&ord.v[i].id, lmap, ili_map, ehx, &elen);
+                    text *t_elbl = cstring_to_text_with_len(elbl, elen);
 
-                Datum v[9] = {
-                    Int32GetDatum(ord.v[i].hops),
-                    PointerGetDatum(a_path),
-                    PointerGetDatum(a_clms),
-                    PointerGetDatum(t_chain),
-                    PointerGetDatum(b_eid),
-                    PointerGetDatum(t_elbl),
-                    Float8GetDatum(lp_pg_q_conf(mr, md)),
-                    Float8GetDatum(ord.v[i].cost),
-                    Int64GetDatum(lm)
-                };
-                bool nl[9] = { false };
-                set_put(fcinfo, ts, td, v, nl);
-                pfree(chain); pfree(clms);
-                pfree(a_path); pfree(a_clms); pfree(t_chain); pfree(b_eid); pfree(t_elbl);
+                    Datum v[9] = {
+                        Int32GetDatum(ord.v[i].hops),
+                        PointerGetDatum(a_path),
+                        PointerGetDatum(a_clms),
+                        PointerGetDatum(t_chain),
+                        PointerGetDatum(b_eid),
+                        PointerGetDatum(t_elbl),
+                        Float8GetDatum(lp_pg_q_conf(mr, md)),
+                        Float8GetDatum(ord.v[i].cost),
+                        Int64GetDatum(lm)
+                    };
+                    bool nl[9] = { false };
+                    set_put(fcinfo, ts, td, v, nl);
+                    pfree(chain); pfree(clms);
+                    pfree(a_path); pfree(a_clms); pfree(t_chain); pfree(b_eid); pfree(t_elbl);
+                }
             }
             lp_vec_free(&ord);
         }
@@ -258,7 +331,7 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
 
         /* 2. Multi-hop route pull */
         lp_pg_q_run_frontier_pull(parts.v, (int)parts.n, NULL, 0, hops, fanout, false,
-                                  NULL, 0, false, &f, &pmeta, &closed, &nclosed);
+                                  NULL, 0, false, LP_LEGACY_PULL_TAX, &f, &pmeta, &closed, &nclosed);
 
         /* 3. Forward trajectory suffix continuations */
         lp_idmap *acc = lp_idmap_sized(sizeof(PgCompAcc));

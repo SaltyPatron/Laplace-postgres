@@ -3,7 +3,7 @@
 #include "pg_core.h"
 #include "geo.h"
 #include "utils/builtins.h"
-#include "utils/datum.h"
+#include "graph_proof.h"
 #include <math.h>
 
 typedef struct {
@@ -114,30 +114,10 @@ static void web_claim_visit(const PgClaimHit *hit, void *ctx)
     if (w->edges.n-w->scored>=w->window) web_reduce(w);
 }
 
-typedef struct {
-    Datum path;
-    lp_mask256 mask;
-} WebProof;
-typedef struct {
-    lp_idmap *claims;
-    MemoryContext context;
-} WebReadback;
-
-static void web_path(const lp_id *id,Datum path,Datum mask,void *ctx)
-{
-    WebReadback *b=ctx;
-    WebProof *p=lp_idmap_lookup(b->claims,id);
-    if (!p || p->path || !path || !mask) elog(ERROR,"Invalid or duplicate entity web proof");
-    MemoryContext old=MemoryContextSwitchTo(b->context);
-    p->path=datumCopy(path,false,-1);
-    p->mask=lp_pg_phys_mask256(mask);
-    MemoryContextSwitchTo(old);
-}
-
 static void web_emit(FunctionCallInfo fcinfo,Tuplestorestate *ts,TupleDesc td,
                      WebRead *w,lp_idmap *info,const lp_id *closed,size_t n)
 {
-    WebReadback b={lp_idmap_sized(sizeof(WebProof)),
+    PgGraphBatch b={lp_idmap_sized(sizeof(PgGraphProof)),
         AllocSetContextCreate(CurrentMemoryContext,"Laplace selected graph proofs",ALLOCSET_SMALL_SIZES)};
     lp_idmap *counts=lp_idmap_sized(sizeof(int64));
     PG_TRY(); {
@@ -150,11 +130,11 @@ static void web_emit(FunctionCallInfo fcinfo,Tuplestorestate *ts,TupleDesc td,
             for (size_t i=base;i<end;i++) {
                 const lp_reached *r=lp_frontier_find(w->frontier,closed+i);
                 if (!r || !r->closed) elog(ERROR,"Missing settled graph destination");
-                if (r->hops) *(WebProof *)lp_idmap_get(b.claims,&r->claim,NULL)=(WebProof){0};
+                if (r->hops) *(PgGraphProof *)lp_idmap_get(b.claims,&r->claim,NULL)=(PgGraphProof){0};
             }
             lp_pg_claim_witness_counts(b.claims,counts,NULL);
             if (w->binary)
-                lp_pg_lookup_paths(lp_idmap_keys(b.claims),lp_idmap_count(b.claims),true,web_path,&b);
+                lp_pg_lookup_paths(lp_idmap_keys(b.claims),lp_idmap_count(b.claims),true,graph_proof_path,&b);
             for (size_t i=base;i<end;i++) {
                 CHECK_FOR_INTERRUPTS();
                 const lp_reached *r=lp_frontier_find(w->frontier,closed+i);
@@ -169,7 +149,7 @@ static void web_emit(FunctionCallInfo fcinfo,Tuplestorestate *ts,TupleDesc td,
                     BoolGetDatum(lp_claim_verdict(ni->rating,ni->deviation,(uint64_t)Max(ni->matches,(int64)1))==LP_VERDICT_REFUTED)};
                 bool nl[lengthof(v)]={0};
                 if (w->binary) {
-                    const WebProof *p=lp_idmap_lookup(b.claims,&r->claim);
+                    const PgGraphProof *p=lp_idmap_lookup(b.claims,&r->claim);
                     if (!p || !p->path) elog(ERROR,"Missing physical proof for settled graph destination");
                     v[8]=PointerGetDatum(&r->claim);
                     v[9]=Float8GetDatum(ni->rating);

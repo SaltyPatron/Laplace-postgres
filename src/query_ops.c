@@ -408,7 +408,7 @@ static QClaimVec *pull_settled(const lp_id *ids,int count,PgRoutes *routes,
 
 static void run_frontier(const lp_id *seeds, int nseeds, const lp_id *goals, int ngoals,
                                int max_hops, int64 fan, bool use_geometry,
-                               const lp_id *middles, int nmiddles, bool require_directed,
+                               const lp_id *middles, int nmiddles, bool require_directed, double tax,
                                lp_frontier **out_f, lp_idmap **out_meta,
                                lp_id **out_closed, int64 *out_nclosed)
 {
@@ -432,7 +432,6 @@ static void run_frontier(const lp_id *seeds, int nseeds, const lp_id *goals, int
     Size capacity = Max(nseeds, 1);
     lp_id *closed = palloc_array(lp_id, capacity);
     int64 nclosed = 0;
-    const double tax = 0.25;
 
     while ((!goal_set || goals_left > 0)) {
         CHECK_FOR_INTERRUPTS();
@@ -487,7 +486,12 @@ static void run_frontier(const lp_id *seeds, int nseeds, const lp_id *goals, int
                 pm->rel = cr->rel;
                 pm->rating = cr->rating;
                 pm->deviation = cr->deviation;
+                pm->volatility = cr->volatility;
+                pm->has_relation = cr->nparts >= 3;
                 pm->matches = cr->matches;
+                const QPullMeta *prefix=lp_idmap_lookup(meta,&from);
+                double confidence=lp_pg_q_conf(cr->rating,cr->deviation);
+                pm->chain_confidence=prefix ? Min(prefix->chain_confidence,confidence) : confidence;
                 pm->forward_edge = is_fwd;
                 pm->terminal = cr->local;
             }
@@ -508,7 +512,7 @@ static void run_frontier(const lp_id *seeds, int nseeds, const lp_id *goals, int
 
 void lp_pg_q_run_frontier_pull(const lp_id *seeds, int nseeds, const lp_id *goals, int ngoals,
                                int max_hops, int64 fan, bool use_geometry,
-                               const lp_id *middles, int nmiddles, bool require_directed,
+                               const lp_id *middles, int nmiddles, bool require_directed, double tax,
                                lp_frontier **out_f, lp_idmap **out_meta,
                                lp_id **out_closed, int64 *out_nclosed)
 {
@@ -516,7 +520,8 @@ void lp_pg_q_run_frontier_pull(const lp_id *seeds, int nseeds, const lp_id *goal
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("depth and breadth must be positive")));
     if (use_geometry && (!goals || ngoals != 1))
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("geometric probe order requires one goal")));
-    run_frontier(seeds, nseeds, goals, ngoals, max_hops, fan, use_geometry, middles, nmiddles, require_directed,
+    if (!isfinite(tax) || tax<0) ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("invalid pull hop tax")));
+    run_frontier(seeds, nseeds, goals, ngoals, max_hops, fan, use_geometry, middles, nmiddles, require_directed, tax,
                  out_f, out_meta, out_closed, out_nclosed);
 }
 
@@ -525,7 +530,7 @@ void lp_pg_q_half_paths(lp_idmap *seeds, int hops, const lp_id *mids, int nmids,
     /* A zero-hop side contains just the seeds. No endpoint is a bound on
      * the other side until we intersect the two attained sets. */
     run_frontier(lp_idmap_keys(seeds), (int)lp_idmap_count(seeds), NULL, 0,
-                 hops, -1, false, mids, nmids, false, &out->frontier, &out->meta, &out->ids, &out->count);
+                 hops, -1, false, mids, nmids, false, LP_LEGACY_PULL_TAX, &out->frontier, &out->meta, &out->ids, &out->count);
 }
 
 void lp_pg_q_free_half(QHalfPath *half)

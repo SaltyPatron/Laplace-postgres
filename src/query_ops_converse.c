@@ -508,7 +508,7 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
 
             lp_frontier *f = NULL; lp_idmap *meta = NULL; lp_id *closed = NULL; int64 nclosed = 0;
             lp_pg_q_run_frontier_pull(lp_idmap_keys(seeds), (int)lp_idmap_count(seeds), NULL, 0,
-                                      depth, breadth, false, hyp_ids, nhyp, true, &f, &meta, &closed, &nclosed);
+                                      depth, breadth, false, hyp_ids, nhyp, true, LP_LEGACY_PULL_TAX, &f, &meta, &closed, &nclosed);
 
             lp_idmap *req = lp_idmap_new();
             for (int64 i = 0; i < nclosed; i++) lp_idmap_put(req, &closed[i], NULL);
@@ -566,7 +566,7 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
                 lp_frontier *f = NULL; lp_idmap *meta = NULL; lp_id *closed = NULL; int64 nclosed = 0;
                 lp_pg_q_run_frontier_pull(lp_idmap_keys(src_seeds), (int)lp_idmap_count(src_seeds),
                                           lp_idmap_keys(dst_seeds), (int)lp_idmap_count(dst_seeds),
-                                          depth, breadth, is_astar && use_geometry, mids, nmids, req_dir,
+                                          depth, breadth, is_astar && use_geometry, mids, nmids, req_dir, LP_LEGACY_PULL_TAX,
                                           &f, &meta, &closed, &nclosed);
 
                 lp_idmap *req = lp_idmap_new();
@@ -600,7 +600,7 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
         } else if (is_walk || is_walk_beam) {
             lp_frontier *f = NULL; lp_idmap *meta = NULL; lp_id *closed = NULL; int64 nclosed = 0;
             lp_pg_q_run_frontier_pull(&topic, 1, NULL, 0, depth, breadth, false,
-                                      band_preds, n_band_preds, false,
+                                      band_preds, n_band_preds, false, LP_LEGACY_PULL_TAX,
                                       &f, &meta, &closed, &nclosed);
 
             lp_idmap *req = lp_idmap_new();

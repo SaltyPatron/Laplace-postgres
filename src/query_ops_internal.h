@@ -51,7 +51,10 @@ typedef struct {
     lp_id rel;
     double rating;
     double deviation;
+    double volatility;
     int64 matches;
+    double chain_confidence;
+    bool has_relation;
     bool forward_edge;
     bool terminal;
 } QPullMeta;
@@ -96,9 +99,10 @@ typedef struct {
 } QHalfPath;
 void lp_pg_q_half_paths(lp_idmap *seeds, int hops, const lp_id *mids, int nmids, QHalfPath *out);
 void lp_pg_q_free_half(QHalfPath *half);
+#define LP_LEGACY_PULL_TAX 0.25
 void lp_pg_q_run_frontier_pull(const lp_id *seeds, int nseeds, const lp_id *goals, int ngoals,
                                int max_hops, int64 fan, bool use_geometry,
-                               const lp_id *middles, int nmiddles, bool require_directed,
+                               const lp_id *middles, int nmiddles, bool require_directed, double tax,
                                lp_frontier **out_f, lp_idmap **out_meta,
                                lp_id **out_closed, int64 *out_nclosed);
 char *lp_pg_q_format_chain_string(const lp_id *chain, int n_nodes, lp_idmap *lmap, lp_idmap *ili_map,

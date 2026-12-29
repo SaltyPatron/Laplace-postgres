@@ -1531,6 +1531,20 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_converse_intent(
     LANGUAGE c STABLE ROWS 40 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_converse_intent';
 
+-- The predecessor of each settled row is the seed or an earlier row.
+-- Read the original direction from the path even on a reverse traversal.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_walk_trace(
+    seed @extschema@.blake3, relations @extschema@.blake3[], depth integer,
+    breadth integer, lim integer, directed boolean, hop_tax double precision,
+    OUT hops integer, OUT entity_id @extschema@.blake3, OUT predecessor @extschema@.blake3,
+    OUT claim_id @extschema@.blake3, OUT relation_id @extschema@.blake3, OUT forward_edge boolean,
+    OUT confidence double precision, OUT cost double precision, OUT witnesses bigint,
+    OUT rating double precision, OUT deviation double precision, OUT volatility double precision,
+    OUT matches bigint, OUT path @extschema:postgis@.geometry, OUT mask @extschema@.mask256,
+    OUT truncated boolean) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 64 PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_walk_trace';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_walk_trace(
     prompt text DEFAULT NULL,
     entity_hex text DEFAULT NULL,
