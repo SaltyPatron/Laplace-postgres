@@ -16,6 +16,9 @@ def main():
     parser.add_argument("build", type=Path)
     parser.add_argument("--prepared", type=Path, help="Complete prepared tier0 ROM directory")
     parser.add_argument("--routes", type=Path, help="Pull image compiled for the selected ROMs")
+    parser.add_argument("--catalog", type=Path, help="Write a clean extension snapshot before any repair or test")
+    parser.add_argument("--compare-catalog", type=Path,
+                        help="Fail on differences from a read-only extension-catalog.sql snapshot (psql -XAtq)")
     parser.add_argument("--probe", type=Path, action="append", default=[],
                         help="Additional SQL regression to run in the private cluster")
     cases = parser.add_mutually_exclusive_group()
@@ -88,6 +91,20 @@ def main():
                 if active != dll.with_suffix("").as_posix():
                     raise RuntimeError("Wrong module " + active)
                 print("Cold install", active, flush=True)
+                if args.catalog or args.compare_catalog:
+                    snapshot = sql((HERE / "extension-catalog.sql").read_text(encoding="utf8"))
+                    if not snapshot.strip():
+                        raise AssertionError("No extension members in candidate database")
+                    if args.catalog:
+                        args.catalog.write_text(snapshot, encoding="utf8")
+                    if args.compare_catalog:
+                        import difflib
+                        actual = args.compare_catalog.read_text(encoding="utf-8-sig")
+                        if snapshot.splitlines() != actual.splitlines():
+                            delta = difflib.unified_diff(snapshot.splitlines(), actual.splitlines(),
+                                                        "clean", "installed", n=0, lineterm="")
+                            raise AssertionError("Extension catalogs differ\n" + "\n".join(delta))
+                        print("Catalog matches clean install:", len(actual.splitlines()), "entries", flush=True)
                 sql((HERE / "isolated-rebind.sql").read_text(encoding="utf8"))
                 print("Module drift and missing API repair passed", flush=True)
                 selected = (HERE / "regression_cases.txt").read_text().splitlines() if args.all else [
