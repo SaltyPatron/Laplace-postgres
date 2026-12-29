@@ -87,6 +87,7 @@ laplace_fingerprint	false
 laplace_follows	false
 laplace_forget_witnesses	false
 laplace_forward	false
+laplace_forward_batch	false
 laplace_forward_suffix	false
 laplace_forward_suffix_sources	false
 laplace_frechet4d	false
