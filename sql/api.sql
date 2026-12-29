@@ -1,4 +1,8 @@
 -- Current versioned Native API: one declaration for install, upgrade and repair.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_routes_fingerprint() RETURNS text
+    LANGUAGE c STABLE PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_routes_fingerprint';
+
 -- Planner support and operator selectivity hooks must come before functions and operators that reference them.
 CREATE OR REPLACE FUNCTION @extschema@.laplace_claim_predicate(@extschema:postgis@.geometry)
     RETURNS @extschema@.blake3 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
