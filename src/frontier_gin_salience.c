@@ -21,11 +21,62 @@ bool lp_pg_layout_id(const lp_tier0_record *t0,const lp_layout *flags,const lp_i
     return lp_id_eq(id,&crlf);
 }
 
+/* The occurrence reader can ask for local, ordered testimony. The key for
+ * each adjacent window includes every separating vertex. Never use the
+ * unordered intersection, compact pair or reverse window as its proof.
+ * Repeated occurrences share lookups but retain their own neighborhoods. */
+static void window_loss(Oid phys,const lp_id *ids,const int64 *df,const int *occ_to_u,
+                        const int *pos,int ng,const lp_id *windows,const bool *verified,
+                        const lp_id *scope,int ns,const lp_id *excluded,int ne,bool endpoints,
+                        PgSalience *out)
+{
+    lp_idmap *keys=lp_idmap_new();
+    int *edges=palloc_array(int,ng);
+    for (int j=0;j<ng;j++) {
+        CHECK_FOR_INTERRUPTS();
+        edges[j]=j+1<ng && verified[j] ? (int)lp_idmap_put(keys,windows+j,NULL) : -1;
+    }
+    int nw=(int)lp_idmap_count(keys);
+    int64 *counts=palloc0_array(int64,ng+nw);
+    if (nw) lp_pg_member_counts(phys,lp_idmap_keys(keys),nw,counts,NULL,0,NULL,NULL,0);
+    for (int j=0;j<ng;j++) if (edges[j]>=0 && !counts[edges[j]]) edges[j]=-1;
+    int *single=palloc_array(int,ng);
+    for (int j=0;j<ng;j++) {
+        CHECK_FOR_INTERRUPTS();
+        single[j]=-1;
+        if (edges[j]>=0 || (j && edges[j-1]>=0)) continue;
+        int u=occ_to_u[pos[j]];
+        if (df[u]>0) {
+            single[j]=(int)lp_idmap_put(keys,ids+u,NULL);
+            counts[single[j]]=df[u];
+        }
+    }
+    int n=(int)lp_idmap_count(keys);
+    if (n) {
+        double *contrast=palloc0_array(double,n);
+        lp_pg_salience_loss(phys,lp_idmap_keys(keys),n,counts,scope,ns,excluded,ne,endpoints,contrast);
+        for (int j=0;j<ng;j++) {
+            CHECK_FOR_INTERRUPTS();
+            int left=j ? edges[j-1] : -1, right=edges[j];
+            double value=0;
+            if (single[j]>=0) value=contrast[single[j]];
+            else if (left>=0 && right>=0 && left!=right) value=(contrast[left]+contrast[right])/2;
+            else if (left>=0 || right>=0) value=contrast[Max(left,right)];
+            out[pos[j]].loss_contrast=value;
+        }
+        pfree(contrast);
+    }
+    elog(DEBUG1,"Laplace local loss: %d exact windows, %d independent keys",nw,n-nw);
+    pfree(single); pfree(counts); pfree(edges);
+    lp_idmap_free(keys);
+}
+
 /* Count membership without detoasting paths. Loss evidence uses the same
  * snapshot and still inspects ordered arguments and outcomes on its hits. */
 
 static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
-                     const lp_id *exclude, int nexclude, bool claim_endpoints, PgSalience *out)
+                     const lp_id *exclude, int nexclude, bool claim_endpoints,
+                     const int32 *sentences, PgSalience *out)
 {
     if (nocc <= 0 || !out) return;
     memset(out, 0, sizeof(PgSalience) * (size_t)nocc);
@@ -83,6 +134,8 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
         step_pair[k] = found;
     }
     if (pair_ids) lp_strmap_free(pair_ids);
+    lp_id *windows=sentences && ng>1 ? palloc_array(lp_id,ng-1) : NULL;
+    bool *verified=windows ? palloc0_array(bool,ng-1) : NULL;
     if (ng > 1) {
         lp_id *cand_ids = palloc(sizeof(lp_id) * (size_t)(2 * (ng - 1)));
         int16 *cand_tiers = palloc(sizeof(int16) * (size_t)(2 * (ng - 1)));
@@ -90,26 +143,32 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
         int ncand = 0;
         for (int k = 0; k < ng - 1; k++) {
             CHECK_FOR_INTERRUPTS();
-            if (step_pair[k] < 0) continue;
+            if (step_pair[k] < 0 && !windows) continue;
             int pa = ng_pos[k], pb = ng_pos[k + 1];
             lp_id full_id;
             lp_id_compose(&occ[pa], (size_t)(pb - pa + 1), &full_id);
             cand_ids[ncand] = full_id;
-            cand_step[ncand] = step_pair[k];
+            cand_step[ncand] = k;
+            if (windows) windows[k]=full_id;
             ncand++;
-            if (pb - pa > 1) {
+            if (pb - pa > 1 && step_pair[k]>=0) {
                 lp_id pair_id;
                 lp_id two[2] = { occ[pa], occ[pb] };
                 lp_id_compose(two, 2, &pair_id);
                 cand_ids[ncand] = pair_id;
-                cand_step[ncand] = step_pair[k];
+                cand_step[ncand] = ~k;
                 ncand++;
             }
         }
         if (ncand > 0) {
             lp_pg_lookup_entity_tiers(cand_ids, (size_t)ncand, cand_tiers);
-            for (int c = 0; c < ncand; c++)
-                if (cand_tiers[c] >= 0) pairs[cand_step[c]].stored = true;
+            for (int c=0;c<ncand;c++) {
+                if (cand_tiers[c]<0) continue;
+                int k=cand_step[c]>=0 ? cand_step[c] : ~cand_step[c];
+                if (step_pair[k]>=0) pairs[step_pair[k]].stored=true;
+                if (windows && cand_step[c]>=0 && sentences[ng_pos[k]]==sentences[ng_pos[k+1]])
+                    verified[k]=true;
+            }
         }
         pfree(cand_step); pfree(cand_tiers); pfree(cand_ids);
     }
@@ -164,8 +223,13 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
 
     /* Only zero visible members prove that no claim or marked parent
      * can contribute. A large observation count proves neither. */
-    if (active && (!scope || nscope > 0))
-        lp_pg_salience_loss(phys_oid, u_ids, nu, df, scope, nscope, exclude, nexclude, claim_endpoints, loss_c);
+    if (active && (!scope || nscope > 0)) {
+        if (windows)
+            window_loss(phys_oid,u_ids,df,occ_to_u,ng_pos,ng,windows,verified,
+                        scope,nscope,exclude,nexclude,claim_endpoints,out);
+        else
+            lp_pg_salience_loss(phys_oid, u_ids, nu, df, scope, nscope, exclude, nexclude, claim_endpoints, loss_c);
+    }
 
     table_close(phys_parent, NoLock);
 
@@ -219,7 +283,7 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
         out[i].df = df[u];
         out[i].total = total;
         out[i].info_bits = info_bits[u];
-        out[i].loss_contrast = loss_c[u];
+        if (!windows) out[i].loss_contrast = loss_c[u];
         out[i].span_lift = is_glue[i] ? -1.0 : 0.0;
     }
     for (int k = 0; k < ng; k++) {
@@ -242,7 +306,7 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
         if (u_tiers[u] < 0 && df[u] == 0) inv_df *= 0.25;
         double clamped_lift = out[i].span_lift < -4.0 ? -4.0 : (out[i].span_lift > 4.0 ? 4.0 : out[i].span_lift);
         double lift_f = exp(0.25 * clamped_lift);
-        double loss_f = 1.0 + (loss_c[u] > 0.0 ? loss_c[u] : 0.0);
+        double loss_f = 1.0 + Max(0.0,out[i].loss_contrast);
         raw[i] = inv_df * lift_f * loss_f;
         raw_sum += raw[i];
     }
@@ -252,6 +316,7 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
 
     pfree(raw); pfree(ng_lift_cnt); pfree(ng_lift_sum);
     pfree(eff_info); pfree(eff_df);
+    if (windows) { pfree(verified); pfree(windows); }
     pfree(loss_c); pfree(info_bits); pfree(df);
     pfree(step_pair); pfree(pairs); pfree(ng_pos);
     pfree(u_glue); pfree(u_tiers);
@@ -261,7 +326,7 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
 
 void lp_pg_salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope, PgSalience *out)
 {
-    salience(occ, nocc, scope, nscope, NULL, 0, false, out);
+    salience(occ, nocc, scope, nscope, NULL, 0, false, NULL, out);
 }
 
 PG_FUNCTION_INFO_V1(laplace_salience);
@@ -290,7 +355,18 @@ Datum laplace_salience(PG_FUNCTION_ARGS)
     }
     if (PG_NARGS()>3 && PG_ARGISNULL(3))
         ereport(ERROR,(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),errmsg("prompt salience requires explicit claim positions")));
-    salience(occ, nocc, scope, nscope, exclude, nexclude, PG_NARGS()>3 && PG_GETARG_BOOL(3), sal);
+    int32 *sentences=NULL;
+    if (PG_NARGS()>4) {
+        ArrayType *a=PG_ARGISNULL(4) ? NULL : PG_GETARG_ARRAYTYPE_P(4);
+        if (!a || ARR_NDIM(a)!=1 || ARR_DIMS(a)[0]!=nocc || ARR_HASNULL(a))
+            ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                           errmsg("prompt salience requires one sentence ordinal per occurrence")));
+        sentences=(int32 *)ARR_DATA_PTR(a);
+        for (int i=1;i<nocc;i++) if (sentences[i]<sentences[i-1])
+            ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                           errmsg("prompt sentence ordinals must be nondecreasing")));
+    }
+    salience(occ,nocc,scope,nscope,exclude,nexclude,PG_NARGS()>3 && PG_GETARG_BOOL(3),sentences,sal);
     if (exclude) pfree(exclude);
 
     for (int i = 0; i < nocc; i++) {

@@ -461,5 +461,41 @@ BEGIN
   END IF;
 END $$;
 
+-- Contradictory evidence on an exact phrase and one of its constituents.
+-- All four occurrences use their original ordinal and global degree.
+DO $$
+DECLARE
+  a blake3:=pg_temp.make_word('salwindowa');
+  b blake3:=pg_temp.make_word('salwindowb');
+  c blake3:=pg_temp.make_word('salwindowc');
+  sp blake3:=laplace_cp_id(32);
+  phrase blake3:=pg_temp.put_node(ARRAY[a,sp,b]);
+  negative bigint:=(2::bigint << 33) | (2::bigint << 30) | 1;
+  words blake3[]:=ARRAY[a,sp,b,a];
+  evidence double precision[];
+BEGIN
+  PERFORM pg_temp.put_node(ARRAY[phrase,c],ARRAY[negative,1]);
+  SELECT array_agg(loss_contrast ORDER BY ord) INTO evidence
+    FROM laplace_prompt_salience(words,NULL,'{}'::blake3[],true,ARRAY[1,1,1,2]);
+  IF evidence IS DISTINCT FROM ARRAY[0.5,0,0.5,0]::double precision[] THEN
+    RAISE EXCEPTION 'ordered window testimony lost, repeated or leaked: %',evidence;
+  END IF;
+  IF EXISTS (SELECT FROM laplace_prompt_salience(words,NULL,'{}'::blake3[],true,ARRAY[1,1,2,2])
+             WHERE loss_contrast<>0)
+  OR EXISTS (SELECT FROM laplace_prompt_salience(ARRAY[b,sp,a],NULL,'{}'::blake3[],true,ARRAY[1,1,1])
+             WHERE loss_contrast<>0)
+  OR EXISTS (SELECT FROM laplace_prompt_salience(words,'{}'::blake3[],'{}'::blake3[],true,ARRAY[1,1,1,2])
+             WHERE loss_contrast<>0)
+  OR EXISTS (SELECT FROM laplace_prompt_salience(words,NULL,'{}'::blake3[],true) raw
+             JOIN laplace_prompt_salience(words,NULL,'{}'::blake3[],true,ARRAY[1,1,1,2]) loc USING(ord)
+             WHERE (raw.id,raw.df,raw.total,raw.info_bits,raw.span_lift)
+                IS DISTINCT FROM (loc.id,loc.df,loc.total,loc.info_bits,loc.span_lift)) THEN
+    RAISE EXCEPTION 'window policy crossed a sentence, reversed direction, bypassed scope or altered DF';
+  END IF;
+  BEGIN
+    PERFORM * FROM laplace_prompt_salience(words,NULL,'{}'::blake3[],true,ARRAY[1,1]);
+    RAISE EXCEPTION 'partial sentence ordinals accepted';
+  EXCEPTION WHEN invalid_parameter_value THEN NULL; END;
+END $$;
 ROLLBACK;
 SELECT 'salience: GIN df above hub cap, info_bits, glue zeroing, span_lift, causal loss_contrast, witness scope, and couple centroid weighting verified with zero seq_scan';
