@@ -1445,6 +1445,14 @@ BEGIN
     IF n_found < 1 THEN
       RAISE EXCEPTION 'laplace_lexical_senses returned 0 rows for w_lex_word';
     END IF;
+    IF NOT EXISTS (SELECT 1 FROM public.laplace_lexical_senses(
+          w_lex_word, w_lex_sense, ARRAY[]::blake3[], 10) s
+        WHERE s.lemma = w_lex_word AND s.arity = 3 AND s.gloss IS NULL
+          AND s.language_id IS NOT NULL AND s.synset IS NOT NULL AND s.witnesses > 0)
+       OR EXISTS (SELECT FROM public.laplace_lexical_senses(
+          w_lex_word, w_fr_word, ARRAY[]::blake3[], 10)) THEN
+      RAISE EXCEPTION 'binary senses must preserve components and respect the supplied predicate';
+    END IF;
 
     -- Translations via shared ILI [src, 'lexical sense', [src, eng, ili]] + [dst, 'lexical sense', [dst, fra, ili]]
     DECLARE

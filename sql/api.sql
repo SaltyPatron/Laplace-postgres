@@ -993,6 +993,16 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_lexical_senses(
     LANGUAGE c STABLE ROWS 12 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_lexical_senses';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_lexical_senses(
+    term @extschema@.blake3, predicate @extschema@.blake3,
+    def_relations @extschema@.blake3[], lim integer,
+    OUT sense @extschema@.blake3, OUT lemma @extschema@.blake3,
+    OUT language_id @extschema@.blake3, OUT synset @extschema@.blake3,
+    OUT gloss @extschema@.blake3, OUT confidence double precision,
+    OUT witnesses bigint, OUT arity bigint) RETURNS SETOF record
+    LANGUAGE c STRICT STABLE ROWS 12 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_lexical_senses';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_lexical_translations(
     term text,
     lim integer DEFAULT 24,

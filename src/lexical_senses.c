@@ -15,6 +15,7 @@ typedef struct {
     int64 def_matches;
     int64 uses;
     int32 ord_pos;
+    uint32 arity;
     lp_id gloss_id;
     bool has_ili;
     bool has_gloss;
@@ -44,7 +45,7 @@ static void raw_sense_claim_hit(const PgClaimHit *hit, void *context)
     lp_push(v, c);
 }
 
-typedef struct { lp_id lemma, lang, ili; bool valid; } SenseTuple3;
+typedef struct { lp_id lemma, lang, ili; uint32 arity; bool valid; } SenseTuple3;
 static void sense_tuple_visit(const lp_id *id, Datum path, Datum mask, void *context)
 {
     (void)mask;
@@ -57,6 +58,7 @@ static void sense_tuple_visit(const lp_id *id, Datum path, Datum mask, void *con
     st->lemma = claim.subj;
     st->lang = claim.rel;
     st->ili = claim.obj;
+    st->arity = claim.arity;
     st->valid = true;
 }
 
@@ -123,22 +125,24 @@ Datum laplace_lexical_senses(PG_FUNCTION_ARGS)
     Tuplestorestate *ts = set_begin(fcinfo, "laplace_lexical_senses", &td);
     if (PG_ARGISNULL(0)) PG_RETURN_NULL();
 
-    lp_id term;
-    lp_pg_lex_parse_bytea_id(PG_GETARG_BYTEA_PP(0), "laplace_lexical_senses", "term", &term);
-
+    const bool handles = PG_NARGS() == 4;
+    lp_id term, id_lex_sense;
+    lp_id *def_ids = NULL;
     int ndef = 0;
-    lp_id *def_ids = (PG_NARGS() > 1 && !PG_ARGISNULL(1))
-        ? lp_pg_lex_parse_relation_names(PG_GETARG_ARRAYTYPE_P(1), "laplace_lexical_senses", "def_relations", &ndef)
-        : NULL;
-    int32 lim = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 12;
-    if (lim <= 0) {
-        if (def_ids) pfree(def_ids);
-        PG_RETURN_NULL();
+    int32 lim;
+    if (handles) {
+        term = *(const lp_id *)PG_GETARG_POINTER(0);
+        id_lex_sense = *(const lp_id *)PG_GETARG_POINTER(1);
+        def_ids = ids_of(PG_GETARG_ARRAYTYPE_P(2), &ndef);
+        lim = PG_GETARG_INT32(3);
+    } else {
+        lp_pg_lex_parse_bytea_id(PG_GETARG_BYTEA_PP(0), "laplace_lexical_senses", "term", &term);
+        if (!lp_text_id(lp_pg_text_context(), "lexical sense", 13, &id_lex_sense)) PG_RETURN_NULL();
+        if (!PG_ARGISNULL(1))
+            def_ids = lp_pg_lex_parse_relation_names(PG_GETARG_ARRAYTYPE_P(1), "laplace_lexical_senses", "def_relations", &ndef);
+        lim = !PG_ARGISNULL(2) ? PG_GETARG_INT32(2) : 12;
     }
-
-    lp_text *tx = lp_pg_text_context();
-    lp_id id_lex_sense = { { 0 } };
-    if (!lp_text_id(tx, "lexical sense", 13, &id_lex_sense)) {
+    if (lim <= 0) {
         if (def_ids) pfree(def_ids);
         PG_RETURN_NULL();
     }
@@ -193,6 +197,7 @@ Datum laplace_lexical_senses(PG_FUNCTION_ARGS)
                 raw.v[i].src_lang = st->lang;
                 raw.v[i].ili_id = st->ili;
                 raw.v[i].has_ili = true;
+                raw.v[i].arity = st->arity;
                 const int64 *mg = lp_idmap_lookup(max_games, &raw.v[i].sense_id);
                 if (mg) raw.v[i].uses = *mg;
                 const int32 *mp = lp_idmap_lookup(min_pos, &raw.v[i].claim_id);
@@ -247,8 +252,10 @@ Datum laplace_lexical_senses(PG_FUNCTION_ARGS)
                     lp_idmap_put(seen_ili, &raw.v[i].ili_id, &fresh);
                     if (!fresh) continue;
                     raw.v[uniq_n] = raw.v[i];
-                    if (raw.v[uniq_n].has_gloss) lp_idmap_put(lbl_ids, &raw.v[uniq_n].gloss_id, NULL);
-                    lp_idmap_put(lbl_ids, &raw.v[uniq_n].ili_id, NULL);
+                    if (!handles) {
+                        if (raw.v[uniq_n].has_gloss) lp_idmap_put(lbl_ids, &raw.v[uniq_n].gloss_id, NULL);
+                        lp_idmap_put(lbl_ids, &raw.v[uniq_n].ili_id, NULL);
+                    }
                     uniq_n++;
                     if ((int32)uniq_n >= lim) break;
                 }
@@ -261,14 +268,25 @@ Datum laplace_lexical_senses(PG_FUNCTION_ARGS)
 
                 for (size_t i = 0; i < uniq_n; i++) {
                     const RawSenseCand *sc = &raw.v[i];
+                    double eff_mu = Max(sc->sense_conf, Max(sc->claim_conf, sc->def_conf));
+                    int64 wits = Max(sc->claim_matches, sc->def_matches);
+                    if (handles) {
+                        Datum fields[] = {
+                            PointerGetDatum(&sc->sense_id), PointerGetDatum(&sc->src_lemma),
+                            PointerGetDatum(&sc->src_lang), PointerGetDatum(&sc->ili_id),
+                            PointerGetDatum(&sc->gloss_id), Float8GetDatum(eff_mu),
+                            Int64GetDatum(wits), Int64GetDatum(sc->arity)
+                        };
+                        bool missing[8] = { [4] = !sc->has_gloss };
+                        set_put(fcinfo, ts, td, fields, missing);
+                        continue;
+                    }
                     const PgLabelEntry *le = sc->has_gloss ? lp_idmap_lookup(label_map, &sc->gloss_id) : NULL;
                     if (!le || le->is_hex || le->len <= 0)
                         le = lp_idmap_lookup(label_map, &sc->ili_id);
                     text *t_lbl = le && le->len > 0
                         ? cstring_to_text_with_len(le->text, le->len)
                         : lp_pg_lex_label_text_or_hex(label_map, &sc->ili_id);
-                    double eff_mu = Max(sc->sense_conf, Max(sc->claim_conf, sc->def_conf));
-                    int64 wits = Max(sc->claim_matches, sc->def_matches);
                     Datum v[5] = {
                         lex_id_bytea(&sc->sense_id),
                         lex_id_bytea(&sc->ili_id),
