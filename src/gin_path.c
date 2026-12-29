@@ -437,6 +437,12 @@ static double inline_posting_estimate(VariableStatData *var,Node *other,Oid op)
                 role=strategy==LP_STRAT_FIRST?PATH_FIRST:PATH_LAST;
             } else continue;
             Relation index=index_open(idx->indexoid,AccessShareLock);
+            /* The planner can expose the partitioned parent alongside
+             * ordinary indexes. It has no GIN metapage or posting tree. */
+            if (index->rd_rel->relkind!=RELKIND_INDEX) {
+                index_close(index,AccessShareLock);
+                continue;
+            }
             GinStatsData stats;
             ginGetStats(index,&stats);
             double estimate=-1;

@@ -9,6 +9,9 @@ SELECT current_database(),e.extversion,p.probin FROM pg_extension e,pg_proc p
 SELECT laplace_text_id('dog') AS root, laplace_text_id('a dog') AS phrase,
        laplace_text_id('What is a dog?') AS question, laplace_cp_id(97) AS leaf
 \gset
+-- Cost the parent before pruning. A partitioned GIN index has no storage.
+EXPLAIN (COSTS OFF) SELECT entity FROM physicality
+WHERE path @> ARRAY[:'question'::blake3] LIMIT 1;
 WITH source AS MATERIALIZED (
     SELECT entity,tier,0::smallint AS kind FROM physicality WHERE entity=:'root'::blake3
     UNION ALL
