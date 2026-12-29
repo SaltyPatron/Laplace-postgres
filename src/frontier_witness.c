@@ -100,7 +100,6 @@ typedef struct {
     PgWitnessBatch *batch;
     size_t reused;
     lp_vec(WitnessLink) links;
-    lp_vec(lp_vertex) vertices;
     lp_vec(size_t) queue;
     PgAttrRows att;
 } WitnessProof;
@@ -126,16 +125,17 @@ static void witness_filter_visit(const lp_id *parent, Datum path, Datum mask, vo
     (void)mask;
     ScopedGeo g = geo_of(path);
     if (!g.p.n) { geo_free(&g); return; }
-    lp_vec_reserve(&wf->vertices, g.p.n);
-    if (lp_path_decode(g.p, wf->vertices.v, g.p.n) != g.p.n)
-        ereport(ERROR, (errmsg("Witness path decode failed")));
     size_t p = SIZE_MAX;
     for (size_t k = 0; k < g.p.n; k++) {
-        const lp_vertex *v = &wf->vertices.v[k];
+        CHECK_FOR_INTERRUPTS();
         /* Scope proofs exclude metadata. The container inspector also follows
          * structural links to registered record IDs. */
-        if (wf->scope && (v->said == LP_SAID_METADATA || v->said == LP_SAID_DEPENDENCE)) continue;
-        const size_t *child = lp_idmap_lookup(wf->front, &v->id);
+        if (wf->scope) {
+            uint32 said=lp_path_said(g.p,k);
+            if (said==LP_SAID_METADATA || said==LP_SAID_DEPENDENCE) continue;
+        }
+        lp_id id=lp_path_id(g.p,k);
+        const size_t *child = lp_idmap_lookup(wf->front, &id);
         if (!child) continue;
         if (p == SIZE_MAX) p = proof_node(wf, parent);
         ProofNode *node = lp_idmap_at(wf->nodes, p);
@@ -249,7 +249,6 @@ static void prove_witness_scope(const lp_id *entities, size_t count, const lp_id
         lp_vec_free(&wf->att);
         lp_vec_free(&wf->links);
         lp_vec_free(&wf->queue);
-        lp_vec_free(&wf->vertices);
         MemoryContextSwitchTo(caller);
         MemoryContextDelete(work);
     } PG_END_TRY();
@@ -372,7 +371,6 @@ void lp_pg_container_sources(const lp_id *ids, size_t count, PgSourcePick *picks
         lp_vec_free(&wf->att);
         lp_vec_free(&wf->links);
         lp_vec_free(&wf->queue);
-        lp_vec_free(&wf->vertices);
         pfree(wf);
     } PG_END_TRY();
 }
