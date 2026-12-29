@@ -66,6 +66,7 @@ add_library(laplace_pg MODULE
   src/gist4d.c
   src/gist4d_knn.c
   src/gist4d_hilbert.c
+  src/gist4d_select.c
   src/projection.c
   src/provenance.c
   src/provenance_audit.c

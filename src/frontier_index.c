@@ -2,6 +2,7 @@
  * stored row readers (laplace_entities, laplace_physicalities, laplace_standings,
  * laplace_standings_scoped), and path frontier lookup (lp_pg_lookup_paths). */
 #include "frontier_index_internal.h"
+#include "frontier_gin_internal.h"
 typedef struct {
     const char *name;
     Oid parent;
@@ -193,25 +194,12 @@ Oid lp_pg_enrichment_partition(Oid target, PartitionKey key, PartitionDesc parti
     return target;
 }
 
-static int tier_probe_priority(int16 lo, int16 hi, bool is_paths)
-{
-    if (lo <= 1 && hi >= 1) return is_paths ? 2 : 0;
-    if (lo <= 3 && hi >= 3) return is_paths ? 0 : 1;
-    if (lo <= 2 && hi >= 2) return is_paths ? 1 : 2;
-    if (lo <= 4 && hi >= 4) return 3;
-    if (lo <= 5 && hi >= 5) return 4;
-    if (lo <= 6 && hi >= 6) return 5;
-    if (lo <= 7 && hi >= 7) return 6;
-    if (lo >= 8) return 7;
-    return 8;
-}
-
 /* Shared indexed membership kernel for client frontiers and the final flat
  * overlap verification. Neither path reads coordinates to establish identity. */
 static void indexed_keys_until(Relation parent, const char *column, PresenceKey *keys, size_t count,
                                NativeKeyVisit visit, void *context, const bool *done, bool presence_only,
                                bool unordered_standings, int16 min_tier, int16 max_tier,
-                               int16 *tier_output)
+                               int16 *tier_output, const PgTierMasks *masks)
 {
     if (!count) return;
     Oid target = RelationGetRelid(parent);
@@ -227,6 +215,9 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
     size_t array_ids = lp_pg_fi_array_ids();
 
     if (by_tier) {
+        bool physical = RelationGetNamespace(parent) == lp_pg_schema() &&
+                        strcmp(RelationGetRelationName(parent), "physicality") == 0;
+        const lp_tier0_record *t0 = physical ? lp_pg_tier0() : NULL;
         lp_sort(keys, (size_t)count, sizeof(*keys), lp_pg_fi_presence_order);
         UniqueSpan *spans = palloc_extended(count * sizeof(*spans), MCXT_ALLOC_HUGE);
         lp_id *rem_ids = palloc_extended(count * sizeof(lp_id), MCXT_ALLOC_HUGE);
@@ -236,6 +227,15 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
         for (size_t i = 0; i < count;) {
             size_t j = i + 1;
             while (j < count && lp_id_eq(&keys[j].id, &keys[i].id)) j++;
+            /* Leaves have a known altitude but no path, mask or stored
+             * presence row. Never pass a synthetic tuple to a visitor. */
+            CHECK_FOR_INTERRUPTS();
+            if (t0 && lp_tier0_codepoint(t0, &keys[i].id) >= 0) {
+                if (tier_output && min_tier <= 0 && !masks)
+                    for (size_t k = i; k < j; k++) tier_output[keys[k].ordinal - 1] = 0;
+                i = j;
+                continue;
+            }
             spans[nu] = (UniqueSpan){i, j};
             rem_ids[nu] = keys[i].id;
             rem_u[nu] = nu;
@@ -243,16 +243,20 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
             i = j;
         }
 
+        if (!nu) {
+            pfree(spans); pfree(rem_ids); pfree(rem_u); pfree(matched);
+            return;
+        }
+
         PartitionDesc pd = RelationGetPartitionDesc(parent, true);
         const char *relname = RelationGetRelationName(parent);
         bool is_canon = (RelationGetNamespace(parent) == lp_pg_schema() &&
                          (strcmp(relname, "entity") == 0 || strcmp(relname, "physicality") == 0));
-        bool is_paths = (strcmp(relname, "physicality") == 0);
         const Oid *parts = NULL, *pks = NULL;
         const int16 *min_t = NULL, *max_t = NULL;
         int nparts = 0, nsel = 0;
         Oid local_parts[256], local_pks[256];
-        int order[256], prio[256];
+        int order[256];
         int16 eff_min = min_tier >= 0 ? min_tier : PG_INT16_MIN;
         int16 eff_max = max_tier >= 0 ? max_tier : PG_INT16_MAX;
         if (is_canon) {
@@ -260,59 +264,26 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
             (void)lp_pg_canonical_tier_bounds(relname, &min_t, &max_t);
             for (int p = 0; p < nparts; p++) {
                 if ((min_tier >= 0 && max_t[p] < eff_min) || (max_tier >= 0 && min_t[p] > eff_max)) continue;
-                order[nsel] = p;
-                prio[nsel] = tier_probe_priority(min_t[p], max_t[p], is_paths);
-                nsel++;
+                if (physical && max_t[p] == 0 && (min_tier != 0 || max_tier != 0)) continue;
+                /* Visit the lowest admissible altitude first. Even a sample
+                 * of a later tier is an extra index scan on resolved keys. */
+                int at = nsel++;
+                while (at > 0 && min_t[order[at - 1]] > min_t[p]) {
+                    order[at] = order[at - 1];
+                    at--;
+                }
+                order[at] = p;
             }
-            for (int a = 1; a < nsel; a++) { int k = order[a], pk = prio[a], b = a - 1; while (b >= 0 && prio[b] > pk) { order[b + 1] = order[b]; prio[b + 1] = prio[b]; b--; } order[b + 1] = k; prio[b + 1] = pk; }
         } else {
             nparts = pd ? pd->nparts : 0;
             if (nparts > 256) ereport(ERROR, (errmsg("Native tier presence: too many partitions (%d)", nparts)));
-            for (int p = 0; p < nparts; p++) { local_parts[p] = pd->oids[p]; local_pks[p] = InvalidOid; order[p] = p; prio[p] = p; }
+            for (int p = 0; p < nparts; p++) { local_parts[p] = pd->oids[p]; local_pks[p] = InvalidOid; order[p] = p; }
             parts = local_parts; pks = local_pks; nsel = nparts;
         }
 
         size_t remaining = nu;
         Snapshot snap = GetActiveSnapshot();
         PG_TRY(); {
-            if (nu >= 512 && nsel > 1) {
-                enum { NSAMP = 32 };
-                Datum samp_vals[NSAMP];
-                for (int s = 0; s < NSAMP; s++)
-                    samp_vals[s] = PointerGetDatum(&rem_ids[((size_t)s * nu) / NSAMP]);
-                ArrayType *samp_arr = construct_array(samp_vals, NSAMP, native_id, sizeof(lp_id), false, TYPALIGN_CHAR);
-                for (int oi = 0; oi < nsel; oi++) {
-                    int p = order[oi];
-                    Relation stbl = table_open(parts[p], AccessShareLock);
-                    if (RelationGetNumberOfBlocks(stbl) == 0) { table_close(stbl, NoLock); continue; }
-                    Oid spk = pks[p];
-                    if (!OidIsValid(spk)) spk = lp_pg_fi_find_unique_col_btree(stbl, get_attnum(parts[p], column));
-                    if (!OidIsValid(spk)) spk = RelationGetPrimaryKeyIndex(stbl, false);
-                    int hits = 0;
-                    if (OidIsValid(spk)) {
-                        Relation sidx = index_open(spk, AccessShareLock);
-                        Oid seq = get_opfamily_member(sidx->rd_opfamily[0], native_id, native_id, BTEqualStrategyNumber);
-                        ScanKeyData ssk;
-                        ScanKeyEntryInitialize(&ssk, SK_SEARCHARRAY, 1, BTEqualStrategyNumber, native_id,
-                            sidx->rd_indcollation[0], get_opcode(seq), PointerGetDatum(samp_arr));
-                        IndexScanDesc sscan = index_beginscan(stbl, sidx, snap, NULL, 1, 0);
-                        index_rescan(sscan, &ssk, 1, NULL, 0);
-                        /* This sample changes probe order only. The real lookup
-                         * below checks MVCC visibility before reporting a hit. */
-                        while (index_getnext_tid(sscan, ForwardScanDirection) != NULL) {
-                            CHECK_FOR_INTERRUPTS();
-                            hits++;
-                        }
-                        index_endscan(sscan);
-                        index_close(sidx, NoLock);
-                    }
-                    table_close(stbl, NoLock);
-                    prio[oi] -= hits * 16;
-                }
-                pfree(samp_arr);
-                for (int a = 1; a < nsel; a++) { int k = order[a], pk = prio[a], b = a - 1; while (b >= 0 && prio[b] > pk) { order[b + 1] = order[b]; prio[b + 1] = prio[b]; b--; } order[b + 1] = k; prio[b + 1] = pk; }
-            }
-
             for (int oi = 0; oi < nsel && remaining > 0 && (!done || !*done); oi++) {
                 CHECK_FOR_INTERRUPTS();
                 int p = order[oi];
@@ -320,6 +291,9 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
                 if (RelationGetNumberOfBlocks(table) == 0) { table_close(table, NoLock); continue; }
                 AttrNumber stored_attribute = get_attnum(parts[p], column);
                 AttrNumber part_tier_att = get_attnum(parts[p], "tier");
+                AttrNumber mask_att = masks ? get_attnum(parts[p], "mask") : InvalidAttrNumber;
+                if (masks && mask_att == InvalidAttrNumber)
+                    ereport(ERROR, (errmsg("Missing physicality mask for tier selection")));
                 bool need_tier_recheck = ((min_tier >= 0 || max_tier >= 0) &&
                     (!is_canon || !min_t || !max_t || min_t[p] < eff_min || max_t[p] > eff_max));
                 TupleConversionMap *conversion = lp_pg_tuple_conversion(RelationGetDescr(table), RelationGetDescr(parent));
@@ -337,7 +311,7 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
                     index->rd_index->indkey.values[0] == stored_attribute &&
                     index->rd_index->indkey.values[1] == part_tier_att &&
                     index_can_return(index, 2);
-                bool index_only = (presence_only || tier_key) && !need_tier_recheck && index_can_return(index, 1);
+                bool index_only = !masks && (presence_only || tier_key) && (!need_tier_recheck || tier_key) && index_can_return(index, 1);
                 TupleTableSlot *slot = table_slot_create(table, NULL);
                 Buffer vmbuffer = InvalidBuffer;
                 IndexScanDesc scan = index_beginscan(table, index, snap, NULL, 1, 0);
@@ -379,13 +353,14 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
                             while (at < c1 && memcmp(rem_ids[at].b, id->b, sizeof(lp_id)) < 0) at++;
                             if (at < c1 && lp_id_eq(&rem_ids[at], id)) {
                                 size_t ui = rem_u[at];
-                                matched[ui] = true;
                                 int16 tier = 0;
                                 if (tier_key) {
                                     Datum value = index_getattr(scan->xs_itup, 2, scan->xs_itupdesc, &missing);
                                     if (missing) ereport(ERROR, (errmsg("Native ID reader: null tier")));
                                     tier = DatumGetInt16(value);
+                                    if (tier < eff_min || tier > eff_max) continue;
                                 }
+                                matched[ui] = true;
                                 for (size_t k = spans[ui].begin; k < spans[ui].end && (!done || !*done); k++) {
                                     if (tier_key) {
                                         int16 *out = tier_output + keys[k].ordinal - 1;
@@ -402,6 +377,15 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
                                 if (missing) { ExecClearTuple(slot); continue; }
                                 int16 tv = DatumGetInt16(td);
                                 if (tv < eff_min || tv > eff_max) { ExecClearTuple(slot); continue; }
+                            }
+                            if (masks) {
+                                Datum mask = slot_getattr(slot, mask_att, &missing);
+                                if (missing) ereport(ERROR, (errmsg("Missing physicality mask for tier selection")));
+                                if (!lp_pg_gin_mask_matches(mask, &masks->required) ||
+                                    !lp_pg_gin_mask_allowed(mask, &masks->forbidden)) {
+                                    ExecClearTuple(slot);
+                                    continue;
+                                }
                             }
                             Datum found = slot_getattr(slot, stored_attribute, &missing);
                             if (missing) ereport(ERROR, (errmsg("Native ID reader: null primary ID")));
@@ -606,19 +590,40 @@ static void indexed_keys_until(Relation parent, const char *column, PresenceKey 
 void lp_pg_fi_indexed_keys_until(Relation parent,const char *column,PresenceKey *keys,size_t count,
                                  NativeKeyVisit visit,void *context,const bool *done,bool presence_only)
 {
-    indexed_keys_until(parent,column,keys,count,visit,context,done,presence_only,false,-1,-1,NULL);
+    indexed_keys_until(parent,column,keys,count,visit,context,done,presence_only,false,-1,-1,NULL,NULL);
 }
 
-void lp_pg_fi_indexed_tiers(Relation parent,const char *column,PresenceKey *keys,size_t count,
-                            NativeKeyVisit visit,void *context,int16 *tiers)
+void lp_pg_indexed_keys_tiers(Relation parent, const char *column, PresenceKey *keys, size_t count,
+                              int16 min_tier, int16 max_tier, NativeKeyVisit visit, void *context)
 {
-    indexed_keys_until(parent,column,keys,count,visit,context,NULL,false,false,-1,-1,tiers);
+    indexed_keys_until(parent, column, keys, count, visit, context, NULL, false, false,
+                       min_tier, max_tier, NULL, NULL);
+}
+
+typedef struct { AttrNumber a_tier; int16 *tiers; } TierOut;
+static void entity_tier_visit(TupleTableSlot *slot, const PresenceKey *key, void *context)
+{
+    TierOut *out = context; bool nt = false;
+    Datum dt = slot_getattr(slot, out->a_tier, &nt);
+    if (!nt) {
+        int16 t = DatumGetInt16(dt);
+        if (out->tiers[key->ordinal - 1] < 0 || t < out->tiers[key->ordinal - 1])
+            out->tiers[key->ordinal - 1] = t;
+    }
+}
+
+void lp_pg_fi_match_tiers(Relation parent, const char *column, PresenceKey *keys, size_t count,
+                          int16 min_tier, int16 max_tier, int16 *tiers, const PgTierMasks *masks)
+{
+    TierOut out = {get_attnum(RelationGetRelid(parent), "tier"), tiers};
+    indexed_keys_until(parent, column, keys, count, entity_tier_visit, &out, NULL, false, false,
+                       min_tier, max_tier, tiers, masks);
 }
 
 void lp_pg_standing_keys(Relation parent,const char *column,PresenceKey *keys,size_t count,
                          NativeKeyVisit visit,void *context)
 {
-    indexed_keys_until(parent,column,keys,count,visit,context,NULL,false,true,-1,-1,NULL);
+    indexed_keys_until(parent,column,keys,count,visit,context,NULL,false,true,-1,-1,NULL,NULL);
 }
 
 void lp_pg_indexed_keys(Relation parent, const char *column, PresenceKey *keys, size_t count,
@@ -884,7 +889,7 @@ static void lookup_paths_until(const bool *done, lp_idmap *tiers, const lp_id *i
         PresenceKey *keys=palloc_extended(n*sizeof(*keys),MCXT_ALLOC_HUGE);
         for (size_t k=0;k<n;k++) keys[k]=(PresenceKey){.id=ids[consumed+k],.ordinal=(int64)k+1};
         if (done) front.ordered=palloc0_array(OrderedPath,n);
-        indexed_keys_until(parent,column,keys,n,path_frontier_visit,&front,NULL,false,true,min_tier,max_tier,NULL);
+        indexed_keys_until(parent,column,keys,n,path_frontier_visit,&front,NULL,false,true,min_tier,max_tier,NULL,NULL);
         pfree(keys);
         if (done) {
             for (size_t k=0;k<n;k++) {

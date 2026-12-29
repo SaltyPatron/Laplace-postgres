@@ -207,6 +207,8 @@ BEGIN
   DECLARE
     wanted smallint[] := ARRAY[0,143,192]::smallint[] || ARRAY(SELECT generate_series(80,111)::smallint);
     previous mask256;
+    previous_entity bigint;
+    noun_bit smallint := laplace_bank_bit('upos','NOUN');
     altitude smallint;
     anchor geometry;
   BEGIN
@@ -238,6 +240,21 @@ BEGIN
        OR EXISTS (SELECT FROM laplace_hilbert_neighbors(anchor,NULL,1,altitude,wanted,ARRAY[143]::smallint[])) THEN
       RAISE EXCEPTION 'Hilbert nomination violated its physicality scope';
     END IF;
+    -- Lexical bits belong to the identity; the high-word requirements
+    -- belong to the path. Neither carrier alone satisfies this request.
+    SELECT mask INTO STRICT previous_entity FROM entity WHERE id=cl_def;
+    UPDATE entity SET mask=mask | laplace_mask_slot('upos','NOUN') WHERE id=cl_def;
+    IF NOT EXISTS (SELECT FROM laplace_hilbert_neighbors(anchor,NULL,1,altitude,wanted || noun_bit,NULL)
+                     WHERE id=cl_def)
+       OR NOT EXISTS (SELECT FROM laplace_knn4d_masked(anchor,1,false,altitude,altitude,wanted || noun_bit,NULL)
+                       WHERE id=cl_def AND tier=altitude AND distance=0)
+       OR NOT EXISTS (SELECT FROM laplace_knn4d_masked(anchor,1,true,altitude,altitude,wanted || noun_bit,NULL)
+                       WHERE id=cl_def AND tier=altitude)
+       OR EXISTS (SELECT FROM laplace_knn4d_masked(anchor,1,true,altitude,altitude,wanted || noun_bit,ARRAY[143]::smallint[]))
+       OR EXISTS (SELECT FROM laplace_hilbert_neighbors(anchor,NULL,1,altitude,wanted || noun_bit,ARRAY[noun_bit])) THEN
+      RAISE EXCEPTION 'entity and physicality masks were not both checked before form ranking';
+    END IF;
+    UPDATE entity SET mask=previous_entity WHERE id=cl_def;
     UPDATE physicality SET mask=previous WHERE entity=cl_def;
   END;
 

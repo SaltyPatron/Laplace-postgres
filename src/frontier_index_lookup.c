@@ -363,36 +363,6 @@ void lp_pg_present_physicality(const lp_id *ids, const int16 *tiers, size_t coun
     table_close(phys_parent, NoLock);
 }
 
-void lp_pg_indexed_keys_tiers(Relation parent, const char *column, PresenceKey *keys, size_t count,
-                              int16 min_tier, int16 max_tier, NativeKeyVisit visit, void *context)
-{
-    if (!count) return;
-    if (min_tier < 0 && max_tier < 0) {
-        lp_pg_indexed_keys(parent, column, keys, count, visit, context);
-        return;
-    }
-    const char *relname = RelationGetRelationName(parent);
-    const Oid *parts = NULL, *pks = NULL;
-    const int16 *min_t = NULL, *max_t = NULL;
-    int nparts = lp_pg_canonical_partitions(relname, &parts, &pks, NULL, NULL);
-    int nbounds = lp_pg_canonical_tier_bounds(relname, &min_t, &max_t);
-    if (nparts <= 0 || !parts || !pks || !min_t || !max_t || nbounds != nparts) {
-        lp_pg_indexed_keys(parent, column, keys, count, visit, context);
-        return;
-    }
-    Oid target = RelationGetRelid(parent);
-    Oid native_id = get_atttype(target, get_attnum(target, column));
-    lp_sort(keys, count, sizeof(*keys), lp_pg_fi_presence_order);
-    int16 eff_min = min_tier >= 0 ? min_tier : 0;
-    int16 eff_max = max_tier >= 0 ? max_tier : PG_INT16_MAX;
-    for (int p = 0; p < nparts; p++) {
-        CHECK_FOR_INTERRUPTS();
-        if (max_t[p] < eff_min || min_t[p] > eff_max) continue;
-        if (!OidIsValid(pks[p])) continue;
-        scan_one_partition_sorted_keys(parent, column, parts[p], pks[p], native_id, keys, count, true, NULL, visit, context);
-    }
-}
-
 PG_FUNCTION_INFO_V1(laplace_present_ids);
 Datum laplace_present_ids(PG_FUNCTION_ARGS)
 {
@@ -655,20 +625,8 @@ void lp_pg_lookup_entity_coords(const lp_id *ids, size_t count, lp_pg_entity_coo
     lp_pg_lookup_entity_coords_ex(ids, count, true, visit, context);
 }
 
-typedef struct { AttrNumber a_tier; int16 *tiers; } TierOut;
-static void entity_tier_visit(TupleTableSlot *slot, const PresenceKey *key, void *context)
-{
-    TierOut *out = context; bool nt = false;
-    Datum dt = slot_getattr(slot, out->a_tier, &nt);
-    if (!nt) {
-        int16 t = DatumGetInt16(dt);
-        if (out->tiers[key->ordinal - 1] < 0 || t < out->tiers[key->ordinal - 1])
-            out->tiers[key->ordinal - 1] = t;
-    }
-}
-
 /* Materialize only the matched entity rows in bounded groups. Their tier is
- * zero when no path exists, without a second entity probe or ROM lookup. */
+ * zero when no path exists, without a second entity probe. */
 typedef struct {
     int16 *tiers;
     PresenceKey *hits;
@@ -687,8 +645,7 @@ static void emit_entity_batch(EntityBatch *batch)
     Relation paths = lp_pg_read_parent(target, &col, cols, 2);
     PresenceKey *lookup = palloc(batch->count * sizeof(*lookup));
     memcpy(lookup, batch->hits, batch->count * sizeof(*lookup));
-    TierOut out = {get_attnum(target, "tier"), batch->tiers};
-    lp_pg_fi_indexed_tiers(paths, col, lookup, batch->count, entity_tier_visit, &out, batch->tiers);
+    lp_pg_fi_match_tiers(paths, col, lookup, batch->count, -1, -1, batch->tiers, NULL);
     table_close(paths, NoLock);
     pfree(lookup);
     for (size_t i = 0; i < batch->count; i++) {
@@ -750,15 +707,12 @@ void lp_pg_lookup_entity_tiers(const lp_id *ids, size_t count, int16 *tiers)
     Relation parent = lp_pg_read_parent(target, &column, has_ent_tier ? selected_e : selected_p, 2);
     PresenceKey *keys = palloc_extended(count * sizeof(*keys), MCXT_ALLOC_HUGE);
     for (size_t i = 0; i < count; i++) keys[i] = (PresenceKey){.id = ids[i], .ordinal = (int64)i + 1};
-    TierOut out = {get_attnum(target, "tier"), tiers};
-    lp_pg_fi_indexed_tiers(parent, column, keys, count, entity_tier_visit, &out, tiers);
+    lp_pg_fi_match_tiers(parent, column, keys, count, -1, -1, tiers, NULL);
     pfree(keys); table_close(parent, NoLock);
     if (!has_ent_tier) {
-        const lp_tier0_record *t0 = lp_pg_tier0();
         size_t nmiss = 0;
         for (size_t i = 0; i < count; i++) {
-            if (tiers[i] < 0 && lp_tier0_codepoint(t0, &ids[i]) >= 0) tiers[i] = 0;
-            else if (tiers[i] < 0) nmiss++;
+            if (tiers[i] < 0) nmiss++;
         }
         if (nmiss > 0) {
             const char *sel_id[] = {"id"};

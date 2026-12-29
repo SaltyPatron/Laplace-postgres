@@ -1,14 +1,6 @@
 #include "gist4d_internal.h"
 #include "frontier_gin_internal.h"
-#define tier_probes_close lp_pg_tier_probes_close
-#define tier_probes_open lp_pg_tier_probes_open
-#define tier_probes_match lp_pg_tier_probes_match
-
-/* ---------------------------------------------------------------- Direct-AM Hilbert B-tree kernels */
-typedef struct {
-    lp_id id;
-    int64 hilbert;
-} HilbertNeighbor;
+#include "gist4d_select.h"
 
 static Oid find_btree_on(Relation part, AttrNumber col0, int min_keys, AttrNumber col1)
 {
@@ -114,24 +106,126 @@ static Relation hilbert_index(Relation part, Oid parent_index, AttrNumber key, A
     return idx;
 }
 
-/* Both seeks and the boundary-tie pass use the same ordered candidate set. */
-PG_FUNCTION_INFO_V1(laplace_hilbert_neighbors);
-static bool hilb_cand_matches_tier(const lp_id *id, int16 target_tier,
-                                   TierPartProbe *tprobes, int ntprobes, bool use_tprobes,
-                                   bool masked, const lp_mask256 *required, const lp_mask256 *forbidden)
+void lp_pg_hilbert_open(HilbPartHandle *h, Relation part, Relation idx, PgTierBatch *batch)
 {
-    if (use_tprobes)
-        return lp_pg_tier_probes_match_masked(tprobes, ntprobes, id, target_tier, true, target_tier,
-                                              masked, required, forbidden, NULL);
-    if (lp_tier0_codepoint(lp_pg_tier0(), id) >= 0)
-        return target_tier == 0;
-    if (target_tier == 0)
-        return false;
-    int16 pt = -1;
-    lp_pg_lookup_entity_tiers(id, 1, &pt);
-    return pt == target_tier;
+    Oid oid = RelationGetRelid(part);
+    *h = (HilbPartHandle){.part = part, .idx = idx, .vmbuffer = InvalidBuffer,
+                          .a_id = get_attnum(oid, "id"), .a_hilb = get_attnum(oid, "hilbert"),
+                          .a_mask = get_attnum(oid, "mask"), .slot = table_slot_create(part, NULL)};
+    h->index_only = !lp_pg_needs_entity_mask(batch) && index_can_return(idx, 1) && index_can_return(idx, 2);
 }
 
+void lp_pg_hilbert_close(HilbPartHandle *h)
+{
+    if (BufferIsValid(h->vmbuffer)) ReleaseBuffer(h->vmbuffer);
+    if (h->scan) index_endscan(h->scan);
+    if (h->slot) ExecDropSingleTupleTableSlot(h->slot);
+    if (h->idx) index_close(h->idx, NoLock);
+    if (h->part) table_close(h->part, NoLock);
+}
+
+/* Each physical index entry consumes seed/cover work even if invisible or
+ * ineligible. The exact GiST completion path is independent of this budget. */
+bool lp_pg_hilbert_next(HilbPartHandle *h, ScanDirection direction, PgTierBatch *batch,
+                         size_t *budget, HilbertNeighbor *out)
+{
+    for (;;) {
+        CHECK_FOR_INTERRUPTS();
+        Datum di, dh;
+        bool ni, nh;
+        if (h->index_only) {
+            ItemPointer tid = index_getnext_tid(h->scan, direction);
+            if (!tid || (budget && --*budget == 0)) return false;
+            BlockNumber block = ItemPointerGetBlockNumber(tid);
+            if (VM_ALL_VISIBLE(h->part, block, &h->vmbuffer)) {
+                PredicateLockPage(h->part, block, h->scan->xs_snapshot);
+            } else {
+                if (!index_fetch_heap(h->scan, h->slot)) continue;
+                ExecClearTuple(h->slot);
+            }
+            dh = index_getattr(h->scan->xs_itup, 1, h->scan->xs_itupdesc, &nh);
+            di = index_getattr(h->scan->xs_itup, 2, h->scan->xs_itupdesc, &ni);
+        } else {
+            if (!index_getnext_slot(h->scan, direction, h->slot)) return false;
+            if (budget && --*budget == 0) { ExecClearTuple(h->slot); return false; }
+            if (!lp_pg_entity_eligible(batch, h->slot, h->a_mask)) {
+                ExecClearTuple(h->slot);
+                continue;
+            }
+            dh = slot_getattr(h->slot, h->a_hilb, &nh);
+            di = slot_getattr(h->slot, h->a_id, &ni);
+        }
+        if (ni || nh) ereport(ERROR, (errmsg("Missing Hilbert key or entity ID")));
+        *out = (HilbertNeighbor){.hilbert = DatumGetInt64(dh), .tier = -1};
+        memcpy(out->id.b, DatumGetPointer(di), sizeof(lp_id));
+        if (!h->index_only) ExecClearTuple(h->slot);
+        return true;
+    }
+}
+
+/* Unverified candidates cannot tighten the stopping key. A sparse
+ * neighborhood grows its read window until a page of keys can be checked
+ * together. Batch boundaries cannot change the final ID tie break. */
+bool lp_pg_hilbert_seek(HilbPartHandle *h, Snapshot snap, int64 key, StrategyNumber strategy,
+                         const lp_id *exclude, HilbertNeighbor *top, int *count, int k,
+                         PgTierBatch *batch, size_t *budget)
+{
+    bool desc = strategy == BTLessStrategyNumber;
+    ScanDirection direction = desc ? BackwardScanDirection : ForwardScanDirection;
+    RegProcedure op = desc ? F_INT8LT : strategy == BTEqualStrategyNumber ? F_INT8EQ : F_INT8GE;
+    ScanKeyData sk;
+    ScanKeyEntryInitialize(&sk, 0, 1, strategy, INT8OID, h->idx->rd_indcollation[0], op, Int64GetDatum(key));
+    h->scan = index_beginscan(h->part, h->idx, snap, NULL, 1, 0);
+    h->scan->xs_want_itup = h->index_only;
+    index_rescan(h->scan, &sk, 1, NULL, 0);
+    HilbertNeighbor *pending = palloc_array(HilbertNeighbor, batch->capacity);
+    size_t width = Min(batch->capacity, (size_t)k);
+    bool stop = false;
+    while (!stop) {
+        size_t n = 0;
+        while (n < width) {
+            HilbertNeighbor cand;
+            if (!lp_pg_hilbert_next(h, direction, batch, budget, &cand)) { stop = true; break; }
+            if (exclude && lp_id_eq(&cand.id, exclude)) continue;
+            if (*count >= k && (desc ? cmp_hilb_desc : cmp_hilb_asc)(&cand, &top[k - 1]) >= 0) {
+                stop = true;
+                break;
+            }
+            batch->keys[n].id = cand.id;
+            pending[n++] = cand;
+        }
+        lp_pg_tier_batch_match(batch, n);
+        for (size_t i = 0; i < n; i++) {
+            if (!batch->defer) {
+                if (batch->tiers[i] < 0) continue;
+                pending[i].tier = batch->tiers[i];
+            }
+            insert_hilb_topk(top, count, k, &pending[i], desc);
+        }
+        width = Min(batch->capacity, width * 2);
+    }
+    pfree(pending);
+    index_endscan(h->scan);
+    h->scan = NULL;
+    return !budget || *budget > 0;
+}
+
+static void hilbert_neighbors_seek(Oid part_oid, Oid parent_index, Snapshot snap, int64 anchor,
+                                    const lp_id *exclude, int k, PgTierBatch *batch,
+                                    HilbertNeighbor *upper, int *n_upper, HilbertNeighbor *lower, int *n_lower)
+{
+    Relation part = table_open(part_oid, AccessShareLock);
+    Relation idx = hilbert_index(part, parent_index, get_attnum(part_oid, "hilbert"), get_attnum(part_oid, "id"));
+    HilbPartHandle h;
+    lp_pg_hilbert_open(&h, part, idx, batch);
+    lp_pg_hilbert_seek(&h, snap, anchor, lower ? BTGreaterEqualStrategyNumber : BTEqualStrategyNumber,
+                        exclude, upper, n_upper, k, batch, NULL);
+    if (lower)
+        lp_pg_hilbert_seek(&h, snap, anchor, BTLessStrategyNumber, exclude, lower, n_lower, k + 1, batch, NULL);
+    lp_pg_hilbert_close(&h);
+}
+
+PG_FUNCTION_INFO_V1(laplace_hilbert_neighbors);
 Datum laplace_hilbert_neighbors(PG_FUNCTION_ARGS)
 {
     TupleDesc td;
@@ -154,11 +248,20 @@ Datum laplace_hilbert_neighbors(PG_FUNCTION_ARGS)
                         errmsg("requested Hilbert neighborhood exceeds addressable memory")));
 
     Oid target = lp_pg_relation("entity");
-    const char *cols[] = { "id", "hilbert" };
-    const char *col = NULL;
-    Relation parent = lp_pg_read_parent(target, &col, cols, 2);
+    lp_mask256 required = {0}, forbidden = {0};
+    if (PG_NARGS() > 4 && !PG_ARGISNULL(4)) lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(4), &required);
+    if (PG_NARGS() > 5 && !PG_ARGISNULL(5)) lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(5), &forbidden);
+    PgTierBatch batch;
     if (tier < 0) ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                                   errmsg("laplace_hilbert_neighbors: target_tier must be nonnegative")));
+    lp_pg_tier_batch_open(&batch, tier, tier, k, &required, &forbidden);
+    if (tier == 0 && batch.masked)
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                       errmsg("laplace_hilbert_neighbors: physicality mask selection requires a stored tier")));
+    if (batch.impossible) { lp_pg_tier_batch_close(&batch); return (Datum)0; }
+    const char *cols[] = { "id", "hilbert", "mask" };
+    const char *col = NULL;
+    Relation parent = lp_pg_read_parent(target, &col, cols, lp_pg_needs_entity_mask(&batch) ? 3 : 2);
     Oid parent_index = get_relname_relid(tier ? "entity_hilbert" : "entity_atom_hilbert", RelationGetNamespace(parent));
     if (!OidIsValid(parent_index))
         ereport(ERROR, (errmsg("laplace_hilbert_neighbors: missing Hilbert index; reconcile the extension")));
@@ -175,122 +278,9 @@ Datum laplace_hilbert_neighbors(PG_FUNCTION_ARGS)
     int64 tie_key = 0;
     HilbertNeighbor *tie_rows = NULL;
     int n_tie = 0;
-    TierPartProbe *tprobes = NULL;
-    int ntprobes = 0;
-    bool use_tprobes = (tier > 0) ? tier_probes_open(tier, true, tier, snap, &tprobes, &ntprobes) : false;
-    lp_mask256 required = {0}, forbidden = {0};
-    bool req = PG_NARGS()>4 && !PG_ARGISNULL(4) && lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(4), &required);
-    bool forbid = PG_NARGS()>5 && !PG_ARGISNULL(5) && lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(5), &forbidden);
-    bool masked = req || forbid;
-    if (masked && !use_tprobes)
-        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-                       errmsg("laplace_hilbert_neighbors: mask selection requires an indexed physicality tier")));
-
-    PG_TRY(); {
-    for (int p = 0; p < nparts; p++) {
-        CHECK_FOR_INTERRUPTS();
-        Relation part = table_open(parts[p], AccessShareLock);
-        AttrNumber a_id = get_attnum(parts[p], "id");
-        AttrNumber a_hilb = get_attnum(parts[p], "hilbert");
-        Relation idx = hilbert_index(part, parent_index, a_hilb, a_id);
-        bool index_only = (idx->rd_index && idx->rd_index->indnkeyatts >= 2 &&
-                           idx->rd_index->indkey.values[0] == a_hilb &&
-                           idx->rd_index->indkey.values[1] == a_id &&
-                           index_can_return(idx, 1) && index_can_return(idx, 2));
-        TupleTableSlot *slot = table_slot_create(part, NULL);
-        Buffer vmbuffer = InvalidBuffer;
-
-        ScanKeyData sk[1];
-        ScanKeyEntryInitialize(&sk[0], 0, 1, BTGreaterEqualStrategyNumber, INT8OID,
-                               idx->rd_indcollation[0], F_INT8GE, Int64GetDatum(anchor_key));
-        IndexScanDesc scan = index_beginscan(part, idx, snap, NULL, 1, 0);
-        if (index_only) scan->xs_want_itup = true;
-        index_rescan(scan, sk, 1, NULL, 0);
-        if (index_only) {
-            ItemPointer tid;
-            while ((tid = index_getnext_tid(scan, ForwardScanDirection)) != NULL) {
-                CHECK_FOR_INTERRUPTS();
-                if (!VM_ALL_VISIBLE(part, ItemPointerGetBlockNumber(tid), &vmbuffer)) {
-                    if (!index_fetch_heap(scan, slot)) continue;
-                    ExecClearTuple(slot);
-                }
-                bool ni = true, nh = true;
-                Datum dh = index_getattr(scan->xs_itup, 1, scan->xs_itupdesc, &nh);
-                Datum di = index_getattr(scan->xs_itup, 2, scan->xs_itupdesc, &ni);
-                if (!ni && !nh) {
-                    HilbertNeighbor cand = { .hilbert = DatumGetInt64(dh) };
-                    memcpy(cand.id.b, DatumGetPointer(di), sizeof(lp_id));
-                    if (has_excl && lp_id_eq(&cand.id, &excl)) continue;
-                    if (n_upper >= k && cmp_hilb_asc(&cand, &upper[k - 1]) >= 0) break;
-                    if (!hilb_cand_matches_tier(&cand.id, tier, tprobes, ntprobes, use_tprobes, masked, &required, &forbidden)) continue;
-                    insert_hilb_topk(upper, &n_upper, k, &cand, false);
-                }
-            }
-        } else {
-            while (index_getnext_slot(scan, ForwardScanDirection, slot)) {
-                CHECK_FOR_INTERRUPTS();
-                bool ni = true, nh = true;
-                Datum di = slot_getattr(slot, a_id, &ni);
-                Datum dh = slot_getattr(slot, a_hilb, &nh);
-                if (!ni && !nh) {
-                    HilbertNeighbor cand = { .hilbert = DatumGetInt64(dh) };
-                    memcpy(cand.id.b, DatumGetPointer(di), sizeof(lp_id));
-                    if (has_excl && lp_id_eq(&cand.id, &excl)) { ExecClearTuple(slot); continue; }
-                    if (n_upper >= k && cmp_hilb_asc(&cand, &upper[k - 1]) >= 0) { ExecClearTuple(slot); break; }
-                    if (!hilb_cand_matches_tier(&cand.id, tier, tprobes, ntprobes, use_tprobes, masked, &required, &forbidden)) { ExecClearTuple(slot); continue; }
-                    insert_hilb_topk(upper, &n_upper, k, &cand, false);
-                }
-                ExecClearTuple(slot);
-            }
-        }
-
-        ScanKeyEntryInitialize(&sk[0], 0, 1, BTLessStrategyNumber, INT8OID,
-                               idx->rd_indcollation[0], F_INT8LT, Int64GetDatum(anchor_key));
-        index_rescan(scan, sk, 1, NULL, 0);
-        if (index_only) {
-            ItemPointer tid;
-            while ((tid = index_getnext_tid(scan, BackwardScanDirection)) != NULL) {
-                CHECK_FOR_INTERRUPTS();
-                if (!VM_ALL_VISIBLE(part, ItemPointerGetBlockNumber(tid), &vmbuffer)) {
-                    if (!index_fetch_heap(scan, slot)) continue;
-                    ExecClearTuple(slot);
-                }
-                bool ni = true, nh = true;
-                Datum dh = index_getattr(scan->xs_itup, 1, scan->xs_itupdesc, &nh);
-                Datum di = index_getattr(scan->xs_itup, 2, scan->xs_itupdesc, &ni);
-                if (!ni && !nh) {
-                    HilbertNeighbor cand = { .hilbert = DatumGetInt64(dh) };
-                    memcpy(cand.id.b, DatumGetPointer(di), sizeof(lp_id));
-                    if (has_excl && lp_id_eq(&cand.id, &excl)) continue;
-                    if (n_lower >= k + 1 && cmp_hilb_desc(&cand, &lower[k]) >= 0) break;
-                    if (!hilb_cand_matches_tier(&cand.id, tier, tprobes, ntprobes, use_tprobes, masked, &required, &forbidden)) continue;
-                    insert_hilb_topk(lower, &n_lower, k + 1, &cand, true);
-                }
-            }
-        } else {
-            while (index_getnext_slot(scan, BackwardScanDirection, slot)) {
-                CHECK_FOR_INTERRUPTS();
-                bool ni = true, nh = true;
-                Datum di = slot_getattr(slot, a_id, &ni);
-                Datum dh = slot_getattr(slot, a_hilb, &nh);
-                if (!ni && !nh) {
-                    HilbertNeighbor cand = { .hilbert = DatumGetInt64(dh) };
-                    memcpy(cand.id.b, DatumGetPointer(di), sizeof(lp_id));
-                    if (has_excl && lp_id_eq(&cand.id, &excl)) { ExecClearTuple(slot); continue; }
-                    if (n_lower >= k + 1 && cmp_hilb_desc(&cand, &lower[k]) >= 0) { ExecClearTuple(slot); break; }
-                    if (!hilb_cand_matches_tier(&cand.id, tier, tprobes, ntprobes, use_tprobes, masked, &required, &forbidden)) { ExecClearTuple(slot); continue; }
-                    insert_hilb_topk(lower, &n_lower, k + 1, &cand, true);
-                }
-                ExecClearTuple(slot);
-            }
-        }
-
-        if (vmbuffer != InvalidBuffer) ReleaseBuffer(vmbuffer);
-        index_endscan(scan);
-        ExecDropSingleTupleTableSlot(slot);
-        index_close(idx, NoLock);
-        table_close(part, NoLock);
-    }
+    for (int p = 0; p < nparts; p++)
+        hilbert_neighbors_seek(parts[p], parent_index, snap, anchor_key, has_excl ? &excl : NULL,
+                               k, &batch, upper, &n_upper, lower, &n_lower);
 
     has_tie = (n_lower == k + 1 && lower[k - 1].hilbert == lower[k].hilbert);
     tie_key = has_tie ? lower[k - 1].hilbert : 0;
@@ -298,72 +288,11 @@ Datum laplace_hilbert_neighbors(PG_FUNCTION_ARGS)
     n_tie = 0;
 
     if (has_tie) {
-        for (int p = 0; p < nparts; p++) {
-            CHECK_FOR_INTERRUPTS();
-            Relation part = table_open(parts[p], AccessShareLock);
-            AttrNumber a_id = get_attnum(parts[p], "id");
-            AttrNumber a_hilb = get_attnum(parts[p], "hilbert");
-            Relation idx = hilbert_index(part, parent_index, a_hilb, a_id);
-            bool index_only = (idx->rd_index && idx->rd_index->indnkeyatts >= 2 &&
-                               idx->rd_index->indkey.values[0] == a_hilb &&
-                               idx->rd_index->indkey.values[1] == a_id &&
-                               index_can_return(idx, 1) && index_can_return(idx, 2));
-            TupleTableSlot *slot = table_slot_create(part, NULL);
-            Buffer vmbuffer = InvalidBuffer;
-
-            ScanKeyData sk[1];
-            ScanKeyEntryInitialize(&sk[0], 0, 1, BTEqualStrategyNumber, INT8OID,
-                                   idx->rd_indcollation[0], F_INT8EQ, Int64GetDatum(tie_key));
-            IndexScanDesc scan = index_beginscan(part, idx, snap, NULL, 1, 0);
-            if (index_only) scan->xs_want_itup = true;
-            index_rescan(scan, sk, 1, NULL, 0);
-            if (index_only) {
-                ItemPointer tid;
-                while ((tid = index_getnext_tid(scan, ForwardScanDirection)) != NULL) {
-                    CHECK_FOR_INTERRUPTS();
-                    if (!VM_ALL_VISIBLE(part, ItemPointerGetBlockNumber(tid), &vmbuffer)) {
-                        if (!index_fetch_heap(scan, slot)) continue;
-                        ExecClearTuple(slot);
-                    }
-                    bool ni = true, nh = true;
-                    Datum dh = index_getattr(scan->xs_itup, 1, scan->xs_itupdesc, &nh);
-                    Datum di = index_getattr(scan->xs_itup, 2, scan->xs_itupdesc, &ni);
-                    if (!ni && !nh) {
-                        HilbertNeighbor cand = { .hilbert = DatumGetInt64(dh) };
-                        memcpy(cand.id.b, DatumGetPointer(di), sizeof(lp_id));
-                        if (has_excl && lp_id_eq(&cand.id, &excl)) continue;
-                        if (n_tie >= k && cmp_hilb_asc(&cand, &tie_rows[k - 1]) >= 0) break;
-                        if (!hilb_cand_matches_tier(&cand.id, tier, tprobes, ntprobes, use_tprobes, masked, &required, &forbidden)) continue;
-                        insert_hilb_topk(tie_rows, &n_tie, k, &cand, false);
-                    }
-                }
-            } else {
-                while (index_getnext_slot(scan, ForwardScanDirection, slot)) {
-                    CHECK_FOR_INTERRUPTS();
-                    bool ni = true, nh = true;
-                    Datum di = slot_getattr(slot, a_id, &ni);
-                    Datum dh = slot_getattr(slot, a_hilb, &nh);
-                    if (!ni && !nh) {
-                        HilbertNeighbor cand = { .hilbert = DatumGetInt64(dh) };
-                        memcpy(cand.id.b, DatumGetPointer(di), sizeof(lp_id));
-                        if (has_excl && lp_id_eq(&cand.id, &excl)) { ExecClearTuple(slot); continue; }
-                        if (n_tie >= k && cmp_hilb_asc(&cand, &tie_rows[k - 1]) >= 0) { ExecClearTuple(slot); break; }
-                        if (!hilb_cand_matches_tier(&cand.id, tier, tprobes, ntprobes, use_tprobes, masked, &required, &forbidden)) { ExecClearTuple(slot); continue; }
-                        insert_hilb_topk(tie_rows, &n_tie, k, &cand, false);
-                    }
-                    ExecClearTuple(slot);
-                }
-            }
-            if (vmbuffer != InvalidBuffer) ReleaseBuffer(vmbuffer);
-            index_endscan(scan);
-            ExecDropSingleTupleTableSlot(slot);
-            index_close(idx, NoLock);
-            table_close(part, NoLock);
-        }
+        for (int p = 0; p < nparts; p++)
+            hilbert_neighbors_seek(parts[p], parent_index, snap, tie_key, has_excl ? &excl : NULL,
+                                   k, &batch, tie_rows, &n_tie, NULL, NULL);
     }
-    } PG_FINALLY(); {
-        tier_probes_close(tprobes, ntprobes);
-    } PG_END_TRY();
+    lp_pg_tier_batch_close(&batch);
 
     for (int i = 0; i < n_upper; i++) {
         Datum v[3] = { id_datum(&upper[i].id), Int64GetDatum(upper[i].hilbert), Int64GetDatum(anchor_key) };
