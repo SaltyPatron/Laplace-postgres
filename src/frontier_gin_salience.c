@@ -21,8 +21,8 @@ bool lp_pg_layout_id(const lp_tier0_record *t0,const lp_layout *flags,const lp_i
     return lp_id_eq(id,&crlf);
 }
 
-/* Exact content-addressed GIN salience: no Latin/script-specific case folding
- * and no heap/TOAST path detoasting inside lp_pg_salience (Sequence/Pull.md 19.11). */
+/* Count membership without detoasting paths. Loss evidence uses the same
+ * snapshot and still inspects ordered arguments and outcomes on its hits. */
 
 static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
                      const lp_id *exclude, int nexclude, bool claim_endpoints, PgSalience *out)
@@ -41,6 +41,7 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
     int nu = 0, ng = 0;
 
     for (int i = 0; i < nocc; i++) {
+        CHECK_FOR_INTERRUPTS();
         if (occ_tiers[i] < 0 && lp_tier0_codepoint(t0, &occ[i]) >= 0) occ_tiers[i] = 0;
         out[i].tier = occ_tiers[i];
         out[i].layout = is_glue[i] = lp_pg_layout_id(t0,flags,&occ[i]);
@@ -67,25 +68,28 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
     int npairs = 0;
     SalPair *pairs = palloc(sizeof(SalPair) * (size_t)(ng > 1 ? ng - 1 : 1));
     int *step_pair = palloc(sizeof(int) * (size_t)(ng > 1 ? ng - 1 : 1));
+    /* The unordered posting intersection is shared by forward/reverse
+     * spans. Each occurrence still has its own lift and stored-span probe. */
+    lp_strmap *pair_ids = ng > 1 ? lp_strmap_sized(0) : NULL;
     for (int k = 0; k < ng - 1; k++) {
+        CHECK_FOR_INTERRUPTS();
         int ua = occ_to_u[ng_pos[k]], ub = occ_to_u[ng_pos[k + 1]];
         if (ua == ub) { step_pair[k] = -1; continue; }
         int lo = ua < ub ? ua : ub, hi = ua < ub ? ub : ua;
-        int found = -1;
-        for (int j = 0; j < npairs; j++)
-            if (pairs[j].ua == lo && pairs[j].ub == hi) { found = j; break; }
-        if (found < 0) {
-            found = npairs++;
-            pairs[found] = (SalPair){ lo, hi, 0, false };
-        }
+        int key[] = {lo, hi};
+        bool fresh;
+        int found = (int)lp_strmap_put(pair_ids, key, sizeof(key), &fresh);
+        if (fresh) pairs[npairs++] = (SalPair){lo, hi, 0, false};
         step_pair[k] = found;
     }
+    if (pair_ids) lp_strmap_free(pair_ids);
     if (ng > 1) {
         lp_id *cand_ids = palloc(sizeof(lp_id) * (size_t)(2 * (ng - 1)));
         int16 *cand_tiers = palloc(sizeof(int16) * (size_t)(2 * (ng - 1)));
         int *cand_step = palloc(sizeof(int) * (size_t)(2 * (ng - 1)));
         int ncand = 0;
         for (int k = 0; k < ng - 1; k++) {
+            CHECK_FOR_INTERRUPTS();
             if (step_pair[k] < 0) continue;
             int pa = ng_pos[k], pb = ng_pos[k + 1];
             lp_id full_id;
@@ -115,10 +119,8 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
     double *info_bits = palloc0(sizeof(double) * (size_t)nu);
     double *loss_c = palloc0(sizeof(double) * (size_t)nu);
 
-    /* Skip glue/separator tokens (whitespace, punctuation) from GIN posting counts:
-     * their salience is unconditionally 0.0, span_lift is -1.0, and they never enter
-     * pairs, mean_info, or loss_contrast. Skipping them avoids scanning multi-million-TID
-     * separator posting trees (e.g. ASCII space) while keeping info_bits exact. */
+    /* Layout has no posting obligation in the sequence reader. Its df
+     * remains zero here, unlike the unfiltered laplace_salience_df view. */
     lp_id *ng_u_ids = palloc(sizeof(lp_id) * (size_t)(nu ? nu : 1));
     int *u_to_ng = palloc(sizeof(int) * (size_t)(nu ? nu : 1));
     int *ng_to_u = palloc(sizeof(int) * (size_t)(nu ? nu : 1));
@@ -141,7 +143,11 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
     Oid phys_oid = lp_pg_relation("physicality");
     Relation phys_parent = table_open(phys_oid, AccessShareLock);
     total = lp_pg_member_counts(phys_oid, ng_u_ids, n_ng_u, ng_df, NULL, 0, NULL, ng_pairs, npairs);
-    for (int k = 0; k < n_ng_u; k++) df[ng_to_u[k]] = ng_df[k];
+    int active = 0;
+    for (int k = 0; k < n_ng_u; k++) {
+        df[ng_to_u[k]] = ng_df[k];
+        if (ng_df[k] > 0) active++;
+    }
     for (int j = 0; j < npairs; j++) pairs[j].co = ng_pairs[j].co;
     pfree(ng_pairs); pfree(ng_df); pfree(ng_to_u); pfree(u_to_ng); pfree(ng_u_ids);
 
@@ -156,8 +162,10 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
         eff_info[u] = info_bits[u];
     }
 
-    if (ng > 0 && (!scope || nscope > 0))
-        lp_pg_salience_loss(phys_oid, u_ids, nu, u_glue, scope, nscope, exclude, nexclude, claim_endpoints, loss_c);
+    /* Only zero visible members prove that no claim or marked parent
+     * can contribute. A large observation count proves neither. */
+    if (active && (!scope || nscope > 0))
+        lp_pg_salience_loss(phys_oid, u_ids, nu, df, scope, nscope, exclude, nexclude, claim_endpoints, loss_c);
 
     table_close(phys_parent, NoLock);
 
@@ -173,6 +181,7 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
     double scale_denom = Max(16.0, 0.01 * (double)total);
 
     for (int k = 0; k < ng - 1; k++) {
+        CHECK_FOR_INTERRUPTS();
         int pidx = step_pair[k];
         if (pidx < 0) continue;
         int ua = occ_to_u[ng_pos[k]], ub = occ_to_u[ng_pos[k + 1]];

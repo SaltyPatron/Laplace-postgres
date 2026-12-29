@@ -37,7 +37,7 @@ bool lp_pg_scope_subgraph(const lp_id *scope,int nscope,size_t budget,
 bool lp_pg_scope_filter_downward(const lp_id *entities,size_t count,
                                  const lp_id *scope,int nscope,bool *allowed);
 typedef bool (*ContainerVisit)(TupleTableSlot *slot, void *context);
-void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
+void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const int64 *df,
                          const lp_id *scope, int nscope, const lp_id *exclude, int nexclude,
                          bool claim_endpoints, double *contrast);
 

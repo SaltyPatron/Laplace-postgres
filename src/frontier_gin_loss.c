@@ -17,9 +17,8 @@ typedef struct {
 typedef struct {
     Tuplesortstate *sort;
     lp_idmap *wanted, *excluded;
-    uint64 excluded_rows, decoded_rows, decoded_vertices;
+    uint64 excluded_rows, duplicate_rows, decoded_rows, decoded_vertices;
     MemoryContext work;
-    lp_vertex *vertices;
     size_t capacity;
     LossProjection *projection;
     lp_mask bits;
@@ -33,29 +32,34 @@ static inline bool loss_marked(uint32 said, uint32 outcome)
     return said == LP_SAID_RECORD || said == LP_SAID_CLAIM || outcome != 0;
 }
 
+static inline double loss_metadata(lp_path path, size_t i)
+{
+    double m;
+    memcpy(&m, path.v + (4 * i + 3) * sizeof m, sizeof m);
+    return m;
+}
+
 /* Only inspect packed M here. Even a refused relation can carry an explicit
  * outcome on any vertex, including a vertex outside the prompt. */
 static bool loss_has_marks(lp_path path)
 {
     for (size_t i = 0; i < path.n; i++) {
-        double m;
-        memcpy(&m, path.v + (4 * i + 3) * sizeof m, sizeof m);
+        CHECK_FOR_INTERRUPTS();
+        double m = loss_metadata(path, i);
         if (loss_marked(lp_m_said(m), lp_m_outcome(m))) return true;
     }
     return false;
 }
 
-/* The visitor's tuple context is reset after each row. Retain one aligned
- * decode buffer and one projection in the scan context. tuplesort copies
- * each variable-width datum before returning to the visitor. */
+/* Retain one aligned projection across tuple resets. Only matching
+ * identities need a slot, even if the path has millions of vertices. */
 static void loss_reserve(LossScan *s, size_t n)
 {
+    n = Min(n, lp_idmap_count(s->wanted));
     if (n <= s->capacity) return;
-    if (s->vertices) pfree(s->vertices);
     if (s->projection) pfree((char *)s->projection - MAXALIGN(VARHDRSZ));
-    s->vertices = MemoryContextAlloc(s->work, mul_size(n, sizeof(lp_vertex)));
     Size bytes = add_size(offsetof(LossProjection, hits),
-                          mul_size(sizeof(LossHit), Min(n, lp_idmap_count(s->wanted))));
+                          mul_size(sizeof(LossHit), n));
     char *buffer = MemoryContextAllocZero(s->work, add_size(MAXALIGN(VARHDRSZ), bytes));
     s->projection = (LossProjection *)(buffer + MAXALIGN(VARHDRSZ));
     s->capacity = n;
@@ -65,16 +69,17 @@ static bool loss_project(TupleTableSlot *slot, void *context)
 {
     LossScan *s = context;
     bool missing;
-    bool is_claim = false;
-    if (s->bits || s->require_marked || s->claim_endpoints) {
-        Datum m = slot_getattr(slot, s->mask, &missing);
-        if (missing) return true;
-        is_claim = (lp_pg_phys_mask_w0(m) & lp_pg_kind_mask(LP_KIND_CLAIM)) != 0;
-        if (s->bits && (lp_pg_phys_mask_w0(m) & s->bits) != s->bits) return true;
-        /* In the two-scan plan all eligible claims were already read
-         * through the endpoint index. Only non-claim assertions remain.
-         * A witness-scoped walk visits both in a single pass. */
-        if (s->claim_endpoints && is_claim && !s->bits && !s->require_marked) return true;
+    Datum mask = slot_getattr(slot, s->mask, &missing);
+    if (missing) return true;
+    lp_mask bits = lp_pg_phys_mask_w0(mask);
+    bool is_claim = (bits & lp_pg_kind_mask(LP_KIND_CLAIM)) != 0;
+    if ((bits & s->bits) != s->bits) return true;
+    /* The first pass covers every eligible claim, whether the policy
+     * selects all positions or endpoints. The second pass admits only
+     * non-claim assertions. A scoped PK walk combines both in one pass. */
+    if (is_claim && !s->bits && !s->require_marked) {
+        s->duplicate_rows++;
+        return true;
     }
     Datum id = slot_getattr(slot, s->id, &missing);
     if (missing) ereport(ERROR, (errmsg("Native loss holder is null")));
@@ -91,10 +96,9 @@ static bool loss_project(TupleTableSlot *slot, void *context)
         }
     }
     if (s->require_marked && !is_claim && !loss_has_marks(g.p)) return true;
-    loss_reserve(s, g.p.n);
-    lp_vertex *v = s->vertices;
-    size_t nv = lp_path_decode(g.p, v, g.p.n);
-    if (nv != g.p.n) ereport(ERROR, (errmsg("Native loss path decode failed")));
+    bool endpoints = is_claim && s->claim_endpoints;
+    size_t nv = g.p.n;
+    loss_reserve(s, endpoints ? Min(nv, (size_t)2) : nv);
     s->decoded_rows++;
     s->decoded_vertices += nv;
     LossProjection *p = s->projection;
@@ -103,18 +107,29 @@ static bool loss_project(TupleTableSlot *slot, void *context)
     p->route = (s->bits || is_claim) ? 0 : 1;
     double sum = 0, weight = 0;
     for (size_t i = 0; i < nv; i++) {
-        bool marked = loss_marked(v[i].said, v[i].outcome);
-        double score = marked ? lp_outcome_score(v[i].outcome, v[i].spare) : 0;
+        CHECK_FOR_INTERRUPTS();
+        double m = loss_metadata(g.p, i);
+        uint32 outcome = lp_m_outcome(m);
+        bool marked = loss_marked(lp_m_said(m), outcome);
+        double score = 0;
         if (marked) {
-            double run = v[i].run ? (double)v[i].run : 1.0;
+            uint32 spare = 0;
+            if (outcome == LP_OUTCOME_SCORE) {
+                double xyz[3];
+                memcpy(xyz, g.p.v + 4 * i * sizeof(double), sizeof(xyz));
+                spare = lp_xyz_spare(xyz);
+            }
+            score = lp_outcome_score(outcome, spare);
+            double run = (double)lp_m_run(m);
             sum += score * run;
             weight += run;
         }
         /* Outcome marks on ANY vertex contribute to the score. A
          * firmware choosing endpoints assigns that score only to the
          * arguments of a claim, never its interior vocabulary. */
-        if (is_claim && s->claim_endpoints && i && i+1<nv) continue;
-        const int *u = lp_idmap_lookup(s->wanted, &v[i].id);
+        if (endpoints && i && i+1<nv) continue;
+        lp_id child = lp_path_id(g.p, i);
+        const int *u = lp_idmap_lookup(s->wanted, &child);
         if (!u || s->seen[*u]) continue;
         s->seen[*u] = true;
         LossHit *hit = &p->hits[p->n++];
@@ -155,6 +170,7 @@ static void loss_reduce(lp_idmap *batch, lp_idmap *roots, const lp_id *scope, in
     PgAttrRows rows = {0};
     lp_pg_read_attestation_pk(lp_idmap_keys(batch), n, roots, &rows, NULL);
     for (size_t i = 0; i < rows.n; i++) {
+        CHECK_FOR_INTERRUPTS();
         PgAttrRow *a = &rows.v[i];
         LossRow *r = lp_idmap_lookup(batch, &a->claim);
         if (!r) ereport(ERROR, (errmsg("Unexpected claim in salience frontier")));
@@ -171,6 +187,7 @@ static void loss_reduce(lp_idmap *batch, lp_idmap *roots, const lp_id *scope, in
         bool *allowed = palloc_array(bool, n);
         int m = 0;
         for (int i = 0; i < n; i++) {
+            CHECK_FOR_INTERRUPTS();
             LossRow *r = lp_idmap_at(batch, i);
             if (r->p->scored && !r->trust) check[m++] = r->p->id;
         }
@@ -179,9 +196,11 @@ static void loss_reduce(lp_idmap *batch, lp_idmap *roots, const lp_id *scope, in
             ((LossRow *)lp_idmap_lookup(batch, &check[i]))->allowed = allowed[i];
     }
     for (int i = 0; i < n; i++) {
+        CHECK_FOR_INTERRUPTS();
         LossRow *r = lp_idmap_at(batch, i);
         if (nscope > 0 && !already_scoped && !r->trust && !r->allowed) continue;
         for (int j = 0; j < r->p->n; j++) {
+            CHECK_FOR_INTERRUPTS();
             LossHit h = r->p->hits[j];
             double w = r->trust > 0 ? r->trust : 1.0;
             win[h.u] += r->p->scored ? w * h.score : r->win;
@@ -190,7 +209,7 @@ static void loss_reduce(lp_idmap *batch, lp_idmap *roots, const lp_id *scope, in
     }
 }
 
-void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
+void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const int64 *df,
                          const lp_id *scope, int nscope, const lp_id *exclude, int nexclude,
                          bool claim_endpoints, double *contrast)
 {
@@ -213,13 +232,12 @@ void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
     PG_TRY(); {
         double *win = palloc0_array(double, n), *loss = palloc0_array(double, n);
         for (int i = 0; i < n; i++)
-            if (!glue[i]) *(int *)lp_idmap_get(s.wanted, &ids[i], NULL) = i;
+            if (df[i] > 0) *(int *)lp_idmap_get(s.wanted, &ids[i], NULL) = i;
         for (int i = 0; i < nscope; i++) lp_idmap_put(roots, &scope[i], NULL);
         for (int i = 0; i < nexclude; i++) lp_idmap_put(s.excluded, exclude + i, NULL);
-        /* Posting predictions are ranking inputs. Neither they nor the
-         * child's tier establish absence of an outcome on a parent.
-         * When scoped to a bounded witness subgraph, scan only the
-         * authorized entities via PK instead of scanning global GIN. */
+        /* Holder fan bounds apply to observations only. Every visible
+         * claim or assertion can change the signed contrast, including
+         * the last posting. Keep both nomination sets exhaustive. */
         bool already_scoped = false;
         PresenceKey *authorized = NULL;
         size_t nauthorized = 0;
@@ -238,8 +256,8 @@ void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
                                           (lp_mask256){0}, true, 0, -1, -1, loss_project, &s);
         }
         elog(DEBUG1, "Laplace salience excluded claim projections=" UINT64_FORMAT
-             " decoded=" UINT64_FORMAT " vertices=" UINT64_FORMAT,
-             s.excluded_rows, s.decoded_rows, s.decoded_vertices);
+             " duplicate claims=" UINT64_FORMAT " decoded=" UINT64_FORMAT " vertices=" UINT64_FORMAT,
+             s.excluded_rows, s.duplicate_rows, s.decoded_rows, s.decoded_vertices);
         tuplesort_performsort(s.sort);
         MemoryContextSwitchTo(buf);
         lp_id last = {0};
@@ -247,6 +265,7 @@ void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const bool *glue,
         Datum value;
         size_t bytes = 0;
         while (tuplesort_getdatum(s.sort, true, false, &value, &missing, NULL)) {
+            CHECK_FOR_INTERRUPTS();
             if (missing) ereport(ERROR, (errmsg("Missing salience projection")));
             bytea *record = DatumGetByteaPP(value);
             const char *data = VARDATA_ANY(record);
