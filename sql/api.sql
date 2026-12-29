@@ -603,6 +603,16 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_prompt_salience(occ @extschema@.b
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_salience';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_prompt_salience(occ @extschema@.blake3[],
+    scope @extschema@.blake3[], exclude_predicates @extschema@.blake3[], claim_endpoints boolean,
+    sentences integer[], inline_windows boolean,
+    OUT ord integer, OUT id @extschema@.blake3, OUT tier smallint,
+    OUT df bigint, OUT total bigint,
+    OUT info_bits double precision, OUT span_lift double precision,
+    OUT loss_contrast double precision, OUT salience double precision) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_salience';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_posting_stats(occ @extschema@.blake3[],
     with_masks boolean, with_counts boolean, OUT ord integer, OUT mask bigint,
     OUT df bigint, OUT total bigint, OUT info_bits double precision) RETURNS SETOF record
