@@ -248,6 +248,7 @@ Datum laplace_holders_with_standings(PG_FUNCTION_ARGS)
                     errmsg("laplace_holders_with_standings: invalid tier range")));
         }
         if(!PG_ARGISNULL(10))lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(10),&read.forbid_bits);
+        read.separate_claims=true;
     }else if(PG_NARGS()==10){
         if(PG_ARGISNULL(9) || (read.min_distinct=PG_GETARG_INT32(9))<1 || read.per_part || read.endpoint)
             ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("minimum distinct parts requires a positive count and whole-path output")));

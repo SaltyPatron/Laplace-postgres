@@ -1204,13 +1204,10 @@ int64 lp_pg_member_counts(Oid phys_oid, const lp_id *ids,
     return total;
 }
 
-/* Exact MVCC observation-hub pre-retirement for laplace_forward_holders.
- * Pass 1 already counted exact visible claims (held[1]) per key. Because claims
- * and observations partition physicality, any key whose visible total postings
- * exceed cap + held[1] has strictly > cap observations. Stopping count_postings
- * at cap + 1 + held[1] retires million-posting stopwords in ~0.1 ms instead of
- * building and discarding multi-million-TID GIN bitmaps during Pass 2. */
-void lp_pg_pre_retire_obs_hubs(Oid phys_oid, lp_idmap *wanted, int64 cap,
+/* Within one single-tier partition each visible posting is a distinct
+ * entity. Subtract the complete global claim count as an upper bound.
+ * Counts pooled across tiers could count the same holder twice. */
+void lp_pg_pre_retire_obs_hubs(Oid phys_oid, lp_idmap *wanted, int64 cap, bool bounded_claims,
                                uint64 *saturated_out, uint64 *retired_out)
 {
     size_t nkeys=lp_idmap_count(wanted);
@@ -1220,16 +1217,18 @@ void lp_pg_pre_retire_obs_hubs(Oid phys_oid, lp_idmap *wanted, int64 cap,
     const Oid *parts=NULL;
     int ncanon=lp_pg_canonical_partitions("physicality",&parts,NULL,NULL,NULL);
     Snapshot snap=GetActiveSnapshot();
-    int64 *seen=palloc0_array(int64,nkeys);
+    const int16 *lo=NULL,*hi=NULL;
+    if(!ncanon || lp_pg_canonical_tier_bounds("physicality",&lo,&hi)!=ncanon)return;
     size_t active=0;
     for (size_t i=0;i<nkeys;i++) {
         HolderKey *hk=lp_idmap_at(wanted,i);
-        if (hk->held[0]<=(uint64)cap) active++;
+        if (hk->held[0]<=(uint64)cap && (!bounded_claims || hk->held[1]<=(uint64)cap)) active++;
     }
     const lp_id *keys=lp_idmap_keys(wanted);
-    for (int p=0;p<(ncanon?ncanon:1) && active>0;p++) {
+    for (int p=0;p<ncanon && active>0;p++) {
         CHECK_FOR_INTERRUPTS();
-        Oid part=ncanon?parts[p]:phys_oid;
+        if(lo[p]!=hi[p])continue;
+        Oid part=parts[p];
         Relation table=table_open(part,AccessShareLock);
         if (table->rd_rel->relkind==RELKIND_PARTITIONED_TABLE || !RelationGetNumberOfBlocks(table)) {
             table_close(table,NoLock);
@@ -1246,12 +1245,10 @@ void lp_pg_pre_retire_obs_hubs(Oid phys_oid, lp_idmap *wanted, int64 cap,
             PostingVis vis={.table=table,.snap=snap,.vm=InvalidBuffer,.vm_blk=InvalidBlockNumber};
             for (size_t i=0;i<nkeys;i++) {
                 HolderKey *hk=lp_idmap_at(wanted,i);
-                if (hk->held[0]>(uint64)cap) continue;
+                CHECK_FOR_INTERRUPTS();
+                if (hk->held[0]>(uint64)cap || (bounded_claims && hk->held[1]>(uint64)cap)) continue;
                 int64 target=cap+1+(int64)hk->held[1];
-                int64 rem=target-seen[i];
-                if (rem<=0) continue;
-                seen[i]+=count_postings_capped(&gin,col,&vis,keys+i,entries+i,rem);
-                if (seen[i]>=target) {
+                if (count_postings_capped(&gin,col,&vis,keys+i,entries+i,target)>=target) {
                     hk->held[0]=(uint64)cap+1;
                     (*saturated_out)++;
                     (*retired_out)++;
@@ -1265,5 +1262,4 @@ void lp_pg_pre_retire_obs_hubs(Oid phys_oid, lp_idmap *wanted, int64 cap,
         index_close(index,NoLock);
         table_close(table,NoLock);
     }
-    pfree(seen);
 }

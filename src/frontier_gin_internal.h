@@ -112,7 +112,7 @@ typedef struct { int ua, ub; int64 co; bool stored; } SalPair;
 int64 lp_pg_member_counts(Oid phys_oid, const lp_id *ids,
                           int nu, int64 *df, const lp_id *variants, int nv, int64 *variant_df,
                           SalPair *pairs, int npairs);
-void lp_pg_pre_retire_obs_hubs(Oid phys_oid, lp_idmap *wanted, int64 cap,
+void lp_pg_pre_retire_obs_hubs(Oid phys_oid, lp_idmap *wanted, int64 cap, bool bounded_claims,
                                uint64 *saturated_out, uint64 *retired_out);
 int64 lp_pg_gin_part_rows(Relation table, Oid relid, Oid pk_oid, int64 pending, Snapshot snap);
 void lp_pg_preview_fallback(const lp_id *ids,int count,int64 cap,lp_pg_holder_visit visit,void *context);
@@ -129,6 +129,7 @@ typedef struct {
     bool preview;
     int min_distinct;
     bool claims_unbounded;
+    bool separate_claims;
     const lp_id *scope;
     int nscope;
     bool scope_applied;

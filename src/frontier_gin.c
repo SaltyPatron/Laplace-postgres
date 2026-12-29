@@ -894,6 +894,8 @@ void lp_pg_gin_run_holders_query(HolderRead *read,const lp_id *ids,int count,con
             ? (((uint64)read->kinds<<60)|((uint64)read->cap+1)) : 0;
         lp_mask256 bits=read->bits;
         if(read->kinds==1) bits.w[0]|=lp_pg_kind_mask(LP_KIND_CLAIM);
+        bool census=!nrequired && !read->endpoint && read->floor<0 && read->ceil<=0 && !read->scope;
+        for(int w=0;w<LP_MASK256_WORDS;w++)if(bits.w[w] || read->forbid_bits.w[w])census=false;
         PresenceKey *authorized=NULL;
         size_t nauthorized=0;
         if(read->scope && read->nscope>0 &&
@@ -915,29 +917,32 @@ void lp_pg_gin_run_holders_query(HolderRead *read,const lp_id *ids,int count,con
             ExecDropSingleTupleTableSlot(w.slot);
             pfree(w.allowed); pfree(w.rows); pfree(w.ids);
             read->scope_applied=true;
-        }else if(read->claims_unbounded && read->kinds==3 && !read->count_only && read->cap>=0 &&
+        }else if((read->claims_unbounded || (read->separate_claims && census)) &&
+                 read->kinds==3 && !read->count_only && read->cap>=0 &&
                  (uint64)read->cap<((UINT64_C(1)<<60)-1)){
-            /* Run unbounded claims through the LP_KIND_CLAIM mask bit first,
-             * then capped observations with early hub retirement so common
-             * words never scan hundreds of thousands of observation rows. */
+            /* The claim pass is complete for any key without an overflow
+             * marker. A saturated prefix cannot prove an observation count. */
+            bool unbounded=read->claims_unbounded;
+            uint64 claim_cap=unbounded ? 0 : (UINT64_C(1)<<60)|((uint64)read->cap+1);
             lp_mask256 claim_bits=bits;
             claim_bits.w[0]|=lp_pg_kind_mask(LP_KIND_CLAIM);
             read->kinds=1;
             lp_pg_gin_scan_container_rows(parent,column,read->wanted,3,read->required,false,
-                read->endpoint,NULL,claim_bits,false,0,(int16)read->floor,(int16)read->ceil,holder_row,read);
+                read->endpoint,NULL,claim_bits,false,claim_cap,(int16)read->floor,(int16)read->ceil,holder_row,read);
             read->kinds=2;
             read->claims_unbounded=false;
-            bool plain_bits=true;
-            for(int w=0;w<LP_MASK256_WORDS;w++)if(bits.w[w] || read->forbid_bits.w[w])plain_bits=false;
-            if(!nrequired && !read->endpoint && plain_bits && read->floor<0 && read->ceil<=0 && !read->scope)
-                lp_pg_pre_retire_obs_hubs(target,read->wanted,read->cap,&read->saturated,&read->retired);
+            /* These counters stop the current scan. Per-kind counts and
+             * pending rows survive until both passes have finished. */
+            read->saturated=read->retired=0;
+            if(census)
+                lp_pg_pre_retire_obs_hubs(target,read->wanted,read->cap,!unbounded,&read->saturated,&read->retired);
             if(read->retired<lp_idmap_count(read->wanted)){
                 uint64 obs_cap=(UINT64_C(2)<<60)|((uint64)read->cap+1);
                 lp_pg_gin_scan_container_rows(parent,column,read->wanted,3,read->required,false,
                     read->endpoint,NULL,bits,false,obs_cap,(int16)read->floor,(int16)read->ceil,holder_row,read);
             }
             read->kinds=3;
-            read->claims_unbounded=true;
+            read->claims_unbounded=unbounded;
         }else{
             lp_pg_gin_scan_container_rows(parent,column,read->wanted,3,read->required,false,
                 read->endpoint,NULL,bits,false,h_cap,(int16)read->floor,(int16)read->ceil,holder_row,read);

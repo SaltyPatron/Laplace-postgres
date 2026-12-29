@@ -116,6 +116,29 @@ BEGIN
  WHERE relid IN(SELECT inhrelid FROM pg_inherits WHERE inhparent='physicality'::regclass);
  IF after_scans<>before_scans THEN RAISE EXCEPTION 'Native holders used a sequential table scan'; END IF;
 END $$;
+-- One key exceeds the claim cap only. Another exceeds the observation
+-- cap only. The last has a single distinct holder at two altitudes.
+CREATE TEMP TABLE split_holders AS
+SELECT k, n, n<=claims AS claim, ARRAY[pg_temp.leaf(k),pg_temp.leaf(4000+n)] parts
+FROM (VALUES (3001,5,1),(3002,1,3),(3003,0,1)) v(k,claims,observations)
+CROSS JOIN LATERAL generate_series(1,claims+observations) n;
+INSERT INTO entity(id,coord,hilbert)
+ SELECT laplace_compose(parts),laplace_coord('xy'),laplace_hilbert('xy') FROM split_holders;
+INSERT INTO physicality(entity,tier,path,mask)
+ SELECT laplace_compose(parts),t,laplace_path(parts),
+        CASE WHEN claim THEN laplace_mask_slot('kind','claim') ELSE 0 END
+ FROM split_holders CROSS JOIN LATERAL generate_series(1,CASE WHEN k=3003 THEN 2 ELSE 1 END) t;
+INSERT INTO consensus SELECT laplace_compose(parts),1550,60,0.06,7 FROM split_holders WHERE claim;
+DO $$ DECLARE keys blake3[]:=ARRAY[pg_temp.leaf(3001),pg_temp.leaf(3002),pg_temp.leaf(3003),pg_temp.leaf(3001)];
+BEGIN
+ IF EXISTS (
+  WITH actual AS (
+    SELECT ordinal,kind,hub FROM laplace_holders_with_standings(keys,'{}',true,-1::smallint,1,
+      3::smallint,NULL,0::smallint,NULL,NULL::smallint,NULL::smallint[])
+  ), expected AS (VALUES (1,1,true),(1,0,false),(2,1,false),(2,0,true),(3,0,false),(4,1,true),(4,0,false))
+  (TABLE actual EXCEPT ALL TABLE expected) UNION ALL (TABLE expected EXCEPT ALL TABLE actual)
+ ) THEN RAISE EXCEPTION 'partial claim counts or repeated tiers retired a visible observation'; END IF;
+END $$;
 DO $$ DECLARE reader text:='laplace_check_holder_reader_'||pg_backend_pid(); denied boolean:=false;
   a blake3:=pg_temp.leaf(97); ab blake3:=(SELECT id FROM holder_fixture WHERE label='ab');
 BEGIN
