@@ -299,3 +299,94 @@ Datum laplace_forward_holders(PG_FUNCTION_ARGS)
     pfree(ids);
     return res;
 }
+
+/* Intersect both ID unions once per partition. Coordinate membership
+ * nominates a row. The ordered carrier decides which pair of requested
+ * occurrences to emit, including coordinates inside a run. */
+typedef struct {
+    FunctionCallInfo fcinfo;
+    TupleDesc td;
+    Tuplestorestate *output;
+    lp_idmap *languages;
+    int *next;
+    const lp_id *concepts;
+    size_t arity,concept_at,language_at;
+} LexicalProjection;
+
+static void lexical_projection(const PgHolderHit *hit,Datum mask,void *context)
+{
+    LexicalProjection *p=context;
+    (void)mask;
+    if (hit->hub) elog(ERROR,"unexpected hub in unbounded lexical scan");
+    ScopedGeo g=geo_of(hit->path);
+    size_t pos=0;
+    const int *languages=NULL;
+    bool concept_matches=false;
+    for (size_t i=0;i<g.p.n;i++) {
+        CHECK_FOR_INTERRUPTS();
+        size_t end=pos+lp_path_run(g.p,i);
+        if (pos<=p->concept_at && p->concept_at<end) {
+            lp_id id=lp_path_id(g.p,i);
+            concept_matches=lp_id_eq(&id,p->concepts+hit->ordinal-1);
+        }
+        if (pos<=p->language_at && p->language_at<end) {
+            lp_id id=lp_path_id(g.p,i);
+            languages=lp_idmap_lookup(p->languages,&id);
+        }
+        pos=end;
+        if (pos>p->arity) break;
+    }
+    geo_free(&g);
+    if (!concept_matches || !languages || pos!=p->arity) return;
+    bool nulls[5]={false};
+    for (int i=*languages;i>=0;i=p->next[i]) {
+        Datum row[]={Int64GetDatum((int64)i+1),Int64GetDatum(hit->ordinal),
+                     PointerGetDatum(&hit->entity),hit->path,Int16GetDatum(hit->kind)};
+        set_put(p->fcinfo,p->output,p->td,row,nulls);
+    }
+}
+
+PG_FUNCTION_INFO_V1(laplace_lexical_holders);
+Datum laplace_lexical_holders(PG_FUNCTION_ARGS)
+{
+    LexicalProjection p={.fcinfo=fcinfo};
+    p.output=set_begin(fcinfo,"laplace_lexical_holders",&p.td);
+    if (PG_ARGISNULL(0) || PG_ARGISNULL(1)) return (Datum)0;
+    if (PG_ARGISNULL(3) || PG_ARGISNULL(4) || PG_ARGISNULL(5) ||
+        PG_GETARG_INT64(3)<1 || PG_GETARG_INT64(4)<1 || PG_GETARG_INT64(5)<1 ||
+        PG_GETARG_INT64(4)>PG_GETARG_INT64(3) || PG_GETARG_INT64(5)>PG_GETARG_INT64(3))
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                       errmsg("laplace_lexical_holders: invalid arity or position")));
+    p.arity=(size_t)PG_GETARG_INT64(3);
+    p.concept_at=(size_t)PG_GETARG_INT64(4)-1;
+    p.language_at=(size_t)PG_GETARG_INT64(5)-1;
+    int nc,nl,nw=0;
+    lp_id *concepts=ids_of(PG_GETARG_ARRAYTYPE_P(0),&nc);
+    lp_id *langs=ids_of(PG_GETARG_ARRAYTYPE_P(1),&nl);
+    lp_id *scope=PG_ARGISNULL(2)?NULL:ids_of(PG_GETARG_ARRAYTYPE_P(2),&nw);
+    if (nc && nl && (PG_ARGISNULL(2) || nw)) {
+        HolderRead read={.owner=CurrentMemoryContext,.per_part=true,.floor=-1,.cap=-1,
+            .kinds=3,.required_any=true,.scope=scope,.nscope=nw,
+            .endpoint=p.concept_at+1==p.arity ? 2 : 0,
+            .emit_hit=lexical_projection,.emit_ctx=&p};
+        p.concepts=concepts;
+        p.next=palloc_array(int,nl);
+        p.languages=lp_idmap_sized(sizeof(int));
+        PG_TRY(); {
+            for (int i=nl-1;i>=0;i--) {
+                bool fresh;
+                int *head=lp_idmap_get(p.languages,langs+i,&fresh);
+                p.next[i]=fresh?-1:*head;
+                *head=i;
+            }
+            lp_pg_gin_run_holders_query(&read,concepts,nc,langs,nl);
+            if (nw && !read.scope_applied) elog(ERROR,"missing lexical witness authorization");
+        } PG_FINALLY(); {
+            lp_idmap_free(p.languages);
+        } PG_END_TRY();
+        pfree(p.next);
+    }
+    if (scope) pfree(scope);
+    pfree(langs);pfree(concepts);
+    return (Datum)0;
+}

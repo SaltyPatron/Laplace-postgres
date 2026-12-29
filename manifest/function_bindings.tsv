@@ -46,6 +46,7 @@ laplace_claim_predicate	false
 laplace_claim_preview	false
 laplace_claims	false
 laplace_claims_each	false
+laplace_claims_each_to_goal	false
 laplace_clean_partitions	false
 laplace_clean_pending_list	false
 laplace_pending_gin_indexes	false
@@ -120,6 +121,7 @@ laplace_label_array	false
 laplace_label_text	false
 laplace_labels	false
 laplace_leaderboard	false
+laplace_lexical_holders	false
 laplace_lexical_resolve	false
 laplace_library_page	false
 laplace_mask_consistent	false

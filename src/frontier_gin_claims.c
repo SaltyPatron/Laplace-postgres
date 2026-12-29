@@ -11,6 +11,7 @@
 typedef struct {CarrierLocation carrier;Datum path;lp_mask256 mask;int16 tier;bool known,selected,inbound_only;double rating,deviation,volatility;int64 matches;} ClaimStanding;
 typedef struct {
     PresenceOutput output;lp_idmap *wanted,*parents,*required,*opposite,*refused;lp_id *refuse,*include;int nrefuse,ninclude,*links;
+    const int *original;
     bool each,done,has_scope;const lp_id *witnesses;int nwitnesses;Oid idarr;
     uint64 limit,sent,saturated,epoch;
     size_t window,pending,bytes_pending;
@@ -247,7 +248,8 @@ static void claim_emit_cached(ClaimRead *read,const PresenceKey *key)
                             .deviation=standing->deviation,.volatility=standing->volatility,.matches=standing->matches};
                         read->visit(&hit,read->visit_context);
                     }else{
-                        values[0]=Int64GetDatum((int64)input+1);set_put(read->output.fcinfo,read->output.output,read->output.descriptor,values,nulls);
+                        values[0]=Int64GetDatum((int64)(read->original ? read->original[input] : input)+1);
+                        set_put(read->output.fcinfo,read->output.output,read->output.descriptor,values,nulls);
                     }
                 }
             }
@@ -571,10 +573,43 @@ void lp_pg_claims_each_direct(const lp_id *ids,int count,int64 fan,lp_mask bits,
 {
     lp_pg_claims_each_scoped_direct(ids,count,fan,bits,refuse,nrefuse,endpoint,include,ninclude,arity,opposite,nopposite,false,NULL,0,InvalidOid,visit,context);
 }
-static Datum read_claims(FunctionCallInfo fcinfo,bool each)
+/* First prove that an origin can reach the goal in this snapshot.
+ * Then rank its ordinary competitors. Keep ordinals through compaction,
+ * including duplicate origins. Neither phase serializes intermediate rows. */
+static void mark_goal_origin(const PgClaimHit *hit,void *ctx)
+{
+    bool *eligible=ctx;
+    eligible[hit->i-1]=true;
+}
+
+static void goal_claims(ClaimRead *read,lp_id *ids,int count,const lp_id *goals,int ngoals)
+{
+    if (!goals || !ngoals || !count) return;
+    bool *eligible=palloc0_array(bool,count);
+    int *origins=palloc_array(int,count);
+    ClaimRead qualify=*read;
+    qualify.endpoint=3;
+    qualify.limit=1;
+    qualify.visit=mark_goal_origin;
+    qualify.visit_context=eligible;
+    run_claims_query(&qualify,ids,count,goals,ngoals);
+    int keep=0;
+    for (int i=0;i<count;i++) {
+        if (!eligible[i]) continue;
+        ids[keep]=ids[i];
+        origins[keep++]=i;
+    }
+    if (keep) {
+        read->original=origins;
+        run_claims_query(read,ids,keep,NULL,0);
+    }
+    pfree(origins);pfree(eligible);
+}
+
+static Datum read_claims(FunctionCallInfo fcinfo,bool each,bool goal)
 {
     ClaimRead read={.output.fcinfo=fcinfo,.each=each,.limit=UINT64_MAX};
-    read.output.output=set_begin(fcinfo,each?"laplace_claims_each":"laplace_claims",&read.output.descriptor);
+    read.output.output=set_begin(fcinfo,goal?"laplace_claims_each_to_goal":each?"laplace_claims_each":"laplace_claims",&read.output.descriptor);
     if(PG_ARGISNULL(0)||PG_ARGISNULL(2)||PG_ARGISNULL(3))return (Datum)0;
     lp_id *scope_ids=NULL;
     if(PG_NARGS()>8&&!PG_ARGISNULL(8)){
@@ -623,13 +658,16 @@ static Datum read_claims(FunctionCallInfo fcinfo,bool each)
         opposite=ids_of(PG_GETARG_ARRAYTYPE_P(7),&nopposite);
         if(!nopposite){pfree(ids);if(read.refuse)pfree(read.refuse);if(read.include)pfree(read.include);pfree(opposite);if(scope_ids)pfree(scope_ids);return (Datum)0;}
     }
-    run_claims_query(&read,ids,count,opposite,nopposite);
+    if (goal) goal_claims(&read,ids,count,opposite,nopposite);
+    else run_claims_query(&read,ids,count,opposite,nopposite);
     pfree(ids);if(read.refuse)pfree(read.refuse);if(read.include)pfree(read.include);if(opposite)pfree(opposite);if(scope_ids)pfree(scope_ids);return (Datum)0;
 }
 PG_FUNCTION_INFO_V1(laplace_claims);
-Datum laplace_claims(PG_FUNCTION_ARGS){return read_claims(fcinfo,false);}
+Datum laplace_claims(PG_FUNCTION_ARGS){return read_claims(fcinfo,false,false);}
 PG_FUNCTION_INFO_V1(laplace_claims_each);
-Datum laplace_claims_each(PG_FUNCTION_ARGS){return read_claims(fcinfo,true);}
+Datum laplace_claims_each(PG_FUNCTION_ARGS){return read_claims(fcinfo,true,false);}
+PG_FUNCTION_INFO_V1(laplace_claims_each_to_goal);
+Datum laplace_claims_each_to_goal(PG_FUNCTION_ARGS){return read_claims(fcinfo,true,true);}
 
 void lp_pg_scan_claims_by_mask(lp_mask256 required, lp_pg_path_visit visit, void *context)
 {

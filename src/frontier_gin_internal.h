@@ -148,6 +148,6 @@ typedef struct {
     bool separate_claims;
     const lp_id *scope;
     int nscope;
-    bool scope_applied;
+    bool scope_applied,required_any;
 } HolderRead;
 void lp_pg_gin_run_holders_query(HolderRead *read,const lp_id *ids,int count,const lp_id *required,int nrequired);

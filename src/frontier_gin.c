@@ -724,11 +724,11 @@ static bool holder_row(TupleTableSlot *slot,void *context)
     Datum id=slot_getattr(slot,read->id,&missing);
     if(missing)ereport(ERROR,(errmsg("Native holder ID is null")));
     bool fresh;lp_idmap_put(read->seen,(const lp_id *)DatumGetPointer(id),&fresh);if(!fresh)return true;
-    if(lp_idmap_count(read->required) && !lp_pg_gin_container_matches(slot,read->path,read->required,true,&read->required_epoch))return true;
+    if(lp_idmap_count(read->required) && !lp_pg_gin_container_matches(slot,read->path,read->required,!read->required_any,&read->required_epoch))return true;
     Datum path=slot_getattr(slot,read->path,&missing);
     if(missing)ereport(ERROR,(errmsg("Native holder path is null")));
     /* Keep physicality's whole carrier for callbacks, including pending
-     * rows replayed after per-origin admission. Project at legacy SQL only. */
+     * rows replayed after per-origin admission. */
     Datum values[]={Int64GetDatum(0),id,path,tier,mask,Int16GetDatum((int16)kind),BoolGetDatum(false)};
     bool nulls[lengthof(values)]={false};
     if(!read->per_part && !read->count_only && read->min_distinct<=1){holder_emit(read,0,values,nulls);return true;}
@@ -904,14 +904,14 @@ void lp_pg_gin_run_holders_query(HolderRead *read,const lp_id *ids,int count,con
                     (int16)(read->floor>=0?read->floor+1:-1),(int16)(read->ceil>0?read->ceil:-1),holder_from_scope,read);
             pfree(authorized);
             read->scope_applied=true;
-        }else if(read->scope && read->nscope>0 && read->cap>=0 && !read->count_only){
+        }else if(read->scope && read->nscope>0 && (read->cap>=0 || read->required_any) && !read->count_only){
             ScopeWindow w={.read=read,.capacity=frontier_window_ids(),
                 .proofs=lp_pg_witness_batch(read->owner,read->scope,read->nscope),
                 .slot=MakeSingleTupleTableSlot(RelationGetDescr(parent),&TTSOpsMinimalTuple)};
             w.ids=palloc_array(lp_id,w.capacity);
             w.rows=palloc_array(MinimalTuple,w.capacity);
             w.allowed=palloc_array(bool,w.capacity);
-            lp_pg_gin_scan_container_rows(parent,column,read->wanted,3,read->required,false,
+            lp_pg_gin_scan_container_rows(parent,column,read->wanted,3,read->required,read->required_any,
                 read->endpoint,NULL,bits,false,h_cap,(int16)read->floor,(int16)read->ceil,queue_scoped_holder,&w);
             flush_scope_window(&w,false);
             lp_pg_witness_batch_end(w.proofs);
@@ -928,7 +928,7 @@ void lp_pg_gin_run_holders_query(HolderRead *read,const lp_id *ids,int count,con
             lp_mask256 claim_bits=bits;
             claim_bits.w[0]|=lp_pg_kind_mask(LP_KIND_CLAIM);
             read->kinds=1;
-            lp_pg_gin_scan_container_rows(parent,column,read->wanted,3,read->required,false,
+            lp_pg_gin_scan_container_rows(parent,column,read->wanted,3,read->required,read->required_any,
                 read->endpoint,NULL,claim_bits,false,claim_cap,(int16)read->floor,(int16)read->ceil,holder_row,read);
             read->kinds=2;
             read->claims_unbounded=false;
@@ -939,13 +939,13 @@ void lp_pg_gin_run_holders_query(HolderRead *read,const lp_id *ids,int count,con
                 lp_pg_pre_retire_obs_hubs(target,read->wanted,read->cap,!unbounded,&read->saturated,&read->retired);
             if(read->retired<lp_idmap_count(read->wanted)){
                 uint64 obs_cap=(UINT64_C(2)<<60)|((uint64)read->cap+1);
-                lp_pg_gin_scan_container_rows(parent,column,read->wanted,3,read->required,false,
+                lp_pg_gin_scan_container_rows(parent,column,read->wanted,3,read->required,read->required_any,
                     read->endpoint,NULL,bits,false,obs_cap,(int16)read->floor,(int16)read->ceil,holder_row,read);
             }
             read->kinds=3;
             read->claims_unbounded=unbounded;
         }else{
-            lp_pg_gin_scan_container_rows(parent,column,read->wanted,3,read->required,false,
+            lp_pg_gin_scan_container_rows(parent,column,read->wanted,3,read->required,read->required_any,
                 read->endpoint,NULL,bits,false,h_cap,(int16)read->floor,(int16)read->ceil,holder_row,read);
         }
         if(read->count_only && !read->emit_hit){

@@ -48,6 +48,14 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_claims_each(ids @extschema@.blake
     OUT rating double precision, OUT deviation double precision, OUT volatility double precision,
     OUT matches bigint, OUT tier smallint, OUT mask @extschema@.mask256) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 1024 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE AS 'MODULE_PATHNAME','laplace_claims_each';
+CREATE OR REPLACE FUNCTION @extschema@.laplace_claims_each_to_goal(ids @extschema@.blake3[],
+    fan bigint, bits smallint[], refuse @extschema@.blake3[], endpoint smallint,
+    middle_any @extschema@.blake3[], arity bigint, opposite @extschema@.blake3[],
+    witnesses @extschema@.blake3[], min_tier smallint, max_tier smallint, forbidden_mask smallint[],
+    OUT i bigint, OUT entity @extschema@.blake3, OUT path @extschema:postgis@.geometry,
+    OUT rating double precision, OUT deviation double precision, OUT volatility double precision,
+    OUT matches bigint, OUT tier smallint, OUT mask @extschema@.mask256) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 1024 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE AS 'MODULE_PATHNAME','laplace_claims_each_to_goal';
 COMMENT ON FUNCTION @extschema@.laplace_claims_each(@extschema@.blake3[],bigint,smallint[],@extschema@.blake3[],smallint,@extschema@.blake3[],bigint,@extschema@.blake3[])
     IS 'For endpoint 1 the opposite set restricts the last constituent. For endpoint 2 it restricts the first. NULL is unconstrained and an empty set selects nothing. The native reader can use masked primary postings alone when their full upper bound is smaller than the opposite key set. Both endpoint sets are checked on the packed carrier before standing lookup and fan, including across GIN windows.';
 CREATE OR REPLACE FUNCTION @extschema@.laplace_claims_each(ids @extschema@.blake3[],
@@ -75,6 +83,13 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_source_attribution(claims @extsch
     AS 'MODULE_PATHNAME', 'laplace_source_attribution';
 COMMENT ON FUNCTION @extschema@.laplace_source_attribution(@extschema@.blake3[],@extschema@.blake3[])
     IS 'Source royalties across distinct selected claims, from the same rooted posterior as standings. Empty scope selects all witnesses; otherwise scope is applied before solving. Dependence-root information saturates and is distributed by actual root observations. Positive information totals exactly 10000 basis points, with source-ID ties; zero information receives zero shares.';
+CREATE OR REPLACE FUNCTION @extschema@.laplace_lexical_holders(
+    concepts @extschema@.blake3[], languages @extschema@.blake3[], witnesses @extschema@.blake3[],
+    arity bigint, concept_at bigint, language_at bigint,
+    OUT language_ordinal bigint, OUT ordinal bigint, OUT entity @extschema@.blake3,
+    OUT path @extschema:postgis@.geometry, OUT kind smallint) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 64 PARALLEL SAFE AS 'MODULE_PATHNAME','laplace_lexical_holders';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_containers(parts @extschema@.blake3[], bits smallint[], OUT entity @extschema@.blake3, OUT path @extschema:postgis@.geometry, OUT tier smallint, OUT mask @extschema@.mask256) RETURNS SETOF record
     LANGUAGE c STABLE STRICT ROWS 256 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
 

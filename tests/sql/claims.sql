@@ -26,6 +26,25 @@ DECLARE a blake3:=pg_temp.leaf(97); b blake3:=pg_temp.leaf(98); c blake3:=pg_tem
         keys blake3[];bits smallint[]:=ARRAY[laplace_bank_bit('kind','claim')];expected blake3;
 BEGIN
  keys:=ARRAY[a,'00000000000000000000000000000000'::blake3,a,b];
+ IF (SELECT array_agg(i ORDER BY i) FROM laplace_claims_each_to_goal(
+        keys,1,bits,'{}',3::smallint,NULL,0,ARRAY[b],NULL,NULL,NULL,NULL))
+       IS DISTINCT FROM ARRAY[1,3]::bigint[]
+ OR EXISTS(SELECT FROM laplace_claims_each_to_goal(
+        keys,1,bits,'{}',3::smallint,NULL,0,ARRAY[c],NULL,NULL,NULL,NULL))
+ OR EXISTS(SELECT FROM laplace_claims_each_to_goal(
+        keys,1,bits,'{}',3::smallint,NULL,0,ARRAY[b],'{}',NULL,NULL,NULL)) THEN
+   RAISE EXCEPTION 'goal qualification lost input ordinals, position or scope';
+ END IF;
+ IF (SELECT count(*) FROM laplace_lexical_holders(ARRAY[b,b],ARRAY[c,c,b],NULL,3,3,2))<>6
+ OR (SELECT count(DISTINCT (language_ordinal,ordinal))
+       FROM laplace_lexical_holders(ARRAY[b,b],ARRAY[c,c,b],NULL,3,3,2))<>6
+ OR EXISTS(SELECT FROM laplace_lexical_holders(ARRAY[b,b],ARRAY[c,c,b],NULL,3,3,2) h
+           JOIN selected_claim_fixture f ON f.id=h.entity
+           WHERE f.label<>CASE WHEN language_ordinal=3 THEN 'abb' ELSE 'acb' END)
+ OR EXISTS(SELECT FROM laplace_lexical_holders(ARRAY[b],ARRAY[c],'{}',3,3,2))
+ OR EXISTS(SELECT FROM laplace_lexical_holders(ARRAY[b],ARRAY[c],NULL,3,2,3)) THEN
+   RAISE EXCEPTION 'lexical batch lost repeated keys, logical roles, arity or scope';
+ END IF;
  IF (SELECT count(*) FROM laplace_claims(ARRAY[a,b],NULL,bits,'{}'))<>4
  OR (SELECT count(*) FROM laplace_claims_each(keys,NULL,bits,'{}'))<>12
  OR (SELECT count(*) FROM laplace_claims_each(keys,2,bits,'{}'))<>6
@@ -132,6 +151,10 @@ BEGIN
  INSERT INTO attestation(claim,witness,lineage,games,tokens,score,"position",trust) VALUES
   (ab,w1,NULL,4,4,1.0,NULL,0.9),
   (acb,w2,NULL,4,4,0.0,NULL,0.9);
+ IF (SELECT count(*) FROM laplace_lexical_holders(ARRAY[b],ARRAY[pg_temp.leaf(99)],ARRAY[w2],3,3,2))<>1
+ OR EXISTS(SELECT FROM laplace_lexical_holders(ARRAY[b],ARRAY[pg_temp.leaf(99)],ARRAY[w1],3,3,2)) THEN
+   RAISE EXCEPTION 'lexical authorization changed';
+ END IF;
  IF (SELECT count(DISTINCT entity) FROM laplace_claims_each(keys,NULL,bits,'{}',0::smallint,NULL,0,NULL,ARRAY[w1]))<>1
  OR EXISTS(SELECT FROM laplace_claims_each(keys,NULL,bits,'{}',0::smallint,NULL,0,NULL,ARRAY[w1]) WHERE entity<>ab OR rating<=1500)
  OR (SELECT count(DISTINCT entity) FROM laplace_claims_each(keys,NULL,bits,'{}',0::smallint,NULL,0,NULL,ARRAY[w2]))<>1
