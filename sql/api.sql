@@ -598,6 +598,13 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_forward_suffix(ids @extschema@.bl
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_forward_suffix';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_forward_batch(
+    ids @extschema@.blake3[], fan bigint, witnesses @extschema@.blake3[],
+    OUT ordinal integer, OUT separator @extschema@.blake3,
+    OUT next @extschema@.blake3, OUT times bigint)
+    RETURNS SETOF record LANGUAGE c STABLE PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_forward_batch';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_forward_suffix_sources(ids @extschema@.blake3[], fan bigint,
     witnesses @extschema@.blake3[] DEFAULT NULL,
     OUT i integer, OUT j integer, OUT paths bigint, OUT runs bigint,

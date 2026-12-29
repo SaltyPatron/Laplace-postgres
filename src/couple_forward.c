@@ -185,6 +185,14 @@ static void count_suffixes(SuffixScan *scan, const lp_id *entity, Datum path, in
             if (k+1<g.p.n) {
                 lp_id after=lp_path_id(g.p,k+1);
                 suffix_credit(terminal,&after,entity,1);
+                if (scan->via_layout && couple_is_ws_id(scan->skip->t0,scan->skip->flags,scan->skip->white,&after)
+                    && (lp_path_run(g.p,k+1)>1 || k+2<g.p.n)) {
+                    lp_id next=lp_path_run(g.p,k+1)>1 ? after : lp_path_id(g.p,k+2);
+                    bool fresh;
+                    SuffixCounts *pair=lp_idmap_get(scan->via_layout,&after,&fresh);
+                    if (fresh) *pair=(SuffixCounts){0};
+                    suffix_credit(pair,&next,entity,1);
+                }
             }
             can_follow=true;
         }
@@ -470,6 +478,134 @@ static Datum run_laplace_forward(PG_FUNCTION_ARGS, bool suffix_only,bool sources
 
 PG_FUNCTION_INFO_V1(laplace_forward);
 Datum laplace_forward(PG_FUNCTION_ARGS){ return run_laplace_forward(fcinfo, false,false); }
+
+/* Independent suffix starts. A flat array passed to laplace_forward_suffix
+ * would instead mean a single ordered phrase ending at the final element.
+ * Keep the holder ordinal through authorization, including repeated inputs. */
+typedef struct {
+    SuffixScan *scans;
+    Helds *held;
+    int n;
+    size_t pending, bytes, window;
+    MemoryContext owner, batch;
+    PgWitnessBatch *proofs;
+} SuffixBatch;
+
+static void suffix_batch_flush(SuffixBatch *b,bool more){
+    if (!b->pending) return;
+    MemoryContext old=MemoryContextSwitchTo(b->batch);
+    filter_forward_held(b->held,b->n,b->proofs,more);
+    for(int i=0;i<b->n;i++){
+        Helds *group=b->held+i;
+        for(size_t k=0;k<group->n;k++){
+            CHECK_FOR_INTERRUPTS();
+            Held *h=group->v+k;
+            count_suffixes(b->scans+i,&h->entity,h->path,h->tier);
+        }
+        group->n=0;
+    }
+    MemoryContextSwitchTo(old);
+    MemoryContextReset(b->batch);
+    b->pending=b->bytes=0;
+}
+
+static void batch_observation(const PgHolderHit *hit,void *context){
+    SuffixBatch *b=context;
+    if (hit->hub || !hit->path || hit->ordinal<1 || hit->ordinal>b->n)
+        ereport(ERROR,(errmsg("incomplete batch observation scan")));
+    int i=(int)hit->ordinal-1;
+    SuffixScan *s=b->scans+i;
+    if (!s->wanted || hit->tier<=*s->tiers) return;
+    if (!b->proofs) {
+        count_suffixes(s,&hit->entity,hit->path,hit->tier);
+        return;
+    }
+    MemoryContext old=MemoryContextSwitchTo(b->batch);
+    struct varlena *path=PG_DETOAST_DATUM_COPY(hit->path);
+    MemoryContextSwitchTo(b->owner);
+    lp_push(&b->held[i],((Held){hit->entity,PointerGetDatum(path),hit->tier}));
+    MemoryContextSwitchTo(old);
+    b->bytes+=VARSIZE(path)+sizeof(Held);
+    if (++b->pending>=b->window || b->bytes>=(size_t)work_mem*1024) suffix_batch_flush(b,true);
+}
+
+typedef lp_vec(ForwardSuffixRow) SuffixRows;
+static void sorted_suffix_rows(SuffixCounts *s,SuffixRows *rows){
+    rows->n=0;
+    if(!s->counts)return;
+    for(size_t k=0;k<lp_idmap_count(s->counts);k++){
+        const SuffixHit *hit=lp_idmap_at(s->counts,k);
+        ForwardSuffixRow row={.next=*lp_idmap_key(s->counts,k),.times=hit->times};
+        lp_push(rows,row);
+    }
+    lp_sort(rows->v,rows->n,sizeof *rows->v,cmp_forward_suffix);
+    lp_idmap_free(s->counts);
+    s->counts=NULL;
+}
+
+PG_FUNCTION_INFO_V1(laplace_forward_batch);
+Datum laplace_forward_batch(PG_FUNCTION_ARGS){
+    TupleDesc td;
+    Tuplestorestate *ts=set_begin(fcinfo,"laplace_forward_batch",&td);
+    if(PG_ARGISNULL(0)||PG_ARGISNULL(1))ereport(ERROR,(errmsg("suffix batch requires ids and fan")));
+    int n,ns=0;
+    lp_id *ids=ids_of(PG_GETARG_ARRAYTYPE_P(0),&n);
+    int64 fan=PG_GETARG_INT64(1);
+    if(fan< -1)ereport(ERROR,(errmsg("invalid batch suffix fan")));
+    lp_id *scope=PG_ARGISNULL(2)?NULL:ids_of(PG_GETARG_ARRAYTYPE_P(2),&ns);
+    if(!n || (scope && !ns))PG_RETURN_NULL();
+    LexicalSkip layout={.t0=lp_pg_tier0(),.flags=lp_pg_flags()};
+    layout.white=layout.flags?lp_flags_field(layout.flags,"White_Space"):NULL;
+    if(!layout.t0 || !layout.white)ereport(ERROR,(errmsg("suffix batch requires Unicode layout ROM")));
+    SuffixBatch b={.owner=CurrentMemoryContext,.n=n,.window=frontier_window_ids(),
+        .scans=palloc0_array(SuffixScan,n),.held=palloc0_array(Helds,n)};
+    b.batch=AllocSetContextCreate(b.owner,"Laplace suffix batch",ALLOCSET_DEFAULT_SIZES);
+    b.proofs=lp_pg_witness_batch(b.owner,scope,ns);
+    if(fan>0 && (uint64)fan<b.window)b.window=(size_t)fan;
+    int16 *tiers=palloc_array(int16,n);
+    lp_pg_lookup_entity_tiers(ids,n,tiers);
+    SuffixCounts *direct=palloc0_array(SuffixCounts,n);
+    int16 floor=PG_INT16_MAX;
+    for(int i=0;i<n;i++){
+        if(tiers[i]<=0 && couple_is_ws_id(layout.t0,layout.flags,layout.white,ids+i))continue;
+        floor=Min(floor,tiers[i]);
+        b.scans[i]=(SuffixScan){.ids=ids+i,.n=1,.owner=b.owner,.tiers=tiers+i,.skip=&layout,
+            .wanted=lp_idmap_sized(sizeof(uint64)),.suffix=direct+i,.via_layout=lp_idmap_sized(sizeof(SuffixCounts))};
+        lp_idmap_put(b.scans[i].wanted,ids+i,NULL);
+    }
+    if(floor!=PG_INT16_MAX)
+        lp_pg_holders_direct(ids,n,NULL,0,true,floor,-1,2,0,0,batch_observation,&b);
+    suffix_batch_flush(&b,false);
+    lp_pg_witness_batch_end(b.proofs);
+    MemoryContextDelete(b.batch);
+    SuffixRows first={0},pairs={0};
+    for(int i=0;i<n;i++){
+        SuffixScan *s=b.scans+i;
+        if(!s->wanted)continue;
+        sorted_suffix_rows(s->suffix,&first);
+        /* Preserve direct frequency order, then separator frequency order,
+         * then successor frequency order, including the binary tie breaks. */
+        for(size_t j=0;j<first.n;j++){
+            Datum v[]={Int32GetDatum(i+1),0,PointerGetDatum(&first.v[j].next),Int64GetDatum(first.v[j].times)};
+            bool nl[]={false,true,false,false};
+            set_put(fcinfo,ts,td,v,nl);
+        }
+        for(size_t j=0;j<first.n;j++){
+            lp_id *via=&first.v[j].next;
+            SuffixCounts *pair=lp_idmap_lookup(s->via_layout,via);
+            if(!pair)continue;
+            sorted_suffix_rows(pair,&pairs);
+            for(size_t k=0;k<pairs.n;k++){
+                Datum v[]={Int32GetDatum(i+1),PointerGetDatum(via),PointerGetDatum(&pairs.v[k].next),Int64GetDatum(pairs.v[k].times)};
+                bool nl[4]={false};
+                set_put(fcinfo,ts,td,v,nl);
+            }
+        }
+        lp_idmap_free(s->wanted);lp_idmap_free(s->via_layout);lp_vec_free(&b.held[i]);
+    }
+    lp_vec_free(&first);lp_vec_free(&pairs);
+    PG_RETURN_NULL();
+}
 
 PG_FUNCTION_INFO_V1(laplace_forward_suffix);
 Datum laplace_forward_suffix(PG_FUNCTION_ARGS){ return run_laplace_forward(fcinfo, true,false); }

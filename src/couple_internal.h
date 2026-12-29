@@ -56,6 +56,7 @@ typedef struct {
     const int16 *tiers;
     int n,start;
     SuffixCounts *suffix;
+    lp_idmap *via_layout;
     lp_idmap *wanted;
     uint64 epoch;
     Followers out;
