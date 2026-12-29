@@ -45,64 +45,56 @@ static void qualify_roster(RosterPage *page, size_t limit, const RosterKey *rows
     }
 }
 
-/* The witness-only index is in heap order. Use it only for a complete
- * small range. For larger ranges restart in (claim,witness,lineage)
- * order with the witness equality enforced by the B-tree. Both plans
- * emit the same page regardless of insertion order or window size. */
-static void roster_partition(Relation tab, Oid pk, const lp_id *source,
+/* The partial index orders a witness's rows by claim. Complete a claim
+ * before qualifying a page so equal keys, in arbitrary heap order, retain
+ * the canonical lineage tie break even at a batch boundary. */
+static void roster_partition(Relation tab, const lp_id *source,
                              RosterPage *page, size_t limit)
 {
     Oid part = RelationGetRelid(tab);
     AttrNumber ac = get_attnum(part, "claim"), aw = get_attnum(part, "witness");
     AttrNumber al = get_attnum(part, "lineage"), ag = get_attnum(part, "games");
     Oid type = get_atttype(part, aw);
-    size_t capacity = BLCKSZ / sizeof(RosterKey);
-    RosterKey *rows = palloc_array(RosterKey, capacity);
+    Relation idx = lp_pg_testimony_index(tab, aw, ag);
+    if (!idx)
+        ereport(ERROR, (errmsg("laplace_source_roster: missing (witness, claim) testimony index")));
+    Oid eq = get_opfamily_member(idx->rd_opfamily[0], type, type, BTEqualStrategyNumber);
+    ScanKeyData sk;
+    ScanKeyEntryInitialize(&sk, 0, 1, BTEqualStrategyNumber, type, idx->rd_indcollation[0],
+                           get_opcode(eq), PointerGetDatum(source));
+    IndexScanDesc scan = index_beginscan(tab, idx, GetActiveSnapshot(), NULL, 1, 0);
+    index_rescan(scan, &sk, 1, NULL, 0);
     TupleTableSlot *slot = table_slot_create(tab, NULL);
-    for (int pass = 0; pass < 2; pass++) {
-        bool ordered = pass != 0;
-        Relation idx = ordered ? index_open(pk, AccessShareLock) : lp_pg_testimony_index(tab, aw, ag);
-        if (!idx)
-            ereport(ERROR, (errmsg("laplace_source_roster: missing testimony index")));
-        int key = ordered ? 2 : 1;
-        Oid eq = get_opfamily_member(idx->rd_opfamily[key-1], type, type, BTEqualStrategyNumber);
-        ScanKeyData sk;
-        ScanKeyEntryInitialize(&sk, 0, key, BTEqualStrategyNumber, type, idx->rd_indcollation[key-1],
-                               get_opcode(eq), PointerGetDatum(source));
-        IndexScanDesc scan = index_beginscan(tab, idx, GetActiveSnapshot(), NULL, 1, 0);
-        index_rescan(scan, &sk, 1, NULL, 0);
-        size_t n = 0;
-        while (page->n < limit && index_getnext_slot(scan, ForwardScanDirection, slot)) {
-            CHECK_FOR_INTERRUPTS();
-            bool missing;
-            Datum games = slot_getattr(slot, ag, &missing);
-            if (missing) ereport(ERROR, (errmsg("null games in source roster")));
-            if (DatumGetInt64(games) > 0) {
-                RosterKey *row = rows+n++;
-                row->games = DatumGetInt64(games);
-                Datum claim = slot_getattr(slot, ac, &missing);
-                if (missing) ereport(ERROR, (errmsg("null claim in source roster")));
-                row->claim = *(const lp_id *)DatumGetPointer(claim);
-                Datum lineage = slot_getattr(slot, al, &missing);
-                row->has_lineage = !missing;
-                if (!missing) row->lineage = *(const lp_id *)DatumGetPointer(lineage);
-            }
-            ExecClearTuple(slot);
-            if (!ordered && n == capacity) break;
-            if (ordered && n == Min(capacity, limit - page->n)) {
-                qualify_roster(page, limit, rows, n);
-                n = 0;
-            }
+    lp_vec(RosterKey) rows = {0};
+    size_t capacity = BLCKSZ / sizeof(RosterKey);
+    while (index_getnext_slot(scan, ForwardScanDirection, slot)) {
+        CHECK_FOR_INTERRUPTS();
+        bool missing;
+        Datum claim = slot_getattr(slot, ac, &missing);
+        if (missing) ereport(ERROR, (errmsg("null claim in source roster")));
+        RosterKey row = { .claim = *(const lp_id *)DatumGetPointer(claim) };
+        if (rows.n >= Min(capacity, limit - page->n) &&
+            !lp_id_eq(&rows.v[rows.n-1].claim, &row.claim)) {
+            lp_sort(rows.v, rows.n, sizeof(row), roster_order);
+            qualify_roster(page, limit, rows.v, rows.n);
+            rows.n = 0;
+            if (page->n == limit) break;
         }
-        index_endscan(scan);
-        index_close(idx, NoLock);
-        if (!ordered && n == capacity) continue;
-        if (!ordered && n > 1) lp_sort(rows, n, sizeof(*rows), roster_order);
-        qualify_roster(page, limit, rows, n);
-        break;
+        Datum games = slot_getattr(slot, ag, &missing);
+        if (missing) ereport(ERROR, (errmsg("null games in source roster")));
+        row.games = DatumGetInt64(games);
+        Datum lineage = slot_getattr(slot, al, &missing);
+        row.has_lineage = !missing;
+        if (!missing) row.lineage = *(const lp_id *)DatumGetPointer(lineage);
+        lp_push(&rows, row);
+        ExecClearTuple(slot);
     }
+    index_endscan(scan);
+    index_close(idx, NoLock);
     ExecDropSingleTupleTableSlot(slot);
-    pfree(rows);
+    if (rows.n > 1) lp_sort(rows.v, rows.n, sizeof(*rows.v), roster_order);
+    qualify_roster(page, limit, rows.v, rows.n);
+    lp_vec_free(&rows);
 }
 
 static void registered_source(const lp_id *id, const lp_id *lineage, double trust, void *ctx)
@@ -116,11 +108,11 @@ static void roster_page(const lp_id *source, size_t limit, RosterPage *page)
     bool registered = false;
     lp_pg_lookup_witnesses(source, 1, false, registered_source, &registered);
     if (registered) {
-        const Oid *parts, *pks;
-        int count = lp_pg_canonical_partitions("attestation", &parts, &pks, NULL, NULL);
+        const Oid *parts;
+        int count = lp_pg_canonical_partitions("attestation", &parts, NULL, NULL, NULL);
         for (int i = 0; i < count && page->n < limit; i++) {
             Relation tab = table_open(parts[i], AccessShareLock);
-            roster_partition(tab, pks[i], source, page, limit);
+            roster_partition(tab, source, page, limit);
             table_close(tab, NoLock);
         }
         return;

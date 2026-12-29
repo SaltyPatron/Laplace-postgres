@@ -7,22 +7,22 @@
 #include "frontier_gin_internal.h"
 #include "utils/fmgroids.h"
 #include "access/visibilitymap.h"
+#include "storage/predicate.h"
 
 typedef struct {
     lp_idmap *nodes, *claims, *by_witness;
     const lp_tier0_record *atoms;
     size_t remaining, pages;
     bool abandon;
-    bool testimony_only, index_only;
+    bool index_only;
+    int64 *total;
     lp_pg_testimony_batch visit;
 } ScopeProbe;
 
-/* Accept a full leading witness index or the canonical games > 0
- * partial index. attestation_row_shape requires positive games on every
- * non-registration. A different predicate cannot certify coverage. */
+/* Every visible entry is testimony, including separate lineage rows. */
 static bool covers_testimony(Relation idx,AttrNumber games){
     List *pred=RelationGetIndexPredicate(idx);
-    if (!pred) return true;
+    if (!pred) return false;
     if (list_length(pred)!=1 || !IsA(linitial(pred),OpExpr)) return false;
     OpExpr *op=linitial_node(OpExpr,pred);
     if (list_length(op->args)!=2 || !IsA(linitial(op->args),Var) || !IsA(lsecond(op->args),Const)) return false;
@@ -35,6 +35,7 @@ static bool covers_testimony(Relation idx,AttrNumber games){
 }
 
 Relation lp_pg_testimony_index(Relation tab,AttrNumber witness,AttrNumber games){
+    AttrNumber claim=get_attnum(RelationGetRelid(tab),"claim");
     List *list=RelationGetIndexList(tab);
     ListCell *cell;
     Relation found=NULL;
@@ -42,7 +43,9 @@ Relation lp_pg_testimony_index(Relation tab,AttrNumber witness,AttrNumber games)
         Relation idx=index_open(lfirst_oid(cell),AccessShareLock);
         Form_pg_index i=idx->rd_index;
         if (idx->rd_rel->relam==BTREE_AM_OID && i->indisvalid && i->indisready &&
-            i->indislive && i->indnkeyatts && i->indkey.values[0]==witness &&
+            i->indislive && i->indnkeyatts==2 && i->indkey.values[0]==witness &&
+            i->indkey.values[1]==claim && !idx->rd_indoption[1] &&
+            index_can_return(idx,1) && index_can_return(idx,2) &&
             covers_testimony(idx,games)){
             found=idx;
             break;
@@ -64,15 +67,18 @@ static void remember(ScopeProbe *p,lp_idmap *out,const lp_id *id){
 static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
     const Oid *parts=NULL;
     int nparts=lp_pg_canonical_partitions("attestation",&parts,NULL,NULL,NULL);
-    if (!nparts || n<=0 || (size_t)n>MaxAllocSize/sizeof(Datum)) return false;
+    if (!nparts || n<0 || (!n && !p->total) || (size_t)n>MaxAllocSize/sizeof(Datum)) return false;
     Oid target=lp_pg_relation("attestation");
     const char *cols[]={"claim","witness","games"},*key;
     Relation parent=lp_pg_read_parent(target,&key,cols,lengthof(cols));
     Oid type=get_atttype(target,get_attnum(target,"witness"));
-    Datum *values=palloc(sizeof(Datum)*(size_t)n);
-    for (int i=0;i<n;i++) values[i]=PointerGetDatum(scope+i);
-    ArrayType *wanted=construct_array(values,n,type,sizeof(lp_id),false,TYPALIGN_CHAR);
-    pfree(values);
+    ArrayType *wanted=NULL;
+    if (n) {
+        Datum *values=palloc_array(Datum,n);
+        for (int i=0;i<n;i++) values[i]=PointerGetDatum(scope+i);
+        wanted=construct_array(values,n,type,sizeof(lp_id),false,TYPALIGN_CHAR);
+        pfree(values);
+    }
     for (int i=0;i<nparts && !p->abandon;i++){
         Oid part=parts[i];
         Relation tab=table_open(part,AccessShareLock);
@@ -84,16 +90,16 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
             p->abandon=true;
             break;
         }
-        Oid eq=get_opfamily_member(idx->rd_opfamily[0],type,type,BTEqualStrategyNumber);
         ScanKeyData sk;
-        ScanKeyEntryInitialize(&sk,SK_SEARCHARRAY,1,BTEqualStrategyNumber,type,
-                               idx->rd_indcollation[0],get_opcode(eq),PointerGetDatum(wanted));
-        IndexScanDesc scan=index_beginscan(tab,idx,GetActiveSnapshot(),NULL,1,0);
-        bool filter_registration=p->testimony_only && RelationGetIndexPredicate(idx)==NIL;
-        bool count_from_index=p->by_witness && !filter_registration && index_can_return(idx,1);
-        /* nbtree allocates its index tuple buffers on the first rescan. */
-        scan->xs_want_itup=count_from_index;
-        index_rescan(scan,&sk,1,NULL,0);
+        if (wanted) {
+            Oid eq=get_opfamily_member(idx->rd_opfamily[0],type,type,BTEqualStrategyNumber);
+            ScanKeyEntryInitialize(&sk,SK_SEARCHARRAY,1,BTEqualStrategyNumber,type,
+                                   idx->rd_indcollation[0],get_opcode(eq),PointerGetDatum(wanted));
+        }
+        IndexScanDesc scan=index_beginscan(tab,idx,GetActiveSnapshot(),NULL,wanted ? 1 : 0,0);
+        /* A mutating visitor requires the visible HOT tuple's actual TID. */
+        scan->xs_want_itup=!p->index_only && !p->visit;
+        index_rescan(scan,wanted ? &sk : NULL,wanted ? 1 : 0,NULL,0);
         if (p->index_only) {
             /* Index entries include dead versions. Count only for planning,
              * never as evidence. Do not touch heap pages for the estimate. */
@@ -119,57 +125,51 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
             continue;
         }
         TupleTableSlot *slot=table_slot_create(tab,NULL);
-        /* The registered set is already distinct. A single array scan per
-         * partition measures every matching row, including separate lineages.
-         * Use a visibility map hit only for a predicate known to imply games>0. */
-        if (count_from_index) {
+        lp_vec(ItemPointerData) tids={0};
+        if (!p->visit) {
             Buffer vm=InvalidBuffer;
             ItemPointer tid;
-            while ((tid=index_getnext_tid(scan,ForwardScanDirection))!=NULL) {
+            lp_id previous={0};
+            bool have_previous=false;
+            while (!p->abandon && (tid=index_getnext_tid(scan,ForwardScanDirection))!=NULL) {
                 CHECK_FOR_INTERRUPTS();
-                if (!VM_ALL_VISIBLE(tab,ItemPointerGetBlockNumber(tid),&vm)) {
+                BlockNumber block=ItemPointerGetBlockNumber(tid);
+                if (!VM_ALL_VISIBLE(tab,block,&vm)) {
                     if (!index_fetch_heap(scan,slot)) continue;
                     ExecClearTuple(slot);
+                } else {
+                    PredicateLockPage(tab,block,scan->xs_snapshot);
                 }
-                bool missing;
                 if (!scan->xs_itup || !scan->xs_itupdesc || scan->xs_recheck)
-                    elog(ERROR,"testimony scan requires exact witness index tuples");
-                Datum value=index_getattr(scan->xs_itup,1,scan->xs_itupdesc,&missing);
-                int64 *count=missing ? NULL : lp_idmap_lookup(p->by_witness,(const lp_id *)DatumGetPointer(value));
-                if (!count) elog(ERROR,"invalid witness in testimony index");
-                (*count)++;
-            }
-            if (BufferIsValid(vm)) ReleaseBuffer(vm);
-            ExecDropSingleTupleTableSlot(slot);
-            index_endscan(scan);
-            index_close(idx,NoLock);
-            table_close(tab,NoLock);
-            continue;
-        }
-        lp_vec(ItemPointerData) tids={0};
-        while (!p->abandon && index_getnext_slot(scan,ForwardScanDirection,slot)){
-            CHECK_FOR_INTERRUPTS();
-            bool missing;
-            if (filter_registration) {
-                Datum games=slot_getattr(slot,ag,&missing);
-                if (missing) ereport(ERROR,(errmsg("null games in witness index")));
-                if (!DatumGetInt64(games)) {
-                    ExecClearTuple(slot);
+                    elog(ERROR,"testimony scan requires exact index tuples");
+                if (p->total && !n) {
+                    (*p->total)++;
                     continue;
                 }
+                bool missing;
+                Datum value=index_getattr(scan->xs_itup,p->by_witness ? 1 : 2,scan->xs_itupdesc,&missing);
+                if (missing) elog(ERROR,"null key in testimony index");
+                const lp_id *id=(const lp_id *)DatumGetPointer(value);
+                if (p->by_witness) {
+                    int64 *count=lp_idmap_lookup(p->by_witness,id);
+                    if (!count) elog(ERROR,"invalid witness in testimony index");
+                    (*count)++;
+                } else if (p->total) {
+                    /* One witness, sorted by claim. Equal claims cannot
+                     * straddle range partitions. Count lineages only once. */
+                    if (!have_previous || !lp_id_eq(id,&previous)) (*p->total)++;
+                    previous=*id;
+                    have_previous=true;
+                } else remember(p,p->claims,id);
             }
-            if (p->by_witness) {
-                Datum value=slot_getattr(slot,aw,&missing);
-                int64 *count=missing ? NULL : lp_idmap_lookup(p->by_witness,(const lp_id *)DatumGetPointer(value));
-                if (!count) elog(ERROR,"invalid witness in testimony heap");
-                (*count)++;
-                ExecClearTuple(slot);
-                continue;
-            }
+            if (BufferIsValid(vm)) ReleaseBuffer(vm);
+        } else while (!p->abandon && index_getnext_slot(scan,ForwardScanDirection,slot)) {
+            CHECK_FOR_INTERRUPTS();
+            bool missing;
             Datum id=slot_getattr(slot,ac,&missing);
             if (missing) ereport(ERROR,(errmsg("null claim in witness index")));
             remember(p,p->claims,(const lp_id *)DatumGetPointer(id));
-            if (p->visit) lp_push(&tids,slot->tts_tid);
+            lp_push(&tids,slot->tts_tid);
             ExecClearTuple(slot);
         }
         ExecDropSingleTupleTableSlot(slot);
@@ -181,15 +181,23 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
         if (p->visit && tids.n) p->visit(part,tids.v,tids.n);
         lp_vec_free(&tids);
     }
-    pfree(wanted);
+    if (wanted) pfree(wanted);
     table_close(parent,NoLock);
     return !p->abandon;
+}
+
+int64 lp_pg_testimony_total(const lp_id *witness){
+    int64 count=0;
+    ScopeProbe p={.total=&count};
+    if (!direct_claims(&p,witness,witness ? 1 : 0))
+        ereport(ERROR,(errmsg("testimony count requires the (witness, claim) index on every partition")));
+    return count;
 }
 
 void lp_pg_count_testimony(lp_idmap *by_witness){
     size_t count=lp_idmap_count(by_witness);
     if (!count) return;
-    ScopeProbe probe={.by_witness=by_witness,.testimony_only=true};
+    ScopeProbe probe={.by_witness=by_witness};
     if (count>(MaxAllocSize-ARR_OVERHEAD_NONULLS(1))/sizeof(lp_id) ||
         !direct_claims(&probe,lp_idmap_keys(by_witness),(int)count))
         ereport(ERROR,(errmsg("witness measurement requires a complete indexed testimony scan")));
@@ -209,7 +217,7 @@ size_t lp_pg_testimony_bound(const lp_id *scope,size_t count,size_t budget,size_
  * claims whose content is shared with the surviving source. */
 void lp_pg_testimony_claims(const lp_id *witnesses,size_t count,lp_idmap *claims,
                             lp_pg_testimony_batch visit){
-    ScopeProbe p={.claims=claims,.remaining=SIZE_MAX,.testimony_only=true,.visit=visit};
+    ScopeProbe p={.claims=claims,.remaining=SIZE_MAX,.visit=visit};
     if (!count) return;
     if (count>(MaxAllocSize-ARR_OVERHEAD_NONULLS(1))/sizeof(lp_id) ||
         !direct_claims(&p,witnesses,(int)count))
@@ -302,7 +310,7 @@ static void scope_filter_path(const lp_id *parent,Datum path,Datum mask,void *co
  * authorize or reject a holder, even when dead index entries remain. */
 static bool scope_closure(const lp_id *scope,int nscope,size_t budget,lp_idmap *members){
     if (lp_pg_testimony_bound(scope,(size_t)nscope,budget,budget)==SIZE_MAX) return false;
-    ScopeProbe p={.remaining=budget,.atoms=lp_pg_tier0(),.claims=members,.testimony_only=true};
+    ScopeProbe p={.remaining=budget,.atoms=lp_pg_tier0(),.claims=members};
     for (int i=0;i<nscope && !p.abandon;i++) remember(&p,members,scope+i);
     size_t roots=lp_idmap_count(members);
     if (p.abandon || !direct_claims(&p,scope,nscope)) return false;

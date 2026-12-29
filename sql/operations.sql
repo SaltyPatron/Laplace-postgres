@@ -383,15 +383,33 @@ BEGIN
       ON @extschema@.attestation (claim) INCLUDE (lineage, trust)
       WHERE claim OPERATOR(@extschema@.=) witness;
   END IF;
-  -- Registration is one zero-game self row. This complementary projection
-  -- allows witness totals and filtered inventories to use index-only scans.
+  -- Build the replacement before retiring the old projection. A failed
+  -- build or later migration error leaves the original tree intact.
+  IF EXISTS (
+    SELECT 1 FROM pg_catalog.pg_index
+    WHERE indexrelid = pg_catalog.to_regclass('@extschema@.attestation_testimony_by_witness')
+      AND indrelid = '@extschema@.attestation'::regclass AND indnkeyatts = 1
+      AND indkey[0] = (SELECT attnum FROM pg_catalog.pg_attribute
+                      WHERE attrelid = '@extschema@.attestation'::regclass AND attname = 'witness')
+      AND pg_catalog.pg_get_expr(indpred, indrelid) = '(games > 0)'
+  ) THEN
+    CREATE INDEX attestation_testimony_cover
+      ON @extschema@.attestation (witness, claim) WHERE games > 0;
+    DROP INDEX @extschema@.attestation_testimony_by_witness;
+    ALTER INDEX @extschema@.attestation_testimony_cover RENAME TO attestation_testimony_by_witness;
+  END IF;
   IF NOT EXISTS (
     SELECT 1 FROM pg_catalog.pg_index
     WHERE indexrelid = pg_catalog.to_regclass('@extschema@.attestation_testimony_by_witness')
       AND indrelid = '@extschema@.attestation'::regclass AND indisvalid AND indisready AND indislive
+      AND indnkeyatts = 2 AND pg_catalog.pg_get_expr(indpred, indrelid) = '(games > 0)'
+      AND indkey[0] = (SELECT attnum FROM pg_catalog.pg_attribute
+                      WHERE attrelid = '@extschema@.attestation'::regclass AND attname = 'witness')
+      AND indkey[1] = (SELECT attnum FROM pg_catalog.pg_attribute
+                      WHERE attrelid = '@extschema@.attestation'::regclass AND attname = 'claim')
   ) THEN
     CREATE INDEX attestation_testimony_by_witness
-      ON @extschema@.attestation (witness) WHERE games > 0;
+      ON @extschema@.attestation (witness, claim) WHERE games > 0;
   END IF;
   -- Cover all five fixed-width consensus columns on the primary key so
   -- standing lookups stream index-only in ascending claim order on all-visible
