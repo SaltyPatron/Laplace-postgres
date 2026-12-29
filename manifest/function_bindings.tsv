@@ -231,6 +231,7 @@ laplace_text	false
 laplace_text_batch	false
 laplace_text_coord_ewkb	false
 laplace_text_hilbert	false
+laplace_testified_entities	false
 laplace_text_id	false
 laplace_text_is	false
 laplace_tier	false

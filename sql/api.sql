@@ -426,6 +426,14 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_constellation_sample(buckets inte
     AS 'MODULE_PATHNAME', 'laplace_constellation_sample';
 
 -- Witness-allowlist scoped standings and observation/claim read overloads (zero SPI, preserve storage DDL).
+-- Resolve exact trajectory membership before counting observations as
+-- corroboration. Only an explicit witness set can provide this proof.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_testified_entities(ids @extschema@.blake3[],
+    witnesses @extschema@.blake3[], OUT ordinal bigint, OUT entity @extschema@.blake3)
+    RETURNS SETOF record LANGUAGE c STABLE STRICT ROWS 64
+    SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_testified_entities';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_standings_scoped(ids @extschema@.blake3[],
     witnesses @extschema@.blake3[] DEFAULT NULL,
     OUT ordinal bigint, OUT claim @extschema@.blake3,

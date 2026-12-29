@@ -386,6 +386,32 @@ void lp_pg_filter_witness_entities(const lp_id *entities, size_t count,
     prove_witness_scope(entities, count, witnesses, nwitnesses, false, allowed,NULL);
 }
 
+PG_FUNCTION_INFO_V1(laplace_testified_entities);
+Datum laplace_testified_entities(PG_FUNCTION_ARGS)
+{
+    TupleDesc td;
+    Tuplestorestate *result=set_begin(fcinfo,"laplace_testified_entities",&td);
+    int n=0, ns=0;
+    lp_id *ids=ids_of(PG_GETARG_ARRAYTYPE_P(0),&n);
+    lp_id *scope=ids_of(PG_GETARG_ARRAYTYPE_P(1),&ns);
+    if (n && ns) {
+        bool *allowed=palloc0_array(bool,n);
+        lp_pg_filter_witness_entities(ids,n,scope,ns,allowed);
+        for (int i=0;i<n;i++) {
+            CHECK_FOR_INTERRUPTS();
+            if (!allowed[i]) continue;
+            Datum row[]={Int64GetDatum((int64)i+1),id_datum(ids+i)};
+            bool missing[2]={false};
+            set_put(fcinfo,result,td,row,missing);
+            pfree(DatumGetPointer(row[1]));
+        }
+        pfree(allowed);
+    }
+    pfree(ids);
+    pfree(scope);
+    return (Datum)0;
+}
+
 /* Caller already read the complete scoped claim set for the seed IDs. */
 void lp_pg_filter_witness_ancestors(const lp_id *entities, size_t count,
                                     const lp_id *witnesses, int nwitnesses, bool *allowed)

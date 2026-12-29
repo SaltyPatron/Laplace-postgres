@@ -1,13 +1,14 @@
--- Run with psql -X -v probe=readiness|salience|df|peers|timeout|standings|walk.
+-- Run with psql -X -v probe=readiness|salience|windows|df|peers|timeout|standings|walk.
 -- Separate transactions let a timed-out baseline leave the next probe usable.
 \set ON_ERROR_STOP on
 \timing on
-BEGIN READ ONLY;
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SET LOCAL statement_timeout = '8s';
-SELECT current_database(), current_setting('server_version'), extversion, pg_backend_pid()
-FROM pg_extension WHERE extname = 'laplace';
+SELECT current_database(), current_setting('server_version'), extversion, pg_backend_pid(),
+       p.probin FROM pg_extension e JOIN pg_proc p ON p.pronamespace=e.extnamespace
+WHERE e.extname='laplace' AND p.proname='laplace_highway_ready';
 SELECT :'probe' = 'readiness' ready, :'probe' = 'salience' sal,
-       :'probe' = 'df' df, :'probe' IN ('peers','timeout') peers,
+       :'probe' = 'windows' windows, :'probe' = 'df' df, :'probe' IN ('peers','timeout') peers,
        :'probe' = 'timeout' cancel, :'probe' = 'standings' standings,
        :'probe' = 'walk' walk \gset
 SELECT laplace_text_id('dog') dog, laplace_text_id('animal') animal,
@@ -26,11 +27,26 @@ EXPLAIN (ANALYZE,BUFFERS) SELECT * FROM laplace_salience_df(:'occ'::blake3[]);
 SELECT * FROM laplace_salience_df(:'occ'::blake3[]);
 \elif :sal
 EXPLAIN (ANALYZE,BUFFERS) SELECT * FROM laplace_prompt_salience(:'occ'::blake3[],NULL,'{}'::blake3[],true);
+SELECT * FROM laplace_scan_counters(true);
+EXPLAIN (ANALYZE,BUFFERS) SELECT * FROM laplace_prompt_salience(:'occ'::blake3[],NULL,'{}'::blake3[],true);
 SELECT * FROM laplace_prompt_salience(:'occ'::blake3[],NULL,'{}'::blake3[],true);
+\elif :windows
+SELECT array_fill(0,ARRAY[cardinality(:'occ'::blake3[])]) sentences \gset
+EXPLAIN (ANALYZE,BUFFERS,TIMING OFF) SELECT *
+FROM laplace_prompt_salience(:'occ'::blake3[],NULL,'{}'::blake3[],true,:'sentences'::int[]);
+SELECT * FROM laplace_scan_counters(true);
+EXPLAIN (ANALYZE,BUFFERS,TIMING OFF) SELECT *
+FROM laplace_prompt_salience(:'occ'::blake3[],NULL,'{}'::blake3[],true,:'sentences'::int[]);
+SELECT * FROM laplace_prompt_salience(:'occ'::blake3[],NULL,'{}'::blake3[],true,:'sentences'::int[]);
 \elif :peers
 \if :cancel
 SET LOCAL statement_timeout = '50ms';
+\elif :{?diagnostic_timeout}
+-- Separate diagnostic runs can measure the second scan after a cold timeout.
+SET LOCAL statement_timeout = :'diagnostic_timeout';
 \endif
+EXPLAIN (ANALYZE,BUFFERS) SELECT * FROM laplace_entity_cooccurrence(decode(:'dog','hex'),24,160);
+SELECT * FROM laplace_scan_counters(true);
 EXPLAIN (ANALYZE,BUFFERS) SELECT * FROM laplace_entity_cooccurrence(decode(:'dog','hex'),24,160);
 SELECT * FROM laplace_entity_cooccurrence(decode(:'dog','hex'),24,160);
 \elif :standings

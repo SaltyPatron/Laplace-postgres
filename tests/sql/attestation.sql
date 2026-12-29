@@ -1366,6 +1366,14 @@ BEGIN
     VALUES(da,3,laplace_path(va),0::bigint),(db,3,metadata,0::bigint);
     INSERT INTO attestation(claim,witness,lineage,games,tokens,score,"position",trust)
     VALUES(da,wa,NULL,1,1,1,NULL,0.9),(db,wb,NULL,1,1,1,NULL,0.9);
+    IF (SELECT array_agg(ordinal ORDER BY ordinal)
+          FROM laplace_testified_entities(ARRAY[obs_w2,obs_w1,obs_w1,db],ARRAY[wb,wb]))
+          IS DISTINCT FROM ARRAY[2,3,4]::bigint[]
+       OR (SELECT count(*) FROM laplace_testified_entities(ARRAY[obs_w2,obs_w1],ARRAY[wa]))<>2
+       OR EXISTS (SELECT FROM laplace_testified_entities(ARRAY[obs_w1],NULL))
+       OR EXISTS (SELECT FROM laplace_testified_entities(ARRAY[obs_w1],'{}')) THEN
+      RAISE EXCEPTION 'trajectory admission lost positions or mixed content, metadata and sources';
+    END IF;
     IF (SELECT count(*) FROM laplace_forward_suffix_sources(ARRAY[w_prefix,w_shared],1,ARRAY[wa])
         WHERE paths=2 AND runs=2 AND times=1 AND trajectory IN (obs_w1,obs_w2))<>4
        OR (SELECT count(*) FROM laplace_forward_suffix_sources(ARRAY[w_prefix,w_shared],1,ARRAY[wb])
