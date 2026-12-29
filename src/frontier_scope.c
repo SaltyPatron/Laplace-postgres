@@ -246,7 +246,8 @@ bool lp_pg_scope_candidates(Relation paths,const lp_id *operands,int count,
     for (int i=0;i<count && postings<capacity;i++)
         if (df[i]>0) postings+=Min(capacity-postings,(size_t)df[i]);
     pfree(df);
-    if (postings<=(size_t)nscope) return false;
+    if (postings<=(size_t)nscope ||
+        lp_pg_testimony_bound(scope,(size_t)nscope,postings,postings)==SIZE_MAX) return false;
     ScopeProbe p={.remaining=postings,.atoms=lp_pg_tier0(),
                   .nodes=lp_idmap_new(),.claims=lp_idmap_new()};
     bool ready=false;
@@ -289,95 +290,72 @@ static void scope_filter_path(const lp_id *parent,Datum path,Datum mask,void *co
         if (role==LP_SAID_METADATA || role==LP_SAID_DEPENDENCE) continue;
         lp_id id=lp_path_id(g.p,i);
         remember(p,p->claims,&id);
-        if (!lp_tier0_contains(p->atoms,&id)) remember(p,p->nodes,&id);
     }
     geo_free(&g);
 }
 
-/* Collect the exact downward witness subgraph (witnesses UNION direct_claims
- * UNION non-METADATA/non-DEPENDENCE descendants) as PresenceKeys when the
- * closure fits within budget. Returns false cleanly without partial results
- * if the subgraph exceeds budget so the caller falls back to GIN. */
+/* Both downward consumers require the same exact set: the requested
+ * witnesses, their visible direct testimony and all descendants other
+ * than metadata and dependence links. Keep one map in discovery order.
+ * A key that appears in both lists counts once, even across path levels.
+ * An index-only overestimate may choose an upward proof. It can never
+ * authorize or reject a holder, even when dead index entries remain. */
+static bool scope_closure(const lp_id *scope,int nscope,size_t budget,lp_idmap *members){
+    if (lp_pg_testimony_bound(scope,(size_t)nscope,budget,budget)==SIZE_MAX) return false;
+    ScopeProbe p={.remaining=budget,.atoms=lp_pg_tier0(),.claims=members,.testimony_only=true};
+    for (int i=0;i<nscope && !p.abandon;i++) remember(&p,members,scope+i);
+    size_t roots=lp_idmap_count(members);
+    if (p.abandon || !direct_claims(&p,scope,nscope)) return false;
+    for (size_t first=0;!p.abandon && first<lp_idmap_count(members);){
+        size_t end=lp_idmap_count(members),n=0;
+        lp_id *ids=palloc_array(lp_id,end-first);
+        for (size_t i=first;i<end;i++){
+            CHECK_FOR_INTERRUPTS();
+            const lp_id *id=lp_idmap_key(members,i);
+            if (i<roots || !lp_tier0_contains(p.atoms,id)) ids[n++]=*id;
+        }
+        lp_pg_lookup_paths_until(ids,n,false,scope_filter_path,&p,&p.abandon,NULL);
+        pfree(ids);
+        first=end;
+    }
+    return !p.abandon;
+}
+
 bool lp_pg_scope_subgraph(const lp_id *scope,int nscope,size_t budget,
                           PresenceKey **result,size_t *size){
     if (!scope || nscope<=0 || !result || !size || !budget) return false;
     size_t cap=Min((size_t)work_mem*1024/(sizeof(PresenceKey)+sizeof(lp_id)),
                    MaxAllocSize/sizeof(PresenceKey));
-    if (budget>cap) budget=cap;
-    ScopeProbe p={.remaining=budget,.atoms=lp_pg_tier0(),
-                  .nodes=lp_idmap_new(),.claims=lp_idmap_new(),.testimony_only=true};
+    lp_idmap *members=lp_idmap_new();
     bool ready=false;
     PG_TRY(); {
-        for (int i=0;i<nscope && !p.abandon;i++){
-            remember(&p,p.claims,scope+i);
-            remember(&p,p.nodes,scope+i);
-        }
-        if (!p.abandon && direct_claims(&p,scope,nscope)){
-            for (size_t i=0;i<lp_idmap_count(p.claims) && !p.abandon;i++){
-                const lp_id *cid=lp_idmap_key(p.claims,i);
-                if (!lp_tier0_contains(p.atoms,cid)) remember(&p,p.nodes,cid);
-            }
-            for (size_t first=0;!p.abandon && first<lp_idmap_count(p.nodes);){
-                size_t end=lp_idmap_count(p.nodes);
-                lp_id *ids=palloc((end-first)*sizeof(lp_id));
-                memcpy(ids,lp_idmap_keys(p.nodes)+first,(end-first)*sizeof(lp_id));
-                lp_pg_lookup_paths(ids,end-first,false,scope_filter_path,&p);
-                pfree(ids);
-                first=end;
-            }
-            if (!p.abandon){
-                *size=lp_idmap_count(p.claims);
-                *result=palloc(Max(*size,(size_t)1)*sizeof(PresenceKey));
-                for (size_t i=0;i<*size;i++)
-                    (*result)[i]=(PresenceKey){.id=*lp_idmap_key(p.claims,i),.ordinal=(int64)i+1};
-                ready=true;
-            }
+        if (scope_closure(scope,nscope,Min(cap,budget),members)){
+            *size=lp_idmap_count(members);
+            *result=palloc_array(PresenceKey,Max(*size,(size_t)1));
+            for (size_t i=0;i<*size;i++)
+                (*result)[i]=(PresenceKey){.id=*lp_idmap_key(members,i),.ordinal=(int64)i+1};
+            ready=true;
         }
     } PG_FINALLY(); {
-        lp_idmap_free(p.nodes);lp_idmap_free(p.claims);
+        lp_idmap_free(members);
     } PG_END_TRY();
     return ready;
 }
 
-/* Exact dual of upward witness reachability: start from witnesses UNION
- * direct_claims(witnesses) and expand downward over non-METADATA/non-DEPENDENCE
- * child edges while the closure stays within count. If the witness subgraph
- * exceeds count, abandon cleanly and let the caller run the upward walk. */
 bool lp_pg_scope_filter_downward(const lp_id *entities,size_t count,
                                  const lp_id *scope,int nscope,bool *allowed){
     if (!entities || !allowed || !count || !scope || nscope<=0) return false;
     size_t budget=Max(count,(size_t)64);
     size_t cap=Min((size_t)work_mem*1024/(2*sizeof(lp_id)),MaxAllocSize/sizeof(lp_id));
-    if (budget>cap) budget=cap;
-    ScopeProbe p={.remaining=budget,.atoms=lp_pg_tier0(),
-                  .nodes=lp_idmap_new(),.claims=lp_idmap_new(),.testimony_only=true};
+    lp_idmap *members=lp_idmap_new();
     bool ready=false;
     PG_TRY(); {
-        for (int i=0;i<nscope && !p.abandon;i++){
-            remember(&p,p.claims,scope+i);
-            remember(&p,p.nodes,scope+i);
-        }
-        if (!p.abandon && direct_claims(&p,scope,nscope)){
-            for (size_t i=0;i<lp_idmap_count(p.claims) && !p.abandon;i++){
-                const lp_id *cid=lp_idmap_key(p.claims,i);
-                if (!lp_tier0_contains(p.atoms,cid)) remember(&p,p.nodes,cid);
-            }
-            for (size_t first=0;!p.abandon && first<lp_idmap_count(p.nodes);){
-                size_t end=lp_idmap_count(p.nodes);
-                lp_id *ids=palloc((end-first)*sizeof(lp_id));
-                memcpy(ids,lp_idmap_keys(p.nodes)+first,(end-first)*sizeof(lp_id));
-                lp_pg_lookup_paths(ids,end-first,false,scope_filter_path,&p);
-                pfree(ids);
-                first=end;
-            }
-            if (!p.abandon){
-                for (size_t i=0;i<count;i++)
-                    allowed[i]=lp_idmap_find(p.claims,entities+i)>=0;
-                ready=true;
-            }
+        if (scope_closure(scope,nscope,Min(cap,budget),members)){
+            for (size_t i=0;i<count;i++) allowed[i]=lp_idmap_find(members,entities+i)>=0;
+            ready=true;
         }
     } PG_FINALLY(); {
-        lp_idmap_free(p.nodes);lp_idmap_free(p.claims);
+        lp_idmap_free(members);
     } PG_END_TRY();
     return ready;
 }
