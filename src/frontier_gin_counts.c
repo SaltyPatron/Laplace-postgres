@@ -7,6 +7,7 @@
 #include "port/pg_bitutils.h"
 #include "frontier_visibility.h"
 #include "access/xact.h"
+#include "portability/instr_time.h"
 
 /* A single posting list is already ordered by heap TID. Avoid building a
  * large bitmap just to count it. Collect pending TIDs first, then merge
@@ -422,7 +423,8 @@ static int64 count_postings(GinState *gin, int col, PostingVis *vis,
  * cleanup can move entries to the tree during the read. Choose the window
  * from the worst case of one uncompressed TID per encoded delta byte. */
 static void count_member_set(GinState *gin,int col,PostingVis *vis,lp_idmap *wanted,
-                             const lp_id *sorted,Pending *pending,int64 *counts,PgPairSeries *series)
+                             const lp_id *sorted,Pending *pending,int64 *counts,PgPairSeries *series,
+                             const lp_id *ids,const SalPair *pairs,int npairs)
 {
     size_t n=lp_idmap_count(wanted);
     size_t per=sizeof(PgGinPosting)+(BLCKSZ+1)*sizeof(ItemPointerData);
@@ -441,14 +443,31 @@ static void count_member_set(GinState *gin,int col,PostingVis *vis,lp_idmap *wan
                 for (size_t j=0;j<len;j++) if (entries[j].items) pfree(entries[j].items);
                 replayed+=len;
             } else {
+                /* When every key is routed in this pass, a partition with
+                 * just one side of a pair needs only the count. Never save
+                 * its leaves for a partner that cannot consume them. */
+                PgGinPosting **ordinals=series && len==n ? palloc0_array(PgGinPosting *,n) : NULL;
                 /* Pending cleanup can duplicate tree TIDs. Keep those
                  * keys on the sorted merge with their pending list. */
                 for (size_t j=0;j<len;j++) if (BlockNumberIsValid(entries[j].root)) {
                     int64 pos=lp_idmap_find(wanted,sorted+start+j);
                     if (pos<0) elog(ERROR,"GIN tree lost member ordinal");
                     entries[j].streamed=!pending[pos].n;
-                    if (series && entries[j].streamed && series[pos].memory)
-                        entries[j].series=series+pos;
+                    if (series && entries[j].streamed && series[pos].memory) {
+                        if (ordinals) ordinals[pos]=entries+j;
+                        else entries[j].series=series+pos;
+                    }
+                }
+                if (ordinals) {
+                    for (int i=0;i<npairs;i++) {
+                        CHECK_FOR_INTERRUPTS();
+                        size_t a=lp_idmap_find(wanted,ids+pairs[i].ua);
+                        size_t b=lp_idmap_find(wanted,ids+pairs[i].ub);
+                        if (!ordinals[a] || !ordinals[b]) continue;
+                        ordinals[a]->series=series+a;
+                        ordinals[b]->series=series+b;
+                    }
+                    pfree(ordinals);
                 }
                 lp_pg_gin_measure_trees(gin->index,entries,len,measure_posting_leaf,vis);
             }
@@ -1257,7 +1276,10 @@ int64 lp_pg_count_members_uncached(Oid phys_oid, const lp_id *ids,
                     series[lp_idmap_find(wanted,ids+pairs[i].ub)].memory=reuse;
                 }
             }
-            if (direct) count_member_set(&gin,col,&vis,wanted,sorted,entries,partition,series);
+            instr_time start,measured,done;
+            bool profile=npairs && message_level_is_interesting(DEBUG1);
+            if (profile) INSTR_TIME_SET_CURRENT(start);
+            if (direct) count_member_set(&gin,col,&vis,wanted,sorted,entries,partition,series,ids,pairs,npairs);
             for (int i=0;i<nu;i++) {
                 CHECK_FOR_INTERRUPTS();
                 /* Tier belongs to a physicality path. A single observed tier
@@ -1271,6 +1293,7 @@ int64 lp_pg_count_members_uncached(Oid phys_oid, const lp_id *ids,
                 variant_df[i]+=direct ? partition[lp_idmap_find(wanted,variants+i)]
                                       : count_members(table,path,scan,&key,element,variants+i,1);
             }
+            if (profile) INSTR_TIME_SET_CURRENT(measured);
             int intersected=0,cursors=0;
             for (int i=0;i<npairs;i++) {
                 CHECK_FOR_INTERRUPTS();
@@ -1296,8 +1319,14 @@ int64 lp_pg_count_members_uncached(Oid phys_oid, const lp_id *ids,
                     pairs[i].co+=count_members(table,path,scan,&key,element,both,2);
                 }
             }
-            if (npairs) elog(DEBUG1,"Laplace posting pairs %s compressed=%d cursors=%d bytes=%zu",
-                RelationGetRelationName(index),intersected,cursors,reuse ? MemoryContextMemAllocated(reuse,true) : (Size)0);
+            if (profile) {
+                INSTR_TIME_SET_CURRENT(done);
+                INSTR_TIME_SUBTRACT(done,measured);
+                INSTR_TIME_SUBTRACT(measured,start);
+                elog(DEBUG1,"Laplace posting pairs %s compressed=%d cursors=%d bytes=%zu counts_ms=%.3f pairs_ms=%.3f",
+                    RelationGetRelationName(index),intersected,cursors,reuse ? MemoryContextMemAllocated(reuse,true) : (Size)0,
+                    INSTR_TIME_GET_MILLISEC(measured),INSTR_TIME_GET_MILLISEC(done));
+            }
             if (reuse) MemoryContextDelete(reuse);
             posting_vis_end(&vis);
             for (size_t i=0;i<nkeys;i++) lp_vec_free(entries+i);
