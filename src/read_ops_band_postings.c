@@ -1,12 +1,13 @@
 /* The predicate index yields ordered claim runs per partition and predicate.
  * Keep that order. The negative filter can only skip impossible bands; full
- * identities from the visible scan decide every positive, including spills. */
+ * identities from the visible scan or the same index decide every positive. */
 #include "read_ops_internal.h"
 #include "storage/buffile.h"
 
 typedef struct {
     lp_id last;
     lp_id *ids;
+    uint32 *tags;
     int64 disk;
     size_t count;
 } BandPage;
@@ -14,6 +15,7 @@ typedef struct {
 typedef struct {
     size_t start, end;
     uint32 mask;
+    PgPredicateRun route;
 } BandRun;
 
 /* Test one cache line per requested band before touching any run directory.
@@ -28,6 +30,7 @@ struct PgBandPostings {
     BandRun *runs;
     BandPage *pages;
     size_t nruns, npages, run_cap, page_cap, free_bytes;
+    size_t compacted, rechecks, collisions;
     int64 spilled;
     BufFile *file;
     lp_id *scratch;
@@ -53,10 +56,27 @@ PgBandPostings *lp_pg_band_postings(void)
     return s;
 }
 
+static inline uint32 band_tag(const lp_id *id)
+{
+    uint32 tag;
+    memcpy(&tag,id->b+sizeof(lp_id)-sizeof(tag),sizeof(tag));
+    return tag;
+}
+
+/* Keep full keys for small sets. Under memory pressure retain a full
+ * upper bound and a rejection tag per entry, in original run order.
+ * If even those pages cannot fit, retain exact blocks in temporary storage. */
 static void flush_page(PgBandPostings *s,BandPage *p)
 {
-    /* The rest of work_mem holds full pages, then the same sorted blocks
-     * go to PostgreSQL temporary storage without changing lookup order. */
+    while (s->free_bytes<BLCKSZ && s->compacted+1<s->npages && !s->file) {
+        BandPage *older=s->pages+s->compacted++;
+        Assert(older!=p && older->ids && older->ids!=s->scratch);
+        older->tags=palloc_array(uint32,older->count);
+        for (size_t i=0;i<older->count;i++) older->tags[i]=band_tag(older->ids+i);
+        pfree(older->ids);
+        older->ids=NULL;
+        s->free_bytes+=BLCKSZ-older->count*sizeof(uint32);
+    }
     if (s->free_bytes >= BLCKSZ) {
         p->ids=palloc(BLCKSZ);
         memcpy(p->ids,s->scratch,p->count*sizeof(lp_id));
@@ -81,7 +101,7 @@ static inline uint64 lane_bit(const lp_id *id,size_t lane)
     return UINT64_C(1) << (id->b[sizeof(uint32)+lane] % (sizeof(uint64)*8));
 }
 
-void lp_pg_band_append(PgBandPostings *s,const lp_id *id,uint32 mask)
+void lp_pg_band_append(PgBandPostings *s,const PgPredicateRun *route,const lp_id *id,uint32 mask)
 {
     for (uint32 r=mask;r;r&=r-1) {
         BandFilter *line=band_line(s,id,r & -r);
@@ -89,14 +109,15 @@ void lp_pg_band_append(PgBandPostings *s,const lp_id *id,uint32 mask)
     }
     BandRun *r=s->nruns ? &s->runs[s->nruns-1] : NULL;
     BandPage *p=s->npages ? &s->pages[s->npages-1] : NULL;
-    bool start=!r || r->mask!=mask || memcmp(p->last.b,id->b,sizeof(lp_id))>0;
+    bool start=!r || r->route.index!=route->index || r->route.ordinal!=route->ordinal ||
+        r->mask!=mask || memcmp(p->last.b,id->b,sizeof(lp_id))>0;
     if (start) {
         if (s->nruns==s->run_cap) {
             s->run_cap=s->run_cap ? 2*s->run_cap : BLCKSZ/sizeof(BandRun);
             s->runs=s->runs ? repalloc_array(s->runs,BandRun,s->run_cap) : palloc_array(BandRun,s->run_cap);
         }
         r=&s->runs[s->nruns++];
-        *r=(BandRun){s->npages,s->npages,mask};
+        *r=(BandRun){s->npages,s->npages,mask,*route};
     }
     if (start || p->count==IDS_PER_PAGE) {
         if (p) flush_page(s,p);
@@ -150,6 +171,18 @@ uint32 lp_pg_band_member(PgBandPostings *s,const lp_id *id,uint32 wanted,int64 m
         }
         if (lo==r->end) continue;
         BandPage *p=s->pages+lo;
+        if (p->tags) {
+            uint32 tag=band_tag(id);
+            size_t pos=0;
+            while (pos<p->count && p->tags[pos]!=tag) pos++;
+            if (pos==p->count) continue;
+            s->rechecks++;
+            if (lp_pg_predicate_contains(&r->route,id)) {
+                result |= wanted & r->mask;
+                wanted &= ~r->mask;
+            } else s->collisions++;
+            continue;
+        }
         const lp_id *ids=p->ids;
         if (!ids) {
             if (BufFileSeekBlock(s->file,p->disk))
@@ -174,17 +207,20 @@ void lp_pg_band_finish(PgBandPostings *s)
 {
     if (!s) return;
     if (s->npages) flush_page(s,&s->pages[s->npages-1]);
-    elog(DEBUG1,"Laplace predicate postings: %zu runs, %zu pages, " INT64_FORMAT " spilled",
-         s->nruns,s->npages,s->spilled);
+    elog(DEBUG1,"Laplace predicate postings: %zu runs, %zu pages, %zu compacted, " INT64_FORMAT " spilled",
+         s->nruns,s->npages,s->compacted,s->spilled);
 }
 
 void lp_pg_band_close(PgBandPostings *s)
 {
     if (!s) return;
     if (s->file) BufFileClose(s->file);
+    elog(DEBUG1,"Laplace compact predicate rechecks: %zu exact probes, %zu rejected",
+         s->rechecks,s->collisions);
     lp_idmap_free(s->consumed);
     for (size_t i=0;i<s->npages;i++) {
         if (s->pages[i].ids) pfree(s->pages[i].ids);
+        if (s->pages[i].tags) pfree(s->pages[i].tags);
     }
     if (s->pages) pfree(s->pages);
     if (s->runs) pfree(s->runs);

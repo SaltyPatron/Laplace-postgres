@@ -138,7 +138,14 @@ void lp_pg_testimony_claims(const lp_id *witnesses,size_t count,lp_idmap *claims
 Relation lp_pg_testimony_index(Relation table,AttrNumber witness,AttrNumber games);
 void lp_pg_count_testimony(lp_idmap *by_witness);
 int64 lp_pg_testimony_total(const lp_id *witness);
-typedef bool (*lp_pg_predicate_visit)(size_t ordinal, const lp_id *claim, void *context);
+typedef struct {
+    Oid table, index;
+    size_t ordinal;
+    lp_id predicate;
+    int tier;
+} PgPredicateRun;
+typedef bool (*lp_pg_predicate_visit)(const PgPredicateRun *run, const lp_id *claim, void *context);
+bool lp_pg_predicate_contains(const PgPredicateRun *run, const lp_id *claim);
 bool lp_pg_scan_predicates(const lp_idmap *predicates, int tier_filter,
                            lp_pg_predicate_visit visit, void *context);
 /* Complete direct-container frontier through canonical GIN indexes, with

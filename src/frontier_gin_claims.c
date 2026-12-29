@@ -387,10 +387,10 @@ static void rank_claim_window(ClaimRead *read,bool selecting)
  * and run GIN. The same packed path visitor qualifies either result. */
 typedef struct { PresenceKey *keys; size_t size, capacity; } PredicateCandidates;
 
-static bool predicate_candidate(size_t ordinal, const lp_id *id, void *context)
+static bool predicate_candidate(const PgPredicateRun *run, const lp_id *id, void *context)
 {
     PredicateCandidates *p = context;
-    (void)ordinal;
+    (void)run;
     if (p->size == p->capacity) return false;
     p->keys[p->size] = (PresenceKey){.id=*id, .ordinal=(int64)p->size+1};
     p->size++;

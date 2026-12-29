@@ -68,8 +68,9 @@ static int compare_confidence(const void *a,const void *b)
  * Collect at most one transfer window from the ordered predicate index.
  * If there is another candidate the prefix proves nothing: discard it
  * and stream all eligible standings in rank order instead. */
-static bool collect_if_small(size_t ordinal,const lp_id *claim,void *context)
+static bool collect_if_small(const PgPredicateRun *run,const lp_id *claim,void *context)
 {
+    (void)run;
     LeaderWindow *w=context;
     if (lp_idmap_count(w->ranks)>=w->width) return false;
     lp_idmap_put(w->ranks,claim,NULL);

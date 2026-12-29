@@ -12,6 +12,8 @@ DO $$
 DECLARE
  full_page jsonb; repeated jsonb; tail_page jsonb; checked jsonb;
  sparse_count integer;
+ original_mem text := current_setting('work_mem');
+ budget text;
 BEGIN
  -- The part/whole band may be shorter than a page. Count its visible
  -- eligible claims independently, with the same positional requirement.
@@ -50,6 +52,17 @@ BEGIN
  SELECT jsonb_agg(t ORDER BY ordinality) INTO checked FROM
    pg_temp.laplace_leaderboard(ARRAY[1,2,3,4],20,0,1,160,NULL,NULL,false) WITH ORDINALITY t;
  IF checked IS DISTINCT FROM repeated THEN RAISE EXCEPTION 'writer snapshot changed page'; END IF;
+ -- Force a mixed compact/spilled run and then a compact in-memory run
+ -- without changing the visible claims or allowing frontier reuse.
+ FOREACH budget IN ARRAY ARRAY['32MB','80MB'] LOOP
+   PERFORM set_config('work_mem',budget,true);
+   SELECT jsonb_agg(t ORDER BY ordinality) INTO checked FROM
+     pg_temp.laplace_leaderboard(ARRAY[1,2,3,4],20,0,1,160,NULL,NULL,false) WITH ORDINALITY t;
+   IF checked IS DISTINCT FROM full_page THEN
+     RAISE EXCEPTION 'predicate recheck changed page at %',budget;
+   END IF;
+ END LOOP;
+ PERFORM set_config('work_mem',original_mem,true);
  -- A rank merge may have prefetched a partition head for a band another
  -- partition has since filled. Compare offsets with a different request
  -- order while the writer snapshot excludes frontier reuse.

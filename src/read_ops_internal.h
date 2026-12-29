@@ -127,7 +127,7 @@ void lp_pg_ro_standing_merge_open(StandingMerge *m, int64 min_matches);
 void lp_pg_ro_matches_merge_open(StandingMerge *m, int64 min_matches);
 typedef struct PgBandPostings PgBandPostings;
 PgBandPostings *lp_pg_band_postings(void);
-void lp_pg_band_append(PgBandPostings *set, const lp_id *id, uint32 mask);
+void lp_pg_band_append(PgBandPostings *set, const PgPredicateRun *run, const lp_id *id, uint32 mask);
 void lp_pg_band_cutoff(PgBandPostings *set, int band, int64 matches);
 uint32 lp_pg_band_member(PgBandPostings *set, const lp_id *id, uint32 wanted, int64 matches);
 void lp_pg_band_consume(PgBandPostings *set, const lp_id *id, uint32 mask);

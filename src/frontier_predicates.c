@@ -6,6 +6,45 @@
 #include "storage/bufmgr.h"
 #include "storage/predicate.h"
 
+static Oid predicate_equality(Relation index, int column)
+{
+    Oid type=index->rd_opcintype[column];
+    Oid equal=get_opfamily_member(index->rd_opfamily[column],type,type,BTEqualStrategyNumber);
+    if (!OidIsValid(equal)) ereport(ERROR,(errmsg("predicate key has no B-tree equality operator")));
+    return get_opcode(equal);
+}
+
+/* Compact posting pages can nominate a claim but cannot prove it. The
+ * original scan holds both relation locks through this snapshot. Use the
+ * same partial index and full keys, and recheck the tier on the visible row. */
+bool lp_pg_predicate_contains(const PgPredicateRun *run, const lp_id *claim)
+{
+    Relation table=table_open(run->table,NoLock);
+    Relation index=index_open(run->index,NoLock);
+    ScanKeyData keys[2];
+    ScanKeyInit(keys,1,BTEqualStrategyNumber,predicate_equality(index,0),PointerGetDatum(&run->predicate));
+    ScanKeyInit(keys+1,2,BTEqualStrategyNumber,predicate_equality(index,1),PointerGetDatum(claim));
+    IndexScanDesc scan=index_beginscan(table,index,GetActiveSnapshot(),NULL,2,0);
+    index_rescan(scan,keys,2,NULL,0);
+    TupleTableSlot *slot=table_slot_create(table,NULL);
+    bool found=false;
+    while (index_getnext_slot(scan,ForwardScanDirection,slot)) {
+        CHECK_FOR_INTERRUPTS();
+        if (scan->xs_recheck)
+            ereport(ERROR,(errmsg("predicate index did not supply an exact key")));
+        if (run->tier<0) { found=true; break; }
+        bool missing;
+        Datum tier=slot_getattr(slot,index->rd_index->indkey.values[2],&missing);
+        if (!missing && DatumGetInt16(tier)==run->tier) { found=true; break; }
+        ExecClearTuple(slot);
+    }
+    ExecDropSingleTupleTableSlot(slot);
+    index_endscan(scan);
+    index_close(index,NoLock);
+    table_close(table,NoLock);
+    return found;
+}
+
 /* Probe exactly the requested predicate keys. The partial index restricts
  * kind and arity. A visibility map miss still requires the heap check. */
 static bool scan_partition(Relation table, Oid parent_index, const lp_idmap *predicates,
@@ -20,9 +59,7 @@ static bool scan_partition(Relation table, Oid parent_index, const lp_idmap *pre
         index->rd_index->indkey.values[1]!=get_attnum(RelationGetRelid(table),"entity") ||
         index->rd_index->indkey.values[2]!=get_attnum(RelationGetRelid(table),"tier"))
         ereport(ERROR,(errmsg("invalid physicality_predicates on %s",RelationGetRelationName(table))));
-    Oid type = index->rd_opcintype[0];
-    Oid equal = get_opfamily_member(index->rd_opfamily[0],type,type,BTEqualStrategyNumber);
-    if (!OidIsValid(equal)) ereport(ERROR,(errmsg("predicate key has no B-tree equality operator")));
+    Oid equal = predicate_equality(index,0);
     Snapshot snap = GetActiveSnapshot();
     IndexScanDesc scan = index_beginscan(table,index,snap,NULL,1,0);
     scan->xs_want_itup = true;
@@ -34,7 +71,8 @@ static bool scan_partition(Relation table, Oid parent_index, const lp_idmap *pre
     for (size_t i=0; complete && i<lp_idmap_count(predicates); i++) {
         ScanKeyData key;
         const lp_id *pred = lp_idmap_key(predicates,i);
-        ScanKeyInit(&key,1,BTEqualStrategyNumber,get_opcode(equal),PointerGetDatum(pred));
+        PgPredicateRun run={RelationGetRelid(table),oid,i,*pred,tier_filter};
+        ScanKeyInit(&key,1,BTEqualStrategyNumber,equal,PointerGetDatum(pred));
         index_rescan(scan,&key,1,NULL,0);
         ItemPointer tid;
         while ((tid=index_getnext_tid(scan,ForwardScanDirection))!=NULL) {
@@ -55,7 +93,7 @@ static bool scan_partition(Relation table, Oid parent_index, const lp_idmap *pre
             }
             Datum id=index_getattr(scan->xs_itup,2,scan->xs_itupdesc,&missing);
             if (missing) ereport(ERROR,(errmsg("null predicate index entity")));
-            if (!visit(i,(const lp_id *)DatumGetPointer(id),context)) {
+            if (!visit(&run,(const lp_id *)DatumGetPointer(id),context)) {
                 complete = false;
                 break;
             }
@@ -64,7 +102,7 @@ static bool scan_partition(Relation table, Oid parent_index, const lp_idmap *pre
     lp_pg_vm_end(&vm);
     ExecDropSingleTupleTableSlot(slot);
     index_endscan(scan);
-    index_close(index,AccessShareLock);
+    index_close(index,NoLock);
     return complete;
 }
 

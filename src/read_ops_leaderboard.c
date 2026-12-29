@@ -68,13 +68,13 @@ typedef struct {
     size_t members[PG_BAND_CAP];
 } LbQualified;
 
-static bool lb_add_member(size_t ordinal, const lp_id *id, void *context)
+static bool lb_add_member(const PgPredicateRun *run, const lp_id *id, void *context)
 {
     LbQualified *q=context;
-    uint32 bits=*(const uint32 *)lp_idmap_at(q->predicates,ordinal);
+    uint32 bits=*(const uint32 *)lp_idmap_at(q->predicates,run->ordinal);
     q->populated |= bits;
     if (q->postings) {
-        lp_pg_band_append(q->postings,id,bits);
+        lp_pg_band_append(q->postings,run,id,bits);
         uint32 keep=0;
         for (uint32 r=bits;r;r&=r-1) {
             int bi=pg_rightmost_one_pos32(r);
