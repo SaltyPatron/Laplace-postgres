@@ -49,7 +49,7 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_claims_each(ids @extschema@.blake
     OUT matches bigint, OUT tier smallint, OUT mask @extschema@.mask256) RETURNS SETOF record
     LANGUAGE c STABLE ROWS 1024 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE AS 'MODULE_PATHNAME','laplace_claims_each';
 COMMENT ON FUNCTION @extschema@.laplace_claims_each(@extschema@.blake3[],bigint,smallint[],@extschema@.blake3[],smallint,@extschema@.blake3[],bigint,@extschema@.blake3[])
-    IS 'The same directed Native claim selector with an opposite endpoint set. For endpoint 1 it restricts the last constituent; for endpoint 2 it restricts the first. NULL is unconstrained; an empty set selects nothing. The opposite set joins the GIN scan when its distinct ID count is no larger than the primary set; broader sets qualify acquired carriers in Native C. Complete transfer windows are unioned and both complete endpoint sets qualify every carrier before standing lookup and fan.';
+    IS 'For endpoint 1 the opposite set restricts the last constituent. For endpoint 2 it restricts the first. NULL is unconstrained and an empty set selects nothing. The native reader can use masked primary postings alone when their full upper bound is smaller than the opposite key set. Both endpoint sets are checked on the packed carrier before standing lookup and fan, including across GIN windows.';
 CREATE OR REPLACE FUNCTION @extschema@.laplace_claims_each(ids @extschema@.blake3[],
     fan bigint, bits smallint[], refuse @extschema@.blake3[], endpoint smallint,
     OUT i bigint, OUT entity @extschema@.blake3, OUT path @extschema:postgis@.geometry,
