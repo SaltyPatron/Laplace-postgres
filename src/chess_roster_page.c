@@ -30,7 +30,7 @@ void roster_page_links(const RosterConsts *rc, const lp_id *shown, size_t nshown
         }
         for (int r = 0; r < 3; r++) {
             const lp_id *qnames = (r == 0) ? shown : online_names.v;
-            const int *qmap = (r == 0) ? NULL : online_src->v;
+            const int *qmap = (r == 0) ? NULL : online_src.v;
             int qn = (r == 0) ? (int)nshown : (int)online_names.n;
             PageFideCandCtx pfcc = { qnames, qmap, qn, rels[r], &cand_hits, cand_seen };
             lp_pg_claims_each_direct(qnames, qn, -1, claim_bits,
