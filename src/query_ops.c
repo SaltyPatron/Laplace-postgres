@@ -340,12 +340,52 @@ int lp_pg_q_reconstruct_chain(const lp_frontier *f, lp_idmap *meta_map, const lp
     return n_nd;
 }
 
+typedef struct {
+    size_t ordinal;
+    double distance;
+} QProbe;
+
+static int cmp_probe_distance(const void *a, const void *b)
+{
+    const QProbe *x = a, *y = b;
+    if (x->distance != y->distance) return x->distance < y->distance ? -1 : 1;
+    return (x->ordinal > y->ordinal) - (x->ordinal < y->ordinal);
+}
+
+/* Form can order probes within a settled band. Preserve each original
+ * ordinal for relaxation, including exact ties and unavailable coordinates. */
+static QProbe *form_probe_order(const lp_id *ids, int count, const lp_id *goal)
+{
+    if (!goal || count < 2) return NULL;
+    lp_idmap *coords = lp_idmap_sized(sizeof(PgCoord4));
+    lp_idmap_put(coords, goal, NULL);
+    for (int i = 0; i < count; i++) lp_idmap_put(coords, ids + i, NULL);
+    lp_pg_coords_load(coords);
+    const PgCoord4 *dest = lp_idmap_lookup(coords, goal);
+    QProbe *order = palloc_array(QProbe, count);
+    for (int i = 0; i < count; i++) {
+        CHECK_FOR_INTERRUPTS();
+        const PgCoord4 *src = lp_idmap_lookup(coords, ids + i);
+        order[i] = (QProbe){(size_t)i, dest->has && src->has ? lp_distance4(src->x, dest->x) : INFINITY};
+    }
+    lp_idmap_free(coords);
+    lp_sort(order, count, sizeof(*order), cmp_probe_distance);
+    return order;
+}
+
 /* Only settled sources participate. The ranker checks both endpoints
  * against the same frontier and resolves route exclusions before fan. */
 static QClaimVec *pull_settled(const lp_id *ids,int count,PgRoutes *routes,
                                const lp_frontier *f,int64 fan,const lp_id *middles,
-                               int nmiddles,bool directed,double tax)
+                               int nmiddles,bool directed,double tax,const lp_id *form_goal)
 {
+    QProbe *order = form_probe_order(ids, count, form_goal);
+    lp_id *ordered = NULL;
+    if (order) {
+        ordered = palloc_array(lp_id, count);
+        for (int i = 0; i < count; i++) ordered[i] = ids[order[i].ordinal];
+        ids = ordered;
+    }
     QClaimCollect col={.routes=routes,.anchors=ids};
     lp_id *refused=NULL;
     int nrefused=routes ? lp_pg_route_refusals(routes,&refused) : 0;
@@ -357,14 +397,17 @@ static QClaimVec *pull_settled(const lp_id *ids,int count,PgRoutes *routes,
     QClaimVec *lists=palloc0_array(QClaimVec,count);
     for(size_t i=0;i<col.rows.n;i++){
         QClaimRow row=col.rows.v[i];
+        if (order) row.src_idx = (int)order[row.src_idx].ordinal;
         lp_push(lists+row.src_idx,row);
     }
+    if (ordered) pfree(ordered);
+    if (order) pfree(order);
     lp_vec_free(&col.rows);
     return lists;
 }
 
 static void run_frontier(const lp_id *seeds, int nseeds, const lp_id *goals, int ngoals,
-                               int max_hops, int64 fan,
+                               int max_hops, int64 fan, bool use_geometry,
                                const lp_id *middles, int nmiddles, bool require_directed,
                                lp_frontier **out_f, lp_idmap **out_meta,
                                lp_id **out_closed, int64 *out_nclosed)
@@ -419,7 +462,7 @@ static void run_frontier(const lp_id *seeds, int nseeds, const lp_id *goals, int
         if (!sources.n || (goal_set && !goals_left)) continue;
         if(sources.n>INT_MAX)ereport(ERROR,(errmsg("settled pull frontier exceeds ordinal range")));
         QClaimVec *lists=pull_settled(sources.v,(int)sources.n,routes,f,fan,middles,
-                                       nmiddles,require_directed,tax);
+                                       nmiddles,require_directed,tax,use_geometry ? goals : NULL);
         for (size_t k=0;k<sources.n;k++) {
           QClaimVec *list=lists+k;
           const lp_reached origin=*lp_frontier_find(f,sources.v+k);
@@ -464,14 +507,16 @@ static void run_frontier(const lp_id *seeds, int nseeds, const lp_id *goals, int
 }
 
 void lp_pg_q_run_frontier_pull(const lp_id *seeds, int nseeds, const lp_id *goals, int ngoals,
-                               int max_hops, int64 fan,
+                               int max_hops, int64 fan, bool use_geometry,
                                const lp_id *middles, int nmiddles, bool require_directed,
                                lp_frontier **out_f, lp_idmap **out_meta,
                                lp_id **out_closed, int64 *out_nclosed)
 {
     if (max_hops < 1 || fan < 1)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("depth and breadth must be positive")));
-    run_frontier(seeds, nseeds, goals, ngoals, max_hops, fan, middles, nmiddles, require_directed,
+    if (use_geometry && (!goals || ngoals != 1))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("geometric probe order requires one goal")));
+    run_frontier(seeds, nseeds, goals, ngoals, max_hops, fan, use_geometry, middles, nmiddles, require_directed,
                  out_f, out_meta, out_closed, out_nclosed);
 }
 
@@ -480,7 +525,7 @@ void lp_pg_q_half_paths(lp_idmap *seeds, int hops, const lp_id *mids, int nmids,
     /* A zero-hop side contains just the seeds. No endpoint is a bound on
      * the other side until we intersect the two attained sets. */
     run_frontier(lp_idmap_keys(seeds), (int)lp_idmap_count(seeds), NULL, 0,
-                 hops, -1, mids, nmids, false, &out->frontier, &out->meta, &out->ids, &out->count);
+                 hops, -1, false, mids, nmids, false, &out->frontier, &out->meta, &out->ids, &out->count);
 }
 
 void lp_pg_q_free_half(QHalfPath *half)

@@ -508,7 +508,7 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
 
             lp_frontier *f = NULL; lp_idmap *meta = NULL; lp_id *closed = NULL; int64 nclosed = 0;
             lp_pg_q_run_frontier_pull(lp_idmap_keys(seeds), (int)lp_idmap_count(seeds), NULL, 0,
-                                      depth, breadth, hyp_ids, nhyp, true, &f, &meta, &closed, &nclosed);
+                                      depth, breadth, false, hyp_ids, nhyp, true, &f, &meta, &closed, &nclosed);
 
             lp_idmap *req = lp_idmap_new();
             for (int64 i = 0; i < nclosed; i++) lp_idmap_put(req, &closed[i], NULL);
@@ -566,7 +566,7 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
                 lp_frontier *f = NULL; lp_idmap *meta = NULL; lp_id *closed = NULL; int64 nclosed = 0;
                 lp_pg_q_run_frontier_pull(lp_idmap_keys(src_seeds), (int)lp_idmap_count(src_seeds),
                                           lp_idmap_keys(dst_seeds), (int)lp_idmap_count(dst_seeds),
-                                          depth, breadth, mids, nmids, req_dir,
+                                          depth, breadth, is_astar && use_geometry, mids, nmids, req_dir,
                                           &f, &meta, &closed, &nclosed);
 
                 lp_idmap *req = lp_idmap_new();
@@ -575,15 +575,7 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
                 for (int64 i = 0; i < nclosed; i++) lp_idmap_put(req, &closed[i], NULL);
                 lp_pg_q_resolve_labels_with_ili(lp_idmap_keys(req), lp_idmap_count(req), NULL, 0, 0, qctx, lmap, ili_map);
 
-                lp_idmap *cmap = lp_idmap_sized(sizeof(PgCoord4));
-                if (is_astar && use_geometry) {
-                    for (size_t ri = 0; ri < lp_idmap_count(req); ri++)
-                        lp_idmap_put(cmap, lp_idmap_key(req, ri), NULL);
-                    lp_pg_coords_load(cmap);
-                }
                 lp_idmap_free(req);
-
-                const PgCoord4 *goal_c = (is_astar && use_geometry) ? (const PgCoord4 *)lp_idmap_lookup(cmap, &topic2) : NULL;
 
                 for (int64 i = 0; i < nclosed; i++) {
                     if (lp_idmap_find(dst_seeds, &closed[i]) < 0) continue;
@@ -594,34 +586,20 @@ Datum laplace_converse_intent(PG_FUNCTION_ARGS)
                     int nn = lp_pg_q_reconstruct_chain(f, meta, &closed[i], &chain, NULL, &fwd_ok, &mr, &md, &lm);
                     if (req_dir && !fwd_ok) { pfree(chain); continue; }
 
-                    double adj_cost = r->cost;
-                    if (goal_c && goal_c->has && nn > 1) {
-                        double dsum = 0.0; int dcnt = 0;
-                        for (int k = 0; k < nn - 1; k++) {
-                            const PgCoord4 *hc = (const PgCoord4 *)lp_idmap_lookup(cmap, &chain[k]);
-                            if (hc && hc->has) {
-                                dsum += lp_distance4(hc->x, goal_c->x);
-                                dcnt++;
-                            }
-                        }
-                        if (dcnt > 0) adj_cost += 0.1 * (dsum / (double)dcnt);
-                    }
-
                     int sl = 0;
                     char *s = lp_pg_q_format_chain_string(chain, nn, lmap, ili_map, qctx, &sl);
                     pfree(chain);
-                    QReplyCand rc = { s, sl, lp_pg_q_conf(mr, md), lm, 0.0, 0, adj_cost };
+                    QReplyCand rc = { s, sl, lp_pg_q_conf(mr, md), lm, 0.0, 0, r->cost };
                     lp_push(&replies, rc);
                 }
 
-                lp_idmap_free(cmap);
                 pfree(closed); lp_idmap_free(meta); lp_frontier_free(f);
             }
             lp_idmap_free(dst_seeds); lp_idmap_free(src_seeds);
             q_emit_dedup_replies(fcinfo, ts, td, &replies, lim);
         } else if (is_walk || is_walk_beam) {
             lp_frontier *f = NULL; lp_idmap *meta = NULL; lp_id *closed = NULL; int64 nclosed = 0;
-            lp_pg_q_run_frontier_pull(&topic, 1, NULL, 0, depth, breadth,
+            lp_pg_q_run_frontier_pull(&topic, 1, NULL, 0, depth, breadth, false,
                                       band_preds, n_band_preds, false,
                                       &f, &meta, &closed, &nclosed);
 

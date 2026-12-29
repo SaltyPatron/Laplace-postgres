@@ -72,7 +72,7 @@ Datum laplace_walk_trace(PG_FUNCTION_ARGS)
 
     PG_TRY();
     {
-        lp_pg_q_run_frontier_pull(&seed, 1, NULL, 0, depth, breadth,
+        lp_pg_q_run_frontier_pull(&seed, 1, NULL, 0, depth, breadth, false,
                                   nmids > 0 ? &mid_id : NULL, nmids, false,
                                   &f, &meta, &closed, &nclosed);
         if (nclosed > 0) {
@@ -249,7 +249,7 @@ Datum laplace_forward_trace(PG_FUNCTION_ARGS)
         lp_pg_routes_free(routes);
 
         /* 2. Multi-hop route pull */
-        lp_pg_q_run_frontier_pull(parts.v, (int)parts.n, NULL, 0, hops, fanout,
+        lp_pg_q_run_frontier_pull(parts.v, (int)parts.n, NULL, 0, hops, fanout, false,
                                   NULL, 0, false, &f, &pmeta, &closed, &nclosed);
 
         /* 3. Forward trajectory suffix continuations */

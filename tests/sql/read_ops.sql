@@ -1664,6 +1664,24 @@ BEGIN
   SELECT count(*) INTO n FROM laplace_converse_intent(
     'reason', blake3_send(a), blake3_send(b), 'hypernym', NULL,NULL,NULL,1,1,10,false,false,NULL);
   IF n <> 1 THEN RAISE EXCEPTION 'reason lost direct one-hop evidence'; END IF;
+  -- A nearer dead end must not change the meaning or cost of the only
+  -- supported path. Two equally rated sources share a settled probe band.
+  UPDATE consensus SET rating=1600 WHERE claim=laplace_compose(ARRAY[a,rel,other]);
+  DECLARE plain record; geometric record;
+  BEGIN
+    SELECT * INTO STRICT plain FROM laplace_converse_intent(
+      'astar',blake3_send(a),blake3_send(c),depth=>2,breadth=>4,use_geometry=>false);
+    SELECT * INTO STRICT geometric FROM laplace_converse_intent(
+      'astar',blake3_send(a),blake3_send(c),depth=>2,breadth=>4,use_geometry=>true);
+    IF plain.reply IS DISTINCT FROM 'reachxa -> reachxb -> reachxc'
+       OR plain IS DISTINCT FROM geometric THEN
+      RAISE EXCEPTION 'astar geometry changed the supported path or standing: % %',plain,geometric;
+    END IF;
+    IF EXISTS (SELECT FROM laplace_converse_intent(
+        'astar',blake3_send(a),blake3_send(c),depth=>1,breadth=>4,use_geometry=>true)) THEN
+      RAISE EXCEPTION 'astar geometry admitted an unsupported short path';
+    END IF;
+  END;
 END $$;
 
 -- The complete first hop has more IDs than a small page can hold. Two

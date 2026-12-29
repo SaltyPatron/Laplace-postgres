@@ -97,7 +97,7 @@ typedef struct {
 void lp_pg_q_half_paths(lp_idmap *seeds, int hops, const lp_id *mids, int nmids, QHalfPath *out);
 void lp_pg_q_free_half(QHalfPath *half);
 void lp_pg_q_run_frontier_pull(const lp_id *seeds, int nseeds, const lp_id *goals, int ngoals,
-                               int max_hops, int64 fan,
+                               int max_hops, int64 fan, bool use_geometry,
                                const lp_id *middles, int nmiddles, bool require_directed,
                                lp_frontier **out_f, lp_idmap **out_meta,
                                lp_id **out_closed, int64 *out_nclosed);
