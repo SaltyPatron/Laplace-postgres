@@ -68,30 +68,4 @@ static inline void direction_of(const double p[4], double u[4]){
 
 static inline double angle_of_chord(double c){ double h = c / 2.0; return 2.0 * asin(h > 1.0 ? 1.0 : h); }
 
-typedef struct {
-    Relation part;
-    Relation idx;
-    IndexScanDesc scan;
-    TupleTableSlot *slot;
-    Buffer vmbuffer;
-    AttrNumber a_tier;
-    AttrNumber a_mask;
-    Oid mask_type;
-    Oid ent_type;
-    RegProcedure eq_proc;
-    Oid eq_coll;
-    int16 known_tier;
-    bool index_only;
-} TierPartProbe;
-
-void lp_pg_tier_probes_close(TierPartProbe *probes, int nprobes);
-bool lp_pg_tier_probes_open(int16 min_tier, bool has_max_tier, int16 max_tier, Snapshot snap,
-                            TierPartProbe **out_probes, int *out_n);
-bool lp_pg_tier_probes_match_masked(TierPartProbe *probes, int nprobes, const lp_id *cid,
-                                     int16 min_tier, bool has_max_tier, int16 max_tier,
-                                     bool has_mask_filter, const lp_mask256 *req_mask, const lp_mask256 *forbid_mask,
-                                     int16 *out_tier);
-bool lp_pg_tier_probes_match(TierPartProbe *probes, int nprobes, const lp_id *cid,
-                             int16 min_tier, bool has_max_tier, int16 max_tier, int16 *out_tier);
-
 #endif

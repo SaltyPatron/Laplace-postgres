@@ -930,8 +930,9 @@ int64 lp_pg_attr_attest_tiered_ex(Oid pending_oid, Oid native_id, lp_idmap *clai
     PG_TRY(); {
         if (total <= LP_PG_CONSENSUS_CHUNK_CLAIMS) {
             PgEvaluatedSeries eval = {0};
-            lp_pg_attr_eval_series_ex(pending_oid, native_id, claims,
-                                      (total == initial_total) ? tiers : NULL,
+            /* Tier hints are keyed by claim ID. Only newly discovered
+             * siblings without a known tier require an unhinted lookup. */
+            lp_pg_attr_eval_series_ex(pending_oid, native_id, claims, tiers,
                                       rmode == PG_RIVALRY_EXPAND ? PG_RIVALRY_GROUP_ONLY : rmode,
                                       false, CurrentMemoryContext, &eval);
             if (eval.count > 0) {
@@ -979,8 +980,7 @@ int64 lp_pg_attr_attest_tiered_ex(Oid pending_oid, Oid native_id, lp_idmap *clai
 
                     MemoryContextSwitchTo(chunk_ctx);
                     PgEvaluatedSeries eval = {0};
-                    lp_pg_attr_eval_series_ex(pending_oid, native_id, chunk_claims,
-                                              (rmode == PG_RIVALRY_EXPAND) ? NULL : tiers,
+                    lp_pg_attr_eval_series_ex(pending_oid, native_id, chunk_claims, tiers,
                                               rmode, false, chunk_ctx, &eval);
                     lp_idmap_free(chunk_claims);
                     chunk_claims = NULL;

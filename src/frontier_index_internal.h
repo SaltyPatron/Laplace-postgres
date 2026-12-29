@@ -69,8 +69,9 @@ int lp_pg_fi_cmp_lp_id(const void *a, const void *b);
 void lp_pg_fi_indexed_keys_until(Relation parent, const char *column, PresenceKey *keys, size_t count,
                                  NativeKeyVisit visit, void *context, const bool *done, bool presence_only);
 void lp_pg_fi_presence_visit(TupleTableSlot *slot, const PresenceKey *key, void *context);
-void lp_pg_fi_indexed_tiers(Relation parent,const char *column,PresenceKey *keys,size_t count,
-                            NativeKeyVisit visit,void *context,int16 *tiers);
+typedef struct { lp_mask256 required, forbidden; } PgTierMasks;
+void lp_pg_fi_match_tiers(Relation parent, const char *column, PresenceKey *keys, size_t count,
+                          int16 min_tier, int16 max_tier, int16 *tiers, const PgTierMasks *masks);
 void lp_pg_fi_entity_rows(Relation parent, const char *column, PresenceKey *keys, size_t count,
                           int16 *tiers, NativeKeyVisit visit, void *context);
 

@@ -4,13 +4,29 @@
 #include "frontier_gin_internal.h"
 #include "portability/instr_time.h"
 
+/* Only dense tiers intentionally omit the assertion partial index.
+ * Authorize heap role rechecks by the actual partition bound, including
+ * when the caller cannot supply a cache slot. */
+static bool dense_assertion_partition(Relation table)
+{
+    const Oid *parts;
+    const int16 *lower;
+    int count = lp_pg_canonical_partitions("physicality", &parts, NULL, NULL, NULL);
+    if (lp_pg_canonical_tier_bounds("physicality", &lower, NULL) != count) return false;
+    for (int i = 0; i < count; i++)
+        if (parts[i] == RelationGetRelid(table)) return lower[i] >= 5;
+    return false;
+}
+
 /* GIN is the retained containment access contract, just as the primary index
  * is the retained identity access contract. Unknown SPI array sizes can
  * otherwise make the planner scan every physicality at each sparse DAG hop. */
 Relation lp_pg_gin_container_index(Relation table,AttrNumber path,Oid array_type,StrategyNumber strategy,List *predicate,int *column,Oid *operation,bool *predicate_matched,Oid *cached_id,int *cached_col,bool *cached_pred){
+    bool can_recheck = predicate != NIL && dense_assertion_partition(table);
     if(cached_id && OidIsValid(*cached_id)){
         Relation index=try_relation_open(*cached_id,AccessShareLock);
-        if(index && index->rd_rel->relam==GIN_AM_OID && index->rd_index && index->rd_index->indrelid==RelationGetRelid(table) &&
+        if(index && (can_recheck || (cached_pred && *cached_pred)) &&
+           index->rd_rel->relam==GIN_AM_OID && index->rd_index && index->rd_index->indrelid==RelationGetRelid(table) &&
            index->rd_index->indisvalid && index->rd_index->indisready && index->rd_index->indislive &&
            (!index->rd_index->indcheckxmin || TransactionIdPrecedes(HeapTupleHeaderGetXmin(index->rd_indextuple->t_data),TransactionXmin)) &&
            *cached_col>=1 && *cached_col<=index->rd_index->indnkeyatts && index->rd_index->indkey.values[*cached_col-1]==path){
@@ -33,7 +49,7 @@ Relation lp_pg_gin_container_index(Relation table,AttrNumber path,Oid array_type
            (!index->rd_index->indcheckxmin || TransactionIdPrecedes(HeapTupleHeaderGetXmin(index->rd_indextuple->t_data),TransactionXmin))){
             bool no_pred=heap_attisnull(index->rd_indextuple,Anum_pg_index_indpred,NULL);
             bool exact_pred=(predicate==NIL)?no_pred:(!no_pred && equal(RelationGetIndexPredicate(index),predicate));
-            if(exact_pred || (predicate!=NIL && no_pred && !fallback)){
+            if(exact_pred || (can_recheck && no_pred && !fallback)){
                 for(int i=0;i<index->rd_index->indnkeyatts;i++)if(index->rd_index->indkey.values[i]==path){
                     Oid op=get_opfamily_member(index->rd_opfamily[i],get_atttype(RelationGetRelid(table),path),array_type,strategy);
                     if(OidIsValid(op)){
@@ -170,7 +186,7 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
     }
     PartitionDesc partdesc=parent->rd_rel->relkind==RELKIND_PARTITIONED_TABLE?RelationGetPartitionDesc(parent,true):NULL;
     int nparts=partdesc?partdesc->nparts:1;
-    bool prune_tier=((min_floor>=0 || max_ceil>0) && partdesc!=NULL && RelationGetNamespace(parent)==lp_pg_schema() &&
+    bool prune_tier=((assertions || min_floor>=0 || max_ceil>0) && partdesc!=NULL && RelationGetNamespace(parent)==lp_pg_schema() &&
                      strcmp(RelationGetRelationName(parent),"physicality")==0);
     const Oid *canon_parts=NULL;const int16 *min_t=NULL,*max_t=NULL;int n_canon=0;
     if(prune_tier){
@@ -234,9 +250,9 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
     for(int p_idx=0;p_idx<nparts;p_idx++){
         Oid relation_id=partdesc?partdesc->oids[p_idx]:RelationGetRelid(parent);
         if(prune_tier && canon_parts[p_idx]==relation_id &&
-           ((min_floor>=0 && max_t[p_idx]<=min_floor) || (max_ceil>0 && min_t[p_idx]>max_ceil)))continue;
+           ((assertions && max_t[p_idx]<=0) || (min_floor>=0 && max_t[p_idx]<=min_floor) || (max_ceil>0 && min_t[p_idx]>max_ceil)))continue;
         CHECK_FOR_INTERRUPTS();Relation table=table_open(relation_id,AccessShareLock);
-        if(table->rd_rel->relkind==RELKIND_PARTITIONED_TABLE || RelationGetNumberOfBlocks(table)==0){table_close(table,NoLock);continue;}
+        if(table->rd_rel->relkind==RELKIND_PARTITIONED_TABLE || (!assertions && RelationGetNumberOfBlocks(table)==0)){table_close(table,NoLock);continue;}
         if(!table->rd_tableam || !table->rd_tableam->scan_bitmap_next_tuple)
             ereport(ERROR,(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),errmsg("Native containment requires bitmap table access")));
         AttrNumber path=get_attnum(relation_id,"path");
