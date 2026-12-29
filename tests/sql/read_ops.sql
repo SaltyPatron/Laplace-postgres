@@ -599,6 +599,18 @@ BEGIN
              (cl_112, w_w2, NULL, 5, 5, 1.0, 1, NULL)
       ON CONFLICT DO NOTHING;
 
+    UPDATE physicality SET mask=laplace_mask256_or(mask,
+        laplace_mask256_or(laplace_mask256_slot('chess_variant','standard'),
+                           laplace_mask256_slot('math_domain','computability')))
+      WHERE entity=cl_112;
+    IF (SELECT count(*) FROM (
+        SELECT id,tier,mask FROM laplace_leaderboard(ARRAY[1],10,0,1,160)
+        UNION ALL SELECT id,tier,mask FROM laplace_leaderboard(ARRAY[1],10,0,1,160,'en-US')
+        UNION ALL SELECT id,tier,mask FROM laplace_leaderboard(ARRAY[1],10,0,1,160,'en-US',NULL,false)
+      ) l JOIN physicality p ON p.entity=cl_112 AND p.tier=l.tier
+      WHERE l.id=blake3_send(cl_112) AND mask256_send(l.mask)=mask256_send(p.mask))<>3 THEN
+      RAISE EXCEPTION 'legacy leaderboard lost physical mask words or path tier';
+    END IF;
     SELECT label, parts_json, matches, witnesses
       INTO lb_lbl, lb_pj, lb_matches, lb_wits
       FROM public.laplace_leaderboard(ARRAY[1], 10, 0, 1, 160, 'en-US')

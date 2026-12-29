@@ -227,6 +227,9 @@ BEGIN
         ('%1$I.laplace_library_page(%1$I.blake3,integer)'),
         ('%1$I.laplace_physicalities(%1$I.blake3[])'),
         ('%1$I.laplace_entity_facets(bytea[],integer)'),
+        ('%1$I.laplace_leaderboard(integer[],integer,integer,bigint,integer)'),
+        ('%1$I.laplace_leaderboard(integer[],integer,integer,bigint,integer,text)'),
+        ('%1$I.laplace_leaderboard(integer[],integer,integer,bigint,integer,text,smallint,boolean)'),
         ('%1$I.laplace_witness_role_diff(%1$I.blake3,%1$I.blake3,integer)'),
         ('%1$I.laplace_browse_entities(smallint[],integer[],text,integer,integer,integer)')
       ) AS contract(sig)

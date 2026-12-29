@@ -17,20 +17,24 @@ typedef struct {
 typedef struct {
     LbPart *parts;
     int nparts;
+    lp_mask256 mask;
+    int16 tier;
 } LbPartsEntry;
 
 typedef struct {
     lp_idmap *paths_map; /* lp_id -> LbPartsEntry */
+    lp_idmap *tiers;
     MemoryContext ctx;
 } LbPathCollect;
 
 static void lb_path_visit(const lp_id *id, Datum path, Datum mask, void *context)
 {
-    (void)mask;
     LbPathCollect *c = context;
     bool fresh = false;
     LbPartsEntry *pe = lp_idmap_get(c->paths_map, id, &fresh);
     if (!fresh) return;
+    pe->tier = *(const int16 *)lp_idmap_lookup(c->tiers, id);
+    pe->mask = lp_pg_phys_mask256(mask);
     ScopedGeo g = geo_of(path);
     size_t n = g.p.n;
     if (n > 64) n = 64;
@@ -446,7 +450,7 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
     lp_vec(LbFinalRow) final_rows = { 0 };
     RfPrefLang pref_lang = { 0 };
     lp_idmap *paths_map = lp_idmap_sized(sizeof(LbPartsEntry));
-    lp_idmap *meta_map = lp_idmap_sized(sizeof(PgEntityMeta));
+    lp_idmap *tiers = lp_idmap_sized(sizeof(int16));
     lp_idmap *label_map = lp_idmap_sized(sizeof(PgLabelEntry));
     lp_idmap *part_text_map = lp_idmap_sized(sizeof(PgLabelEntry));
     lp_idmap *ili_label_map = lp_idmap_sized(sizeof(PgLabelEntry));
@@ -603,22 +607,13 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
             lp_mask tuple_mask = lp_pg_kind_mask(LP_KIND_TUPLE);
             const lp_tier0_record *t0 = lp_pg_tier0();
 
-            /* Batch-fetch entity(tier, mask), missing physicality paths, and distinct witness counts. */
-            lp_id *ids = palloc(sizeof(lp_id) * final_rows.n);
-            lp_vec(lp_id) missing_paths = { 0 };
+            /* Read tier, all four mask words and parts from the same path. */
             lp_idmap *claim_set = lp_idmap_new();
-            for (size_t i = 0; i < final_rows.n; i++) {
-                ids[i] = final_rows.v[i].st.claim;
-                lp_idmap_put(claim_set, &ids[i], NULL);
-                if (lp_idmap_find(paths_map, &ids[i]) < 0) lp_push(&missing_paths, ids[i]);
-            }
-            lp_pg_lookup_entity_meta(ids, final_rows.n, meta_map);
-            if (missing_paths.n > 0) {
-                LbPathCollect pc = { paths_map, lbctx };
-                lp_pg_lookup_paths(missing_paths.v, missing_paths.n, false, lb_path_visit, &pc);
-            }
-            lp_vec_free(&missing_paths);
-            pfree(ids);
+            for (size_t i = 0; i < final_rows.n; i++)
+                lp_idmap_put(claim_set, &final_rows.v[i].st.claim, NULL);
+            LbPathCollect pc = { paths_map, tiers, lbctx };
+            lp_pg_lookup_paths_until(lp_idmap_keys(claim_set), lp_idmap_count(claim_set),
+                                     true, lb_path_visit, &pc, NULL, tiers);
 
             /* Compute true distinct witness counts (COUNT(DISTINCT trunk)) from attestation PK. */
             size_t nc_w = lp_idmap_count(claim_set);
@@ -722,9 +717,6 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
             for (size_t i = 0; i < final_rows.n; i++) {
                 CHECK_FOR_INTERRUPTS();
                 const LbFinalRow *fr = &final_rows.v[i];
-                const PgEntityMeta *meta = lp_idmap_lookup(meta_map, &fr->st.claim);
-                int16 tier = (meta && meta->present) ? meta->tier : 0;
-                int64 mask = (meta && meta->present) ? meta->mask : 0;
 
                 int64 wits = fr->st.matches;
                 const int64 *wc = lp_idmap_lookup(witness_counts, &fr->st.claim);
@@ -740,7 +732,7 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
                 StringInfoData clean_lbl;
                 initStringInfo(&clean_lbl);
                 bool build_clean_lbl = (pe && pe->nparts > 0 &&
-                                        ((((lp_mask)mask) & (claim_mask | tuple_mask)) != 0 || fr->band > 0));
+                                        ((pe->mask.w[0] & (claim_mask | tuple_mask)) != 0 || fr->band > 0));
                 if (build_clean_lbl) appendStringInfoChar(&clean_lbl, '[');
 
                 if (pe) {
@@ -792,8 +784,8 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
 
                 Datum v[12] = {
                     lp_pg_ro_id_bytea_datum(&fr->st.claim),
-                    Int16GetDatum(tier),
-                    Int64GetDatum(mask),
+                    Int16GetDatum(pe ? pe->tier : 0),
+                    pe ? PointerGetDatum(&pe->mask) : (Datum)0,
                     Float8GetDatum(fr->st.rating),
                     Float8GetDatum(fr->st.deviation),
                     Int64GetDatum(fr->st.matches),
@@ -805,6 +797,7 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
                     emit_witnesses ? Int64GetDatum(wits) : (Datum)0
                 };
                 bool nl[12] = { false };
+                nl[2] = !pe;
                 set_put(fcinfo, ts, td, v, nl);
 
                 pfree(DatumGetPointer(v[0]));
@@ -824,7 +817,7 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
         lp_idmap_free(ili_label_map);
         lp_idmap_free(part_text_map);
         lp_idmap_free(label_map);
-        lp_idmap_free(meta_map);
+        lp_idmap_free(tiers);
         lp_idmap_free(paths_map);
         lp_vec_free(&final_rows);
         MemoryContextDelete(lbctx);
