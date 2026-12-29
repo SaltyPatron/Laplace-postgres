@@ -3,6 +3,15 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_routes_fingerprint() RETURNS text
     LANGUAGE c STABLE PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_routes_fingerprint';
 
+-- Planner support and operator selectivity hooks must come before functions and operators that reference them.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_claim_predicate(@extschema:postgis@.geometry)
+    RETURNS @extschema@.blake3 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_claim_predicate';
+
+CREATE OR REPLACE FUNCTION @extschema@.laplace_srf_support(internal) RETURNS internal
+    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_srf_support';
+
 -- Native readers use handle projections. Keep existing text signatures for
 -- SQL consumers which explicitly request the legacy display columns.
 CREATE OR REPLACE FUNCTION @extschema@.laplace_response_field(
@@ -36,14 +45,6 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_search_code(
     OUT matched_keys bigint, OUT total_hits bigint, OUT excerpt @extschema@.blake3)
     RETURNS SETOF record LANGUAGE c STABLE ROWS 20 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_search_code';
--- Planner support and operator selectivity hooks must come before functions and operators that reference them.
-CREATE OR REPLACE FUNCTION @extschema@.laplace_claim_predicate(@extschema:postgis@.geometry)
-    RETURNS @extschema@.blake3 LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
-    AS 'MODULE_PATHNAME', 'laplace_claim_predicate';
-
-CREATE OR REPLACE FUNCTION @extschema@.laplace_srf_support(internal) RETURNS internal
-    LANGUAGE c IMMUTABLE STRICT PARALLEL SAFE
-    AS 'MODULE_PATHNAME', 'laplace_srf_support';
 
 CREATE OR REPLACE FUNCTION @extschema@.laplace_path_sel(internal, oid, internal, integer) RETURNS double precision
     LANGUAGE c STABLE STRICT PARALLEL SAFE
