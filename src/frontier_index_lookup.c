@@ -73,6 +73,7 @@ void lp_pg_lookup_witnesses(const lp_id *ids, size_t count, bool lineage, lp_pg_
         for (size_t begin = pbegin; begin < pend;) {
             CHECK_FOR_INTERRUPTS();
             size_t end = Min(begin + array_ids, pend);
+            lp_pg_fi_read_ahead(idx, keys + begin, NULL, end - begin);
             Datum *vals = palloc((Size)(end - begin) * sizeof(Datum));
             for (size_t i = begin; i < end; i++) vals[i - begin] = PointerGetDatum(&keys[i].id);
             ArrayType *wanted = construct_array(vals, (int)(end - begin), native_id, sizeof(lp_id), false, TYPALIGN_CHAR);
@@ -155,6 +156,7 @@ static void scan_one_partition_sorted_keys(Relation parent, const char *column, 
         for (size_t c0 = 0; c0 < nu;) {
             CHECK_FOR_INTERRUPTS();
             size_t c1 = Min(nu, c0 + array_ids);
+            lp_pg_fi_read_ahead(index, NULL, unique_ids + c0, c1 - c0);
             Datum *values = palloc((Size)(c1 - c0) * sizeof(Datum));
             for (size_t i = c0; i < c1; i++) values[i - c0] = PointerGetDatum(&unique_ids[i]);
             ArrayType *wanted = construct_array(values, (int)(c1 - c0), native_id, sizeof(lp_id), false, TYPALIGN_CHAR);
@@ -1001,6 +1003,7 @@ static void read_witness_keys(const lp_id *claims, int n, const lp_idmap *roots,
         scan->xs_want_itup = true;
         for (size_t base = first; base < end;) {
             size_t limit = Min(end, base + lp_pg_fi_array_ids());
+            lp_pg_fi_read_ahead(index, keys + base, NULL, limit - base);
             Datum *values = palloc_array(Datum,limit-base);
             for (size_t i=base; i<limit; i++) values[i-base]=PointerGetDatum(&keys[i].id);
             ArrayType *ids = construct_array(values,(int)(limit-base),type,sizeof(lp_id),false,TYPALIGN_CHAR);

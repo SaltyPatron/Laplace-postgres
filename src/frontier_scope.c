@@ -5,6 +5,7 @@
  * descendants of a registered witness. Only the normal claim reader can
  * qualify an endpoint or solve its standing. */
 #include "frontier_gin_internal.h"
+#include "frontier_index_internal.h"
 #include "utils/fmgroids.h"
 #include "frontier_visibility.h"
 #include "storage/predicate.h"
@@ -92,6 +93,8 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
         }
         ScanKeyData sk;
         if (wanted) {
+            for (size_t base = 0; base < (size_t)n; base += lp_pg_fi_array_ids())
+                lp_pg_fi_read_ahead(idx, NULL, scope + base, Min(lp_pg_fi_array_ids(), (size_t)n - base));
             Oid eq=get_opfamily_member(idx->rd_opfamily[0],type,type,BTEqualStrategyNumber);
             ScanKeyEntryInitialize(&sk,SK_SEARCHARRAY,1,BTEqualStrategyNumber,type,
                                    idx->rd_indcollation[0],get_opcode(eq),PointerGetDatum(wanted));
