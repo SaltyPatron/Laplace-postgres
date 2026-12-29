@@ -7,6 +7,7 @@
 #include "port/pg_bitutils.h"
 #include "frontier_visibility.h"
 #include "access/xact.h"
+#include "portability/instr_time.h"
 
 /* A single posting list is already ordered by heap TID. Avoid building a
  * large bitmap just to count it. Collect pending TIDs first, then merge
@@ -210,10 +211,12 @@ static void merge_postings(PostingCount *c, ItemPointer items, int n)
  * block bounds the preceding segment. A single recently modified heap
  * page must not force per-TID visibility probes for the whole leaf.
  * Decode only runs of segments whose visibility is not proved. */
-static void count_compressed(PostingCount *c, GinPostingList *seg, Size size, BlockNumber hi)
+static void count_compressed(PostingCount *c, GinPostingList *seg, Size size, BlockNumber hi,
+                             PgPairSeries *series)
 {
     GinPostingList *end = (GinPostingList *)((char *)seg + size);
     bool all = vm_range_all_visible(c->vis, GinItemPointerGetBlockNumber(&seg->first), hi);
+    if (series) lp_pg_pair_capture(series,seg,size,all);
     GinPostingList *unverified = NULL;
     while (seg < end) {
         CHECK_FOR_INTERRUPTS();
@@ -248,6 +251,15 @@ static void count_compressed(PostingCount *c, GinPostingList *seg, Size size, Bl
         }
         seg = next;
     }
+}
+
+static int64 measure_posting_leaf(void *ctx,GinPostingList *list,Size bytes,BlockNumber hi,
+                                  PgPairSeries *series)
+{
+    Pending none={0};
+    PostingCount count={.vis=ctx,.pending=&none};
+    count_compressed(&count,list,bytes,hi,series);
+    return count.count;
 }
 
 static void sort_pending(Pending *pending)
@@ -304,7 +316,7 @@ static int64 count_detached_postings(GinState *gin,PostingVis *vis,Pending *pend
                     if (!scratch) scratch=palloc(GinDataPageMaxDataSize);
                     memcpy(scratch,list,size);
                     LockBuffer(buf,GIN_UNLOCK);
-                    count_compressed(&count,scratch,size,hi_blk);
+                    count_compressed(&count,scratch,size,hi_blk,NULL);
                     last=bound;
                     LockBuffer(buf,GIN_SHARE);
                     if (count.limit>0 && count.count>=count.limit) break;
@@ -411,11 +423,12 @@ static int64 count_postings(GinState *gin, int col, PostingVis *vis,
  * cleanup can move entries to the tree during the read. Choose the window
  * from the worst case of one uncompressed TID per encoded delta byte. */
 static void count_member_set(GinState *gin,int col,PostingVis *vis,lp_idmap *wanted,
-                             const lp_id *sorted,Pending *pending,int64 *counts)
+                             const lp_id *sorted,Pending *pending,int64 *counts,PgPairSeries *series,
+                             const lp_id *ids,const SalPair *pairs,int npairs)
 {
     size_t n=lp_idmap_count(wanted);
     size_t per=sizeof(PgGinPosting)+(BLCKSZ+1)*sizeof(ItemPointerData);
-    size_t width=Min(n,Min(frontier_window_ids(),Max((size_t)1,(size_t)work_mem*1024/per)));
+    size_t width=Min(n,Min(frontier_window_ids(),Max((size_t)1,(size_t)work_mem*1024/2/per)));
     PgGinPosting *entries=palloc_array(PgGinPosting,width);
     size_t trees=0,lists=0,replayed=0;
     for (size_t start=0;start<n;start+=width) {
@@ -429,6 +442,34 @@ static void count_member_set(GinState *gin,int col,PostingVis *vis,lp_idmap *wan
                 /* Never combine an incomplete routing with the new descent. */
                 for (size_t j=0;j<len;j++) if (entries[j].items) pfree(entries[j].items);
                 replayed+=len;
+            } else {
+                /* When every key is routed in this pass, a partition with
+                 * just one side of a pair needs only the count. Never save
+                 * its leaves for a partner that cannot consume them. */
+                PgGinPosting **ordinals=series && len==n ? palloc0_array(PgGinPosting *,n) : NULL;
+                /* Pending cleanup can duplicate tree TIDs. Keep those
+                 * keys on the sorted merge with their pending list. */
+                for (size_t j=0;j<len;j++) if (BlockNumberIsValid(entries[j].root)) {
+                    int64 pos=lp_idmap_find(wanted,sorted+start+j);
+                    if (pos<0) elog(ERROR,"GIN tree lost member ordinal");
+                    entries[j].streamed=!pending[pos].n;
+                    if (series && entries[j].streamed && series[pos].memory) {
+                        if (ordinals) ordinals[pos]=entries+j;
+                        else entries[j].series=series+pos;
+                    }
+                }
+                if (ordinals) {
+                    for (int i=0;i<npairs;i++) {
+                        CHECK_FOR_INTERRUPTS();
+                        size_t a=lp_idmap_find(wanted,ids+pairs[i].ua);
+                        size_t b=lp_idmap_find(wanted,ids+pairs[i].ub);
+                        if (!ordinals[a] || !ordinals[b]) continue;
+                        ordinals[a]->series=series+a;
+                        ordinals[b]->series=series+b;
+                    }
+                    pfree(ordinals);
+                }
+                lp_pg_gin_measure_trees(gin->index,entries,len,measure_posting_leaf,vis);
             }
         }
         for (size_t j=0;j<len;j++) {
@@ -438,9 +479,12 @@ static void count_member_set(GinState *gin,int col,PostingVis *vis,lp_idmap *wan
             if (pos<0) elog(ERROR,"GIN count lost member ordinal");
             if (routed) {
                 PgGinPosting *entry=entries+j;
+                if (entry->series)
+                    entry->series->complete=entry->streamed && entry->series->memory!=NULL;
                 trees+=BlockNumberIsValid(entry->root);
                 lists+=entry->items!=NULL;
-                counts[pos]=count_detached_postings(gin,vis,pending+pos,0,entry->root,entry->items,entry->n);
+                counts[pos]=entry->streamed ? entry->measured :
+                    count_detached_postings(gin,vis,pending+pos,0,entry->root,entry->items,entry->n);
             } else counts[pos]=count_postings(gin,col,vis,id,pending+pos);
         }
     }
@@ -642,27 +686,17 @@ static void posting_stream_advance(PostingStream *s, PostingVis *vis, const Item
     }
 }
 
-static void posting_stream_key(PostingStream *s, GinState *gin, int col, PostingVis *vis,
-                               Datum key, Pending *pending)
+static void posting_stream_open(PostingStream *s,GinState *gin,PostingVis *vis,
+                                Pending *pending,PgGinPosting data)
 {
-    memset(s, 0, sizeof(*s));
-    s->index = gin->index;
-    s->pending = pending;
-    s->buf = InvalidBuffer;
+    memset(s,0,sizeof *s);
+    s->index=gin->index;
+    s->pending=pending;
+    s->buf=InvalidBuffer;
     ItemPointerSetMin(&s->last_leaf);
-
-    GinBtreeData entry;
-    ginPrepareEntryScan(&entry, (OffsetNumber)col, key, GIN_CAT_NORM_KEY, gin);
-    GinBtreeStack *es = ginFindLeafPage(&entry, true, false);
-    BlockNumber root = InvalidBlockNumber;
-    if (entry.findItem(&entry, es)) {
-        Page page = BufferGetPage(es->buffer);
-        IndexTuple tuple = (IndexTuple)PageGetItem(page, PageGetItemId(page, es->off));
-        if (GinIsPostingTree(tuple)) root = GinGetPostingTree(tuple);
-        else if (GinGetNPosting(tuple)) s->items = ginReadTuple(gin, (OffsetNumber)col, tuple, &s->nitems);
-    }
-    LockBuffer(es->buffer, GIN_UNLOCK);
-    freeGinBtreeStack(es);
+    s->items=data.items;
+    s->nitems=data.n;
+    BlockNumber root=data.root;
     if (s->items && s->nitems > 0) {
         s->rightmost = true;
         posting_stream_check_vm(s, vis);
@@ -676,6 +710,24 @@ static void posting_stream_key(PostingStream *s, GinState *gin, int col, Posting
         s->tree_done = true;
     }
     posting_stream_advance(s, vis, NULL);
+}
+
+static void posting_stream_key(PostingStream *s, GinState *gin, int col, PostingVis *vis,
+                               Datum key, Pending *pending)
+{
+    PgGinPosting data={.root=InvalidBlockNumber};
+    GinBtreeData entry;
+    ginPrepareEntryScan(&entry, (OffsetNumber)col, key, GIN_CAT_NORM_KEY, gin);
+    GinBtreeStack *es = ginFindLeafPage(&entry, true, false);
+    if (entry.findItem(&entry, es)) {
+        Page page = BufferGetPage(es->buffer);
+        IndexTuple tuple = (IndexTuple)PageGetItem(page, PageGetItemId(page, es->off));
+        if (GinIsPostingTree(tuple)) data.root = GinGetPostingTree(tuple);
+        else if (GinGetNPosting(tuple)) data.items = ginReadTuple(gin, (OffsetNumber)col, tuple, &data.n);
+    }
+    LockBuffer(es->buffer, GIN_UNLOCK);
+    freeGinBtreeStack(es);
+    posting_stream_open(s,gin,vis,pending,data);
 }
 
 static void posting_stream_begin(PostingStream *s, GinState *gin, int col, PostingVis *vis,
@@ -821,15 +873,37 @@ static void intersect_leaf(binaryheap *active,PostingSpan bits,uint8 *seen,uint8
     }
 }
 
-/* The later of the two union minima is the first possible shared TID. */
-static ItemPointer next_overlap(binaryheap *active,binaryheap *other)
+/* Between mask leaves both unions have consumed every TID through the
+ * previous mask bound. Seek only the earlier union toward the later one.
+ * Its head strictly advances, even when a pending item duplicates a leaf.
+ * A TID missing from either side cannot require a mask-tree descent. */
+static ItemPointer next_overlap(binaryheap *active,binaryheap *other,uint64 *alignments)
 {
-    if (binaryheap_empty(active)) return NULL;
-    PostingStream *a=(PostingStream *)DatumGetPointer(binaryheap_first(active));
-    if (!other) return &a->cur;
-    if (binaryheap_empty(other)) return NULL;
-    PostingStream *b=(PostingStream *)DatumGetPointer(binaryheap_first(other));
-    return tid_u64(&a->cur)>tid_u64(&b->cur) ? &a->cur : &b->cur;
+    while (!binaryheap_empty(active)) {
+        PostingStream *a=(PostingStream *)DatumGetPointer(binaryheap_first(active));
+        if (!other) return &a->cur;
+        if (binaryheap_empty(other)) return NULL;
+        PostingStream *b=(PostingStream *)DatumGetPointer(binaryheap_first(other));
+        uint64 x=tid_u64(&a->cur),y=tid_u64(&b->cur);
+        if (x==y) return &a->cur;
+        CHECK_FOR_INTERRUPTS();
+        binaryheap *queue=x<y ? active : other;
+        PostingStream *s=x<y ? a : b;
+        ItemPointer goal=x<y ? &b->cur : &a->cur;
+        PostingSpan span=posting_span(s);
+        int at=leaf_seek(span.items,0,span.count,Max(x,y));
+        if (at<span.count) {
+            /* The span ends before any pending item. */
+            s->idx+=at;
+            s->cur=s->prev=span.items[at];
+            s->has_prev=true;
+            s->cur_all_vis=s->leaf_all_vis;
+        } else posting_consume(s,span,span.count,goal);
+        if (s->done) binaryheap_remove_first(queue);
+        else binaryheap_replace_first(queue,PointerGetDatum(s));
+        (*alignments)++;
+    }
+    return NULL;
 }
 
 static bool masked_slice(GinState *gin, int path_col, int mask_col, Datum mask_key,
@@ -845,6 +919,9 @@ static bool masked_slice(GinState *gin, int path_col, int mask_col, Datum mask_k
     binaryheap *other=NULL;
     bool packed_recheck=false;
     uint64 upper=0;
+    size_t run_end=0,batched=0,replayed=0;
+    PgGinPosting *postings=palloc_array(PgGinPosting,n);
+    bool routed=false;
     for (size_t k = 0; k < n; k++) {
         CHECK_FOR_INTERRUPTS();
         if (k==primary) {
@@ -862,10 +939,24 @@ static bool masked_slice(GinState *gin, int path_col, int mask_col, Datum mask_k
         uint8 role=endpoint==3 ? (first+k<count ? PATH_FIRST : PATH_LAST) : (uint8)endpoint;
         bool partner=k>=primary;
         if (partner) role=partner_role;
-        Datum key=lp_pg_gin_path_key(partner ? other_ids+(k-primary) : ids+((first+k)%count),role);
-        posting_stream_key(paths+k,gin,path_col,NULL,key,
-                           partner ? other_entries+(k-primary) : entries+first+k);
-        pfree(DatumGetPointer(key));
+        const lp_id *id=partner ? other_ids+(k-primary) : ids+((first+k)%count);
+        Pending *pending=partner ? other_entries+(k-primary) : entries+first+k;
+        /* A slice can straddle FIRST and LAST. The pending-list ordinal
+         * belongs to the unsorted role run, not the entry-tree order.
+         * Delay opening partners until the upper-bound test above. */
+        if (k==run_end) {
+            run_end=partner ? n : Min(primary,k+count-((first+k)%count));
+            size_t len=run_end-k;
+            routed=len>1 && lp_pg_gin_role_postings(gin,path_col,id,len,role,postings+k);
+            if (routed) batched+=len;
+            else if (len>1) replayed+=len;
+        }
+        if (routed) posting_stream_open(paths+k,gin,NULL,pending,postings[k]);
+        else {
+            Datum key=lp_pg_gin_path_key(id,role);
+            posting_stream_key(paths+k,gin,path_col,NULL,key,pending);
+            pfree(DatumGetPointer(key));
+        }
         if (!partner && upper<recheck_keys) {
             /* The first loaded leaf is an upper bound only when it is
              * also the last. Count pending duplicates conservatively. */
@@ -875,9 +966,11 @@ static bool masked_slice(GinState *gin, int path_col, int mask_col, Datum mask_k
         }
         if (!paths[k].done) binaryheap_add_unordered(partner?other:active,PointerGetDatum(paths+k));
     }
+    pfree(postings);
     binaryheap_build(active);
     if (other) binaryheap_build(other);
-    bool opened=next_overlap(active,other)!=NULL;
+    uint64 alignments=0;
+    bool opened=!binaryheap_empty(active) && (!other || !binaryheap_empty(other));
     if (opened)
         posting_stream_key(&gate,gin,mask_col,NULL,mask_key,mask_tids);
     uint8 *seen = NULL;
@@ -893,7 +986,7 @@ static bool masked_slice(GinState *gin, int path_col, int mask_col, Datum mask_k
         memset(seen, 0, bits.count);
         intersect_leaf(active,bits,seen,1,other?3:1,bitmap,nominated);
         if (other) intersect_leaf(other,bits,seen,2,3,bitmap,nominated);
-        ItemPointer next=next_overlap(active,other);
+        ItemPointer next=next_overlap(active,other,&alignments);
         if (!next) break;
         posting_consume(&gate,bits,bits.count,next);
     }
@@ -904,10 +997,11 @@ static bool masked_slice(GinState *gin, int path_col, int mask_col, Datum mask_k
             steps+=paths[k].steps;
             seeks+=paths[k].seeks;
         }
-        elog(DEBUG1,"Laplace masked %s endpoint=%d streams=%zu steps=" UINT64_FORMAT
-             " seeks=" UINT64_FORMAT " mask_steps=" UINT64_FORMAT " mask_seeks=" UINT64_FORMAT,
-             RelationGetRelationName(gin->index),endpoint,n,steps,seeks,
-             opened?gate.steps:(uint64)0,opened?gate.seeks:(uint64)0);
+        elog(DEBUG1,"Laplace masked %s endpoint=%d streams=%zu batched=%zu replayed=%zu steps=" UINT64_FORMAT
+             " seeks=" UINT64_FORMAT " mask_steps=" UINT64_FORMAT " mask_seeks=" UINT64_FORMAT
+             " alignments=" UINT64_FORMAT,
+             RelationGetRelationName(gin->index),endpoint,n,batched,replayed,steps,seeks,
+             opened?gate.steps:(uint64)0,opened?gate.seeks:(uint64)0,alignments);
     }
     if (opened) posting_stream_end(&gate);
     binaryheap_free(active);
@@ -935,7 +1029,7 @@ bool lp_pg_gin_masked_paths(Relation index, int path_col, int mask_col, Datum ma
     size_t budget=(Size)work_mem*1024;
     if (IsolationIsSerializable() || !primary || n>Min(budget,MaxAllocSize)/sizeof(Pending))
         return false;
-    size_t slots=Min((budget-n*sizeof(Pending))/(sizeof(PostingStream)+BLCKSZ*sizeof(ItemPointerData)),
+    size_t slots=Min((budget-n*sizeof(Pending))/(sizeof(PostingStream)+sizeof(PgGinPosting)+BLCKSZ*sizeof(ItemPointerData)),
                      MaxAllocSize/sizeof(PostingStream));
     bool split_other=partners>primary;
     size_t fixed=Min(primary,partners), total=Max(primary,partners);
@@ -968,6 +1062,11 @@ bool lp_pg_gin_masked_paths(Relation index, int path_col, int mask_col, Datum ma
     for (size_t k=0;k<n;k++) lp_vec_free(entries+k);
     pfree(entries);
     return complete;
+}
+
+static bool pair_visible(void *ctx, ItemPointer tid)
+{
+    return posting_visible(ctx,tid);
 }
 
 static int64 count_pair_postings(GinState *gin, int col, PostingVis *vis,
@@ -1215,7 +1314,22 @@ int64 lp_pg_count_members_uncached(Oid phys_oid, const lp_id *ids,
             }
             int64 *here=palloc0_array(int64,nu ? nu : 1);
             PostingVis vis={.table=table,.snap=snap,.vm=lp_pg_vm_pins(table,direct && nkeys>1),.vm_blk=InvalidBlockNumber};
-            if (direct) count_member_set(&gin,col,&vis,wanted,sorted,entries,partition);
+            MemoryContext reuse=NULL;
+            PgPairSeries *series=NULL;
+            if (direct && npairs && !IsolationIsSerializable() &&
+                nkeys<=Min(MaxAllocSize,(Size)work_mem*1024/4)/sizeof *series) {
+                reuse=AllocSetContextCreate(CurrentMemoryContext,"Laplace GIN pair leaves",ALLOCSET_DEFAULT_SIZES);
+                series=MemoryContextAllocZero(reuse,nkeys*sizeof *series);
+                for (int i=0;i<npairs;i++) {
+                    CHECK_FOR_INTERRUPTS();
+                    series[lp_idmap_find(wanted,ids+pairs[i].ua)].memory=reuse;
+                    series[lp_idmap_find(wanted,ids+pairs[i].ub)].memory=reuse;
+                }
+            }
+            instr_time start,measured,done;
+            bool profile=npairs && message_level_is_interesting(DEBUG1);
+            if (profile) INSTR_TIME_SET_CURRENT(start);
+            if (direct) count_member_set(&gin,col,&vis,wanted,sorted,entries,partition,series,ids,pairs,npairs);
             for (int i=0;i<nu;i++) {
                 CHECK_FOR_INTERRUPTS();
                 /* Tier belongs to a physicality path. A single observed tier
@@ -1229,6 +1343,8 @@ int64 lp_pg_count_members_uncached(Oid phys_oid, const lp_id *ids,
                 variant_df[i]+=direct ? partition[lp_idmap_find(wanted,variants+i)]
                                       : count_members(table,path,scan,&key,element,variants+i,1);
             }
+            if (profile) INSTR_TIME_SET_CURRENT(measured);
+            int intersected=0,cursors=0;
             for (int i=0;i<npairs;i++) {
                 CHECK_FOR_INTERRUPTS();
                 int a=pairs[i].ua,b=pairs[i].ub;
@@ -1236,9 +1352,14 @@ int64 lp_pg_count_members_uncached(Oid phys_oid, const lp_id *ids,
                 if (direct) {
                     int pa=(here[a]<=here[b]) ? a : b;
                     int pb=(here[a]<=here[b]) ? b : a;
-                    pairs[i].co+=count_pair_postings(&gin,col,&vis,
-                                                     ids+pa,entries+lp_idmap_find(wanted,ids+pa),
-                                                     ids+pb,entries+lp_idmap_find(wanted,ids+pb));
+                    size_t ia=lp_idmap_find(wanted,ids+pa),ib=lp_idmap_find(wanted,ids+pb);
+                    if (series && series[ia].complete && series[ib].complete) {
+                        pairs[i].co+=lp_pg_pair_intersection(series+ia,series+ib,pair_visible,&vis);
+                        intersected++;
+                    } else {
+                        pairs[i].co+=count_pair_postings(&gin,col,&vis,ids+pa,entries+ia,ids+pb,entries+ib);
+                        cursors++;
+                    }
                 } else {
                     if (!scan) {
                         scan=index_beginscan_bitmap(index,snap,NULL,1);
@@ -1248,6 +1369,15 @@ int64 lp_pg_count_members_uncached(Oid phys_oid, const lp_id *ids,
                     pairs[i].co+=count_members(table,path,scan,&key,element,both,2);
                 }
             }
+            if (profile) {
+                INSTR_TIME_SET_CURRENT(done);
+                INSTR_TIME_SUBTRACT(done,measured);
+                INSTR_TIME_SUBTRACT(measured,start);
+                elog(DEBUG1,"Laplace posting pairs %s compressed=%d cursors=%d bytes=%zu counts_ms=%.3f pairs_ms=%.3f",
+                    RelationGetRelationName(index),intersected,cursors,reuse ? MemoryContextMemAllocated(reuse,true) : (Size)0,
+                    INSTR_TIME_GET_MILLISEC(measured),INSTR_TIME_GET_MILLISEC(done));
+            }
+            if (reuse) MemoryContextDelete(reuse);
             posting_vis_end(&vis);
             for (size_t i=0;i<nkeys;i++) lp_vec_free(entries+i);
             pfree(entries);

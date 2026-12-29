@@ -57,7 +57,54 @@ def read_arguments(source):
     return values
 
 
-def sql(values):
+def lineage_check(paired):
+    """Recompute both standings for a direct witness lineage consolidation.
+
+    The old digest still covers the current packed rows in their actual order.
+    Require complete testimony and no rivalry slots, since laplace_series
+    alone cannot reconstruct a coupled rivalry posterior.
+    """
+    return f"""
+SELECT array_agg(DISTINCT entity) claims FROM {paired} \\gset
+WITH w AS MATERIALIZED (SELECT witness,lineage,trust FROM laplace_witnesses_named()),
+terms AS (
+  SELECT a.claim,coalesce(a.trust,w.trust)::float8 trust,a.games::bigint games,
+         a.score::float8/a.games score,coalesce(a.lineage,w.lineage,a.witness) root,
+         coalesce(a.lineage,nullif(w.lineage,:'new_root'::blake3),a.witness) old_root
+  FROM attestation a LEFT JOIN w ON w.witness=a.witness
+  WHERE a.claim=ANY(:'claims'::blake3[]) AND a.games>0 AND a.claim<>a.witness
+), inputs AS (
+  SELECT claim,array_agg(root) roots,array_agg(old_root) prev,array_agg(games) games,
+         array_agg(score) scores,array_agg(trust) trusts,
+         count(DISTINCT old_root) FILTER(WHERE root=:'new_root'::blake3) sources
+  FROM terms GROUP BY claim
+), folds AS MATERIALIZED (
+  SELECT claim,sources,laplace_series(roots,games,scores,trusts) cur,
+         laplace_series(prev,games,scores,trusts) prior FROM inputs
+), actual AS MATERIALIZED (SELECT * FROM {paired} WITH ORDINALITY),
+audit AS MATERIALIZED (
+  SELECT a.*,f.* FROM actual a JOIN folds f ON f.claim=a.entity
+), old_order AS MATERIALIZED (
+  SELECT i,entity,path,(prior).rating,(prior).deviation,(prior).volatility,(prior).matches,
+         tier,mask,ordinality FROM audit
+), previous AS (
+  SELECT i,entity,path,rating,deviation,volatility,matches,tier,mask FROM old_order
+)
+SELECT json_build_object(
+  'checked',count(*),'shared',count(*) FILTER (WHERE sources>1),
+  'rivals',(SELECT count(*) FROM laplace_rivalry_slots(:'claims'::blake3[]) WHERE slot_key IS NOT NULL),
+  'drift',count(*) FILTER (WHERE (rating,deviation,volatility,matches) IS DISTINCT FROM
+      ((cur).rating,(cur).deviation,(cur).volatility,(cur).matches)),
+  'changed',count(*) FILTER (WHERE cur IS DISTINCT FROM prior),
+  'unexplained',count(*) FILTER (WHERE sources<=1 AND cur IS DISTINCT FROM prior),
+  'prior_digest',(SELECT md5(string_agg(row_to_json(t)::text,'|' ORDER BY row_to_json(t)::text COLLATE "C"))
+                    FROM previous t),
+  'prior_ordered',(SELECT md5(string_agg(row_to_json(t)::text,'|' ORDER BY ordinality)) FROM old_order t))
+FROM audit;
+"""
+
+
+def sql(values, check_lineage=False):
     # psql's quoted variable form adds the SQL literal delimiters. Keeping the
     # arrays on stdin avoids host argument-length limits on large traces.
     bind = []
@@ -89,6 +136,7 @@ SELECT current_database(),inet_server_addr(),current_setting('server_version'),e
 SELECT * FROM laplace_scan_counters(true);
 EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) SELECT * FROM {paired};
 SELECT * FROM laplace_scan_counters(false);
+{lineage_check(paired) if check_lineage else ''}
 WITH unpaired AS MATERIALIZED (SELECT * FROM {primary}),
      actual AS MATERIALIZED (SELECT * FROM {paired}),
      expected AS (SELECT {full} FROM unpaired t WHERE (laplace_parts(t.path))[1]=ANY({args[7]})),
@@ -119,14 +167,28 @@ def main():
     parser.add_argument('--rows', type=int, required=True)
     parser.add_argument('--digest', required=True)
     parser.add_argument('--ordered', help='Ordered digest from the pre-deployment invocation')
+    parser.add_argument('--lineage-transition', nargs=3, metavar=('ROOT', 'PRIOR_DIGEST', 'PRIOR_ORDERED'),
+                        help='Additionally prove the pre-refold digests from the same testimony')
     args = parser.parse_args()
     if args.rows < 1 or not re.fullmatch('[0-9a-f]{32}', args.digest):
         parser.error('Supply the positive paired row count and original digest')
-    query = sql(read_arguments(args.calls))
-    result = subprocess.run([args.psql, '-XwAtq', '-v', 'ON_ERROR_STOP=1', '-d', args.database],
+    options = [args.psql, '-XwAtq', '-v', 'ON_ERROR_STOP=1', '-d', args.database]
+    if args.lineage_transition:
+        if not all(re.fullmatch('[0-9a-f]{32}', s) for s in args.lineage_transition):
+            parser.error('Expected a root ID and two hexadecimal digests')
+        options.extend(['-v', 'new_root=' + args.lineage_transition[0]])
+    query = sql(read_arguments(args.calls), bool(args.lineage_transition))
+    result = subprocess.run(options,
                             input=query, text=True, stdout=subprocess.PIPE, timeout=45)
     print(result.stdout, end='')
     result.check_returncode()
+    if args.lineage_transition:
+        _, prior_digest, prior_ordered = args.lineage_transition
+        audit = json.loads(result.stdout.splitlines()[-2])
+        if (audit['checked'] != args.rows or not audit['shared'] or not audit['changed']
+                or audit['rivals'] or audit['drift'] or audit['unexplained']
+                or audit['prior_digest'] != prior_digest or audit['prior_ordered'] != prior_ordered):
+            raise SystemExit('The witness lineage change does not account for the prior endpoint digests')
     receipt = json.loads(result.stdout.splitlines()[-1])
     if (receipt['paired'] != args.rows or receipt['reference'] != args.rows
             or receipt['primary'] <= args.rows or receipt['digest'] != args.digest

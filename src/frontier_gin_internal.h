@@ -40,13 +40,33 @@ void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const int64 *df,
                          const lp_id *scope, int nscope, const lp_id *exclude, int nexclude,
                          bool claim_endpoints, double *contrast);
 
+/* A pair may reuse complete, detached leaf streams from the counts in
+ * this partition. No borrowed buffer or snapshot escapes the caller. */
+typedef struct PgPairLeaf PgPairLeaf;
+typedef struct {
+    MemoryContext memory;
+    PgPairLeaf *first, *last;
+    bool complete;
+} PgPairSeries;
+typedef bool (*PgPairVisible)(void *ctx,ItemPointer tid);
+void lp_pg_pair_capture(PgPairSeries *s,GinPostingList *segments,Size bytes,bool all_visible);
+int64 lp_pg_pair_intersection(const PgPairSeries *a,const PgPairSeries *b,
+                              PgPairVisible visible,void *ctx);
+
 /* Detached entry data. A copied inline list and a posting tree root are
  * mutually exclusive. No GIN page pointer escapes the entry lock. */
 typedef struct {
     BlockNumber root;
     ItemPointer items;
     int n;
+    bool streamed;
+    int64 measured;
+    PgPairSeries *series;
 } PgGinPosting;
+
+typedef int64 (*PgGinMeasureLeaf)(void *ctx,GinPostingList *list,Size size,BlockNumber hi,PgPairSeries *series);
+void lp_pg_gin_measure_trees(Relation index,PgGinPosting *entries,size_t count,
+                             PgGinMeasureLeaf measure,void *ctx);
 
 typedef struct {
     TIDBitmap *bitmap;
@@ -67,6 +87,8 @@ void lp_pg_gin_entry_batch(Relation index,int column,const lp_id *sorted,size_t 
                           PgGinEntryBatch *batch);
 void lp_pg_gin_entry_finish(PgGinEntryBatch *batch,bool complete);
 bool lp_pg_gin_union_leaves(GinState *gin,int column,const lp_id *ids,size_t count,PgGinUnion *out);
+bool lp_pg_gin_role_postings(GinState *gin,int column,const lp_id *ids,size_t count,
+                             uint8 role,PgGinPosting *postings);
 bool lp_pg_gin_union_members(Relation index,int column,const lp_id *sorted,lp_idmap *wanted,
                              TIDBitmap *bitmap,uint64 *nominated);
 void lp_pg_gin_read_entries(Relation index,int column,const lp_id *ids,size_t count,int endpoint);
