@@ -402,22 +402,27 @@ Datum laplace_entity_cooccurrence(PG_FUNCTION_ARGS)
     Tuplestorestate *ts = set_begin(fcinfo, "laplace_entity_cooccurrence", &td);
     if (PG_ARGISNULL(0)) PG_RETURN_NULL();
 
-    bytea *ib = PG_GETARG_BYTEA_PP(0);
-    if (VARSIZE_ANY_EXHDR(ib) != sizeof(lp_id))
-        ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
-                        errmsg("laplace_entity_cooccurrence: id must be 16 bytes")));
+    const bool handles=td->natts==7;
     lp_id target;
-    memcpy(target.b, VARDATA_ANY(ib), sizeof(lp_id));
+    if(handles)target=*(const lp_id *)PG_GETARG_POINTER(0);
+    else{
+        bytea *ib = PG_GETARG_BYTEA_PP(0);
+        if (VARSIZE_ANY_EXHDR(ib) != sizeof(lp_id))
+            ereport(ERROR, (errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+                            errmsg("laplace_entity_cooccurrence: id must be 16 bytes")));
+        memcpy(target.b, VARDATA_ANY(ib), sizeof(lp_id));
+    }
     int32 lim = (PG_NARGS() > 1 && !PG_ARGISNULL(1)) ? PG_GETARG_INT32(1) : 24;
     int32 max_text = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_INT32(2) : 160;
     if (lim < 1) lim = 1;
 
     int16 ceiling = LP_COOCC_MAX_TIER;
     int32 radius = LP_COOCC_RADIUS;
-    bool page = PG_NARGS()==4;
+    bool page = handles || PG_NARGS()==4;
+    int budget_arg=handles?2:3;
     int32 budget=PG_NARGS()==5 ? 0 : LP_COOCC_PATHS;
-    if (page && !PG_ARGISNULL(3)) {
-        budget=PG_GETARG_INT32(3);
+    if (page && !PG_ARGISNULL(budget_arg)) {
+        budget=PG_GETARG_INT32(budget_arg);
         if (budget<=0 || budget>LP_COOCC_PATHS)
             ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                            errmsg("path_budget must be in 1..%d",LP_COOCC_PATHS)));
@@ -474,7 +479,7 @@ Datum laplace_entity_cooccurrence(PG_FUNCTION_ARGS)
                     Int64GetDatum(scope.clipped),BoolGetDatum(truncated)};
         if (page && !nc) {
             bool empty[8]={true,true,true,true,false,false,false,false};
-            set_put(fcinfo,ts,td,v,empty);
+            set_put(fcinfo,ts,td,v+handles,empty+handles);
         }
         if (nc > 0) {
             /* Frequency alone cannot bound the final information-weighted
@@ -501,24 +506,31 @@ Datum laplace_entity_cooccurrence(PG_FUNCTION_ARGS)
             if (nc > 1) lp_sort(arr, nc, sizeof(CooccEntry), cmp_coocc_entry);
 
             size_t nout = nc < (size_t)lim ? nc : (size_t)lim;
-            lp_id *oids = (lp_id *)palloc(sizeof(lp_id) * nout);
-            for (size_t i = 0; i < nout; i++) {
-                CHECK_FOR_INTERRUPTS();
-                oids[i] = arr[i].peer;
+            if (!handles) {
+                lp_id *oids = (lp_id *)palloc(sizeof(lp_id) * nout);
+                for (size_t i = 0; i < nout; i++) {
+                    CHECK_FOR_INTERRUPTS();
+                    oids[i] = arr[i].peer;
+                }
+                lp_pg_realize_labels_map(oids, nout, max_text, false, cctx, lmap);
+                pfree(oids);
             }
-            lp_pg_realize_labels_map(oids, nout, max_text, false, cctx, lmap);
-            pfree(oids);
 
             for (size_t i = 0; i < nout; i++) {
                 CHECK_FOR_INTERRUPTS();
+                v[2]=Int64GetDatum(arr[i].co_paths); v[3]=Float8GetDatum(arr[i].salience);
+                bool nl[8] = { false };
+                if (handles) {
+                    v[1]=PointerGetDatum(&arr[i].peer);
+                    set_put(fcinfo,ts,td,v+1,nl+1);
+                    continue;
+                }
                 char phx[33]; lp_id_hex(&arr[i].peer, phx);
                 const PgLabelEntry *pl = (const PgLabelEntry *)lp_idmap_lookup(lmap, &arr[i].peer);
                 bytea *b_pr = bytes_datum(arr[i].peer.b, sizeof(lp_id));
                 text *t_lbl = (pl && pl->text && pl->len > 0) ? cstring_to_text_with_len(pl->text, pl->len) : cstring_to_text_with_len(phx, 32);
 
                 v[0]=PointerGetDatum(b_pr); v[1]=PointerGetDatum(t_lbl);
-                v[2]=Int64GetDatum(arr[i].co_paths); v[3]=Float8GetDatum(arr[i].salience);
-                bool nl[8] = { false };
                 set_put(fcinfo, ts, td, v, nl);
                 pfree(b_pr); pfree(t_lbl);
             }
