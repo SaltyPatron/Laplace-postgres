@@ -221,10 +221,14 @@ static uint64 merge_insert_table(Relation parent, const char *relname, bool is_p
     }
     if (!ins.n) return 0;
     /* physicality has no Hilbert/GiST index: order by (partition, id) for
-     * sequential physicality_pkey insertion. entity orders by (partition,
-     * hilbert, id) so heap, entity_hilbert, and 4D GiST entity_coord
-     * share spatial locality, while entity_pkey inserts in its own sorted pass. */
-    lp_sort(ins.v, ins.n, sizeof(MergeRow), is_paths ? merge_insert_id_cmp : merge_insert_hilbert_cmp);
+     * sequential physicality_pkey insertion. Speculative entity insertion
+     * (!fast_multi) must also follow (partition, id) order so concurrent
+     * writers (fast_multi entity_pkey pass, speculative insert, and
+     * merge_enrich_subset) acquire entity_pkey locks in one global total
+     * order and cannot AB-BA deadlock. Exclusive fast_multi entity batches
+     * keep (partition, hilbert, id) for heap/GiST locality while sorting
+     * entity_pkey by id in Phase 2. */
+    lp_sort(ins.v, ins.n, sizeof(MergeRow), (is_paths || !fast_multi) ? merge_insert_id_cmp : merge_insert_hilbert_cmp);
 
     Oid predicate_parent = is_paths ? lp_pg_relation("physicality_predicates") : InvalidOid;
     uint64 inserted = 0;
@@ -781,7 +785,8 @@ static ArrayType *merge_records(Relation stage_e, Relation stage_p, bool defer_i
             MemoryContextSwitchTo(oldcontext);
             CurrentResourceOwner = oldowner;
             hash_destroy(opt_touched);
-            if (edata->sqlerrcode != ERRCODE_UNIQUE_VIOLATION)
+            if (edata->sqlerrcode != ERRCODE_UNIQUE_VIOLATION &&
+                edata->sqlerrcode != ERRCODE_T_R_DEADLOCK_DETECTED)
                 ReThrowError(edata);
             FreeErrorData(edata);
             /* Another concurrent writer may still hold uncommitted inserts in an
