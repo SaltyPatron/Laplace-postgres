@@ -630,7 +630,7 @@ static ArrayType *merge_records(Relation stage_e, Relation stage_p, bool defer_i
      * contention, enabling batched table_multi_insert without speculative
      * double-pinning. Overlapping concurrent writers fall back immediately to
      * speculative insertion and preserve Lock|transactionid waiting semantics. */
-    bool exclusive_buckets = !IsolationUsesXactSnapshot();
+    volatile bool exclusive_buckets = !IsolationUsesXactSnapshot();
     size_t n = erows.n;
     size_t np = 0, nnoop = 0;
     for (size_t i = 0; i < n; i++) {
@@ -656,13 +656,16 @@ static ArrayType *merge_records(Relation stage_e, Relation stage_p, bool defer_i
         }
     }
 
-    /* When the caller already pruned novel IDs (use_pres) and we hold
-     * exclusive bucket locks, skip the redundant lp_pg_present_tiers scan over
-     * entity_pkey and attempt direct fast_multi insertion inside a subtransaction.
-     * entity_pkey runs first in Phase 2, so any rare concurrent collision aborts
-     * before secondary index writes, rolls back cleanly, and falls through to
-     * exact presence probing + enrichment with zero TOCTOU race. */
-    bool try_optimistic = (!batch && n > 0 && exclusive_buckets && use_pres && np > 0);
+    /* When we hold advisory bucket locks, attempt direct fast_multi insertion
+     * inside a subtransaction. If the caller already pruned novel IDs (use_pres),
+     * also skip the upfront lp_pg_present_tiers scan over entity_pkey. Because
+     * another concurrent lane may have fallen back to speculative insertion on an
+     * overlapping bucket without acquiring that bucket's advisory lock, any
+     * ERRCODE_UNIQUE_VIOLATION rolls back cleanly, drops exclusive_buckets to
+     * false, probes GetLatestSnapshot(), and falls through to speculative row
+     * insertion with zero TOCTOU race or duplicate-key failure. */
+    bool try_optimistic = (!batch && n > 0 && exclusive_buckets && np > 0);
+    bool skip_upfront_probe = (try_optimistic && use_pres);
     bool *phys_verified = (nnoop > 0) ? palloc0(n * sizeof(bool)) : NULL;
     if (nnoop > 0) {
         lp_id *pnoop_ids = palloc(nnoop * sizeof(lp_id));
@@ -684,7 +687,7 @@ static ArrayType *merge_records(Relation stage_e, Relation stage_p, bool defer_i
         pfree(pnoop_ids); pfree(pnoop_tiers); pfree(pnoop_idx); pfree(pnoop_res);
     }
 
-    if (n > 0 && np > 0 && !try_optimistic) {
+    if (n > 0 && np > 0 && !skip_upfront_probe) {
         bool pushed_snap = false;
         if (exclusive_buckets) {
             PushActiveSnapshot(GetLatestSnapshot());
@@ -781,6 +784,10 @@ static ArrayType *merge_records(Relation stage_e, Relation stage_p, bool defer_i
             if (edata->sqlerrcode != ERRCODE_UNIQUE_VIOLATION)
                 ReThrowError(edata);
             FreeErrorData(edata);
+            /* Another concurrent writer may still hold uncommitted inserts in an
+             * overlapping bucket (e.g., after falling back from advisory locks);
+             * force speculative insertion on the retry path below. */
+            exclusive_buckets = false;
             /* Rare concurrent collision or unpruned caller: fall back to exact
              * post-lock presence probe and enrich newly-discovered existing rows. */
             lp_id *probe_ids = palloc(np * sizeof(lp_id));
