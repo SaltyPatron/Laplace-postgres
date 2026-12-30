@@ -272,6 +272,7 @@ laplace_walk_continuations	false
 laplace_chess_continuations	false
 laplace_chess_continuation_curves	false
 laplace_chess_players	false
+laplace_claim_testimony_count	false
 laplace_claim_testimony_labeled	false
 laplace_compare_curves4d	false
 laplace_entity_adjacency	false
