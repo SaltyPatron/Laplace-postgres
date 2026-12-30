@@ -201,6 +201,7 @@ static bool stage_load_and_validate(Relation stage_e, Relation stage_p, bytea *e
 }
 
 #define MERGE_MULTI_BATCH 2048
+#define MERGE_MAX_DEADLOCK_RETRIES 16
 
 static uint64 merge_insert_table(Relation parent, const char *relname, bool is_paths, Oid idtype,
                                  int nparts, const Oid *parts, const Oid *pks,
@@ -593,6 +594,65 @@ static uint64 merge_enrich_subset(Relation parent, bool is_paths, Oid idtype, in
     return updated;
 }
 
+static void merge_probe_present(MergeRow *erows, MergeRow *prows, size_t n, size_t np, bool latest_snap)
+{
+    bool pushed_snap = false;
+    if (latest_snap) {
+        PushActiveSnapshot(GetLatestSnapshot());
+        pushed_snap = true;
+    }
+    lp_id *probe_ids = palloc(np * sizeof(lp_id));
+    int16 *probe_tiers = palloc(np * sizeof(int16));
+    size_t *probe_idx = palloc(np * sizeof(size_t));
+    bool *probe_res = palloc0(np * sizeof(bool));
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (!erows[i].present || !prows[i].present) {
+            probe_ids[k] = erows[i].id;
+            probe_tiers[k] = erows[i].tier;
+            probe_idx[k++] = i;
+        }
+    }
+    PG_TRY(); {
+        lp_pg_present_tiers(probe_ids, probe_tiers, k, probe_res);
+        for (size_t j = 0; j < k; j++)
+            if (probe_res[j]) {
+                size_t idx = probe_idx[j];
+                erows[idx].present = true;
+                prows[idx].present = true;
+            }
+    } PG_FINALLY(); {
+        if (pushed_snap) PopActiveSnapshot();
+        pfree(probe_ids); pfree(probe_tiers); pfree(probe_idx); pfree(probe_res);
+    } PG_END_TRY();
+}
+
+static void merge_collect_existing(const MergeRowVec *erows, const MergeRowVec *prows,
+                                   bool has_ent_tier, const bool *phys_verified,
+                                   MergeRowVec *e_exist, MergeRowVec *p_exist)
+{
+    e_exist->n = 0;
+    p_exist->n = 0;
+    for (size_t i = 0; i < erows->n; i++) {
+        if (!erows->v[i].present) continue;
+        /* On tier-free entity(id PK), an existing row carrying neither carrier/hilbert
+         * checks nor nonzero entity mask bits is a mathematical no-op: avoid millions
+         * of redundant PK probes and random heap fetches on retries/overlapping corpora. */
+        if (!has_ent_tier && erows->v[i].carrier_null && erows->v[i].hilbert_null && erows->v[i].mask.w[0] == 0)
+            continue;
+        lp_push(e_exist, erows->v[i]);
+    }
+    for (size_t i = 0; i < prows->n; i++) {
+        if (!prows->v[i].present) continue;
+        /* An index-verified (entity, tier) physicality row with null carrier and
+         * zero mask bits is a mathematical no-op: skip random heap enrichment reads. */
+        if (phys_verified && phys_verified[i] && prows->v[i].carrier_null &&
+            (prows->v[i].mask.w[0] | prows->v[i].mask.w[1] | prows->v[i].mask.w[2] | prows->v[i].mask.w[3]) == 0)
+            continue;
+        lp_push(p_exist, prows->v[i]);
+    }
+}
+
 static ArrayType *merge_records(Relation stage_e, Relation stage_p, bool defer_index,
                                 bytea *entities, bytea *paths, LpBatchResult *result)
 {
@@ -615,7 +675,7 @@ static ArrayType *merge_records(Relation stage_e, Relation stage_p, bool defer_i
     MergeRowVec erows = {0}, prows = {0};
     MergeRowVec e_conc = {0}, p_conc = {0};
     MergeRowVec e_exist = {0}, p_exist = {0};
-    instr_time t0, t1, t2, t3, t4, t5;
+    instr_time t0, t1, t2, t5;
     INSTR_TIME_SET_CURRENT(t0);
     bool use_pres = stage_load_and_validate(stage_e, stage_p, entities, paths, ent_oid, path_oid, merge_ctx, &erows, &prows);
     INSTR_TIME_SET_CURRENT(t1);
@@ -665,11 +725,15 @@ static ArrayType *merge_records(Relation stage_e, Relation stage_p, bool defer_i
      * also skip the upfront lp_pg_present_tiers scan over entity_pkey. Because
      * another concurrent lane may have fallen back to speculative insertion on an
      * overlapping bucket without acquiring that bucket's advisory lock, any
-     * ERRCODE_UNIQUE_VIOLATION rolls back cleanly, drops exclusive_buckets to
-     * false, probes GetLatestSnapshot(), and falls through to speculative row
-     * insertion with zero TOCTOU race or duplicate-key failure. */
-    bool try_optimistic = (!batch && n > 0 && exclusive_buckets && np > 0);
+     * ERRCODE_UNIQUE_VIOLATION or ERRCODE_T_R_DEADLOCK_DETECTED rolls back the
+     * write subtransaction cleanly (releasing all row/index locks and unblocking
+     * peers), drops exclusive_buckets to false, re-probes GetLatestSnapshot(),
+     * and retries with strict entity-before-physicality speculative insertion. */
+    volatile bool try_optimistic = (!batch && n > 0 && exclusive_buckets && np > 0);
     bool skip_upfront_probe = (try_optimistic && use_pres);
+    uint8 *init_present = (n > 0) ? palloc(n * sizeof(uint8)) : NULL;
+    for (size_t i = 0; i < n; i++)
+        init_present[i] = (uint8)((erows.v[i].present ? 1u : 0u) | (prows.v[i].present ? 2u : 0u));
     bool *phys_verified = (nnoop > 0) ? palloc0(n * sizeof(bool)) : NULL;
     if (nnoop > 0) {
         lp_id *pnoop_ids = palloc(nnoop * sizeof(lp_id));
@@ -691,191 +755,201 @@ static ArrayType *merge_records(Relation stage_e, Relation stage_p, bool defer_i
         pfree(pnoop_ids); pfree(pnoop_tiers); pfree(pnoop_idx); pfree(pnoop_res);
     }
 
-    if (n > 0 && np > 0 && !skip_upfront_probe) {
-        bool pushed_snap = false;
-        if (exclusive_buckets) {
-            PushActiveSnapshot(GetLatestSnapshot());
-            pushed_snap = true;
-        }
-        lp_id *probe_ids = palloc(np * sizeof(lp_id));
-        int16 *probe_tiers = palloc(np * sizeof(int16));
-        size_t *probe_idx = palloc(np * sizeof(size_t));
-        bool *probe_res = palloc0(np * sizeof(bool));
-        size_t k = 0;
-        for (size_t i = 0; i < n; i++) {
-            if (!erows.v[i].present || !prows.v[i].present) {
-                probe_ids[k] = erows.v[i].id;
-                probe_tiers[k] = erows.v[i].tier;
-                probe_idx[k++] = i;
-            }
-        }
-        PG_TRY(); {
-            lp_pg_present_tiers(probe_ids, probe_tiers, k, probe_res);
-            for (size_t j = 0; j < k; j++)
-                if (probe_res[j]) {
-                    size_t idx = probe_idx[j];
-                    erows.v[idx].present = true;
-                    prows.v[idx].present = true;
-                }
-        } PG_FINALLY(); {
-            if (pushed_snap) PopActiveSnapshot();
-        } PG_END_TRY();
-        pfree(probe_ids); pfree(probe_tiers); pfree(probe_idx); pfree(probe_res);
-    }
+    if (n > 0 && np > 0 && !skip_upfront_probe)
+        merge_probe_present(erows.v, prows.v, n, np, exclusive_buckets);
 
-    for (size_t i = 0; i < erows.n; i++) {
-        if (!erows.v[i].present) continue;
-        /* On tier-free entity(id PK), an existing row carrying neither carrier/hilbert
-         * checks nor nonzero entity mask bits is a mathematical no-op: avoid millions
-         * of redundant PK probes and random heap fetches on retries/overlapping corpora. */
-        if (!has_ent_tier && erows.v[i].carrier_null && erows.v[i].hilbert_null && erows.v[i].mask.w[0] == 0)
-            continue;
-        lp_push(&e_exist, erows.v[i]);
-    }
-    for (size_t i = 0; i < prows.n; i++) {
-        if (!prows.v[i].present) continue;
-        /* An index-verified (entity, tier) physicality row with null carrier and
-         * zero mask bits is a mathematical no-op: skip random heap enrichment reads. */
-        if (phys_verified && phys_verified[i] && prows.v[i].carrier_null &&
-            (prows.v[i].mask.w[0] | prows.v[i].mask.w[1] | prows.v[i].mask.w[2] | prows.v[i].mask.w[3]) == 0)
-            continue;
-        lp_push(&p_exist, prows.v[i]);
-    }
-    if (phys_verified) pfree(phys_verified);
+    merge_collect_existing(&erows, &prows, has_ent_tier, phys_verified, &e_exist, &p_exist);
 
     HASHCTL hctl = {.keysize = sizeof(Oid), .entrysize = sizeof(Oid)};
     HTAB *touched_parts = hash_create("Merge touched physicality partitions", Max(npparts, 1), &hctl, HASH_ELEM | HASH_BLOBS);
 
-    /* Fail fast on known-row compatibility before inserting novel rows, then insert novel, then enrich concurrently landed. */
     INSTR_TIME_SET_CURRENT(t2);
-    Snapshot snap = GetActiveSnapshot();
-    HTAB *touched_entities = batch ? touched_parts : NULL;
-    volatile uint64 updated_rows = merge_enrich_subset(ent_parent, false, e_idtype, neparts, eparts, epks, e_exist.v, e_exist.n, snap, touched_entities);
-    updated_rows += merge_enrich_subset(path_parent, true, p_idtype, npparts, pparts, ppks, p_exist.v, p_exist.n, snap, touched_parts);
-    INSTR_TIME_SET_CURRENT(t3);
+    t5 = t2;
 
     MergePhaseTiming ent_tm = {0}, phy_tm = {0};
-    volatile uint64 entity_rows = 0, physicality_rows = 0;
+    volatile uint64 updated_rows = 0, entity_rows = 0, physicality_rows = 0;
     volatile bool optimistic_done = false;
-    if (try_optimistic) {
-        MemoryContext oldcontext = CurrentMemoryContext;
-        ResourceOwner oldowner = CurrentResourceOwner;
-        HTAB *volatile opt_touched = hash_create("Optimistic merge touched parts", Max(npparts, 1), &hctl, HASH_ELEM | HASH_BLOBS);
-        BeginInternalSubTransaction(NULL);
-        MemoryContextSwitchTo(oldcontext);
-        PG_TRY(); {
-            entity_rows = merge_insert_table(ent_parent, "entity", false, e_idtype, neparts, eparts, epks, erows.v, erows.n, &e_conc, NULL, true, &ent_tm);
-            INSTR_TIME_SET_CURRENT(t4);
-            physicality_rows = merge_insert_table(path_parent, "physicality", true, p_idtype, npparts, pparts, ppks, prows.v, prows.n, &p_conc, opt_touched, true, &phy_tm);
-            INSTR_TIME_SET_CURRENT(t5);
-            ReleaseCurrentSubTransaction();
+    volatile double enrich_ms = 0.0, ent_ms = 0.0, phy_ms = 0.0;
+
+    if (n > 0) {
+        volatile int attempt = 0;
+        for (;;) {
+            CHECK_FOR_INTERRUPTS();
+            volatile bool attempt_opt = (attempt == 0 && try_optimistic);
+            bool attempt_fast = attempt_opt || exclusive_buckets;
+            e_conc.n = 0;
+            p_conc.n = 0;
+            memset(&ent_tm, 0, sizeof(ent_tm));
+            memset(&phy_tm, 0, sizeof(phy_tm));
+
+            MemoryContext oldcontext = CurrentMemoryContext;
+            ResourceOwner oldowner = CurrentResourceOwner;
+            HTAB *volatile attempt_touched = hash_create("Merge attempt touched parts", Max(npparts, 1), &hctl, HASH_ELEM | HASH_BLOBS);
+            HTAB *attempt_ent_touched = batch ? attempt_touched : NULL;
+
+            BeginInternalSubTransaction(NULL);
             MemoryContextSwitchTo(oldcontext);
-            CurrentResourceOwner = oldowner;
-            HASH_SEQ_STATUS oseq;
-            hash_seq_init(&oseq, opt_touched);
-            Oid *opo;
-            while ((opo = hash_seq_search(&oseq))) hash_search(touched_parts, opo, HASH_ENTER, NULL);
-            hash_destroy(opt_touched);
-            optimistic_done = true;
-        } PG_CATCH(); {
-            MemoryContextSwitchTo(oldcontext);
-            ErrorData *edata = CopyErrorData();
-            FlushErrorState();
-            RollbackAndReleaseCurrentSubTransaction();
-            MemoryContextSwitchTo(oldcontext);
-            CurrentResourceOwner = oldowner;
-            hash_destroy(opt_touched);
-            if (edata->sqlerrcode != ERRCODE_UNIQUE_VIOLATION &&
-                edata->sqlerrcode != ERRCODE_T_R_DEADLOCK_DETECTED)
-                ReThrowError(edata);
-            FreeErrorData(edata);
-            /* Another concurrent writer may still hold uncommitted inserts in an
-             * overlapping bucket (e.g., after falling back from advisory locks);
-             * force speculative insertion on the retry path below. */
-            exclusive_buckets = false;
-            /* Rare concurrent collision or unpruned caller: fall back to exact
-             * post-lock presence probe and enrich newly-discovered existing rows. */
-            lp_id *probe_ids = palloc(np * sizeof(lp_id));
-            int16 *probe_tiers = palloc(np * sizeof(int16));
-            size_t *probe_idx = palloc(np * sizeof(size_t));
-            bool *probe_res = palloc0(np * sizeof(bool));
-            size_t k = 0;
-            for (size_t i = 0; i < n; i++) {
-                if (!erows.v[i].present || !prows.v[i].present) {
-                    probe_ids[k] = erows.v[i].id;
-                    probe_tiers[k] = erows.v[i].tier;
-                    probe_idx[k++] = i;
-                }
-            }
-            MergeRowVec e_late = {0}, p_late = {0};
-            PushActiveSnapshot(GetLatestSnapshot());
+            volatile bool succeeded = false;
             PG_TRY(); {
-                lp_pg_present_tiers(probe_ids, probe_tiers, k, probe_res);
-                for (size_t j = 0; j < k; j++) {
-                    if (probe_res[j]) {
-                        size_t idx = probe_idx[j];
-                        erows.v[idx].present = true;
-                        prows.v[idx].present = true;
-                        lp_push(&e_late, erows.v[idx]);
-                        lp_push(&p_late, prows.v[idx]);
-                    }
+                bool pushed_snap = false;
+                if (attempt > 0) {
+                    PushActiveSnapshot(GetLatestSnapshot());
+                    pushed_snap = true;
                 }
-                Snapshot lsnap = GetActiveSnapshot();
-                if (e_late.n > 0)
-                    updated_rows += merge_enrich_subset(ent_parent, false, e_idtype, neparts, eparts, epks, e_late.v, e_late.n, lsnap, NULL);
-                if (p_late.n > 0)
-                    updated_rows += merge_enrich_subset(path_parent, true, p_idtype, npparts, pparts, ppks, p_late.v, p_late.n, lsnap, touched_parts);
-            } PG_FINALLY(); {
-                PopActiveSnapshot();
-                lp_vec_free(&e_late);
-                lp_vec_free(&p_late);
-                pfree(probe_ids); pfree(probe_tiers); pfree(probe_idx); pfree(probe_res);
+                Snapshot esnap = GetActiveSnapshot();
+                instr_time p0, p1;
+                double a_enr_ms = 0.0, a_ent_ms = 0.0, a_phy_ms = 0.0;
+
+                /* Strict table order: finish all entity enrichment and insertion
+                 * before touching physicality so concurrent writers never invert
+                 * entity <-> physicality lock order. */
+                INSTR_TIME_SET_CURRENT(p0);
+                uint64 u = merge_enrich_subset(ent_parent, false, e_idtype, neparts, eparts, epks,
+                                               e_exist.v, e_exist.n, esnap, attempt_ent_touched);
+                INSTR_TIME_SET_CURRENT(p1);
+                INSTR_TIME_SUBTRACT(p1, p0);
+                a_enr_ms += INSTR_TIME_GET_MILLISEC(p1);
+
+                INSTR_TIME_SET_CURRENT(p0);
+                uint64 er = merge_insert_table(ent_parent, "entity", false, e_idtype, neparts, eparts, epks,
+                                               erows.v, erows.n, &e_conc, attempt_ent_touched, attempt_fast, &ent_tm);
+                INSTR_TIME_SET_CURRENT(p1);
+                INSTR_TIME_SUBTRACT(p1, p0);
+                a_ent_ms += INSTR_TIME_GET_MILLISEC(p1);
+
+                if (e_conc.n > 0) {
+                    INSTR_TIME_SET_CURRENT(p0);
+                    Snapshot latest = RegisterSnapshot(GetLatestSnapshot());
+                    PG_TRY(); {
+                        u += merge_enrich_subset(ent_parent, false, e_idtype, neparts, eparts, epks,
+                                                 e_conc.v, e_conc.n, latest, attempt_ent_touched);
+                    } PG_FINALLY(); {
+                        UnregisterSnapshot(latest);
+                    } PG_END_TRY();
+                    INSTR_TIME_SET_CURRENT(p1);
+                    INSTR_TIME_SUBTRACT(p1, p0);
+                    a_enr_ms += INSTR_TIME_GET_MILLISEC(p1);
+                }
+
+                INSTR_TIME_SET_CURRENT(p0);
+                u += merge_enrich_subset(path_parent, true, p_idtype, npparts, pparts, ppks,
+                                         p_exist.v, p_exist.n, esnap, attempt_touched);
+                INSTR_TIME_SET_CURRENT(p1);
+                INSTR_TIME_SUBTRACT(p1, p0);
+                a_enr_ms += INSTR_TIME_GET_MILLISEC(p1);
+
+                INSTR_TIME_SET_CURRENT(p0);
+                uint64 pr = merge_insert_table(path_parent, "physicality", true, p_idtype, npparts, pparts, ppks,
+                                               prows.v, prows.n, &p_conc, attempt_touched, attempt_fast, &phy_tm);
+                INSTR_TIME_SET_CURRENT(p1);
+                INSTR_TIME_SUBTRACT(p1, p0);
+                a_phy_ms += INSTR_TIME_GET_MILLISEC(p1);
+
+                if (p_conc.n > 0) {
+                    INSTR_TIME_SET_CURRENT(p0);
+                    Snapshot latest = RegisterSnapshot(GetLatestSnapshot());
+                    PG_TRY(); {
+                        u += merge_enrich_subset(path_parent, true, p_idtype, npparts, pparts, ppks,
+                                                 p_conc.v, p_conc.n, latest, attempt_touched);
+                    } PG_FINALLY(); {
+                        UnregisterSnapshot(latest);
+                    } PG_END_TRY();
+                    INSTR_TIME_SET_CURRENT(p1);
+                    INSTR_TIME_SUBTRACT(p1, p0);
+                    a_enr_ms += INSTR_TIME_GET_MILLISEC(p1);
+                }
+
+                if (pushed_snap) PopActiveSnapshot();
+                if (er != pr)
+                    ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
+                                    errmsg("laplace_merge_stage: unpaired entity/physicality insert count (%llu != %llu)",
+                                           (unsigned long long)er, (unsigned long long)pr)));
+
+                ReleaseCurrentSubTransaction();
+                MemoryContextSwitchTo(oldcontext);
+                CurrentResourceOwner = oldowner;
+
+                HASH_SEQ_STATUS aseq;
+                hash_seq_init(&aseq, attempt_touched);
+                Oid *apo;
+                while ((apo = hash_seq_search(&aseq))) hash_search(touched_parts, apo, HASH_ENTER, NULL);
+                hash_destroy(attempt_touched);
+
+                updated_rows = u;
+                entity_rows = er;
+                physicality_rows = pr;
+                optimistic_done = attempt_opt;
+                enrich_ms = a_enr_ms;
+                ent_ms = a_ent_ms;
+                phy_ms = a_phy_ms;
+                succeeded = true;
+            } PG_CATCH(); {
+                MemoryContextSwitchTo(oldcontext);
+                ErrorData *edata = CopyErrorData();
+                FlushErrorState();
+                RollbackAndReleaseCurrentSubTransaction();
+                MemoryContextSwitchTo(oldcontext);
+                CurrentResourceOwner = oldowner;
+                hash_destroy(attempt_touched);
+
+                bool is_opt_retry = (attempt_opt &&
+                                     (edata->sqlerrcode == ERRCODE_UNIQUE_VIOLATION ||
+                                      edata->sqlerrcode == ERRCODE_T_R_DEADLOCK_DETECTED));
+                bool is_deadlock_retry = (!IsolationUsesXactSnapshot() &&
+                                          edata->sqlerrcode == ERRCODE_T_R_DEADLOCK_DETECTED &&
+                                          attempt < MERGE_MAX_DEADLOCK_RETRIES);
+                if (!is_opt_retry && !is_deadlock_retry) {
+                    lp_vec_free(&erows); lp_vec_free(&prows);
+                    lp_vec_free(&e_exist); lp_vec_free(&p_exist);
+                    lp_vec_free(&e_conc); lp_vec_free(&p_conc);
+                    ReThrowError(edata);
+                }
+                if (edata->sqlerrcode == ERRCODE_T_R_DEADLOCK_DETECTED)
+                    ereport(LOG, (errmsg("laplace_merge_stage: deadlock retry %d/%d (%zu rows, opt=%d)",
+                                         attempt + 1, MERGE_MAX_DEADLOCK_RETRIES, n, (int)attempt_opt)));
+                FreeErrorData(edata);
+
+                /* Force speculative (partition, id)-ordered insertion on retry
+                 * and re-classify novel rows against GetLatestSnapshot(). */
+                exclusive_buckets = false;
+                if (!attempt_opt)
+                    pg_usleep((long)(1000 * (attempt + 1)));
+
+                size_t retry_np = 0;
+                for (size_t i = 0; i < n; i++) {
+                    erows.v[i].present = (init_present[i] & 1u) != 0;
+                    prows.v[i].present = (init_present[i] & 2u) != 0;
+                    if (!erows.v[i].present || !prows.v[i].present) retry_np++;
+                }
+                if (retry_np > 0)
+                    merge_probe_present(erows.v, prows.v, n, retry_np, true);
+
+                merge_collect_existing(&erows, &prows, has_ent_tier, phys_verified, &e_exist, &p_exist);
+                attempt++;
             } PG_END_TRY();
-            INSTR_TIME_SET_CURRENT(t3);
-        } PG_END_TRY();
+            if (succeeded) break;
+        }
     }
-    if (!optimistic_done) {
-        entity_rows = merge_insert_table(ent_parent, "entity", false, e_idtype, neparts, eparts, epks, erows.v, erows.n, &e_conc, touched_entities, exclusive_buckets, &ent_tm);
-        INSTR_TIME_SET_CURRENT(t4);
-        physicality_rows = merge_insert_table(path_parent, "physicality", true, p_idtype, npparts, pparts, ppks, prows.v, prows.n, &p_conc, touched_parts, exclusive_buckets, &phy_tm);
-        INSTR_TIME_SET_CURRENT(t5);
-    }
-    if (entity_rows != physicality_rows)
-        ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
-                        errmsg("laplace_merge_stage: unpaired entity/physicality insert count (%llu != %llu)",
-                               (unsigned long long)entity_rows, (unsigned long long)physicality_rows)));
+    INSTR_TIME_SET_CURRENT(t5);
+    if (phys_verified) pfree(phys_verified);
+    if (init_present) pfree(init_present);
     {
         instr_time d_tot = t5;
         INSTR_TIME_SUBTRACT(d_tot, t0);
         double tot_ms = INSTR_TIME_GET_MILLISEC(d_tot);
         if (message_level_is_interesting(DEBUG1) || tot_ms >= 500.0) {
-            instr_time d_stage = t1, d_probe = t2, d_enr = t3, d_ent = t4, d_phy = t5;
+            instr_time d_stage = t1, d_probe = t2;
             INSTR_TIME_SUBTRACT(d_stage, t0);
             INSTR_TIME_SUBTRACT(d_probe, t1);
-            INSTR_TIME_SUBTRACT(d_enr, t2);
-            INSTR_TIME_SUBTRACT(d_ent, t3);
-            INSTR_TIME_SUBTRACT(d_phy, t4);
             ereport(tot_ms >= 500.0 ? LOG : DEBUG1,
                     (errmsg("laplace_merge_stage(%zu rows, %llu ins, fast=%d, opt=%d): total=%.1fms stage=%.1fms probe=%.1fms enrich=%.1fms entity=%.1fms(h=%.1f pk=%.1f bt=%.1f gi=%.1f gn=%.1f) phys=%.1fms(h=%.1f pk=%.1f gn=%.1f)",
                             erows.n, (unsigned long long)entity_rows, (int)exclusive_buckets, (int)optimistic_done, tot_ms,
                             INSTR_TIME_GET_MILLISEC(d_stage), INSTR_TIME_GET_MILLISEC(d_probe),
-                            INSTR_TIME_GET_MILLISEC(d_enr), INSTR_TIME_GET_MILLISEC(d_ent),
+                            enrich_ms, ent_ms,
                             ent_tm.heap_ms, ent_tm.pk_ms, ent_tm.btree_ms, ent_tm.gist_ms, ent_tm.gin_ms,
-                            INSTR_TIME_GET_MILLISEC(d_phy),
+                            phy_ms,
                             phy_tm.heap_ms, phy_tm.pk_ms, phy_tm.gin_ms)));
         }
-    }
-
-    if (e_conc.n > 0 || p_conc.n > 0) {
-        Snapshot latest = RegisterSnapshot(GetLatestSnapshot());
-        PG_TRY(); {
-            if (e_conc.n > 0)
-                updated_rows += merge_enrich_subset(ent_parent, false, e_idtype, neparts, eparts, epks, e_conc.v, e_conc.n, latest, touched_entities);
-            if (p_conc.n > 0)
-                updated_rows += merge_enrich_subset(path_parent, true, p_idtype, npparts, pparts, ppks, p_conc.v, p_conc.n, latest, touched_parts);
-        } PG_FINALLY(); {
-            UnregisterSnapshot(latest);
-        } PG_END_TRY();
     }
 
     int ntouched = hash_get_num_entries(touched_parts);
