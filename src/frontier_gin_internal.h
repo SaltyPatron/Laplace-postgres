@@ -61,11 +61,10 @@ typedef struct {
     ItemPointer items;
     int n;
     bool streamed;
-    int64 measured;
     PgPairSeries *series;
 } PgGinPosting;
 
-typedef int64 (*PgGinMeasureLeaf)(void *ctx,GinPostingList *list,Size size,BlockNumber hi,PgPairSeries *series);
+typedef void (*PgGinMeasureLeaf)(void *ctx,uint32 key,GinPostingList *list,Size size,BlockNumber hi,PgPairSeries *series);
 void lp_pg_gin_measure_trees(Relation index,PgGinPosting *entries,size_t count,
                              PgGinMeasureLeaf measure,void *ctx);
 

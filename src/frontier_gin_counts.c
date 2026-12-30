@@ -8,6 +8,8 @@
 #include "frontier_visibility.h"
 #include "access/xact.h"
 #include "portability/instr_time.h"
+#include "storage/read_stream.h"
+#include "access/heapam.h"
 
 /* A single posting list is already ordered by heap TID. Avoid building a
  * large bitmap just to count it. Collect pending TIDs first, then merge
@@ -24,13 +26,24 @@ typedef struct {
     TupleTableSlot *slot;
 } PostingVis;
 
+typedef struct PostingBatch PostingBatch;
 typedef struct {
     PostingVis *vis;
     Pending *pending;
     size_t next;
     int64 count;
     int64 limit;
+    PostingBatch *batch;
 } PostingCount;
+
+typedef struct { ItemPointerData tid; uint32 key; } PostingCheck;
+struct PostingBatch {
+    PostingCount *keys;
+    PostingCheck *checks;
+    size_t n,capacity,cursor;
+    uint64 requests,pages,tuples;
+    bool heap;
+};
 
 static void posting_vis_end(PostingVis *vis)
 {
@@ -110,14 +123,19 @@ static bool pending_members(GinState *gin, int col, lp_idmap *wanted, Pending *e
     return true;
 }
 
-static inline bool posting_visible(PostingVis *vis, ItemPointer tid)
+static inline bool posting_all_visible(PostingVis *vis, ItemPointer tid)
 {
     BlockNumber blk = ItemPointerGetBlockNumber(tid);
     if (blk != vis->vm_blk) {
         vis->vm_blk = blk;
         vis->vm_all_vis = lp_pg_vm_visible(vis->table, blk, &vis->vm);
     }
-    if (vis->vm_all_vis) return true;
+    return vis->vm_all_vis;
+}
+
+static inline bool posting_visible(PostingVis *vis, ItemPointer tid)
+{
+    if (posting_all_visible(vis,tid)) return true;
     if (!vis->fetch) {
         vis->fetch = table_index_fetch_begin(vis->table);
         vis->slot = table_slot_create(vis->table, NULL);
@@ -126,6 +144,71 @@ static inline bool posting_visible(PostingVis *vis, ItemPointer tid)
     bool ok = table_index_fetch_tuple(vis->fetch, tid, vis->snap, vis->slot, &call_again, NULL);
     if (ok) ExecClearTuple(vis->slot);
     return ok;
+}
+
+/* Read each requested heap block once per window. Reuse a TID's MVCC
+ * decision across keys only within this relation and active snapshot.
+ * Keep the table AM's HOT-chain and snapshot checks for non-VM pages. */
+static BlockNumber next_heap_block(ReadStream *stream,void *context,void *data)
+{
+    PostingBatch *b=context;
+    if (b->cursor==b->n) return InvalidBlockNumber;
+    BlockNumber block=ItemPointerGetBlockNumber(&b->checks[b->cursor].tid);
+    do { b->cursor++; } while (b->cursor<b->n &&
+        ItemPointerGetBlockNumber(&b->checks[b->cursor].tid)==block);
+    return block;
+}
+
+static int check_order(const void *a,const void *b)
+{
+    return tid_order(&((const PostingCheck *)a)->tid,&((const PostingCheck *)b)->tid);
+}
+
+static void flush_posting_checks(PostingBatch *b)
+{
+    if (!b->n) return;
+    PostingVis *vis=b->keys[b->checks[0].key].vis;
+    b->requests+=b->n;
+    b->cursor=0;
+    lp_sort(b->checks,b->n,sizeof(PostingCheck),check_order);
+    ReadStream *stream=read_stream_begin_relation(READ_STREAM_FULL|READ_STREAM_USE_BATCHING,
+                         NULL,vis->table,MAIN_FORKNUM,next_heap_block,b,0);
+    for (size_t i=0;i<b->n;) {
+        CHECK_FOR_INTERRUPTS();
+        BlockNumber block=ItemPointerGetBlockNumber(&b->checks[i].tid);
+        Buffer buf=read_stream_next_buffer(stream,NULL);
+        if (!BufferIsValid(buf) || BufferGetBlockNumber(buf)!=block)
+            elog(ERROR,"unexpected posting visibility heap block");
+        b->pages++;
+        LockBuffer(buf,BUFFER_LOCK_SHARE);
+        do {
+            ItemPointer tid=&b->checks[i].tid;
+            /* HOT lookup can change the TID to the visible successor.
+             * Preserve the index TID for the grouped fan-out below. */
+            ItemPointerData probe=*tid;
+            HeapTupleData tuple;
+            bool visible=heap_hot_search_buffer(&probe,vis->table,buf,vis->snap,&tuple,NULL,true);
+            b->tuples++;
+            do {
+                if (visible) b->keys[b->checks[i].key].count++;
+                i++;
+            } while (i<b->n && ItemPointerEquals(tid,&b->checks[i].tid));
+        } while (i<b->n && ItemPointerGetBlockNumber(&b->checks[i].tid)==block);
+        UnlockReleaseBuffer(buf);
+    }
+    read_stream_end(stream);
+    b->n=0;
+}
+
+static inline bool count_visible(PostingCount *c,ItemPointer tid)
+{
+    PostingBatch *b=c->batch;
+    if (!b || !b->heap) return posting_visible(c->vis,tid);
+    if (posting_all_visible(c->vis,tid)) return true;
+    if (!b->checks) b->checks=palloc_array(PostingCheck,b->capacity);
+    b->checks[b->n++]=(PostingCheck){*tid,(uint32)(c-b->keys)};
+    if (b->n==b->capacity) flush_posting_checks(b);
+    return false;
 }
 
 /* Exact MVCC proof that every heap block in [lo_blk, hi_blk] has
@@ -195,12 +278,12 @@ static void merge_postings(PostingCount *c, ItemPointer items, int n)
         while (c->next<p->n && ginCompareItemPointers(p->v+c->next,items+i)<=0) {
             CHECK_FOR_INTERRUPTS();
             ItemPointer tid=p->v+c->next++;
-            if (!ItemPointerEquals(tid,items+i) && posting_visible(c->vis,tid)) {
+            if (!ItemPointerEquals(tid,items+i) && count_visible(c,tid)) {
                 c->count++;
                 if (c->limit>0 && c->count>=c->limit) return;
             }
         }
-        if (posting_visible(c->vis,items+i)) {
+        if (count_visible(c,items+i)) {
             c->count++;
             if (c->limit>0 && c->count>=c->limit) return;
         }
@@ -253,13 +336,19 @@ static void count_compressed(PostingCount *c, GinPostingList *seg, Size size, Bl
     }
 }
 
-static int64 measure_posting_leaf(void *ctx,GinPostingList *list,Size bytes,BlockNumber hi,
-                                  PgPairSeries *series)
+static void measure_posting_leaf(void *ctx,uint32 key,GinPostingList *list,Size bytes,BlockNumber hi,
+                                 PgPairSeries *series)
 {
-    Pending none={0};
-    PostingCount count={.vis=ctx,.pending=&none};
-    count_compressed(&count,list,bytes,hi,series);
-    return count.count;
+    PostingCount *c=((PostingBatch *)ctx)->keys+key;
+    Pending *p=c->pending;
+    /* A cleanup can copy pending TIDs into the tree while we read it.
+     * Decode only leaves whose fence may overlap the sorted pending tail. */
+    if (c->next<p->n && ItemPointerGetBlockNumber(p->v+c->next)<=hi) {
+        int n;
+        ItemPointer items=ginPostingListDecodeAllSegments(list,(int)bytes,&n);
+        merge_postings(c,items,n);
+        pfree(items);
+    } else count_compressed(c,list,bytes,hi,series);
 }
 
 static void sort_pending(Pending *pending)
@@ -434,11 +523,14 @@ static void count_member_set(GinState *gin,int col,PostingVis *vis,lp_idmap *wan
                              const lp_id *ids,const SalPair *pairs,int npairs)
 {
     size_t n=lp_idmap_count(wanted);
-    size_t per=sizeof(PgGinPosting)+(BLCKSZ+1)*sizeof(ItemPointerData);
+    size_t per=sizeof(PgGinPosting)+sizeof(PostingCount)+(BLCKSZ+1)*sizeof(ItemPointerData);
     /* The two posting-page levels reserve half the workspace. The other
      * half is shared between detached entries and reusable leaves. Reserve
      * only the actual transfer width, including worst-case inline TIDs. */
     Size workspace=(Size)work_mem*1024/2;
+    Size proof_bytes=Min(workspace/2,(Size)Max(1,effective_io_concurrency)*
+                         MaxHeapTuplesPerPage*sizeof(PostingCheck));
+    workspace-=proof_bytes;
     Size entries_budget=series ? workspace/2 : workspace;
     size_t width=Min(n,Min(frontier_window_ids(),Max((size_t)1,entries_budget/per)));
     if (series) {
@@ -447,6 +539,9 @@ static void count_member_set(GinState *gin,int col,PostingVis *vis,lp_idmap *wan
         for (size_t i=0;i<n;i++) series[i].max_allocated=retained;
     }
     PgGinPosting *entries=palloc_array(PgGinPosting,width);
+    PostingBatch batch={.keys=palloc_array(PostingCount,width),
+                        .heap=vis->table->rd_tableam==GetHeapamTableAmRoutine(),
+                        .capacity=Max((Size)1,proof_bytes/sizeof(PostingCheck))};
     size_t trees=0,lists=0,replayed=0;
     for (size_t start=0;start<n;start+=width) {
         size_t len=Min(width,n-start);
@@ -464,13 +559,15 @@ static void count_member_set(GinState *gin,int col,PostingVis *vis,lp_idmap *wan
                  * just one side of a pair needs only the count. Never save
                  * its leaves for a partner that cannot consume them. */
                 PgGinPosting **ordinals=series && len==n ? palloc0_array(PgGinPosting *,n) : NULL;
-                /* Pending cleanup can duplicate tree TIDs. Keep those
-                 * keys on the sorted merge with their pending list. */
-                for (size_t j=0;j<len;j++) if (BlockNumberIsValid(entries[j].root)) {
+                for (size_t j=0;j<len;j++) {
                     int64 pos=lp_idmap_find(wanted,sorted+start+j);
                     if (pos<0) elog(ERROR,"GIN tree lost member ordinal");
-                    entries[j].streamed=!pending[pos].n;
-                    if (series && entries[j].streamed && series[pos].memory) {
+                    sort_pending(pending+pos);
+                    batch.keys[j]=(PostingCount){.vis=vis,.pending=pending+pos,.batch=&batch};
+                    if (!BlockNumberIsValid(entries[j].root)) continue;
+                    entries[j].streamed=true;
+                    /* Compressed pair reuse does not include pending TIDs. */
+                    if (series && !pending[pos].n && series[pos].memory) {
                         if (ordinals) ordinals[pos]=entries+j;
                         else entries[j].series=series+pos;
                     }
@@ -486,7 +583,25 @@ static void count_member_set(GinState *gin,int col,PostingVis *vis,lp_idmap *wan
                     }
                     pfree(ordinals);
                 }
-                lp_pg_gin_measure_trees(gin->index,entries,len,measure_posting_leaf,vis);
+                lp_pg_gin_measure_trees(gin->index,entries,len,measure_posting_leaf,&batch);
+                for (size_t j=0;j<len;j++) {
+                    PostingCount *c=batch.keys+j;
+                    if (!BlockNumberIsValid(entries[j].root)) {
+                        if (entries[j].items) {
+                            merge_postings(c,entries[j].items,entries[j].n);
+                            pfree(entries[j].items);
+                            entries[j].items=NULL;
+                            lists++;
+                        }
+                        entries[j].streamed=true;
+                    }
+                    if (!entries[j].streamed) { replayed++; continue; }
+                    while (c->next<c->pending->n) {
+                        CHECK_FOR_INTERRUPTS();
+                        if (count_visible(c,c->pending->v+c->next++)) c->count++;
+                    }
+                }
+                flush_posting_checks(&batch);
             }
         }
         for (size_t j=0;j<len;j++) {
@@ -499,15 +614,19 @@ static void count_member_set(GinState *gin,int col,PostingVis *vis,lp_idmap *wan
                 if (entry->series)
                     entry->series->complete=entry->streamed && entry->series->memory!=NULL;
                 trees+=BlockNumberIsValid(entry->root);
-                lists+=entry->items!=NULL;
-                counts[pos]=entry->streamed ? entry->measured :
+                /* A replay starts from the original pending list and discards
+                 * every partial count, including deferred heap decisions. */
+                counts[pos]=entry->streamed ? batch.keys[j].count :
                     count_detached_postings(gin,vis,pending+pos,0,entry->root,entry->items,entry->n);
             } else counts[pos]=count_postings(gin,col,vis,id,pending+pos);
         }
     }
+    if (batch.checks) pfree(batch.checks);
+    pfree(batch.keys);
     pfree(entries);
-    elog(DEBUG1,"Laplace GIN counts %s keys=%zu trees=%zu inline=%zu replayed=%zu",
-         RelationGetRelationName(gin->index),n,trees,lists,replayed);
+    elog(DEBUG1,"Laplace GIN counts %s keys=%zu trees=%zu inline=%zu replayed=%zu"
+         " heap_requests=" UINT64_FORMAT " heap_tids=" UINT64_FORMAT " heap_pages=" UINT64_FORMAT,
+         RelationGetRelationName(gin->index),n,trees,lists,replayed,batch.requests,batch.tuples,batch.pages);
 }
 
 /* Lock-free (between leaf loads) sorted TID stream over one GIN key's

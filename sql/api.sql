@@ -1338,6 +1338,10 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_entity_claims(
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_entity_claims';
 
+CREATE OR REPLACE FUNCTION @extschema@.laplace_claim_testimony_count(ids bytea[])
+    RETURNS bigint LANGUAGE c STABLE STRICT PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_claim_testimony_count';
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_claim_testimony_labeled(
     ids bytea[],
     direction smallint DEFAULT 1,

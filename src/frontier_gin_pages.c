@@ -97,7 +97,7 @@ void lp_pg_gin_measure_trees(Relation index,PgGinPosting *entries,size_t count,
              * The last page has no upper fence. Its last segment must
              * use exact per-TID visibility. */
             if (!tree->streamed) discarded++;
-            else if (bytes) tree->measured+=measure(ctx,scratch,bytes,hi,tree->series);
+            else if (bytes) measure(ctx,k,scratch,bytes,hi,tree->series);
         }
         read_stream_end(reads);
         PostingLevel used=current;

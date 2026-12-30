@@ -574,4 +574,5 @@ typedef struct { lp_id claim, trunk; } PgWitnessLink;
 typedef lp_vec(PgWitnessLink) PgWitnessLinks;
 /* Counts are int64, unique by claim/witness across lineage rows. */
 void lp_pg_claim_witness_counts(const lp_idmap *claims, lp_idmap *counts, PgWitnessLinks *links);
+void lp_pg_claim_lineage_counts(const lp_idmap *claims, int64 *lineages);
 #endif

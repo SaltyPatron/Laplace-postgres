@@ -14,6 +14,33 @@ CREATE FUNCTION pg_temp.checked_evidence(bytea[],smallint,integer,boolean,intege
   OUT outcome smallint, OUT games double precision, OUT tokens double precision, OUT score double precision,
   OUT trust double precision, OUT dependence_root bytea, OUT position_val integer)
 RETURNS SETOF record AS :'candidate','laplace_claim_testimony_labeled' LANGUAGE C STABLE STRICT;
+CREATE FUNCTION pg_temp.checked_count(bytea[]) RETURNS bigint
+AS :'candidate','laplace_claim_testimony_count' LANGUAGE C STABLE STRICT;
+CREATE FUNCTION pg_temp.checked_postings(blake3[],boolean,boolean,OUT ord integer,
+  OUT mask bigint,OUT df bigint,OUT total bigint,OUT info_bits double precision)
+RETURNS SETOF record AS :'candidate','laplace_posting_stats' LANGUAGE C STABLE STRICT;
+
+-- The independent single-key cursor must agree with the streamed trees,
+-- pending-list merge and shared heap visibility checks in this snapshot.
+WITH input AS (
+  SELECT array_agg(laplace_text_id(word) ORDER BY i) ids
+  FROM unnest(ARRAY['a','dog','a dog','dog','capital','人','France','宮','Zugzwang','the','of','and','cat','animal','what','a'])
+       WITH ORDINALITY v(word,i)
+), expected AS MATERIALIZED (
+  SELECT i::integer ord,mask,df,total,info_bits FROM input
+  CROSS JOIN LATERAL unnest(ids) WITH ORDINALITY k(id,i)
+  CROSS JOIN LATERAL pg_temp.checked_postings(ARRAY[k.id],true,true)
+), actual AS MATERIALIZED (
+  SELECT r.* FROM input CROSS JOIN LATERAL pg_temp.checked_postings(ids,true,true) r
+), errors AS (
+  (TABLE expected EXCEPT ALL TABLE actual) UNION ALL (TABLE actual EXCEPT ALL TABLE expected)
+)
+SELECT (NOT EXISTS (TABLE errors) AND EXISTS (SELECT FROM actual WHERE df>0)) AS exact_postings \gset
+\if :exact_postings
+\echo PASS streamed posting counts, masks and repeated ordinals match single-key cursors
+\else
+DO $check$ BEGIN RAISE EXCEPTION 'posting batch mismatch'; END $check$;
+\endif
 
 -- Range pruning must preserve equality in the shared upper partition.
 -- Repeat the keys to exercise multiplicity and compare (ID,ordinal), not count alone.
@@ -74,5 +101,18 @@ FROM counts \gset
 \echo PASS testimony matches independent reads for repeated claims and both endpoint roles
 \else
 DO $check$ BEGIN RAISE EXCEPTION 'populated tier or testimony check failed'; END $check$;
+\endif
+WITH inputs AS (
+  SELECT array_agg(blake3_send(laplace_text_id(word)) ORDER BY ord) ids
+  FROM unnest(ARRAY['dog','otter','dog','獺']) WITH ORDINALITY w(word,ord)
+)
+SELECT pg_temp.checked_count(ids) = (
+         SELECT count(*) FROM pg_temp.checked_evidence(ids,0::smallint,-1,false,0)
+       ) AND pg_temp.checked_count(ARRAY[]::bytea[]) = 0 AS exact_count
+FROM inputs \gset
+\if :exact_count
+\echo PASS evidence count includes every visible lineage and repeated input
+\else
+DO $check$ BEGIN RAISE EXCEPTION 'testimony count differs from unrestricted rows'; END $check$;
 \endif
 ROLLBACK;

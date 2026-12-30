@@ -971,7 +971,7 @@ static PresenceKey *attestation_keys(const lp_id *claims, int n, Oid *type)
  * the row must supply its own trust, as in read_attestation_row. */
 static void read_witness_keys(const lp_id *claims, int n, const lp_idmap *roots,
                               const lp_idmap *registered, bool *allowed,
-                              lp_idmap *counts, PgWitnessLinks *links)
+                              lp_idmap *counts, PgWitnessLinks *links, int64 *lineages)
 {
     if (!n) return;
     Oid type;
@@ -1041,6 +1041,9 @@ static void read_witness_keys(const lp_id *claims, int n, const lp_idmap *roots,
                     ExecClearTuple(slot);
                 }
                 if (allowed) allowed[keys[at].ordinal] = true;
+                /* Each visible lineage is a testimony row. The witness
+                 * count below deliberately collapses those same rows. */
+                if (lineages) ++lineages[keys[at].ordinal];
                 if (counts) {
                     /* Scan keys are unique and the ordered B-tree returns
                      * all lineages for one pair consecutively. Only a
@@ -1072,7 +1075,7 @@ static void read_witness_keys(const lp_id *claims, int n, const lp_idmap *roots,
 void lp_pg_attestation_proofs(const lp_id *claims, int n, const lp_idmap *roots,
                               const lp_idmap *registered, bool *allowed)
 {
-    read_witness_keys(claims,n,roots,registered,allowed,NULL,NULL);
+    read_witness_keys(claims,n,roots,registered,allowed,NULL,NULL,NULL);
 }
 
 static int witness_link_order(const void *a,const void *b)
@@ -1082,24 +1085,34 @@ static int witness_link_order(const void *a,const void *b)
     return c ? c : lp_id_cmp(&x->trunk,&y->trunk);
 }
 
-void lp_pg_claim_witness_counts(const lp_idmap *claims, lp_idmap *counts, PgWitnessLinks *links)
+static void claim_counts(const lp_idmap *claims, lp_idmap *counts, PgWitnessLinks *links, int64 *lineages)
 {
     size_t n=lp_idmap_count(claims);
     if (!n) return;
     if (n>INT_MAX) ereport(ERROR,(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
                                  errmsg("too many claims for witness counts")));
-    for (size_t i=0;i<n;i++) {
+    if (counts) for (size_t i=0;i<n;i++) {
         CHECK_FOR_INTERRUPTS();
         *(int64 *)lp_idmap_get(counts,lp_idmap_key(claims,i),NULL)=0;
     }
     lp_idmap *registered=lp_idmap_sized(sizeof(PgSeriesWitness));
     PG_TRY(); {
         lp_pg_scan_all_witnesses(lp_pg_witness_metadata,registered);
-        read_witness_keys(lp_idmap_keys(claims),(int)n,NULL,registered,NULL,counts,links);
+        read_witness_keys(lp_idmap_keys(claims),(int)n,NULL,registered,NULL,counts,links,lineages);
         if (links && links->n>1) lp_sort(links->v,links->n,sizeof(PgWitnessLink),witness_link_order);
     } PG_FINALLY(); {
         lp_idmap_free(registered);
     } PG_END_TRY();
+}
+
+void lp_pg_claim_witness_counts(const lp_idmap *claims, lp_idmap *counts, PgWitnessLinks *links)
+{
+    claim_counts(claims,counts,links,NULL);
+}
+
+void lp_pg_claim_lineage_counts(const lp_idmap *claims, int64 *lineages)
+{
+    claim_counts(claims,NULL,NULL,lineages);
 }
 
 void lp_pg_read_attestation_pk_present(const lp_id *claims, int n, const lp_idmap *roots, PgAttrRows *out, lp_idmap *witnesses, lp_idmap *published)

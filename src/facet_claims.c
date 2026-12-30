@@ -335,6 +335,61 @@ static int cmp_testimony_sort_item(const void *a, const void *b)
     return memcmp(x->trunk.b, y->trunk.b, sizeof(lp_id));
 }
 
+typedef struct { lp_idmap *inputs,*claims; } TestimonyCount;
+
+static void count_claim_hit(const PgClaimHit *hit,void *context)
+{
+    TestimonyCount *c=context;
+    if (!hit->path) return;
+    ScopedGeo g=geo_of(hit->path);
+    lp_claim_parts claim;
+    bool decoded=lp_claim_decode(g.p,&claim);
+    geo_free(&g);
+    if (!decoded) return;
+    if (hit->i<1 || (size_t)hit->i>lp_idmap_count(c->inputs))
+        elog(ERROR,"invalid testimony count ordinal");
+    int64 *uses=lp_idmap_get(c->claims,&hit->entity,NULL);
+    int64 occurrences=*(int64 *)lp_idmap_at(c->inputs,(size_t)hit->i-1);
+    if (*uses>PG_INT64_MAX-occurrences) ereport(ERROR,(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+                                                       errmsg("testimony multiplicity overflow")));
+    *uses+=occurrences;
+}
+
+/* Same unordered input multiset and decoded claim join as the unlimited
+ * labeled reader. Count visible index keys before any label or sort work. */
+PG_FUNCTION_INFO_V1(laplace_claim_testimony_count);
+Datum laplace_claim_testimony_count(PG_FUNCTION_ARGS)
+{
+    int n=0;
+    lp_id *ids=facet_parse_bytea_ids(PG_GETARG_ARRAYTYPE_P(0),&n,"laplace_claim_testimony_count");
+    if (!n) PG_RETURN_INT64(0);
+    TestimonyCount c={lp_idmap_sized(sizeof(int64)),lp_idmap_sized(sizeof(int64))};
+    int64 total=0;
+    PG_TRY(); {
+        for (int i=0;i<n;i++) ++*(int64 *)lp_idmap_get(c.inputs,ids+i,NULL);
+        lp_pg_claims_each_direct(lp_idmap_keys(c.inputs),(int)lp_idmap_count(c.inputs),-1,
+                                 lp_pg_kind_mask(LP_KIND_CLAIM),NULL,0,0,NULL,0,0,NULL,0,
+                                 count_claim_hit,&c);
+        size_t count=lp_idmap_count(c.claims);
+        if (count) {
+            int64 *rows=palloc_extended(count*sizeof *rows,MCXT_ALLOC_HUGE|MCXT_ALLOC_ZERO);
+            lp_pg_claim_lineage_counts(c.claims,rows);
+            for (size_t i=0;i<count;i++) {
+                int64 uses=*(int64 *)lp_idmap_at(c.claims,i);
+                if (rows[i] && uses>(PG_INT64_MAX-total)/rows[i])
+                    ereport(ERROR,(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+                                   errmsg("testimony count overflow")));
+                total+=uses*rows[i];
+            }
+            pfree(rows);
+        }
+    } PG_FINALLY(); {
+        lp_idmap_free(c.claims); lp_idmap_free(c.inputs);
+    } PG_END_TRY();
+    pfree(ids);
+    PG_RETURN_INT64(total);
+}
+
 PG_FUNCTION_INFO_V1(laplace_claim_testimony_labeled);
 Datum laplace_claim_testimony_labeled(PG_FUNCTION_ARGS)
 {
