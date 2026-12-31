@@ -223,19 +223,30 @@ void roster_match_keys(Oid function, const RosterConsts *rc, const lp_id *sids,
                               RosterPlayerVec *roster, const char *search, int search_len,
                               MemoryContext work_ctx)
 {
+    RosterSearchKey skey;
+    bool can_cache = roster_search_key(function, sids, nsids, fnode, search, search_len, &skey);
+    if (can_cache && roster_search_lookup(&skey, roster))
+        return;
+
     const lp_mask claim_bits = lp_pg_kind_mask(LP_KIND_CLAIM);
     RosterIdVec values={0},cand_fnodes={0};
     lp_idmap *val_once=lp_idmap_new(), *cand_seen=lp_idmap_new();
+    const lp_tier0_record *atoms = lp_pg_tier0();
+    bool has_tier0_sid = false;
     for (int i=0;i<nsids;i++) {
         bool fresh;
         lp_idmap_put(val_once,sids+i,&fresh);
         if (fresh) lp_push(&values,sids[i]);
+        if (!has_tier0_sid && atoms && lp_tier0_contains(atoms, sids + i))
+            has_tier0_sid = true;
     }
     SuperstringCollect sc = {val_once,&values};
     /* Player names are plain text compositions (all vertices said==0), never
-     * tuples, claims, or game/document containers above seat altitude. */
-    lp_mask256 forbid_structured = { .w = { lp_pg_kind_mask(LP_KIND_TUPLE) | claim_bits, 0, 0, 0 } };
-    lp_pg_holders_masked_direct(sids,nsids,NULL,0,false,-1,4,-1,2,NULL,&forbid_structured,0,superstring_holder_hit,&sc);
+     * tuples, claims, files, or containers above seat altitude. Non-atom keys
+     * (tier >= 1) can only appear as children in tier >= 2 superstrings. */
+    lp_mask256 forbid_structured = { .w = { lp_pg_kind_mask(LP_KIND_TUPLE) | claim_bits | lp_pg_kind_mask(LP_KIND_FILE), 0, 0, 0 } };
+    int16 super_floor = has_tier0_sid ? -1 : 1;
+    lp_pg_holders_masked_direct(sids,nsids,NULL,0,false,super_floor,4,-1,2,NULL,&forbid_structured,0,superstring_holder_hit,&sc);
     if (fnode) {
         lp_idmap_put(cand_seen,fnode,NULL);
         lp_push(&cand_fnodes,*fnode);
@@ -303,6 +314,10 @@ void roster_match_keys(Oid function, const RosterConsts *rc, const lp_id *sids,
     lp_idmap_free(valid_fn);
     lp_vec_free(&values);
     lp_idmap_free(val_once);
+    if (roster->n > 1)
+        lp_sort(roster->v, roster->n, sizeof(RosterPlayer), cmp_roster_player);
+    if (can_cache)
+        roster_search_publish(&skey, roster);
 }
 
 bool roster_unfiltered(Oid function, const RosterConsts *rc, lp_idmap *by_name, RosterPlayerVec *roster)

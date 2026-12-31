@@ -161,6 +161,14 @@ bool roster_can_share(void);
 bool roster_peek(const RosterKey *key, RosterPlayerVec *players, lp_idmap *roots, const RosterConsts *rc);
 bool roster_acquire(const RosterKey *key, RosterPlayerVec *players, lp_idmap *roots, const RosterConsts *rc);
 void roster_publish(const RosterKey *key, const RosterPlayerVec *players, lp_idmap *roots);
+typedef struct {
+    lp_id generation, query_hash;
+    Oid database, role, function, paths, testimony;
+} RosterSearchKey;
+bool roster_search_key(Oid function, const lp_id *sids, int nsids, const lp_id *fnode,
+                       const char *search, int search_len, RosterSearchKey *out);
+bool roster_search_lookup(const RosterSearchKey *key, RosterPlayerVec *roster);
+void roster_search_publish(const RosterSearchKey *key, const RosterPlayerVec *roster);
 lp_idmap *roster_file_containers(lp_idmap *roots);
 bool roster_roots_compatible(const RosterRoot *previous, size_t count, const lp_id *files,
                              size_t nfiles, lp_idmap *roots, const RosterConsts *rc);

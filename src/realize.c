@@ -9,7 +9,7 @@ size_t lp_pg_realize_tnode(lp_idmap *t, const lp_id *id){
 }
 #define tnode lp_pg_realize_tnode
 
-typedef struct { lp_idmap *nodes; const lp_idmap *inspect; MemoryContext keep; bool labels; lp_mask tuple,opaque,claim,file; size_t found; } TextFrontier;
+typedef struct { lp_idmap *nodes; const lp_idmap *inspect; MemoryContext keep; bool labels; int32 max_text; lp_mask tuple,opaque,claim,file; size_t found; } TextFrontier;
 static void text_frontier_row(const lp_id *id,Datum path,Datum mask,void *context){
     TextFrontier *front=context;front->found++;
     lp_mask carrier=front->labels?lp_pg_phys_mask_w0(mask):0;
@@ -58,6 +58,12 @@ static void text_frontier_row(const lp_id *id,Datum path,Datum mask,void *contex
             }
         }
     }
+    /* A non-scalar composite with more children than a bounded label preview (e.g. a 1,086-row
+     * image raster or multi-thousand-token binary/document block) cannot be a short display label;
+     * mark opaque in O(1) so label previews never traverse multi-million-vertex media DAGs. */
+    if(front->labels && front->max_text>0 && !scalar_text && !inspect && p.n>(size_t)front->max_text){
+        TNode *me=lp_idmap_at(front->nodes,tnode(front->nodes,id));me->have=true;me->opaque=true;return;
+    }
     if(opaque && !inspect && (file || p.n==0 || p.n>64)){
         TNode *me=lp_idmap_at(front->nodes,tnode(front->nodes,id));me->have=true;me->opaque=true;return;
     }
@@ -70,8 +76,8 @@ static void text_frontier_row(const lp_id *id,Datum path,Datum mask,void *contex
     me->kid=kid;me->nkid=p.n;me->have=true;me->tuple=tuple;me->opaque=opaque;me->claim=claim;me->scalar=scalar_text;
 }
 
-void lp_pg_realize_read_levels(lp_idmap *t, MemoryContext keep, bool labels,const lp_idmap *inspect){
-    TextFrontier front={.nodes=t,.inspect=inspect,.keep=keep,.labels=labels};
+static void read_levels_bounded(lp_idmap *t, MemoryContext keep, bool labels, const lp_idmap *inspect, int32 max_text){
+    TextFrontier front={.nodes=t,.inspect=inspect,.keep=keep,.labels=labels,.max_text=max_text};
     if(labels){
         front.tuple=lp_pg_kind_mask(LP_KIND_TUPLE);
         front.file=lp_pg_kind_mask(LP_KIND_FILE);
@@ -105,10 +111,14 @@ void lp_pg_realize_read_levels(lp_idmap *t, MemoryContext keep, bool labels,cons
     }
 }
 
+void lp_pg_realize_read_levels(lp_idmap *t, MemoryContext keep, bool labels, const lp_idmap *inspect){
+    read_levels_bounded(t, keep, labels, inspect, 0);
+}
+
 /* The walk itself is Native's (lp_realize): exact text and display labels,
  * runs, what is no part of text, and the cycle check. This file owns the
  * fetch: one frontier a DAG level, read before anything is rendered. */
-typedef struct { lp_idmap *nodes; StringInfo out; } TextSink;
+typedef struct { lp_idmap *nodes; StringInfo out; size_t limit; } TextSink;
 static int text_node(void *context,const lp_id *id,lp_realize_node *out){
     CHECK_FOR_INTERRUPTS();
     lp_idmap *nodes=((TextSink *)context)->nodes;int64 at=lp_idmap_find(nodes,id);
@@ -120,18 +130,21 @@ static int text_node(void *context,const lp_id *id,lp_realize_node *out){
     return LP_REALIZE_KNOWN;
 }
 static int text_bytes(void *context,const uint8_t *bytes,size_t n){
-    appendBinaryStringInfo(((TextSink *)context)->out,(const char *)bytes,(int)n);return 0;
+    TextSink *s=(TextSink *)context;
+    appendBinaryStringInfo(s->out,(const char *)bytes,(int)n);
+    return s->limit && (size_t)s->out->len>=s->limit;
 }
-static void render_mode(lp_realizer *walk,lp_idmap *t,const lp_id *id,StringInfo out,uint32 mode){
-    TextSink sink={t,out};lp_realize_result result;
+static void render_mode(lp_realizer *walk,lp_idmap *t,const lp_id *id,StringInfo out,uint32 mode,size_t limit){
+    TextSink sink={t,out,limit};lp_realize_result result;
     if(!lp_realize(walk,lp_pg_tier0(),id,mode,text_node,text_bytes,&sink,&result))
         ereport(ERROR,(errcode(ERRCODE_DATA_EXCEPTION),
             errmsg(mode==LP_REALIZE_LABELS?"laplace_labels: cyclic composition":"laplace_text: cyclic composition")));
 }
 #define read_levels lp_pg_realize_read_levels
-void lp_pg_realize_render(lp_realizer *walk,lp_idmap *t,const lp_id *id,StringInfo out){render_mode(walk,t,id,out,LP_REALIZE_TEXT);}
+void lp_pg_realize_render(lp_realizer *walk,lp_idmap *t,const lp_id *id,StringInfo out){render_mode(walk,t,id,out,LP_REALIZE_TEXT,0);}
 #define render lp_pg_realize_render
-static void render_label(lp_realizer *walk,lp_idmap *t,const lp_id *id,StringInfo out){render_mode(walk,t,id,out,LP_REALIZE_LABELS);}
+static void render_label(lp_realizer *walk,lp_idmap *t,const lp_id *id,StringInfo out){render_mode(walk,t,id,out,LP_REALIZE_LABELS,0);}
+static void render_label_bounded(lp_realizer *walk,lp_idmap *t,const lp_id *id,StringInfo out,size_t limit){render_mode(walk,t,id,out,LP_REALIZE_LABELS,limit);}
 
 static int utf8_truncate_bytes(const char *s, int len, int32 max_bytes)
 {
@@ -152,15 +165,16 @@ void lp_pg_realize_labels_map(const lp_id *ids, size_t count, int32 max_text,
             if (lp_idmap_find(out_map, &ids[i]) < 0) tnode(t, &ids[i]);
         }
         if (lp_idmap_count(t) > 0) {
-            read_levels(t, keep, !exact_text, NULL);
+            read_levels_bounded(t, keep, !exact_text, NULL, exact_text ? 0 : max_text);
+            size_t sink_limit = max_text > 0 ? (size_t)max_text + 8u : 0u;
             for (size_t i = 0; i < count; i++) {
                 bool fresh = false;
                 PgLabelEntry *ent = lp_idmap_get(out_map, &ids[i], &fresh);
                 if (!fresh) continue;
                 StringInfoData out;
                 initStringInfo(&out);
-                if (exact_text) render(walk, t, &ids[i], &out);
-                else render_label(walk, t, &ids[i], &out);
+                if (exact_text) render_mode(walk, t, &ids[i], &out, LP_REALIZE_TEXT, sink_limit);
+                else render_label_bounded(walk, t, &ids[i], &out, sink_limit);
                 bool is_hex = false;
                 if (out.len == 32) {
                     char hex[33];
@@ -189,7 +203,7 @@ void lp_pg_realize_labels_map(const lp_id *ids, size_t count, int32 max_text,
 
 static void read_levels_text_safe(lp_idmap *t, MemoryContext keep)
 {
-    TextFrontier front = { .nodes = t, .inspect = NULL, .keep = keep, .labels = false };
+    TextFrontier front = { .nodes = t, .inspect = NULL, .keep = keep, .labels = false, .max_text = 0 };
     size_t begin = 0, end = lp_idmap_count(t), window = frontier_window_ids();
     while (begin < end) {
         for (size_t at = begin; at < end;) {

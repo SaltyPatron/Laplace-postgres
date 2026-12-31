@@ -71,12 +71,16 @@ static inline uint64 geo_length(Datum d){
     return lp_path_len(g.p);
 }
 
-/* A claim predicate occupies logical slot two of arity >= 3. A single
- * compressed vertex may cover all three logical positions. */
+/* A claim predicate occupies logical slot two of arity >= 3 with plain
+ * predicate role (said == 0). Aligned lexical-layer slots carry LP_SAID_TUPLE
+ * and are not relation predicates (Laplace-Engine#197 / Laplace-postgres#61). */
 static inline bool geo_has_predicate(lp_path path){
+    if (!path.n) return false;
     uint64 arity = 0;
     for (size_t i = 0; i < path.n && arity < 3; i++) arity += lp_path_run(path, i);
-    return arity >= 3;
+    if (arity < 3) return false;
+    size_t pred_v = lp_path_run(path, 0) >= 2 ? 0 : 1;
+    return lp_path_said(path, pred_v) == 0;
 }
 
 /* Four doubles per resolved vertex. Refuse an unrepresentable PostgreSQL

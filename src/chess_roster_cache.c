@@ -189,3 +189,202 @@ void roster_publish(const RosterKey *key, const RosterPlayerVec *players, lp_idm
     pfree(retired);
     UnlockDatabaseObject(RelationRelationId,key->paths,1,ShareUpdateExclusiveLock);
 }
+
+/* ---- Cross-backend DSM LRU cache for filtered player searches (PG#63) ---- */
+#define ROSTER_SEARCH_SLOTS 64
+
+typedef struct {
+    RosterSearchKey key;
+    size_t count;
+    dsm_handle handle;
+    Size bytes;
+    uint64 lru;
+} RosterSearchSlot;
+
+typedef struct {
+    LWLock guard;
+    int tranche;
+    uint64 tick;
+    int n;
+    Size bytes;
+    RosterSearchSlot slots[ROSTER_SEARCH_SLOTS];
+} RosterSearchDirectory;
+
+static void roster_search_dir_init(void *ptr)
+{
+    RosterSearchDirectory *dir = (RosterSearchDirectory *)ptr;
+    memset(dir, 0, sizeof(*dir));
+    dir->tranche = LWLockNewTrancheId();
+    LWLockInitialize(&dir->guard, dir->tranche);
+}
+
+static RosterSearchDirectory *roster_search_dir(void)
+{
+    static RosterSearchDirectory *dir;
+    if (!dir) {
+        bool found;
+        dir = (RosterSearchDirectory *)GetNamedDSMSegment(
+            "laplace.chess.search.v1", sizeof(RosterSearchDirectory),
+            roster_search_dir_init, &found);
+        LWLockRegisterTranche(dir->tranche, "Laplace chess search");
+    }
+    return dir;
+}
+
+static int cmp_search_id(const void *a, const void *b)
+{
+    return lp_id_cmp((const lp_id *)a, (const lp_id *)b);
+}
+
+static bool roster_search_same_key(const RosterSearchKey *a, const RosterSearchKey *b)
+{
+    return lp_id_eq(&a->generation, &b->generation) &&
+           lp_id_eq(&a->query_hash, &b->query_hash) &&
+           a->database == b->database &&
+           a->role == b->role &&
+           a->function == b->function &&
+           a->paths == b->paths &&
+           a->testimony == b->testimony;
+}
+
+bool roster_search_key(Oid function, const lp_id *sids, int nsids, const lp_id *fnode,
+                       const char *search, int search_len, RosterSearchKey *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!roster_can_share()) return false;
+    if (!lp_pg_read_generation_id(&out->generation)) return false;
+
+    uint32_t meta[3] = {
+        (uint32_t)(nsids > 0 ? nsids : 0),
+        fnode ? 1u : 0u,
+        (uint32_t)(search && search_len > 0 ? search_len : 0)
+    };
+    size_t n_ids = (size_t)meta[0] + (size_t)meta[1];
+    size_t total = sizeof(meta) + n_ids * sizeof(lp_id) + (size_t)meta[2];
+    uint8 *buf = (uint8 *)palloc(total);
+    size_t off = 0;
+    memcpy(buf + off, meta, sizeof(meta));
+    off += sizeof(meta);
+    if (meta[0] > 0) {
+        lp_id *sorted = (lp_id *)(buf + off);
+        memcpy(sorted, sids, (size_t)meta[0] * sizeof(lp_id));
+        if (meta[0] > 1)
+            lp_sort(sorted, (size_t)meta[0], sizeof(lp_id), cmp_search_id);
+        off += (size_t)meta[0] * sizeof(lp_id);
+    }
+    if (fnode) {
+        memcpy(buf + off, fnode, sizeof(lp_id));
+        off += sizeof(lp_id);
+    }
+    if (meta[2] > 0) {
+        /* Case-insensitive search key matches roster_ci_contains ASCII folding. */
+        for (uint32_t i = 0; i < meta[2]; i++) {
+            unsigned char c = (unsigned char)search[i];
+            buf[off + i] = (c >= 'A' && c <= 'Z') ? (uint8)(c + 32) : c;
+        }
+    }
+    bool ok = lp_blake3_128(buf, total, &out->query_hash);
+    pfree(buf);
+    if (!ok) return false;
+
+    out->database = MyDatabaseId;
+    out->role = GetUserId();
+    out->function = function;
+    out->paths = lp_pg_relation("physicality");
+    out->testimony = lp_pg_relation("attestation");
+    return true;
+}
+
+bool roster_search_lookup(const RosterSearchKey *key, RosterPlayerVec *roster)
+{
+    RosterSearchDirectory *dir = roster_search_dir();
+    bool hit = false;
+    size_t count = 0;
+    dsm_segment *seg = NULL;
+
+    LWLockAcquire(&dir->guard, LW_EXCLUSIVE);
+    for (int i = dir->n - 1; i >= 0; i--) {
+        if (!roster_search_same_key(key, &dir->slots[i].key)) continue;
+        dir->slots[i].lru = ++dir->tick;
+        count = dir->slots[i].count;
+        if (count > 0) {
+            if (dir->slots[i].handle)
+                seg = dsm_attach(dir->slots[i].handle);
+            hit = (seg != NULL);
+        } else {
+            hit = true;
+        }
+        break;
+    }
+    LWLockRelease(&dir->guard);
+
+    if (!hit) return false;
+    if (count > 0) {
+        Size bytes = mul_size(count, sizeof(*roster->v));
+        lp_reserve((void **)&roster->v, &roster->cap, count, sizeof(*roster->v));
+        memcpy(roster->v, dsm_segment_address(seg), bytes);
+        roster->n = count;
+        dsm_detach(seg);
+    }
+    elog(DEBUG1, "Laplace roster search cache: reused %zu matched players across sessions", count);
+    return true;
+}
+
+void roster_search_publish(const RosterSearchKey *key, const RosterPlayerVec *roster)
+{
+    if (!roster_can_share()) return;
+    lp_id cur_gen;
+    if (!lp_pg_read_generation_id(&cur_gen) || !lp_id_eq(&cur_gen, &key->generation))
+        return;
+
+    Size bytes = roster->n ? mul_size(roster->n, sizeof(*roster->v)) : 0;
+    Size budget = (Size)work_mem * 1024;
+    if (bytes > budget) return;
+
+    dsm_handle handle = 0;
+    if (bytes > 0) {
+        dsm_segment *seg = dsm_create(bytes, 0);
+        memcpy(dsm_segment_address(seg), roster->v, bytes);
+        handle = dsm_segment_handle(seg);
+        dsm_pin_segment(seg);
+        dsm_detach(seg);
+    }
+
+    RosterSearchDirectory *dir = roster_search_dir();
+    dsm_handle retired[ROSTER_SEARCH_SLOTS + 1];
+    int nretired = 0;
+
+    LWLockAcquire(&dir->guard, LW_EXCLUSIVE);
+    for (int i = 0; i < dir->n; i++) {
+        if (!roster_search_same_key(key, &dir->slots[i].key)) continue;
+        if (dir->slots[i].handle) retired[nretired++] = dir->slots[i].handle;
+        dir->bytes -= dir->slots[i].bytes;
+        dir->n--;
+        memmove(&dir->slots[i], &dir->slots[i + 1], (size_t)(dir->n - i) * sizeof(RosterSearchSlot));
+        break;
+    }
+    Size spare = budget - bytes;
+    while (dir->n >= ROSTER_SEARCH_SLOTS || dir->bytes > spare) {
+        if (dir->n == 0) break;
+        int victim = 0;
+        for (int i = 1; i < dir->n; i++)
+            if (dir->slots[i].lru < dir->slots[victim].lru) victim = i;
+        if (dir->slots[victim].handle) retired[nretired++] = dir->slots[victim].handle;
+        dir->bytes -= dir->slots[victim].bytes;
+        dir->n--;
+        memmove(&dir->slots[victim], &dir->slots[victim + 1],
+                (size_t)(dir->n - victim) * sizeof(RosterSearchSlot));
+    }
+    dir->slots[dir->n++] = (RosterSearchSlot){
+        .key = *key,
+        .count = roster->n,
+        .handle = handle,
+        .bytes = bytes,
+        .lru = ++dir->tick
+    };
+    dir->bytes += bytes;
+    LWLockRelease(&dir->guard);
+
+    for (int i = 0; i < nretired; i++)
+        if (retired[i]) dsm_unpin_segment(retired[i]);
+}

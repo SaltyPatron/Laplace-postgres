@@ -49,7 +49,7 @@ static bool claim_middle_allowed(const ClaimRead *read,lp_path path)
         if(endpoints && lp_path_run(path,i)<=endpoints)continue;
         lp_id id=lp_path_id(path,i);
         if(read->refused && lp_idmap_find(read->refused,&id)>=0)return false;
-        if(!accepted && lp_idmap_find(read->required,&id)>=0){
+        if(!accepted && lp_path_said(path,i)==0 && lp_idmap_find(read->required,&id)>=0){
             if(!read->refused)return true;
             accepted=true;
         }
