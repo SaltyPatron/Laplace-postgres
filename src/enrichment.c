@@ -356,7 +356,8 @@ uint64 lp_pg_enr_enrich_partition_rows(Oid partOid, Oid pkOid, Oid idtype, bool 
                     }
                 } else {
                     lp_mask merged64 = 0;
-                    if (!lp_mask_merge(hw, d_mask.w[0], s->mask.w[0], &merged64)) {
+                    const uint32_t entity_carriers = LP_CARRIER_ROW | LP_CARRIER_ENTITY | LP_CARRIER_OCCURRENCE;
+                    if (!lp_mask_merge_carrier(hw, entity_carriers, d_mask.w[0], s->mask.w[0], &merged64)) {
                         char hex[33]; lp_id_hex(&s->id, hex);
                         ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION),
                                         errmsg("laplace: conflicting enum values or reserved bits in carrier mask merge"),

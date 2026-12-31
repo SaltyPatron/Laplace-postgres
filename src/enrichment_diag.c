@@ -465,7 +465,7 @@ Datum laplace_merge_diagnostics(PG_FUNCTION_ARGS)
             const DiagStageRow *r = &erows.v[i];
             lp_mask dummy = 0;
             bool bad_tier = stage_e_has_tier && (r->tier_null || r->tier < 1 || r->tier > 255);
-            if (bad_tier || r->mask_null || !lp_mask_merge(hw, r->mask.w[0], 0, &dummy)) {
+            if (bad_tier || r->mask_null || !lp_mask_merge_carrier(hw, LP_CARRIER_ROW | LP_CARRIER_ENTITY | LP_CARRIER_OCCURRENCE, r->mask.w[0], 0, &dummy)) {
                 char *ms = r->mask_null ? "NULL" : psprintf("0x%016llx", (unsigned long long)r->mask.w[0]);
                 char *ts = r->tier_null ? "NULL" : psprintf("%d", (int)r->tier);
                 lp_push(&hits, ((DiagHit){.reason = "invalid entity carrier/tier", .id = r->id, .detail = psprintf("tier=%s mask=%s", ts, ms)}));

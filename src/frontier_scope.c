@@ -8,6 +8,7 @@
 #include "frontier_index_internal.h"
 #include "utils/fmgroids.h"
 #include "frontier_visibility.h"
+#include "access/xact.h"
 #include "storage/predicate.h"
 
 typedef struct {
@@ -100,8 +101,10 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
                                    idx->rd_indcollation[0],get_opcode(eq),PointerGetDatum(wanted));
         }
         IndexScanDesc scan=index_beginscan(tab,idx,GetActiveSnapshot(),NULL,wanted ? 1 : 0,0);
-        /* A mutating visitor requires the visible HOT tuple's actual TID. */
-        scan->xs_want_itup=!p->index_only && !p->visit;
+        /* A mutating visitor requires the visible HOT tuple's actual TID.
+         * Unfiltered testimony counts only need visibility, not index tuple payloads. */
+        bool count_all = p->total && !n;
+        scan->xs_want_itup=!p->index_only && !p->visit && !count_all;
         index_rescan(scan,wanted ? &sk : NULL,wanted ? 1 : 0,NULL,0);
         if (p->index_only) {
             /* Index entries include dead versions. Count only for planning,
@@ -131,6 +134,7 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
         lp_vec(ItemPointerData) tids={0};
         if (!p->visit) {
             PgVisibilityPins vm=lp_pg_vm_pins(tab,true);
+            bool serializable=IsolationIsSerializable();
             ItemPointer tid;
             lp_id previous={0};
             bool have_previous=false;
@@ -140,15 +144,17 @@ static bool direct_claims(ScopeProbe *p,const lp_id *scope,int n){
                 if (!lp_pg_vm_visible(tab,block,&vm)) {
                     if (!index_fetch_heap(scan,slot)) continue;
                     ExecClearTuple(slot);
-                } else {
+                } else if (serializable) {
                     PredicateLockPage(tab,block,scan->xs_snapshot);
                 }
-                if (!scan->xs_itup || !scan->xs_itupdesc || scan->xs_recheck)
+                if (scan->xs_recheck)
                     elog(ERROR,"testimony scan requires exact index tuples");
-                if (p->total && !n) {
+                if (count_all) {
                     (*p->total)++;
                     continue;
                 }
+                if (!scan->xs_itup || !scan->xs_itupdesc)
+                    elog(ERROR,"testimony scan requires exact index tuples");
                 bool missing;
                 Datum value=index_getattr(scan->xs_itup,p->by_witness ? 1 : 2,scan->xs_itupdesc,&missing);
                 if (missing) elog(ERROR,"null key in testimony index");

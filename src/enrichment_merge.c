@@ -102,7 +102,7 @@ static bool stage_load_and_validate(Relation stage_e, Relation stage_p, bytea *e
                 pres = !np && DatumGetBool(dp);
             }
             lp_mask mask = nm ? 0 : lp_pg_entity_mask(dm), dummy;
-            if (ni || nm || !lp_mask_merge(hw, mask, 0, &dummy) ||
+            if (ni || nm || !lp_mask_merge_carrier(hw, LP_CARRIER_ROW | LP_CARRIER_ENTITY | LP_CARRIER_OCCURRENCE, mask, 0, &dummy) ||
                 (!pres && (nc || nh))) {
                 invalid = true; ExecClearTuple(slot); break;
             }

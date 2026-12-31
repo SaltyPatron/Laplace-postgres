@@ -73,7 +73,8 @@ static MaskBinding *mask_binding(FunctionCallInfo fcinfo, int bank_arg, int valu
 PG_FUNCTION_INFO_V1(laplace_mask_slot);
 Datum laplace_mask_slot(PG_FUNCTION_ARGS){
     MaskBinding *binding=mask_binding(fcinfo,0,1); lp_mask value = 0;
-    if (binding->slot < 0 || !lp_mask_put(&value, binding->bank, (uint32)binding->slot)) PG_RETURN_NULL();
+    if (binding->slot < 0 || !lp_mask_put_carrier(&value, binding->bank, (uint32)binding->slot,
+            LP_CARRIER_ROW | LP_CARRIER_ENTITY | LP_CARRIER_OCCURRENCE)) PG_RETURN_NULL();
     PG_RETURN_INT64((int64)value);
 }
 PG_FUNCTION_INFO_V1(laplace_mask_field);
@@ -91,12 +92,14 @@ Datum laplace_mask_has_value(PG_FUNCTION_ARGS){
 PG_FUNCTION_INFO_V1(laplace_mask_valid);
 Datum laplace_mask_valid(PG_FUNCTION_ARGS){
     lp_mask value = (lp_mask)PG_GETARG_INT64(0), merged;
-    PG_RETURN_BOOL(lp_mask_merge(lp_pg_highway(), value, 0, &merged));
+    PG_RETURN_BOOL(lp_mask_merge_carrier(lp_pg_highway(),
+        LP_CARRIER_ROW | LP_CARRIER_ENTITY | LP_CARRIER_OCCURRENCE, value, 0, &merged));
 }
 PG_FUNCTION_INFO_V1(laplace_mask_merge);
 Datum laplace_mask_merge(PG_FUNCTION_ARGS){
     lp_mask a = (lp_mask)PG_GETARG_INT64(0), b = (lp_mask)PG_GETARG_INT64(1), merged;
-    if (!lp_mask_merge(lp_pg_highway(), a, b, &merged))
+    if (!lp_mask_merge_carrier(lp_pg_highway(),
+            LP_CARRIER_ROW | LP_CARRIER_ENTITY | LP_CARRIER_OCCURRENCE, a, b, &merged))
         ereport(ERROR, (errcode(ERRCODE_DATA_EXCEPTION), errmsg("laplace: conflicting enum values or reserved bits in carrier mask merge")));
     PG_RETURN_INT64((int64)merged);
 }
