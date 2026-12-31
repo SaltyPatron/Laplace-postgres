@@ -169,6 +169,10 @@ bool roster_search_key(Oid function, const lp_id *sids, int nsids, const lp_id *
                        const char *search, int search_len, RosterSearchKey *out);
 bool roster_search_lookup(const RosterSearchKey *key, RosterPlayerVec *roster);
 void roster_search_publish(const RosterSearchKey *key, const RosterPlayerVec *roster);
+bool roster_labels_lookup(const RosterKey *key, size_t count, MemoryContext dst_ctx,
+                          char **labels_out, int *lens_out);
+void roster_labels_publish(const RosterKey *key, size_t count,
+                           const char *const *labels, const int *lens);
 lp_idmap *roster_file_containers(lp_idmap *roots);
 bool roster_roots_compatible(const RosterRoot *previous, size_t count, const lp_id *files,
                              size_t nfiles, lp_idmap *roots, const RosterConsts *rc);
@@ -196,6 +200,7 @@ typedef struct {
 typedef struct {
     lp_idmap *val_once;
     RosterIdVec *values;
+    int16 max_tier;
 } SuperstringCollect;
 
 typedef struct {

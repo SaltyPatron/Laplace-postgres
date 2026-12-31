@@ -178,10 +178,29 @@ static void ensure_trunk_roster_cached(const RosterConsts *rc, Oid function)
 }
 
 /* Ordinary pages realize only their displayed handles. Substring search
- * needs the full names, so populate that additional cache on first use. */
+ * needs the full names, so populate that additional cache on first use
+ * and share it across backends in DSM under the same RosterKey. */
 static void ensure_roster_labels(MemoryContext work_ctx)
 {
     if (!g_roster_nitems || g_roster_labels_valid) return;
+    if (g_roster_valid) {
+        char **labels = palloc_array(char *, g_roster_nitems);
+        int *lens = palloc_array(int, g_roster_nitems);
+        bool hit = roster_labels_lookup(&g_roster_key, g_roster_nitems, g_roster_cache_ctx, labels, lens);
+        if (hit) {
+            for (size_t i = 0; i < g_roster_nitems; i++) {
+                g_roster_items[i].label = labels[i];
+                g_roster_items[i].label_len = lens[i];
+            }
+            pfree(lens);
+            pfree(labels);
+            g_roster_labels_valid = true;
+            return;
+        }
+        pfree(lens);
+        pfree(labels);
+    }
+
     lp_idmap *lbls = lp_idmap_sized(sizeof(PgLabelEntry));
     lp_id *nids = palloc_array(lp_id, g_roster_nitems);
     for (size_t i = 0; i < g_roster_nitems; i++) nids[i] = g_roster_items[i].player.name;
@@ -198,6 +217,17 @@ static void ensure_roster_labels(MemoryContext work_ctx)
     }
     pfree(nids);
     lp_idmap_free(lbls);
+    if (g_roster_valid) {
+        const char **labels = palloc_array(const char *, g_roster_nitems);
+        int *lens = palloc_array(int, g_roster_nitems);
+        for (size_t i = 0; i < g_roster_nitems; i++) {
+            labels[i] = g_roster_items[i].label;
+            lens[i] = g_roster_items[i].label_len;
+        }
+        roster_labels_publish(&g_roster_key, g_roster_nitems, labels, lens);
+        pfree(lens);
+        pfree(labels);
+    }
     g_roster_labels_valid = true;
 }
 
@@ -240,26 +270,40 @@ void roster_match_keys(Oid function, const RosterConsts *rc, const lp_id *sids,
         if (!has_tier0_sid && atoms && lp_tier0_contains(atoms, sids + i))
             has_tier0_sid = true;
     }
-    SuperstringCollect sc = {val_once,&values};
+    SuperstringCollect sc = {val_once,&values,0};
     /* Player names are plain text compositions (all vertices said==0), never
      * tuples, claims, files, or containers above seat altitude. Non-atom keys
      * (tier >= 1) can only appear as children in tier >= 2 superstrings. */
     lp_mask256 forbid_structured = { .w = { lp_pg_kind_mask(LP_KIND_TUPLE) | claim_bits | lp_pg_kind_mask(LP_KIND_FILE), 0, 0, 0 } };
     int16 super_floor = has_tier0_sid ? -1 : 1;
     lp_pg_holders_masked_direct(sids,nsids,NULL,0,false,super_floor,4,-1,2,NULL,&forbid_structured,0,superstring_holder_hit,&sc);
+    /* Exact claim-tier ceiling: fnode=[FIDE, digits] (tier 2) and rels (tier 2)
+     * paired with values bounded by max(sid tiers, superstring max_tier) cannot
+     * form a claim above max(2, max_val_tier) + 1. */
+    int16 max_val_tier = sc.max_tier;
+    if (nsids > 0) {
+        int16 *stiers = palloc_array(int16, nsids);
+        lp_pg_lookup_entity_tiers(sids, (size_t)nsids, stiers);
+        for (int i = 0; i < nsids; i++) {
+            if (stiers[i] > max_val_tier) max_val_tier = stiers[i];
+        }
+        pfree(stiers);
+    }
+    int16 fide_max_claim_tier = (int16)(Max(2, max_val_tier) + 1);
     if (fnode) {
         lp_idmap_put(cand_seen,fnode,NULL);
         lp_push(&cand_fnodes,*fnode);
     }
+    const lp_id fide_rels[3] = { rc->fide_name, rc->chesscom_user, rc->lichess_user };
     if (rc->has_fide_lex) {
-        const lp_id rels[3] = { rc->fide_name, rc->chesscom_user, rc->lichess_user };
         int base_n = (int)values.n;
-        /* One endpoint union. The arity-three reader verifies the
-         * logical middle against the entire relation set. */
+        /* One endpoint union bounded by the exact claim tier ceiling.
+         * Predicate-tier floor pruning automatically skips t1/t2. */
         FideReverseCollect frc = { values.v, base_n, cand_seen, &cand_fnodes };
-        lp_pg_claims_each_direct(values.v, base_n, -1, claim_bits,
-                                 NULL, 0, 2, rels, lengthof(rels), 3, NULL, 0,
-                                 fide_reverse_hit, &frc);
+        lp_pg_claims_each_bounded_direct(values.v, base_n, -1, claim_bits,
+                                         NULL, 0, 2, fide_rels, lengthof(fide_rels), 3, NULL, 0,
+                                         0, fide_max_claim_tier,
+                                         fide_reverse_hit, &frc);
     }
     lp_idmap_free(cand_seen);
 
@@ -277,7 +321,7 @@ void roster_match_keys(Oid function, const RosterConsts *rc, const lp_id *sids,
             }
             FnodeExpandCtx fec = { rc, fn_keys, (int)n_valid, val_once, &values, by_name, roster };
             lp_pg_claims_each_direct(fn_keys, (int)n_valid, -1, claim_bits,
-                                     NULL, 0, 1, NULL, 0, 3, NULL, 0,
+                                     NULL, 0, 1, fide_rels, lengthof(fide_rels), 3, NULL, 0,
                                      fnode_expand_hit, &fec);
         }
     }

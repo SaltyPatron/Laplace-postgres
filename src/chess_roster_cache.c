@@ -388,3 +388,158 @@ void roster_search_publish(const RosterSearchKey *key, const RosterPlayerVec *ro
     for (int i = 0; i < nretired; i++)
         if (retired[i]) dsm_unpin_segment(retired[i]);
 }
+
+/* ---- Cross-backend DSM cache for realized roster labels (PG#63) ---- */
+typedef struct {
+    RosterKey key;
+    size_t count;
+    Size str_bytes;
+    dsm_handle handle;
+    Size bytes;
+} RosterLabelEntry;
+
+typedef struct {
+    LWLock guard;
+    int tranche;
+    int n;
+    Size bytes;
+    RosterLabelEntry entries[FLEXIBLE_ARRAY_MEMBER];
+} RosterLabelDirectory;
+
+static void roster_label_dir_init(void *ptr)
+{
+    RosterLabelDirectory *dir = (RosterLabelDirectory *)ptr;
+    memset(dir, 0, sizeof(*dir));
+    dir->tranche = LWLockNewTrancheId();
+    LWLockInitialize(&dir->guard, dir->tranche);
+}
+
+static RosterLabelDirectory *roster_label_dir(void)
+{
+    static RosterLabelDirectory *dir;
+    if (!dir) {
+        bool found;
+        Size bytes = add_size(offsetof(RosterLabelDirectory, entries),
+                              mul_size(MaxBackends, sizeof(RosterLabelEntry)));
+        dir = (RosterLabelDirectory *)GetNamedDSMSegment(
+            "laplace.chess.labels.v1", bytes, roster_label_dir_init, &found);
+        LWLockRegisterTranche(dir->tranche, "Laplace chess labels");
+    }
+    return dir;
+}
+
+bool roster_labels_lookup(const RosterKey *key, size_t count, MemoryContext dst_ctx,
+                          char **labels_out, int *lens_out)
+{
+    if (!roster_can_share() || count == 0) return false;
+    RosterLabelDirectory *dir = roster_label_dir();
+    dsm_segment *seg = NULL;
+    Size str_bytes = 0;
+
+    LWLockAcquire(&dir->guard, LW_SHARED);
+    for (int i = dir->n - 1; i >= 0; i--) {
+        const RosterLabelEntry *e = &dir->entries[i];
+        if (!roster_same_key(key, &e->key) || e->count != count) continue;
+        str_bytes = e->str_bytes;
+        if (e->handle) seg = dsm_attach(e->handle);
+        break;
+    }
+    LWLockRelease(&dir->guard);
+
+    if (!seg) return false;
+
+    const char *base = (const char *)dsm_segment_address(seg);
+    const uint32_t *offs = (const uint32_t *)base;
+    const uint32_t *lens = offs + count;
+    const char *src_strs = (const char *)(lens + count);
+
+    char *dst_buf = str_bytes > 0 ? (char *)MemoryContextAlloc(dst_ctx, str_bytes) : NULL;
+    if (dst_buf && str_bytes > 0)
+        memcpy(dst_buf, src_strs, str_bytes);
+
+    for (size_t i = 0; i < count; i++) {
+        if (offs[i] == UINT32_MAX) {
+            labels_out[i] = NULL;
+            lens_out[i] = 0;
+        } else {
+            labels_out[i] = dst_buf + offs[i];
+            lens_out[i] = (int)lens[i];
+        }
+    }
+    dsm_detach(seg);
+    elog(DEBUG1, "Laplace roster labels cache: reused %zu labels (%zu bytes) across sessions",
+         count, (size_t)str_bytes);
+    return true;
+}
+
+void roster_labels_publish(const RosterKey *key, size_t count,
+                           const char *const *labels, const int *lens)
+{
+    if (!roster_can_share() || count == 0) return;
+
+    Size str_bytes = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (labels[i] && lens[i] > 0)
+            str_bytes = add_size(str_bytes, (Size)lens[i] + 1);
+    }
+    Size hdr_bytes = mul_size(count, 2 * sizeof(uint32_t));
+    Size total = add_size(hdr_bytes, str_bytes);
+    Size budget = (Size)work_mem * 1024;
+    if (total > budget || str_bytes >= (Size)UINT32_MAX) return;
+
+    dsm_segment *seg = dsm_create(total, 0);
+    char *base = (char *)dsm_segment_address(seg);
+    uint32_t *offs = (uint32_t *)base;
+    uint32_t *out_lens = offs + count;
+    char *dst_strs = (char *)(out_lens + count);
+    uint32_t pos = 0;
+
+    for (size_t i = 0; i < count; i++) {
+        if (labels[i] && lens[i] > 0) {
+            offs[i] = pos;
+            out_lens[i] = (uint32_t)lens[i];
+            memcpy(dst_strs + pos, labels[i], (size_t)lens[i]);
+            dst_strs[pos + (uint32_t)lens[i]] = '\0';
+            pos += (uint32_t)lens[i] + 1;
+        } else {
+            offs[i] = UINT32_MAX;
+            out_lens[i] = 0;
+        }
+    }
+    dsm_handle handle = dsm_segment_handle(seg);
+    dsm_pin_segment(seg);
+    dsm_detach(seg);
+
+    RosterLabelDirectory *dir = roster_label_dir();
+    dsm_handle *retired = palloc_array(dsm_handle, MaxBackends);
+    int nretired = 0;
+    Size spare = budget - total;
+
+    LWLockAcquire(&dir->guard, LW_EXCLUSIVE);
+    for (int i = 0; i < dir->n; i++) {
+        RosterLabelEntry *e = &dir->entries[i];
+        if (!roster_same_scope(key, &e->key)) continue;
+        if (e->handle) retired[nretired++] = e->handle;
+        dir->bytes -= e->bytes;
+        dir->n--;
+        memmove(e, e + 1, (size_t)(dir->n - i) * sizeof(*e));
+        break;
+    }
+    int drop = 0;
+    while (dir->n - drop >= MaxBackends || dir->bytes > spare) {
+        RosterLabelEntry *e = &dir->entries[drop++];
+        if (e->handle) retired[nretired++] = e->handle;
+        dir->bytes -= e->bytes;
+    }
+    if (drop) {
+        dir->n -= drop;
+        memmove(dir->entries, dir->entries + drop, (size_t)dir->n * sizeof(*dir->entries));
+    }
+    dir->entries[dir->n++] = (RosterLabelEntry){ *key, count, str_bytes, handle, total };
+    dir->bytes += total;
+    LWLockRelease(&dir->guard);
+
+    for (int i = 0; i < nretired; i++)
+        if (retired[i]) dsm_unpin_segment(retired[i]);
+    pfree(retired);
+}

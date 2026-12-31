@@ -399,6 +399,12 @@ void lp_pg_claims_each_direct(const lp_id *ids, int count, int64 fan, lp_mask bi
                               const lp_id *include, int ninclude, int64 arity,
                               const lp_id *opposite, int nopposite,
                               lp_pg_claim_visit visit, void *context);
+void lp_pg_claims_each_bounded_direct(const lp_id *ids, int count, int64 fan, lp_mask bits,
+                                      const lp_id *refuse, int nrefuse, int16 endpoint,
+                                      const lp_id *include, int ninclude, int64 arity,
+                                      const lp_id *opposite, int nopposite,
+                                      int16 min_tier, int16 max_tier,
+                                      lp_pg_claim_visit visit, void *context);
 void lp_pg_claims_each_scoped_direct(const lp_id *ids, int count, int64 fan, lp_mask bits,
                                      const lp_id *refuse, int nrefuse, int16 endpoint,
                                      const lp_id *include, int ninclude, int64 arity,

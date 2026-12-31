@@ -443,6 +443,20 @@ static void run_claims_query(ClaimRead *read,const lp_id *ids,int count,const lp
             gin_min_floor=Min(gin_min_floor,(int16)kf);
         }
         if(!read->each)gin_min_floor=(int16)read->floor;
+        /* Every matching claim must contain at least one present required predicate,
+         * so its tier strictly exceeds the minimum tier among present required keys. */
+        size_t nreq = lp_idmap_count(read->required);
+        if (nreq > 0 && !predicate_first) {
+            int16 *rtiers = palloc_array(int16, nreq);
+            lp_pg_lookup_entity_tiers(lp_idmap_keys(read->required), nreq, rtiers);
+            int16 min_req = PG_INT16_MAX;
+            for (size_t i = 0; i < nreq; i++) {
+                if (rtiers[i] >= 0 && rtiers[i] < min_req) min_req = rtiers[i];
+            }
+            pfree(rtiers);
+            if (min_req != PG_INT16_MAX && min_req > gin_min_floor)
+                gin_min_floor = min_req;
+        }
         if(read->has_min_tier && read->min_tier > 0){
             int16 mt_floor=(int16)(read->min_tier - 1);
             if(mt_floor > gin_min_floor) gin_min_floor=mt_floor;
@@ -572,6 +586,30 @@ void lp_pg_claims_each_direct(const lp_id *ids,int count,int64 fan,lp_mask bits,
                               lp_pg_claim_visit visit,void *context)
 {
     lp_pg_claims_each_scoped_direct(ids,count,fan,bits,refuse,nrefuse,endpoint,include,ninclude,arity,opposite,nopposite,false,NULL,0,InvalidOid,visit,context);
+}
+void lp_pg_claims_each_bounded_direct(const lp_id *ids,int count,int64 fan,lp_mask bits,
+                                      const lp_id *refuse,int nrefuse,int16 endpoint,
+                                      const lp_id *include,int ninclude,int64 arity,
+                                      const lp_id *opposite,int nopposite,
+                                      int16 min_tier,int16 max_tier,
+                                      lp_pg_claim_visit visit,void *context)
+{
+    if(count<=0 || !visit)return;
+    if(endpoint<0 || endpoint>3)
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("Native claim endpoint must be 0 (any), 1 (first), 2 (last) or 3 (either)")));
+    if(arity<0)
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("Native claim arity must be zero or positive")));
+    if(opposite && nopposite==0)return;
+    if(include && ninclude==0)return;
+    if(opposite && endpoint!=1 && endpoint!=2)
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("Native opposite endpoint requires first or last endpoint selection")));
+    ClaimRead read={
+        .each=true,.limit=fan<0?UINT64_MAX:(uint64)fan,.endpoint=endpoint,.arity=arity,.bits=lp_pg_gin_low_mask(bits),
+        .has_min_tier=(min_tier>0),.min_tier=min_tier,.has_max_tier=(max_tier>0),.max_tier=max_tier,
+        .refuse=(lp_id *)refuse,.nrefuse=nrefuse,.include=(lp_id *)include,.ninclude=ninclude,
+        .visit=visit,.visit_context=context
+    };
+    run_claims_query(&read,ids,count,opposite,nopposite);
 }
 /* First prove that an origin can reach the goal in this snapshot.
  * Then rank its ordinary competitors. Keep ordinals through compaction,
