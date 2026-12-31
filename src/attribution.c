@@ -679,8 +679,9 @@ retry:
 bool lp_pg_attr_writer_delete_tid(PgRelWriter *w, ItemPointer tid)
 {
     TM_FailureData tmfd;
+    TM_Result res;
 retry:
-    TM_Result res = table_tuple_delete(w->rel, tid, w->cid, w->snap, InvalidSnapshot, true, &tmfd, false);
+    res = table_tuple_delete(w->rel, tid, w->cid, w->snap, InvalidSnapshot, true, &tmfd, false);
     if (res == TM_Updated) {
         if (IsolationUsesXactSnapshot())
             ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
