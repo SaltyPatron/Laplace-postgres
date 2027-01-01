@@ -96,12 +96,19 @@ BEGIN
     OR pg_catalog.cardinality(public.laplace_separator_ids())<>85 THEN
   RAISE EXCEPTION 'installed ordered structure binding failed';
  END IF;
+ -- The verifier compares deparsed expression indexes. Require its exact
+ -- namespace even when the caller cannot resolve extension functions.
+ PERFORM public.laplace_verify_rank_indexes();
+ IF current_setting('search_path') <> 'pg_catalog, pg_temp'
+    OR NOT EXISTS (SELECT FROM pg_proc WHERE oid='public.laplace_verify_rank_indexes()'::regprocedure
+                   AND NOT prosecdef AND proconfig=ARRAY['search_path=pg_catalog, public, pg_temp']) THEN
+  RAISE EXCEPTION 'ranked verifier namespace is missing, changed or leaked to its caller';
+ END IF;
  IF EXISTS(SELECT FROM pg_proc p JOIN pg_depend d ON d.classid='pg_proc'::regclass AND d.objid=p.oid
   JOIN pg_extension e ON e.oid=d.refobjid AND d.refclassid='pg_extension'::regclass
   WHERE e.extname='laplace' AND d.deptype='e' AND NOT p.prosecdef AND p.proconfig IS NOT NULL
-    AND NOT (p.proname='laplace_merge_stage' AND p.pronargs=3
-      AND p.proconfig=ARRAY['plan_cache_mode=force_generic_plan'])) THEN
-  RAISE EXCEPTION 'ordinary Native or SQL function retains per-call settings';
+    AND p.oid <> 'public.laplace_verify_rank_indexes()'::regprocedure) THEN
+  RAISE EXCEPTION 'unexpected per-call setting on extension routine';
  END IF;
 END $$;
 -- The same installed-object boundary covers set publication, including ID
