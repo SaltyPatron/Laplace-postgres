@@ -298,7 +298,7 @@ def main():
                          LAPLACE_AUTH_MODE="header", LAPLACE_BILLING_STORE="memory",
                          LAPLACE_TEST_READINESS=phase, LAPLACE_TEST_READINESS_DIRECTORY=str(data.resolve()))
             result = subprocess.run(["dotnet", "test", project, "--no-build", "-c", "Release",
-                                     "--filter", "FullyQualifiedName~ManagedReadinessDatabaseTests",
+                                     "-p:Platform=AnyCPU", "--filter", "FullyQualifiedName~ManagedReadinessDatabaseTests",
                                      "--results-directory", root, "--logger", f"trx;LogFileName={phase}.trx"],
                                     env=child, text=True,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
@@ -309,6 +309,18 @@ def main():
             if case.get("outcome") != "Passed" or "InstalledNativeContractAcrossApiAndStandaloneMcp" not in case.get("testName", ""):
                 raise AssertionError(f"Missing managed readiness result for {phase}")
             print("Managed readiness passed:", phase, flush=True)
+            if phase == "published":
+                # The two live rerank consumers must execute against this same pair.
+                mcp = project.parent / "Laplace.Endpoints.Mcp.Tests"
+                subprocess.run(["dotnet", "test", mcp, "--no-build", "-c", "Release", "-p:Platform=AnyCPU",
+                                "--filter", "FullyQualifiedName~HttpTransportTests",
+                                "--results-directory", root, "--logger", "trx;LogFileName=mcp.trx"],
+                               env=child, timeout=120, check=True)
+                results = ET.parse(root / "mcp.trx").findall(".//{*}UnitTestResult")
+                methods = {case.get("testName", "").split(".")[-1] for case in results if case.get("outcome") == "Passed"}
+                if not {"RerankTrajectory_SeparatesForwardOrderAndConstituentOverlap",
+                        "SubstrateTools_AdvertisesAndExecutesEmbeddingsAndRerankInProcess"} <= methods:
+                    raise AssertionError("The installed MCP consumers were not both exercised")
 
         try:
             subprocess.run([*pg_ctl, "-l", log, "start"], check=True, env=env)
