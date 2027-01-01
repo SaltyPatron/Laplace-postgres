@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from contextlib import ExitStack
 
 HERE = Path(__file__).resolve().parent
@@ -212,6 +213,8 @@ def main():
     parser.add_argument("--quarantine", type=Path, nargs=3, metavar=("ENGINE", "SOCIAL_TSV", "APP_SCHEMA"),
                         help="Compare recovery and journal summaries against real input in two private databases")
     parser.add_argument("--engine", type=Path, help="Verify rollback, migration and replay with this Engine CLI")
+    parser.add_argument("--managed-readiness", action="store_true",
+                        help="Check the built API and MCP before seeding and after --engine publication")
     parser.add_argument("--rank-upgrade", type=Path, nargs=3, metavar=("OLD_SQL", "OLD_MODULE", "PG_PLAN_LIFECYCLE"),
                         help="Replay the pre-ranked-index upgrade with an actual earlier extension and module")
     parser.add_argument("--writer-build", type=Path, help="Test Engine reconnect and withdrawal against the same module")
@@ -226,6 +229,8 @@ def main():
     cases.add_argument("--case", action="append", default=[])
     cases.add_argument("--all", action="store_true", help="Run every registered SQL regression")
     args = parser.parse_args()
+    if args.managed_readiness and not args.engine:
+        parser.error("--managed-readiness requires --engine for real publication")
     if args.writer_installed and not args.writer_build:
         parser.error("--writer-installed requires --writer-build for the test caller")
     build = args.build.resolve(strict=True)
@@ -285,6 +290,26 @@ def main():
                 raise AssertionError(f"Missing {required_diagnostic!r}: {run.stderr[-1200:]}")
             return run.stdout
 
+        def managed_readiness(phase):
+            project = HERE.parents[1] / "Laplace/app/Laplace.Endpoints.OpenAICompat.Tests"
+            target = (f"Host=127.0.0.1;Port={port};Username=postgres;Database=postgres;"
+                      "SSL Mode=Disable;Options=-c default_transaction_read_only=on")
+            child = dict(env, LAPLACE_DB=target, LAPLACE_APP_DB=target,
+                         LAPLACE_AUTH_MODE="header", LAPLACE_BILLING_STORE="memory",
+                         LAPLACE_TEST_READINESS=phase, LAPLACE_TEST_READINESS_DIRECTORY=str(data.resolve()))
+            result = subprocess.run(["dotnet", "test", project, "--no-build", "-c", "Release",
+                                     "--filter", "FullyQualifiedName~ManagedReadinessDatabaseTests",
+                                     "--results-directory", root, "--logger", f"trx;LogFileName={phase}.trx"],
+                                    env=child, text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+            print(result.stdout, flush=True)
+            result.check_returncode()
+            report = ET.parse(root / f"{phase}.trx")
+            case, = report.findall(".//{*}UnitTestResult")
+            if case.get("outcome") != "Passed" or "InstalledNativeContractAcrossApiAndStandaloneMcp" not in case.get("testName", ""):
+                raise AssertionError(f"Missing managed readiness result for {phase}")
+            print("Managed readiness passed:", phase, flush=True)
+
         try:
             subprocess.run([*pg_ctl, "-l", log, "start"], check=True, env=env)
             try:
@@ -296,6 +321,8 @@ def main():
                 if active != dll.with_suffix("").as_posix():
                     raise RuntimeError("Wrong module " + active)
                 print("Cold install", active, flush=True)
+                if args.managed_readiness:
+                    managed_readiness("empty")
                 if args.catalog or args.compare_catalog:
                     snapshot = sql((HERE / "extension-catalog.sql").read_text(encoding="utf8"))
                     if not snapshot.strip():
@@ -380,6 +407,8 @@ def main():
                                    timeout=90, check=True)
                 if args.engine:
                     check_publication(args.engine, extension, roms, port, env, sql)
+                    if args.managed_readiness:
+                        managed_readiness("published")
             finally:
                 subprocess.run([*pg_ctl, "-m", "fast", "stop"], check=True, env=env)
             if args.writer_build:
