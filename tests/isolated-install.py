@@ -205,6 +205,8 @@ def main():
                         help="Check real aligned fields, roles and replay in two private databases")
     parser.add_argument("--chess-concurrent", type=Path, nargs=3, metavar=("ENGINE", "LOCAL_DATA", "PGN"),
                         help="Compare cold and warm UCI searches with concurrent unrelated admission")
+    parser.add_argument("--pgn-analysis", type=Path, nargs=2, metavar=("ENGINE", "PGN"),
+                        help="Compare original PGN outcomes with annotated replay and export")
     parser.add_argument("--repair", type=Path, nargs=2, metavar=("ENGINE", "ICX"),
                         help="Check real compiler outcomes and scoped transfer on a disposable database")
     parser.add_argument("--quarantine", type=Path, nargs=3, metavar=("ENGINE", "SOCIAL_TSV", "APP_SCHEMA"),
@@ -351,6 +353,10 @@ def main():
                 if args.chess_concurrent:
                     test = HERE.parents[1] / "Laplace-Engine" / "tests" / "chess-concurrent.py"
                     subprocess.run([sys.executable, "-B", "-u", test, *args.chess_concurrent, port, pg],
+                                   check=True, env=env)
+                if args.pgn_analysis:
+                    test = HERE.parents[1] / "Laplace-Engine" / "tests" / "pgn-analysis.py"
+                    subprocess.run([sys.executable, "-B", "-u", test, *args.pgn_analysis, port, pg],
                                    check=True, env=env)
                 if args.repair:
                     test = HERE.parents[1] / "Laplace-Engine" / "tests" / "repair-evidence.py"
