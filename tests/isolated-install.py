@@ -360,7 +360,7 @@ def main():
                                    check=True, env=env)
                 if args.repair:
                     test = HERE.parents[1] / "Laplace-Engine" / "tests" / "repair-evidence.py"
-                    subprocess.run([sys.executable, "-B", "-u", test, *args.repair, port, pg],
+                    subprocess.run([sys.executable, "-B", "-u", test, *args.repair, port, pg, log],
                                    check=True, env=env)
                 if args.quarantine:
                     test = HERE.parents[1] / "Laplace-Engine" / "tests" / "quarantine-journal.py"
