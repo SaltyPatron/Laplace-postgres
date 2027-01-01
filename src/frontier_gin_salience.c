@@ -21,6 +21,18 @@ bool lp_pg_layout_id(const lp_tier0_record *t0,const lp_layout *flags,const lp_i
     return lp_id_eq(id,&crlf);
 }
 
+static void project_loss(PgSalience *out, const PgLoss *measurements, int left, int right)
+{
+    if (left < 0 && right < 0) return;
+    PgLoss value = measurements[left >= 0 ? left : right];
+    if (left >= 0 && right >= 0 && left != right) {
+        value.contrast = (value.contrast + measurements[right].contrast) / 2;
+        value.present |= measurements[right].present;
+    }
+    out->loss_contrast = value.contrast;
+    out->loss_present = value.present;
+}
+
 /* The occurrence reader can ask for local, ordered testimony. The key for
  * each adjacent window includes every separating vertex. Never use the
  * unordered intersection, compact pair or reverse window as its proof.
@@ -46,7 +58,7 @@ static void window_loss(Oid phys,const lp_id *ids,const int64 *df,const int *occ
      * independent. Search the flat path for the identical ordered
      * interval. A zero co-posting count proves its absence. */
     int *flat=NULL;
-    double *local=NULL;
+    PgLoss *local=NULL;
     if (inline_windows) {
         flat=palloc_array(int,ng);
         PgLossSpan *spans=palloc_array(PgLossSpan,ng);
@@ -67,7 +79,7 @@ static void window_loss(Oid phys,const lp_id *ids,const int64 *df,const int *occ
         int ni=(int)lp_idmap_count(unique);
         lp_idmap_free(unique);
         if (ni) {
-            local=palloc0_array(double,ni);
+            local=palloc0_array(PgLoss,ni);
             lp_pg_loss_spans(phys,spans,ni,scope,ns,excluded,ne,endpoints,local);
         }
         elog(DEBUG1,"Laplace inline loss: %d distinct intervals",ni);
@@ -82,9 +94,7 @@ static void window_loss(Oid phys,const lp_id *ids,const int64 *df,const int *occ
             ((j && sentences[pos[j-1]]==sentences[pos[j]]) ||
              (j+1<ng && sentences[pos[j]]==sentences[pos[j+1]]))) {
             int left=j ? flat[j-1] : -1, right=flat[j];
-            if (left>=0 && right>=0 && left!=right)
-                out[pos[j]].loss_contrast=(local[left]+local[right])/2;
-            else if (left>=0 || right>=0) out[pos[j]].loss_contrast=local[Max(left,right)];
+            project_loss(&out[pos[j]],local,left,right);
             continue;
         }
         int u=occ_to_u[pos[j]];
@@ -95,17 +105,13 @@ static void window_loss(Oid phys,const lp_id *ids,const int64 *df,const int *occ
     }
     int n=(int)lp_idmap_count(keys);
     if (n) {
-        double *contrast=palloc0_array(double,n);
+        PgLoss *contrast=palloc0_array(PgLoss,n);
         lp_pg_salience_loss(phys,lp_idmap_keys(keys),n,counts,scope,ns,excluded,ne,endpoints,contrast);
         for (int j=0;j<ng;j++) {
             CHECK_FOR_INTERRUPTS();
             int left=j ? edges[j-1] : -1, right=edges[j];
-            double value=0;
-            if (single[j]>=0) value=contrast[single[j]];
-            else if (left>=0 && right>=0 && left!=right) value=(contrast[left]+contrast[right])/2;
-            else if (left>=0 || right>=0) value=contrast[Max(left,right)];
-            else continue;
-            out[pos[j]].loss_contrast=value;
+            if (single[j]>=0) left=right=single[j];
+            project_loss(&out[pos[j]],contrast,left,right);
         }
         pfree(contrast);
     }
@@ -225,7 +231,7 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
     int64 *df = palloc0(sizeof(int64) * (size_t)nu);
     int64 total = 0;
     double *info_bits = palloc0(sizeof(double) * (size_t)nu);
-    double *loss_c = palloc0(sizeof(double) * (size_t)nu);
+    PgLoss *loss_c = palloc0_array(PgLoss,nu);
 
     /* Layout has no posting obligation in the sequence reader. Its df
      * remains zero here, unlike the unfiltered laplace_salience_df view. */
@@ -333,7 +339,7 @@ static void salience(const lp_id *occ, int nocc, const lp_id *scope, int nscope,
         out[i].df = df[u];
         out[i].total = total;
         out[i].info_bits = info_bits[u];
-        if (!windows) out[i].loss_contrast = loss_c[u];
+        if (!windows) project_loss(out+i,loss_c,u,u);
         out[i].span_lift = is_glue[i] ? -1.0 : 0.0;
     }
     for (int k = 0; k < ng; k++) {
@@ -406,7 +412,9 @@ Datum laplace_salience(PG_FUNCTION_ARGS)
     if (PG_NARGS()>3 && PG_ARGISNULL(3))
         ereport(ERROR,(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),errmsg("prompt salience requires explicit claim positions")));
     int32 *sentences=NULL;
-    if (PG_NARGS()>4) {
+    /* The evidence projection supports independent keys and ordered
+     * windows. Older prompt overloads still require supplied ordinals. */
+    if (PG_NARGS()>4 && (td->natts==9 || !PG_ARGISNULL(4))) {
         ArrayType *a=PG_ARGISNULL(4) ? NULL : PG_GETARG_ARRAYTYPE_P(4);
         if (!a || ARR_NDIM(a)!=1 || ARR_DIMS(a)[0]!=nocc || ARR_HASNULL(a))
             ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -418,12 +426,14 @@ Datum laplace_salience(PG_FUNCTION_ARGS)
     }
     if (PG_NARGS()>5 && PG_ARGISNULL(5))
         ereport(ERROR,(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),errmsg("prompt salience requires an explicit inline window policy")));
+    if (PG_NARGS()>5 && PG_GETARG_BOOL(5) && !sentences)
+        ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("inline windows require sentence ordinals")));
     salience(occ,nocc,scope,nscope,exclude,nexclude,PG_NARGS()>3 && PG_GETARG_BOOL(3),
              sentences,PG_NARGS()>5 && PG_GETARG_BOOL(5),sal);
     if (exclude) pfree(exclude);
 
     for (int i = 0; i < nocc; i++) {
-        Datum v[9] = {
+        Datum v[10] = {
             Int32GetDatum(i + 1),
             id_datum(&occ[i]),
             Int16GetDatum(sal[i].tier),
@@ -432,9 +442,10 @@ Datum laplace_salience(PG_FUNCTION_ARGS)
             Float8GetDatum(sal[i].info_bits),
             Float8GetDatum(sal[i].span_lift),
             Float8GetDatum(sal[i].loss_contrast),
-            Float8GetDatum(sal[i].salience)
+            Float8GetDatum(sal[i].salience),
+            BoolGetDatum(sal[i].loss_present)
         };
-        bool nl[9] = { false, false, false, false, false, false, false, false, false };
+        bool nl[10] = { false };
         set_put(fcinfo, ts, td, v, nl);
         pfree(DatumGetPointer(v[1]));
     }

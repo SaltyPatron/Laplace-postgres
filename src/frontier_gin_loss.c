@@ -245,7 +245,7 @@ static void loss_reduce(lp_idmap *batch, lp_idmap *roots, PgWitnessBatch *proofs
 
 static void measure_loss(Oid phys, const lp_id *ids, int n, const int64 *df, const PgLossSpan *spans,
                          const lp_id *scope, int nscope, const lp_id *exclude, int nexclude,
-                         bool claim_endpoints, double *contrast)
+                         bool claim_endpoints, PgLoss *contrast)
 {
     const char *selected[] = {"entity", "path", "mask"}, *column = NULL;
     Relation parent = lp_pg_read_parent(phys, &column, selected, lengthof(selected));
@@ -333,7 +333,10 @@ static void measure_loss(Oid phys, const lp_id *ids, int n, const int64 *df, con
             }
         }
         if (lp_idmap_count(batch)) loss_reduce(batch, roots, proofs, false, already_scoped, win, loss);
-        for (int i = 0; i < n; i++) contrast[i] = (loss[i] - win[i]) / (loss[i] + win[i] + 1.0);
+        for (int i = 0; i < n; i++) {
+            double weight = loss[i] + win[i];
+            contrast[i] = (PgLoss){(loss[i] - win[i]) / (weight + 1.0), weight > 0.0};
+        }
     } PG_FINALLY(); {
         MemoryContextSwitchTo(caller);
         tuplesort_end(s.sort);
@@ -349,14 +352,14 @@ static void measure_loss(Oid phys, const lp_id *ids, int n, const int64 *df, con
 
 void lp_pg_loss_uncached(Oid phys,const lp_id *ids,int n,const int64 *df,
                          const lp_id *scope,int ns,const lp_id *exclude,int ne,
-                         bool endpoints,double *contrast)
+                         bool endpoints,PgLoss *contrast)
 {
     measure_loss(phys,ids,n,df,NULL,scope,ns,exclude,ne,endpoints,contrast);
 }
 
 void lp_pg_loss_spans(Oid phys,const PgLossSpan *spans,int n,
                       const lp_id *scope,int ns,const lp_id *exclude,int ne,
-                      bool endpoints,double *contrast)
+                      bool endpoints,PgLoss *contrast)
 {
     measure_loss(phys,NULL,n,NULL,spans,scope,ns,exclude,ne,endpoints,contrast);
 }

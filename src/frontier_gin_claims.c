@@ -895,6 +895,7 @@ static void posting_stats(const lp_id *ids, int count, PgSalience *out, bool nor
         if (!normalize) continue;
         out[i].span_lift = 0.0;
         out[i].loss_contrast = 0.0;
+        out[i].loss_present = false;
         double inv_df = 1.0 / sqrt((double)(df[u] + 1));
         if (tiers && tiers[i] < 0 && df[u] == 0) inv_df *= 0.25;
         raw[i] = inv_df;

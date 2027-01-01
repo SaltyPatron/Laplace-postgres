@@ -11,7 +11,7 @@
 
 typedef enum { MEMBERS, INTERSECTION, ALL_LOSS, ENDPOINT_LOSS, EMPTY_MEMBER } Measure;
 typedef struct { lp_id a, b; Measure kind; } StatKey;
-typedef struct { StatKey key; union { int64 n; double loss; uint64 partitions; } value; } Stat;
+typedef struct { StatKey key; union { int64 n; PgLoss loss; uint64 partitions; } value; } Stat;
 typedef struct {
     PgPeerScope scope;
     size_t count;
@@ -242,7 +242,7 @@ int64 lp_pg_member_counts(Oid phys,const lp_id *ids,int n,int64 *df,const lp_id 
 
 void lp_pg_salience_loss(Oid phys,const lp_id *ids,int n,const int64 *df,
                          const lp_id *scope,int nscope,const lp_id *exclude,int nexclude,
-                         bool endpoints,double *contrast)
+                         bool endpoints,PgLoss *contrast)
 {
     /* Scoped testimony always goes through its authorization walk. The
      * unscoped policy key compares every excluded predicate byte-for-byte. */
@@ -271,7 +271,7 @@ void lp_pg_salience_loss(Oid phys,const lp_id *ids,int n,const int64 *df,
         else { missing[i]=df[i]; m++; }
     }
     if (m) {
-        double *computed=palloc0_array(double,n);
+        PgLoss *computed=palloc0_array(PgLoss,n);
         uint64 initial=generation;
         lp_pg_loss_uncached(phys,ids,n,missing,NULL,0,exclude,nexclude,endpoints,computed);
         for (int i=0;i<n;i++) if (missing[i]) {

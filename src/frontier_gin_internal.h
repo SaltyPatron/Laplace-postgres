@@ -36,9 +36,12 @@ bool lp_pg_scope_subgraph(const lp_id *scope,int nscope,size_t budget,
                           PresenceKey **result,size_t *size);
 bool lp_pg_scope_downward_set(const lp_id *scope,int nscope,size_t count,lp_idmap *members);
 typedef bool (*ContainerVisit)(TupleTableSlot *slot, void *context);
+/* Only authorized contributions establish presence. Opposing outcomes
+ * may cancel without becoming an empty measurement. */
+typedef struct { double contrast; bool present; } PgLoss;
 void lp_pg_salience_loss(Oid phys, const lp_id *ids, int n, const int64 *df,
                          const lp_id *scope, int nscope, const lp_id *exclude, int nexclude,
-                         bool claim_endpoints, double *contrast);
+                         bool claim_endpoints, PgLoss *contrast);
 
 /* A pair may reuse complete, detached leaf streams from the counts in
  * this partition. No borrowed buffer or snapshot escapes the caller. */
@@ -160,10 +163,10 @@ typedef struct {
 } PgLossSpan;
 void lp_pg_loss_spans(Oid phys, const PgLossSpan *spans, int n,
                       const lp_id *scope, int nscope, const lp_id *exclude, int nexclude,
-                      bool claim_endpoints, double *contrast);
+                      bool claim_endpoints, PgLoss *contrast);
 void lp_pg_loss_uncached(Oid phys, const lp_id *ids, int n, const int64 *df,
                          const lp_id *scope, int nscope, const lp_id *exclude, int nexclude,
-                         bool claim_endpoints, double *contrast);
+                         bool claim_endpoints, PgLoss *contrast);
 int64 lp_pg_member_counts(Oid phys_oid, const lp_id *ids,
                           int nu, int64 *df, const lp_id *variants, int nv, int64 *variant_df,
                           SalPair *pairs, int npairs);

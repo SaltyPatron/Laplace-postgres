@@ -650,6 +650,20 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_salience(occ @extschema@.blake3[]
     LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
     AS 'MODULE_PATHNAME', 'laplace_salience';
 
+-- The original nine-column projections remain stable for existing callers.
+-- Presence is derived from the same authorized reduction as the contrast.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_salience_evidence(
+    occ @extschema@.blake3[], scope @extschema@.blake3[],
+    exclude_predicates @extschema@.blake3[] DEFAULT '{}', claim_endpoints boolean DEFAULT false,
+    sentences integer[] DEFAULT NULL, inline_windows boolean DEFAULT false,
+    OUT ord integer, OUT id @extschema@.blake3, OUT tier smallint,
+    OUT df bigint, OUT total bigint,
+    OUT info_bits double precision, OUT span_lift double precision,
+    OUT loss_contrast double precision, OUT salience double precision,
+    OUT loss_present boolean) RETURNS SETOF record
+    LANGUAGE c STABLE ROWS 64 SUPPORT @extschema@.laplace_srf_support PARALLEL SAFE
+    AS 'MODULE_PATHNAME', 'laplace_salience';
+
 -- The raw operator also serves OODA and unrestricted evidence inspection.
 -- Both entries use the same occurrence, visibility and outcome reduction.
 CREATE OR REPLACE FUNCTION @extschema@.laplace_prompt_salience(occ @extschema@.blake3[],

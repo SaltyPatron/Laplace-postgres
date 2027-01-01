@@ -22,9 +22,26 @@ SELECT * FROM laplace_scan_counters(true);
 SELECT count(*)=3 AND min(df)=1 AND min(loss_contrast)=0.5 AS measured
   FROM laplace_salience(:'ids'::blake3[]) \gset
 SELECT heap_visited>0 AS scanned FROM laplace_scan_counters(true) \gset
-SELECT count(*)=3 AND min(df)=1 AND min(loss_contrast)=0.5 AS repeated
-  FROM laplace_salience(:'ids'::blake3[]) \gset
+SELECT count(*)=3 AND min(df)=1 AND min(loss_contrast)=0.5 AND bool_and(loss_present) AS repeated
+  FROM laplace_salience_evidence(:'ids'::blake3[],NULL) \gset
 SELECT heap_visited=0 AS reused FROM laplace_scan_counters(true) \gset
+-- The same stored path is visible as exact inline intervals, but its
+-- reverse and a restricted empty scope have no outcome evidence.
+WITH ordered AS (
+  SELECT * FROM laplace_salience_evidence(:'ids'::blake3[],NULL,'{}',false,ARRAY[0,0,0],true)
+), reversed AS (
+  SELECT * FROM laplace_salience_evidence(array_reverse(:'ids'::blake3[]),NULL,'{}',false,ARRAY[0,0,0],true)
+), denied AS (
+  SELECT * FROM laplace_salience_evidence(:'ids'::blake3[],'{}','{}',false,ARRAY[0,0,0],true)
+)
+SELECT (SELECT count(*)=3 AND bool_and(loss_present AND loss_contrast=0.5) FROM ordered)
+   AND (SELECT count(*)=3 AND bool_and(NOT loss_present AND loss_contrast=0) FROM reversed)
+   AND (SELECT count(*)=3 AND bool_and(NOT loss_present AND loss_contrast=0) FROM denied)
+   AS windows_ok \gset
+\if :windows_ok
+\else
+  DO $$ BEGIN RAISE EXCEPTION 'Ordered evidence presence changed across position or scope'; END $$;
+\endif
 SELECT :'measured'::boolean AND :'scanned'::boolean AND :'repeated'::boolean AND :'reused'::boolean AS pass \gset
 \if :pass
 \else
@@ -43,7 +60,8 @@ SELECT jsonb_agg(to_jsonb(s) ORDER BY ord) = :'salience_before'::jsonb
   DO $$ BEGIN RAISE EXCEPTION 'ANALYZE changed salience or total disagrees with physicality'; END $$;
 \endif
 DELETE FROM physicality WHERE entity=:'key';
-SELECT bool_and(df=0 AND loss_contrast=0) AS expired FROM laplace_salience(:'ids'::blake3[]) \gset
+SELECT bool_and(df=0 AND loss_contrast=0 AND NOT loss_present) AS expired
+  FROM laplace_salience_evidence(:'ids'::blake3[],NULL) \gset
 \if :expired
 \else
   DO $$ BEGIN RAISE EXCEPTION 'committed deletion left stale statistics'; END $$;
