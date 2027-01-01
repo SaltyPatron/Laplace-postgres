@@ -262,6 +262,58 @@ CREATE OR REPLACE FUNCTION @extschema@.laplace_clean_partitions(partitions oid[]
 
 -- laplace_merge_stage and laplace_recoordinate live in api.sql (Native C).
 
+-- Validate the actual tree that the ranked readers open. A valid parent name
+-- alone also matches a different key, a partial match stream or a weaker
+-- predicate. Keep deparsing independent of the installer's search_path.
+CREATE OR REPLACE FUNCTION @extschema@.laplace_verify_rank_indexes() RETURNS void
+    LANGUAGE plpgsql STABLE
+    SET search_path = pg_catalog, @extschema@, pg_temp
+    AS $verify$
+DECLARE
+  family record;
+  broken regclass;
+BEGIN
+  FOR family IN
+    SELECT * FROM (VALUES
+      ('@extschema@.consensus'::regclass, 'consensus_matches', 16),
+      ('@extschema@.physicality'::regclass, 'physicality_predicates', 9)
+    ) AS required(parent, index_name, leaves)
+  LOOP
+    -- Drive from the tables, so a missing or detached child cannot vanish
+    -- from the verification set. Check each leaf against its own attributes.
+    WITH members AS (
+      SELECT tree.relid, tree.isleaf, i.indrelid, i.indislive, i.indisready, i.indisvalid,
+             i.indnkeyatts, i.indoption, i.indpred, i.indclass, c.relam
+        FROM pg_partition_tree(to_regclass('@extschema@.' || family.index_name)) tree
+        JOIN pg_index i ON i.indexrelid = tree.relid
+        JOIN pg_class c ON c.oid = tree.relid
+    )
+    SELECT t.relid INTO broken
+      FROM pg_partition_tree(family.parent) t
+      LEFT JOIN members m ON m.indrelid = t.relid AND m.isleaf = t.isleaf
+     WHERE (m.indislive AND m.indisready AND m.indisvalid
+       AND m.relam = (SELECT oid FROM pg_am WHERE amname = 'btree')
+       AND NOT EXISTS (SELECT FROM pg_opclass WHERE oid = ANY(m.indclass) AND NOT opcdefault)
+       AND CASE WHEN family.index_name = 'consensus_matches' THEN
+             m.indnkeyatts = 1 AND pg_index_column_has_property(m.relid, 1, 'desc') AND m.indpred IS NULL
+             AND pg_get_indexdef(m.relid, 1, false) = 'matches'
+           ELSE
+             m.indnkeyatts = 3 AND m.indoption = '0 0 0'::int2vector
+             AND pg_get_indexdef(m.relid, 1, false) = 'laplace_claim_predicate(path)'
+             AND pg_get_indexdef(m.relid, 2, false) = 'entity'
+             AND pg_get_indexdef(m.relid, 3, false) = 'tier'
+             AND pg_get_expr(m.indpred, m.indrelid) =
+               '(laplace_mask256_has(mask, (0)::smallint) AND (laplace_path_length(path) >= 3))'
+           END) IS NOT TRUE
+     LIMIT 1;
+    IF broken IS NOT NULL OR
+       (SELECT count(*) FROM pg_partition_tree(family.parent) WHERE isleaf) <> family.leaves THEN
+      RAISE EXCEPTION 'Unusable ranked reader index % on %', family.index_name, coalesce(broken, family.parent)
+        USING ERRCODE = '55000';
+    END IF;
+  END LOOP;
+END $verify$;
+
 CREATE OR REPLACE FUNCTION @extschema@.laplace_schema_indexes() RETURNS void
     LANGUAGE plpgsql
     AS $$
@@ -414,6 +466,30 @@ BEGIN
       ON @extschema@.attestation (claim) INCLUDE (lineage, trust)
       WHERE claim OPERATOR(@extschema@.=) witness;
   END IF;
+  -- Build and validate both reader trees while the old witness index still
+  -- serves. Its replacement needs AccessExclusiveLock until commit.
+  -- Duplicate match counts can share B-tree posting lists. The operator
+  -- resolves the full boundary tie by confidence and canonical claim ID.
+  IF NOT EXISTS (
+    SELECT FROM pg_catalog.pg_index
+    WHERE indexrelid = pg_catalog.to_regclass('@extschema@.consensus_matches')
+      AND indrelid = '@extschema@.consensus'::regclass AND indisvalid AND indisready AND indislive
+  ) THEN
+    CREATE INDEX consensus_matches ON @extschema@.consensus (matches DESC);
+  END IF;
+  -- The second logical child is the predicate only for claims of arity >= 3.
+  -- Keep the containing ID and tier in the same index for MVCC index-only reads.
+  IF NOT EXISTS (
+    SELECT FROM pg_catalog.pg_index
+    WHERE indexrelid = pg_catalog.to_regclass('@extschema@.physicality_predicates')
+      AND indrelid = '@extschema@.physicality'::regclass AND indisvalid AND indisready AND indislive
+  ) THEN
+    CREATE INDEX physicality_predicates ON @extschema@.physicality
+      (@extschema@.laplace_claim_predicate(path), entity, tier)
+      WHERE @extschema@.laplace_mask256_has(mask, 0::smallint)
+        AND @extschema@.laplace_path_length(path) >= 3;
+  END IF;
+  PERFORM @extschema@.laplace_verify_rank_indexes();
   -- Build the replacement before retiring the old projection. A failed
   -- build or later migration error leaves the original tree intact.
   IF EXISTS (
@@ -472,27 +548,6 @@ BEGIN
     CREATE INDEX consensus_standing ON @extschema@.consensus
       (@extschema@.laplace_confidence(rating, deviation, 2::double precision) DESC, matches DESC, claim)
       WHERE matches > 0;
-  END IF;
-  -- Duplicate match counts can share B-tree posting lists. The operator
-  -- resolves the full boundary tie by confidence and canonical claim ID.
-  IF NOT EXISTS (
-    SELECT FROM pg_catalog.pg_index
-    WHERE indexrelid = pg_catalog.to_regclass('@extschema@.consensus_matches')
-      AND indrelid = '@extschema@.consensus'::regclass AND indisvalid AND indisready AND indislive
-  ) THEN
-    CREATE INDEX consensus_matches ON @extschema@.consensus (matches DESC);
-  END IF;
-  -- The second logical child is the predicate only for claims of arity >= 3.
-  -- Keep the containing ID and tier in the same index for MVCC index-only reads.
-  IF NOT EXISTS (
-    SELECT FROM pg_catalog.pg_index
-    WHERE indexrelid = pg_catalog.to_regclass('@extschema@.physicality_predicates')
-      AND indrelid = '@extschema@.physicality'::regclass AND indisvalid AND indisready AND indislive
-  ) THEN
-    CREATE INDEX physicality_predicates ON @extschema@.physicality
-      (@extschema@.laplace_claim_predicate(path), entity, tier)
-      WHERE @extschema@.laplace_mask256_has(mask, 0::smallint)
-        AND @extschema@.laplace_path_length(path) >= 3;
   END IF;
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'laplace_modular_web') THEN
     EXECUTE pg_catalog.format('GRANT CONNECT ON DATABASE %I TO laplace_modular_web', pg_catalog.current_database());

@@ -204,6 +204,8 @@ def main():
     parser.add_argument("--aligned", type=Path, nargs=2, metavar=("ENGINE", "LOCAL_DATA"),
                         help="Check real aligned fields, roles and replay in two private databases")
     parser.add_argument("--engine", type=Path, help="Verify rollback, migration and replay with this Engine CLI")
+    parser.add_argument("--rank-upgrade", type=Path, nargs=3, metavar=("OLD_SQL", "OLD_MODULE", "PG_PLAN_LIFECYCLE"),
+                        help="Replay the pre-ranked-index upgrade with an actual earlier extension and module")
     parser.add_argument("--writer-build", type=Path, help="Test Engine reconnect and withdrawal against the same module")
     parser.add_argument("--catalog", type=Path, help="Write a clean extension snapshot before any repair or test")
     parser.add_argument("--compare-catalog", type=Path,
@@ -325,6 +327,7 @@ def main():
                     probes[HERE / "isolated-postings.sql"] = None
                     probes[HERE / "isolated-publication.sql"] = None
                     probes[HERE / "isolated-closure.sql"] = None
+                    probes[HERE / "isolated-rank-indexes.sql"] = None
                 for probe in probes:
                     if probe.resolve() == misses:
                         continue
@@ -339,6 +342,14 @@ def main():
                     test = HERE.parents[1] / "Laplace-Engine" / "tests" / "aligned-publication.py"
                     subprocess.run([sys.executable, "-B", "-u", test, *args.aligned, port, pg],
                                    check=True, env=env)
+                if args.rank_upgrade:
+                    from rank_upgrade import check_rank_upgrade
+                    check_rank_upgrade(psql, env, extension, sql, *args.rank_upgrade)
+                    # Verify imported snapshots and rollback on the original private DB too.
+                    subprocess.run([args.rank_upgrade[2].resolve(strict=True),
+                                    f"host=127.0.0.1 port={port} user=postgres dbname=postgres"],
+                                   env=dict(env, LAPLACE_TIER0=str(floor.resolve(strict=True))),
+                                   timeout=90, check=True)
                 if args.engine:
                     check_publication(args.engine, extension, roms, port, env, sql)
             finally:
