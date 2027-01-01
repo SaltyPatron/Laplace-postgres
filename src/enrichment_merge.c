@@ -27,6 +27,84 @@ typedef struct {
     int e_idx, p_idx;
 } MergePair;
 
+typedef struct {
+    const lp_idmap *pairs;
+    const MergeRow *parent;
+    const lp_tier0_record *rom;
+    lp_idmap *external;
+} ChildFrontier;
+
+static bool collect_batch_children(void *context, const lp_ewkb_span *span)
+{
+    ChildFrontier *f = context;
+    for (size_t i = 0; i < span->count; i++) {
+        CHECK_FOR_INTERRUPTS();
+        double vertex[4];
+        lp_id child;
+        lp_ewkb_vertex(span, i, vertex);
+        lp_xyz_to_id(vertex, &child);
+        if (lp_id_eq(&child, &f->parent->id))
+            ereport(ERROR, (errcode(ERRCODE_CHECK_VIOLATION),
+                            errmsg("publication path references itself")));
+        /* A paired new path is supplied by this atomic batch, regardless
+         * of input order. A claimed existing path is checked separately. */
+        if (lp_idmap_find(f->pairs, &child) >= 0) continue;
+        if (lp_tier0_codepoint(f->rom, &child) < 0)
+            lp_idmap_put(f->external, &child, NULL);
+    }
+    return true;
+}
+
+/* Both interactive overloads hold the withdrawal lock and a post-lock
+ * snapshot. Validate the complete external frontier before writing. Bulk
+ * stage partitions are separate transactions and are not a closed batch. */
+static void validate_batch_children(const lp_idmap *pairs, const MergeRowVec *paths)
+{
+    if (!paths->n) return;
+    ChildFrontier f = {.pairs=pairs, .rom=lp_pg_tier0(), .external=lp_idmap_new()};
+    PG_TRY(); {
+        size_t nstored = 0;
+        for (size_t i = 0; i < paths->n; i++) {
+            f.parent = &paths->v[i];
+            if (f.parent->present) nstored++;
+            if (!f.parent->carrier_null &&
+                !lp_pg_geo_visit(f.parent->carrier, collect_batch_children, &f))
+                ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                                errmsg("publication requires a complete ZM path")));
+        }
+        if (nstored) {
+            lp_id *ids = palloc_array(lp_id, nstored);
+            int16 *tiers = palloc_array(int16, nstored);
+            bool *found = palloc0_array(bool, nstored);
+            size_t pos = 0;
+            for (size_t i = 0; i < paths->n; i++) {
+                const MergeRow *row = &paths->v[i];
+                if (!row->present) continue;
+                ids[pos] = row->id;
+                tiers[pos++] = row->tier;
+            }
+            lp_pg_present_physicality(ids, tiers, nstored, found);
+            for (size_t i = 0; i < nstored; i++)
+                if (!found[i])
+                    ereport(ERROR, (errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+                                    errmsg("publication presence proof has no matching path at the requested tier")));
+            pfree(found); pfree(tiers); pfree(ids);
+        }
+        size_t n = lp_idmap_count(f.external);
+        if (n) {
+            int16 *tiers = palloc_array(int16, n);
+            lp_pg_lookup_entity_tiers(lp_idmap_keys(f.external), n, tiers);
+            for (size_t i = 0; i < n; i++)
+                if (tiers[i] <= 0)
+                    ereport(ERROR, (errcode(ERRCODE_FOREIGN_KEY_VIOLATION),
+                                    errmsg("publication references a non-scalar child without a stored path")));
+            pfree(tiers);
+        }
+    } PG_FINALLY(); {
+        lp_idmap_free(f.external);
+    } PG_END_TRY();
+}
+
 static int merge_insert_hilbert_cmp(const void *a, const void *b)
 {
     const MergeRow *x = a, *y = b;
@@ -191,6 +269,7 @@ static bool stage_load_and_validate(Relation stage_e, Relation stage_p, bytea *e
 
         prows->n = p_seen;
         if (!invalid && erows->n != p_seen) invalid = true;
+        if (batch && !invalid) validate_batch_children(pairs, prows);
     } PG_FINALLY(); {
         lp_idmap_free(pairs);
     } PG_END_TRY();
@@ -735,7 +814,11 @@ static ArrayType *merge_records(Relation stage_e, Relation stage_p, bool defer_i
     for (size_t i = 0; i < n; i++)
         init_present[i] = (uint8)((erows.v[i].present ? 1u : 0u) | (prows.v[i].present ? 2u : 0u));
     bool *phys_verified = (nnoop > 0) ? palloc0(n * sizeof(bool)) : NULL;
-    if (nnoop > 0) {
+    if (nnoop > 0 && batch) {
+        /* validate_batch_children already checked the exact physicality
+         * keys of every claimed hit under this same withdrawal lock. */
+        for (size_t i = 0; i < n; i++) phys_verified[i] = prows.v[i].present;
+    } else if (nnoop > 0) {
         lp_id *pnoop_ids = palloc(nnoop * sizeof(lp_id));
         int16 *pnoop_tiers = palloc(nnoop * sizeof(int16));
         size_t *pnoop_idx = palloc(nnoop * sizeof(size_t));

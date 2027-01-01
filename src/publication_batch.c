@@ -132,8 +132,8 @@ Datum laplace_publish_batch(PG_FUNCTION_ARGS)
     for (int i = 0; i < (int)lengthof(streams); i++) streams[i] = PG_GETARG_BYTEA_PP(i);
     /* Use the same lock order as forget and both sweep kernels. Concurrent
      * publishers share this lock. Reject a stale prune before writing. */
+    DirectFunctionCall2(pg_advisory_xact_lock_shared_int4,Int32GetDatum(1279348803),Int32GetDatum(-2));
     if (PG_NARGS()==5) {
-        DirectFunctionCall2(pg_advisory_xact_lock_shared_int4,Int32GetDatum(1279348803),Int32GetDatum(-2));
         PushActiveSnapshot(GetLatestSnapshot());
         int64 epoch=lp_pg_publication_epoch();
         PopActiveSnapshot();

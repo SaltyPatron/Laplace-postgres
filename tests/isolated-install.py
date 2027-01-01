@@ -6,6 +6,7 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 from contextlib import ExitStack
 
@@ -201,6 +202,7 @@ def main():
     parser.add_argument("--prepared", type=Path, help="Complete prepared tier0 ROM directory")
     parser.add_argument("--routes", type=Path, help="Pull image compiled for the selected ROMs")
     parser.add_argument("--engine", type=Path, help="Verify rollback, migration and replay with this Engine CLI")
+    parser.add_argument("--writer-build", type=Path, help="Test Engine reconnect and withdrawal against the same module")
     parser.add_argument("--catalog", type=Path, help="Write a clean extension snapshot before any repair or test")
     parser.add_argument("--compare-catalog", type=Path,
                         help="Fail on differences from a read-only extension-catalog.sql snapshot (psql -XAtq)")
@@ -320,6 +322,7 @@ def main():
                     print("Covering testimony proof and heap recheck passed", flush=True)
                     probes[HERE / "isolated-postings.sql"] = None
                     probes[HERE / "isolated-publication.sql"] = None
+                    probes[HERE / "isolated-closure.sql"] = None
                 for probe in probes:
                     if probe.resolve() == misses:
                         continue
@@ -334,6 +337,10 @@ def main():
                     check_publication(args.engine, extension, roms, port, env, sql)
             finally:
                 subprocess.run([*pg_ctl, "-m", "fast", "stop"], check=True, env=env)
+            if args.writer_build:
+                test = HERE.parents[1] / "Laplace-Engine" / "tests" / "publication-reconnect.py"
+                subprocess.run([sys.executable, "-B", "-u", test, args.writer_build,
+                                "--candidate", package, dll], check=True, env=env)
         except Exception:
             if log.exists():
                 print(log.read_text(encoding="utf8", errors="replace")[-2000:])

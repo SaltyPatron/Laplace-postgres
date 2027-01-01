@@ -21,6 +21,7 @@
 #include "varatt.h"
 #include "access/xlog.h"
 #include "catalog/pg_extension.h"
+#include "catalog/pg_proc.h"
 #include "commands/dbcommands.h"
 #include "commands/extension.h"
 #include "miscadmin.h"
@@ -567,41 +568,39 @@ static char *hex32_str(const uint8 fp[32])
     return s;
 }
 
-static int16 *audit_find_entity_mut(lp_idmap *buckets[256], const lp_id *id)
+#include "audit_closure.h"
+
+static int16 *audit_find_entity_mut(lp_idmap *const buckets[256], const lp_id *id)
 {
     lp_idmap *bk = buckets[(int)id->b[0]];
     return bk ? (int16 *)lp_idmap_lookup(bk, id) : NULL;
 }
 
-static int16 audit_find_entity_tier(lp_idmap *const buckets[256], int nparts, const lp_id *id)
-{
-    (void)nparts;
-    lp_idmap *bk = buckets[(int)id->b[0]];
-    if (!bk) return -1;
-    int64_t idx = lp_idmap_find(bk, id);
-    return idx >= 0 ? *(const int16 *)lp_idmap_at(bk, (size_t)idx) : -1;
-}
-
 typedef struct {
     lp_idmap *const *buckets;
-    int n_ent;
     int16 ptier;
     int64 *total_edges;
     int64 *height_violations;
-    lp_idmap *missing_ids;
+    AuditClosure *closure;
+    const lp_id *parent;
+    int64 path, ordinal, vertex;
 } AuditPathCtx;
 
 static inline void audit_visit_vertex(AuditPathCtx *ctx, const double vertex[4])
 {
     lp_id vid;
     lp_xyz_to_id(vertex, &vid);
-    int16 ctier = audit_find_entity_tier(ctx->buckets, ctx->n_ent, &vid);
+    int16 *found = audit_find_entity_mut(ctx->buckets, &vid);
+    int16 ctier = found ? *found : -1;
     if (ctx->ptier > 0) {
         (*ctx->total_edges)++;
         if (ctier >= 0 && ctier >= ctx->ptier) (*ctx->height_violations)++;
     }
+    ctx->vertex++;
     if (ctier < 0)
-        lp_idmap_put(ctx->missing_ids, &vid, NULL);
+        audit_child_gap(ctx->closure, &vid, found != NULL, ctx->parent, ctx->ptier,
+                        ctx->path, ctx->ordinal + 1, ctx->vertex, vertex[3]);
+    ctx->ordinal += lp_m_run(vertex[3]);
 }
 
 static bool audit_path_span(void *context, const lp_ewkb_span *span)
@@ -655,7 +654,7 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
         HeapTuple etup = SearchSysCache1(EXTENSIONOID, ObjectIdGetDatum(ext_oid));
         if (HeapTupleIsValid(etup)) {
             bool isnull = true;
-            Datum d = SysCacheGetAttr(EXTENSIONOID, etup, 6, &isnull);
+            Datum d = SysCacheGetAttr(EXTENSIONOID, etup, Anum_pg_extension_extversion, &isnull);
             if (!isnull) extversion = TextDatumGetCString(d);
             ReleaseSysCache(etup);
         }
@@ -682,13 +681,10 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
     int64 tier_counts[256] = {0};
     int64 total_edges = 0;
     int64 height_violations = 0;
-    int64 missing_entity_rows = 0;
-    int64 virtual_codepoints = 0;
-    int64 unresolved_references = 0;
+    AuditClosure gaps = {.rom=t0, .seen=lp_idmap_sized(sizeof(bool))};
     int64 paths = 0;
     int64 paths_without_entity = 0;
     int64 path_height_mismatches = 0;
-    lp_idmap *missing_ids = lp_idmap_new();
     AuditWitnessVec witness_ids = {0};
     char **witness_hexes = NULL;
     size_t n_witness = 0;
@@ -818,17 +814,16 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
                     paths++;
                     const lp_id *pid = (const lp_id *)DatumGetPointer(de);
                     int16 ptier = DatumGetInt16(dt);
-                    int16 etier = audit_find_entity_tier(buckets, n_ent, pid);
-                    if (etier < 0) paths_without_entity++;
-                    else if (ptier != etier) path_height_mismatches++;
+                    const int16 *etier = audit_find_entity_mut(buckets, pid);
+                    if (!etier) paths_without_entity++;
+                    else if (ptier != *etier) path_height_mismatches++;
 
                     AuditPathCtx pctx = {
                         .buckets = buckets,
-                        .n_ent = n_ent,
                         .ptier = ptier,
                         .total_edges = &total_edges,
                         .height_violations = &height_violations,
-                        .missing_ids = missing_ids
+                        .closure = &gaps, .parent = pid, .path = paths
                     };
                     MemoryContextSwitchTo(row_ctx);
                     if (!lp_pg_geo_visit(dp, audit_path_span, &pctx))
@@ -842,13 +837,6 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
             table_endscan(scan);
             ExecDropSingleTupleTableSlot(slot);
             table_close(part, NoLock);
-        }
-
-        missing_entity_rows = (int64)lp_idmap_count(missing_ids);
-        for (size_t i = 0; i < (size_t)missing_entity_rows; i++) {
-            const lp_id *mid = lp_idmap_key(missing_ids, i);
-            if (lp_tier0_codepoint(t0, mid) >= 0) virtual_codepoints++;
-            else unresolved_references++;
         }
 
         lp_pg_scan_all_witnesses(audit_collect_witness, &witness_ids);
@@ -872,7 +860,7 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
     PG_FINALLY();
     {
         for (int b = 0; b < 256; b++) lp_idmap_free(buckets[b]);
-        lp_idmap_free(missing_ids);
+        lp_idmap_free(gaps.seen);
         lp_vec_free(&witness_ids);
         MemoryContextSwitchTo(caller);
         MemoryContextDelete(audit_ctx);
@@ -883,6 +871,13 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
     pushJsonbValue(&st, WJB_BEGIN_OBJECT, NULL);
     audit_jb_str(&st, "captured_at", captured_at);
     audit_jb_str(&st, "database", dbname);
+    audit_jb_i64(&st, "database_oid", MyDatabaseId);
+    audit_jb_str(&st, "snapshot", DatumGetCString(DirectFunctionCall1(pg_snapshot_out, pg_current_snapshot(fcinfo))));
+    HeapTuple proc = SearchSysCache1(PROCOID, ObjectIdGetDatum(fcinfo->flinfo->fn_oid));
+    if (HeapTupleIsValid(proc)) {
+        audit_jb_str(&st, "module", TextDatumGetCString(SysCacheGetAttrNotNull(PROCOID, proc, Anum_pg_proc_probin)));
+        ReleaseSysCache(proc);
+    }
     audit_jb_str(&st, "server", server_ver);
     audit_jb_str(&st, "extension", extversion);
     audit_jb_str(&st, "tier0", t0_hex);
@@ -921,12 +916,7 @@ Datum laplace_audit_admitted(PG_FUNCTION_ARGS)
     audit_jb_i64(&st, "height_violations", height_violations);
     pushJsonbValue(&st, WJB_END_OBJECT, NULL);
 
-    audit_jb_key(&st, "closure");
-    pushJsonbValue(&st, WJB_BEGIN_OBJECT, NULL);
-    audit_jb_i64(&st, "missing_entity_rows", missing_entity_rows);
-    audit_jb_i64(&st, "virtual_codepoints", virtual_codepoints);
-    audit_jb_i64(&st, "unresolved_references", unresolved_references);
-    pushJsonbValue(&st, WJB_END_OBJECT, NULL);
+    audit_write_closure(&st, &gaps);
 
     audit_jb_key(&st, "physicality");
     pushJsonbValue(&st, WJB_BEGIN_OBJECT, NULL);
