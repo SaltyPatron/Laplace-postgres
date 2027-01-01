@@ -203,6 +203,8 @@ def main():
     parser.add_argument("--routes", type=Path, help="Pull image compiled for the selected ROMs")
     parser.add_argument("--aligned", type=Path, nargs=2, metavar=("ENGINE", "LOCAL_DATA"),
                         help="Check real aligned fields, roles and replay in two private databases")
+    parser.add_argument("--chess-concurrent", type=Path, nargs=3, metavar=("ENGINE", "LOCAL_DATA", "PGN"),
+                        help="Compare cold and warm UCI searches with concurrent unrelated admission")
     parser.add_argument("--engine", type=Path, help="Verify rollback, migration and replay with this Engine CLI")
     parser.add_argument("--rank-upgrade", type=Path, nargs=3, metavar=("OLD_SQL", "OLD_MODULE", "PG_PLAN_LIFECYCLE"),
                         help="Replay the pre-ranked-index upgrade with an actual earlier extension and module")
@@ -341,6 +343,10 @@ def main():
                 if args.aligned:
                     test = HERE.parents[1] / "Laplace-Engine" / "tests" / "aligned-publication.py"
                     subprocess.run([sys.executable, "-B", "-u", test, *args.aligned, port, pg],
+                                   check=True, env=env)
+                if args.chess_concurrent:
+                    test = HERE.parents[1] / "Laplace-Engine" / "tests" / "chess-concurrent.py"
+                    subprocess.run([sys.executable, "-B", "-u", test, *args.chess_concurrent, port, pg],
                                    check=True, env=env)
                 if args.rank_upgrade:
                     from rank_upgrade import check_rank_upgrade
