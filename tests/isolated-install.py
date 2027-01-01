@@ -215,6 +215,8 @@ def main():
     parser.add_argument("--rank-upgrade", type=Path, nargs=3, metavar=("OLD_SQL", "OLD_MODULE", "PG_PLAN_LIFECYCLE"),
                         help="Replay the pre-ranked-index upgrade with an actual earlier extension and module")
     parser.add_argument("--writer-build", type=Path, help="Test Engine reconnect and withdrawal against the same module")
+    parser.add_argument("--writer-installed", type=Path,
+                        help="Use --writer-build's test caller with this installed Engine and its own inputs")
     parser.add_argument("--catalog", type=Path, help="Write a clean extension snapshot before any repair or test")
     parser.add_argument("--compare-catalog", type=Path,
                         help="Fail on differences from a read-only extension-catalog.sql snapshot (psql -XAtq)")
@@ -224,6 +226,8 @@ def main():
     cases.add_argument("--case", action="append", default=[])
     cases.add_argument("--all", action="store_true", help="Run every registered SQL regression")
     args = parser.parse_args()
+    if args.writer_installed and not args.writer_build:
+        parser.error("--writer-installed requires --writer-build for the test caller")
     build = args.build.resolve(strict=True)
     pg = Path(os.environ["LAPLACE_PG_DIR"]).resolve(strict=True) / "bin"
     floor = args.prepared / "tier0.bin" if args.prepared else Path(os.environ["LAPLACE_TIER0"])
@@ -380,8 +384,10 @@ def main():
                 subprocess.run([*pg_ctl, "-m", "fast", "stop"], check=True, env=env)
             if args.writer_build:
                 test = HERE.parents[1] / "Laplace-Engine" / "tests" / "publication-reconnect.py"
-                subprocess.run([sys.executable, "-B", "-u", test, args.writer_build,
-                                "--candidate", package, dll], check=True, env=env)
+                writer = [sys.executable, "-B", "-u", test, args.writer_build, "--candidate", package, dll]
+                if args.writer_installed:
+                    writer.extend(["--installed", args.writer_installed.resolve(strict=True)])
+                subprocess.run(writer, check=True, env=env)
         except Exception:
             if log.exists():
                 print(log.read_text(encoding="utf8", errors="replace")[-2000:])
