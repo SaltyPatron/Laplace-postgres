@@ -1,6 +1,7 @@
 /* Zero-SPI consensus_standing and governed relation-band leaderboard operator
  * plus CILI ILI label resolution (laplace_leaderboard). */
 #include "read_ops_internal.h"
+#include <laplace/relation.h>
 #include "frontier_gin_internal.h"
 #include "access/visibilitymap.h"
 #include "catalog/partition.h"
@@ -8,6 +9,7 @@
 #include "storage/bufmgr.h"
 #include "storage/predicate.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 
 typedef struct {
     lp_id id;
@@ -17,6 +19,7 @@ typedef struct {
 typedef struct {
     LbPart *parts;
     int nparts;
+    int predicate_part; /* One-based stored vertex covering logical slot two. */
     lp_mask256 mask;
     int16 tier;
 } LbPartsEntry;
@@ -37,9 +40,20 @@ static void lb_path_visit(const lp_id *id, Datum path, Datum mask, void *context
     pe->mask = lp_pg_phys_mask256(mask);
     ScopedGeo g = geo_of(path);
     size_t n = g.p.n;
-    if (n > 64) n = 64;
+    if (n > MaxAllocSize / sizeof(LbPart))
+        ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+                        errmsg("leaderboard parts exceed allocation size")));
     pe->nparts = (int)n;
-    if (n == 0) { pe->parts = NULL; return; }
+    pe->predicate_part = 0;
+    if (n == 0) { pe->parts = NULL; geo_free(&g); return; }
+    /* A membership or a three-member shape is not a declaration. Keep
+     * ordered parts for legacy, aligned and n-ary claims unchanged. */
+    lp_mask required = lp_pg_kind_mask(LP_KIND_CLAIM) | lp_pg_kind_mask(LP_KIND_RELATION);
+    if ((pe->mask.w[0] & required) == required && lp_path_len(g.p) == 3) {
+        size_t vertex = lp_path_run(g.p, 0) > 1 ? 0 : 1;
+        uint32 role = lp_path_said(g.p, vertex);
+        if (role == 0 || role == LP_SAID_TUPLE) pe->predicate_part = (int)vertex + 1;
+    }
     pe->parts = MemoryContextAlloc(c->ctx, sizeof(LbPart) * n);
     for (size_t i = 0; i < n; i++) {
         pe->parts[i].id = lp_path_id(g.p, i);
@@ -750,6 +764,8 @@ Datum laplace_leaderboard(PG_FUNCTION_ARGS)
                         appendStringInfo(&pj, "{\"id\":\"%s\",\"label\":", hex);
                         if (disp_l) lp_pg_ro_json_append_escaped(&pj, disp_l->text, disp_l->len);
                         else lp_pg_ro_json_append_escaped(&pj, hex, 32);
+                        if (pe->predicate_part == k + 1)
+                            appendStringInfoString(&pj, ",\"predicate_ordinal\":2");
                         appendStringInfo(&pj, ",\"run\":%u}", pe->parts[k].run ? pe->parts[k].run : 1u);
 
                         if (build_clean_lbl) {
