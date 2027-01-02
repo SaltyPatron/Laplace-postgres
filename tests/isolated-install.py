@@ -222,6 +222,8 @@ def main():
                         help="Exercise fatal reader errors with the Linux quarantine_integrity target in private databases")
     parser.add_argument("--quarantine", type=Path, nargs=3, metavar=("ENGINE", "SOCIAL_TSV", "APP_SCHEMA"),
                         help="Compare recovery and journal summaries against real input in two private databases")
+    parser.add_argument("--admission-history", type=Path, nargs=2, metavar=("ENGINE", "APP_SCHEMA"),
+                        help="Verify admission readback history and recovery against paired private databases")
     parser.add_argument("--engine", type=Path, help="Verify rollback, migration and replay with this Engine CLI")
     parser.add_argument("--managed-readiness", action="store_true",
                         help="Check the built API and MCP before seeding and after --engine publication")
@@ -407,6 +409,10 @@ def main():
                 sql("CALL laplace_measure_attestations();", "root has no stored path")
                 sql(verify)
                 print("Committed recovery and retry passed", flush=True)
+                if args.admission_history:
+                    test = HERE.parents[1] / "Laplace-Operations" / "tests" / "admission-history.py"
+                    subprocess.run([sys.executable, "-B", "-u", test, *args.admission_history, port, pg],
+                                   check=True, env=env)
                 if args.content:
                     from content_admission import check_content
                     check_content(*args.content, root, port, env, sql, psql)
