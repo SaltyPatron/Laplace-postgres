@@ -7,8 +7,8 @@ void lp_pg_tier_batch_open(PgTierBatch *batch, int16 lower, int16 upper, int k,
     *batch = (PgTierBatch){.lower = lower, .upper = upper};
     if (required) batch->path.required = *required;
     if (forbidden) batch->path.forbidden = *forbidden;
-    for (int w = 0; w < LP_MASK256_WORDS; w++)
-        if (batch->path.required.w[w] & batch->path.forbidden.w[w]) batch->impossible = true;
+    if (lp_mask256_intersects(&batch->path.required, &batch->path.forbidden))
+        batch->impossible = true;
     if (batch->path.required.w[0] || batch->path.forbidden.w[0]) {
         const lp_highway *hw = lp_pg_highway();
         lp_mask fields = 0;
@@ -20,8 +20,9 @@ void lp_pg_tier_batch_open(PgTierBatch *batch, int16 lower, int16 upper, int k,
         batch->path.required.w[0] &= ~fields;
         batch->path.forbidden.w[0] &= ~fields;
     }
-    for (int w = 0; w < LP_MASK256_WORDS; w++)
-        if (batch->path.required.w[w] || batch->path.forbidden.w[w]) batch->masked = true;
+    if (lp_mask256_intersects(&batch->path.required, &batch->path.required) ||
+        lp_mask256_intersects(&batch->path.forbidden, &batch->path.forbidden))
+        batch->masked = true;
 
     batch->defer = lower <= 0 && upper < 0 && !batch->masked;
     if (!batch->defer && upper != 0) {

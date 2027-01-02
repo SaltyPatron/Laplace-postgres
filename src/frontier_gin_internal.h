@@ -135,23 +135,19 @@ void lp_pg_gin_scan_container_rows(Relation parent, const char *column,
 bool lp_pg_gin_read_mask_bits(ArrayType *array, lp_mask256 *mask);
 static inline lp_mask256 lp_pg_gin_low_mask(lp_mask bits)
 {
-    return (lp_mask256){.w={bits}};
+    lp_mask256 m;
+    lp_mask256_from64(bits, &m);
+    return m;
 }
 /* GIN can return lossy pages. Recheck the same physicality row, including
  * every high word, before accepting a path or accounting for its ordinal. */
 static inline bool lp_pg_gin_mask_matches(Datum datum, const lp_mask256 *required)
 {
-    const lp_mask256 *stored=(const lp_mask256 *)DatumGetPointer(datum);
-    for(int w=0;w<LP_MASK256_WORDS;w++)
-        if((stored->w[w] & required->w[w])!=required->w[w])return false;
-    return true;
+    return lp_mask256_contains_all((const lp_mask256 *)DatumGetPointer(datum), required);
 }
 static inline bool lp_pg_gin_mask_allowed(Datum datum, const lp_mask256 *forbidden)
 {
-    const lp_mask256 *stored=(const lp_mask256 *)DatumGetPointer(datum);
-    for(int w=0;w<LP_MASK256_WORDS;w++)
-        if((stored->w[w] & forbidden->w[w])!=0)return false;
-    return true;
+    return !lp_mask256_intersects((const lp_mask256 *)DatumGetPointer(datum), forbidden);
 }
 typedef struct { int ua, ub; int64 co; } SalPair;
 int64 lp_pg_count_members_uncached(Oid phys_oid, const lp_id *ids,

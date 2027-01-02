@@ -10,14 +10,17 @@
  */
 #include "facet_internal.h"
 
-/* Shared entity classifier: decodes manifest/banks.tsv 64-bit mask + highway.bin list membership */
-void lp_pg_classify_entity(const lp_id *id, lp_mask emask, lp_mask pmask,
+/* Shared entity classifier: decodes manifest/banks.tsv 256-bit mask + highway.bin list membership */
+void lp_pg_classify_entity(const lp_id *id, lp_mask emask, const lp_mask256 *pform,
                            MemoryContext ctx, PgEntityClass *out)
 {
     memset(out, 0, sizeof(*out));
     const lp_highway *hw = lp_pg_highway();
     const lp_tier0_record *t0 = lp_pg_tier0();
-    lp_mask cmask = emask | pmask;
+    lp_mask256 cmask;
+    lp_mask256_from64(emask, &cmask);
+    if (pform) lp_mask256_or(&cmask, pform, &cmask);
+    bool has_mask = lp_mask256_intersects(&cmask, &cmask);
 
     const char *primary_kind = NULL;
     const char *primary_upos = NULL;
@@ -33,7 +36,7 @@ void lp_pg_classify_entity(const lp_id *id, lp_mask emask, lp_mask pmask,
         }
     }
 
-    if (hw && cmask != 0) {
+    if (hw && has_mask) {
         StringInfoData bj;
         initStringInfo(&bj);
         appendStringInfoChar(&bj, '{');
@@ -46,7 +49,7 @@ void lp_pg_classify_entity(const lp_id *id, lp_mask emask, lp_mask pmask,
                 uint32 lim = bk->width < bk->list->count ? bk->width : bk->list->count;
                 bool any_flag = false;
                 for (uint32 s = 0; s < lim; s++) {
-                    if (!lp_mask_has(cmask, bk, s)) continue;
+                    if (!lp_mask256_has(&cmask, bk, s)) continue;
                     const char *ident = lp_highway_identifier(hw, bk->list, s);
                     if (!ident || !*ident) continue;
                     if (!any_flag) {
@@ -66,7 +69,7 @@ void lp_pg_classify_entity(const lp_id *id, lp_mask emask, lp_mask pmask,
                 }
                 if (any_flag) appendStringInfoChar(&bj, ']');
             } else {
-                int64_t slot = lp_mask_get(cmask, bk);
+                int64_t slot = lp_mask256_get(&cmask, bk);
                 if (slot >= 0 && (uint32)slot < bk->list->count) {
                     const char *ident = lp_highway_identifier(hw, bk->list, (uint32)slot);
                     if (ident && *ident) {
@@ -87,12 +90,12 @@ void lp_pg_classify_entity(const lp_id *id, lp_mask emask, lp_mask pmask,
             out->banks_json[bj.len] = '\0';
         }
         pfree(bj.data);
-    } else if (cmask != 0) {
+    } else if (has_mask) {
         /* Fallback when highway.bin is unmapped: decode frozen kind bits 0..3 */
-        if (cmask & (UINT64_C(1) << LP_KIND_CLAIM)) primary_kind = "claim";
-        else if (cmask & (UINT64_C(1) << LP_KIND_RECORD)) primary_kind = "record";
-        else if (cmask & (UINT64_C(1) << LP_KIND_TUPLE)) primary_kind = "tuple";
-        else if (cmask & (UINT64_C(1) << LP_KIND_FILE)) primary_kind = "file";
+        if (lp_mask256_has_bit(&cmask, LP_KIND_CLAIM)) primary_kind = "claim";
+        else if (lp_mask256_has_bit(&cmask, LP_KIND_RECORD)) primary_kind = "record";
+        else if (lp_mask256_has_bit(&cmask, LP_KIND_TUPLE)) primary_kind = "tuple";
+        else if (lp_mask256_has_bit(&cmask, LP_KIND_FILE)) primary_kind = "file";
     }
 
     if (primary_kind) out->category = primary_kind;
@@ -371,7 +374,7 @@ Datum laplace_entity_facets(PG_FUNCTION_ARGS)
             int32 path_len = (pe && pe->has_path) ? pe->path_len : (present ? 1 : 0);
 
             PgEntityClass cls;
-            lp_pg_classify_entity(id, (lp_mask)emask, (lp_mask)pmask, fctx, &cls);
+            lp_pg_classify_entity(id, (lp_mask)emask, (pe && pe->has_path) ? &form : NULL, fctx, &cls);
 
             /* Build label: for CILI concepts, surface "i4559 (pareve — containing no meat...)" or raw label */
             char hex[33];

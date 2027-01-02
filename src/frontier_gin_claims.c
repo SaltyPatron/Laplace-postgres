@@ -400,7 +400,7 @@ static bool predicate_candidate(const PgPredicateRun *run, const lp_id *id, void
 static bool predicate_candidates(ClaimRead *read, size_t n, PredicateCandidates *p)
 {
     if (!read->each || read->arity!=3 || !read->endpoint || !read->ninclude ||
-        !(read->bits.w[0] & lp_pg_kind_mask(LP_KIND_CLAIM))) return false;
+        !lp_mask256_has_bit(&read->bits, LP_KIND_CLAIM)) return false;
     size_t endpoints = n + (read->opposite ? lp_idmap_count(read->opposite) : 0);
     if (lp_idmap_count(read->required) >= endpoints) return false;
     p->capacity = Min(endpoints, Min((size_t)work_mem*1024,MaxAllocSize)/sizeof(PresenceKey));
@@ -522,9 +522,7 @@ void lp_pg_ranked_edges(const lp_id *ids, int count, int64 prefix, const PgEdgeQ
 {
     if (!count || (q->scoped && !q->nwitnesses) || (q->middle && !q->nmiddle)) return;
     lp_mask256 bits = lp_pg_gin_low_mask(lp_pg_kind_mask(LP_KIND_CLAIM));
-    if (q->has_req_mask) {
-        for (int w = 0; w < LP_MASK256_WORDS; w++) bits.w[w] |= q->req_mask.w[w];
-    }
+    if (q->has_req_mask) lp_mask256_or(&bits, &q->req_mask, &bits);
     ClaimRead read={
         .each=true,.limit=(uint64)prefix,.endpoint=q->directed?1:3,.arity=q->strand?0:3,
         .strand=q->strand,.exclude_target=q->exclude_target,.emit_routes=q->emit_routes,

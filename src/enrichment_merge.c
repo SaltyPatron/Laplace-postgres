@@ -726,7 +726,7 @@ static void merge_collect_existing(const MergeRowVec *erows, const MergeRowVec *
         /* An index-verified (entity, tier) physicality row with null carrier and
          * zero mask bits is a mathematical no-op: skip random heap enrichment reads. */
         if (phys_verified && phys_verified[i] && prows->v[i].carrier_null &&
-            (prows->v[i].mask.w[0] | prows->v[i].mask.w[1] | prows->v[i].mask.w[2] | prows->v[i].mask.w[3]) == 0)
+            !lp_mask256_intersects(&prows->v[i].mask, &prows->v[i].mask))
             continue;
         lp_push(p_exist, prows->v[i]);
     }
@@ -779,7 +779,7 @@ static ArrayType *merge_records(Relation stage_e, Relation stage_p, bool defer_i
     for (size_t i = 0; i < n; i++) {
         if (!erows.v[i].present || !prows.v[i].present) np++;
         else if (prows.v[i].carrier_null &&
-                 (prows.v[i].mask.w[0] | prows.v[i].mask.w[1] | prows.v[i].mask.w[2] | prows.v[i].mask.w[3]) == 0)
+                 !lp_mask256_intersects(&prows.v[i].mask, &prows.v[i].mask))
             nnoop++;
     }
     if (!batch && n > 0 && exclusive_buckets && np > 0) {
@@ -826,7 +826,7 @@ static ArrayType *merge_records(Relation stage_e, Relation stage_p, bool defer_i
         size_t k = 0;
         for (size_t i = 0; i < n; i++) {
             if (erows.v[i].present && prows.v[i].present && prows.v[i].carrier_null &&
-                (prows.v[i].mask.w[0] | prows.v[i].mask.w[1] | prows.v[i].mask.w[2] | prows.v[i].mask.w[3]) == 0) {
+                !lp_mask256_intersects(&prows.v[i].mask, &prows.v[i].mask)) {
                 pnoop_ids[k] = prows.v[i].id;
                 pnoop_tiers[k] = prows.v[i].tier;
                 pnoop_idx[k++] = i;

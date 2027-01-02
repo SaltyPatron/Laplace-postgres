@@ -243,7 +243,7 @@ Datum laplace_named_entities(PG_FUNCTION_ARGS)
                 for (size_t i = from; i < to; i++) {
                     const NamedCand *nc = &cands.v[i];
                     PgEntityClass cls;
-                    lp_pg_classify_entity(&nc->id, nc->mask, 0, nctx, &cls);
+                    lp_pg_classify_entity(&nc->id, nc->mask, NULL, nctx, &cls);
 
                     const PgLabelEntry *le = (const PgLabelEntry *)lp_idmap_lookup(lbl_map, &nc->id);
                     char hex[33];

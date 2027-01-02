@@ -738,7 +738,7 @@ static int frontier_tier(const lp_id *ids,int count)
 typedef struct {PresenceOutput output;AttrNumber path,tier,mask;int floor;lp_mask256 bits;MemoryContext tuple_context;} ContainerOutput;
 bool lp_pg_gin_read_mask_bits(ArrayType *array,lp_mask256 *mask)
 {
-    Datum *bits;bool *missing;int count;*mask=(lp_mask256){0};
+    Datum *bits;bool *missing;int count;lp_mask256_zero(mask);
     deconstruct_array(array,INT2OID,2,true,TYPALIGN_SHORT,&bits,&missing,&count);
     for(int i=0;i<count;i++){
         if(missing[i])ereport(ERROR,(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),errmsg("laplace: mask bit arrays cannot contain nulls")));
@@ -746,7 +746,7 @@ bool lp_pg_gin_read_mask_bits(ArrayType *array,lp_mask256 *mask)
         if(bit<0 || bit>=LP_MASK256_BITS)
             ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                 errmsg("laplace: physicality mask bit %d out of range [0, %d]",bit,LP_MASK256_BITS-1)));
-        mask->w[bit/LP_MASK_BITS]|=UINT64_C(1)<<(bit%LP_MASK_BITS);
+        lp_mask256_set_bit(mask,(uint32)bit);
     }
     if(bits)pfree(bits);if(missing)pfree(missing);
     return count>0;
@@ -1007,9 +1007,9 @@ void lp_pg_gin_run_holders_query(HolderRead *read,const lp_id *ids,int count,con
         uint64 h_cap=(!read->count_only && !read->claims_unbounded && read->cap>=0 && (uint64)read->cap<((UINT64_C(1)<<60)-1))
             ? (((uint64)read->kinds<<60)|((uint64)read->cap+1)) : 0;
         lp_mask256 bits=read->bits;
-        if(read->kinds==1) bits.w[0]|=lp_pg_kind_mask(LP_KIND_CLAIM);
+        if(read->kinds==1) lp_mask256_set_bit(&bits,LP_KIND_CLAIM);
         bool census=!nrequired && !read->endpoint && read->floor<0 && read->ceil<=0 && !read->scope;
-        for(int w=0;w<LP_MASK256_WORDS;w++)if(bits.w[w] || read->forbid_bits.w[w])census=false;
+        if(lp_mask256_intersects(&bits,&bits) || lp_mask256_intersects(&read->forbid_bits,&read->forbid_bits))census=false;
         PresenceKey *authorized=NULL;
         size_t nauthorized=0;
         if(read->scope && read->nscope>0 &&
@@ -1041,7 +1041,7 @@ void lp_pg_gin_run_holders_query(HolderRead *read,const lp_id *ids,int count,con
             bool unbounded=read->claims_unbounded;
             uint64 claim_cap=unbounded ? 0 : (UINT64_C(1)<<60)|((uint64)read->cap+1);
             lp_mask256 claim_bits=bits;
-            claim_bits.w[0]|=lp_pg_kind_mask(LP_KIND_CLAIM);
+            lp_mask256_set_bit(&claim_bits,LP_KIND_CLAIM);
             read->kinds=1;
             lp_pg_gin_scan_container_rows(parent,column,read->wanted,3,read->required,read->required_any,
                 read->endpoint,NULL,claim_bits,false,claim_cap,(int16)read->floor,(int16)read->ceil,holder_row,read);
@@ -1150,7 +1150,7 @@ void lp_pg_holders_masked_direct(const lp_id *ids,int count,const lp_id *require
     lp_mask256 forbid; lp_mask256_zero(&forbid);
     if(req_mask) req=*req_mask;
     if(forbid_mask) forbid=*forbid_mask;
-    if(kinds==1) req.w[0]|=UINT64_C(1);
+    if(kinds==1) lp_mask256_set_bit(&req,LP_KIND_CLAIM);
     if(cap<-1||(!per_part&&cap>=0)||kinds<1||kinds>3)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("lp_pg_holders_direct: invalid cap or kinds")));
     struct { lp_pg_holder_visit visit; void *context; } cb={visit,context};

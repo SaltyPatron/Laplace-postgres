@@ -383,7 +383,7 @@ Datum laplace_mask256_and(PG_FUNCTION_ARGS){
     const lp_mask256 *a = (const lp_mask256 *)PG_GETARG_POINTER(0);
     const lp_mask256 *b = (const lp_mask256 *)PG_GETARG_POINTER(1);
     lp_mask256 *out = mask256_alloc(NULL);
-    for (int i = 0; i < LP_MASK256_WORDS; i++) out->w[i] = a->w[i] & b->w[i];
+    lp_mask256_and(a, b, out);
     PG_RETURN_POINTER(out);
 }
 
@@ -392,7 +392,7 @@ Datum laplace_mask256_or(PG_FUNCTION_ARGS){
     const lp_mask256 *a = (const lp_mask256 *)PG_GETARG_POINTER(0);
     const lp_mask256 *b = (const lp_mask256 *)PG_GETARG_POINTER(1);
     lp_mask256 *out = mask256_alloc(NULL);
-    for (int i = 0; i < LP_MASK256_WORDS; i++) out->w[i] = a->w[i] | b->w[i];
+    lp_mask256_or(a, b, out);
     PG_RETURN_POINTER(out);
 }
 
@@ -400,8 +400,7 @@ PG_FUNCTION_INFO_V1(laplace_mask256_extract_value);
 Datum laplace_mask256_extract_value(PG_FUNCTION_ARGS){
     const lp_mask256 *m = (const lp_mask256 *)PG_GETARG_POINTER(0);
     int32 *n = (int32 *)PG_GETARG_POINTER(1);
-    int total = 0;
-    for (int w = 0; w < LP_MASK256_WORDS; w++) total += __builtin_popcountll(m->w[w]);
+    int total = (int)lp_mask256_popcount(m);
     Datum *k = palloc(sizeof(Datum) * (total ? total : 1));
     *n = lp_pg_mask256_keys(m, k);
     PG_RETURN_POINTER(k);

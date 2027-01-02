@@ -17,7 +17,7 @@ Datum laplace_holders(PG_FUNCTION_ARGS)
         if(read.endpoint<0 || read.endpoint>3)
             ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_holders: endpoint must be 0 (any), 1 (first), 2 (last), or 3 (either)")));
     }
-    if(read.kinds==1)read.bits.w[0]|=lp_pg_kind_mask(LP_KIND_CLAIM);
+    if(read.kinds==1)lp_mask256_set_bit(&read.bits,LP_KIND_CLAIM);
     if(read.cap < -1 || (!read.per_part && read.cap>=0) || read.kinds<1 || read.kinds>3)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_holders: cap requires per-part mode; kinds must select claims (1), observations (2), or both (3)")));
     int count,nrequired;lp_id *ids=ids_of(PG_GETARG_ARRAYTYPE_P(0),&count),*required=ids_of(PG_GETARG_ARRAYTYPE_P(1),&nrequired);
@@ -49,7 +49,7 @@ Datum laplace_holder_counts(PG_FUNCTION_ARGS)
         if(read.endpoint<0||read.endpoint>3)
             ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_holder_counts: invalid endpoint")));
     }
-    if(read.kinds==1)read.bits.w[0]|=lp_pg_kind_mask(LP_KIND_CLAIM);
+    if(read.kinds==1)lp_mask256_set_bit(&read.bits,LP_KIND_CLAIM);
     int count;lp_id *ids=ids_of(PG_GETARG_ARRAYTYPE_P(0),&count);
     if(count>0)lp_pg_gin_run_holders_query(&read,ids,count,NULL,0);
     pfree(ids);
@@ -231,7 +231,7 @@ Datum laplace_holders_with_standings(PG_FUNCTION_ARGS)
         if(read.endpoint<0||read.endpoint>3)
             ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_holders_with_standings: invalid endpoint")));
     }
-    if(read.kinds==1)read.bits.w[0]|=lp_pg_kind_mask(LP_KIND_CLAIM);
+    if(read.kinds==1)lp_mask256_set_bit(&read.bits,LP_KIND_CLAIM);
     if(read.cap<-1||(!read.per_part&&read.cap>=0)||read.kinds<1||read.kinds>3)
         ereport(ERROR,(errcode(ERRCODE_INVALID_PARAMETER_VALUE),errmsg("laplace_holders_with_standings: invalid cap or kinds")));
     if(PG_NARGS()==11){
@@ -291,7 +291,7 @@ Datum laplace_forward_holders(PG_FUNCTION_ARGS)
         if(!PG_ARGISNULL(4))read.ceil=hi;
         if(!PG_ARGISNULL(5))lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(5),&read.bits);
         if(!PG_ARGISNULL(6))lp_pg_gin_read_mask_bits(PG_GETARG_ARRAYTYPE_P(6),&read.forbid_bits);
-        if(read.kinds==1)read.bits.w[0]|=lp_pg_kind_mask(LP_KIND_CLAIM);
+        if(read.kinds==1)lp_mask256_set_bit(&read.bits,LP_KIND_CLAIM);
     }
     int count;lp_id *ids=ids_of(PG_GETARG_ARRAYTYPE_P(0),&count);
     Datum res=run_holders_with_standings(fcinfo,td,out,&read,ids,count,NULL,0,has_scope,witnesses,nwitnesses);

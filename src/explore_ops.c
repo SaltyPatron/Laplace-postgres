@@ -136,7 +136,7 @@ Datum laplace_entity_mesh(PG_FUNCTION_ARGS)
             const PgLabelEntry *sl = (const PgLabelEntry *)lp_idmap_lookup(lmap, &self_id);
             const PgEntityMeta *sm = (const PgEntityMeta *)lp_idmap_lookup(meta_map, &self_id);
             PgEntityClass scls;
-            lp_pg_classify_entity(&self_id, (sm && sm->present) ? (lp_mask)sm->mask : 0, 0, mctx, &scls);
+            lp_pg_classify_entity(&self_id, (sm && sm->present) ? (lp_mask)sm->mask : 0, NULL, mctx, &scls);
 
             text *t_dir = cstring_to_text("self");
             bytea *b_id = bytes_datum(self_id.b, sizeof(lp_id));
@@ -164,7 +164,7 @@ Datum laplace_entity_mesh(PG_FUNCTION_ARGS)
             const PgLabelEntry *rl = (const PgLabelEntry *)lp_idmap_lookup(lmap, &ml->rel);
             const PgEntityMeta *pm = (const PgEntityMeta *)lp_idmap_lookup(meta_map, &ml->peer);
             PgEntityClass pcls;
-            lp_pg_classify_entity(&ml->peer, (pm && pm->present) ? (lp_mask)pm->mask : 0, 0, mctx, &pcls);
+            lp_pg_classify_entity(&ml->peer, (pm && pm->present) ? (lp_mask)pm->mask : 0, NULL, mctx, &pcls);
 
             text *t_dir = cstring_to_text(ml->dir);
             bytea *b_id = bytes_datum(ml->peer.b, sizeof(lp_id));
@@ -199,7 +199,7 @@ Datum laplace_entity_mesh(PG_FUNCTION_ARGS)
 typedef struct {
     lp_id entity;
     int16 tier;
-    lp_mask pmask;
+    lp_mask256 pform;
     int32 hops;
 } ContItem;
 
@@ -228,7 +228,7 @@ static void cont_walk_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
     bool fresh = false;
     lp_idmap_put(c->seen, id, &fresh);
     if (!fresh) return;
-    ContItem ci = { *id, 0, lp_pg_phys_mask_w0(mask), c->cur_hop };
+    ContItem ci = { *id, 0, lp_pg_phys_mask256(mask), c->cur_hop };
     lp_push(c->items, ci);
     if (c->next) lp_push(c->next, *id);
 }
@@ -322,7 +322,7 @@ Datum laplace_entity_containers(PG_FUNCTION_ARGS)
                     const PgEntityMeta *em = (const PgEntityMeta *)lp_idmap_lookup(meta_map, &ci->entity);
                     lp_mask emask = (em && em->present) ? (lp_mask)em->mask : 0;
                     PgEntityClass cls;
-                    lp_pg_classify_entity(&ci->entity, emask, ci->pmask, cctx, &cls);
+                    lp_pg_classify_entity(&ci->entity, emask, &ci->pform, cctx, &cls);
 
                     const PgSourcePick *source = sources + (i - from);
                     bool has_src = source->found;

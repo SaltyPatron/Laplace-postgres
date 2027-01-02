@@ -530,7 +530,7 @@ typedef struct {
     const char *highway_say;
     char *banks_json;
 } PgEntityClass;
-void lp_pg_classify_entity(const lp_id *id, lp_mask emask, lp_mask pmask,
+void lp_pg_classify_entity(const lp_id *id, lp_mask emask, const lp_mask256 *pform,
                            MemoryContext ctx, PgEntityClass *out);
 
 typedef struct {

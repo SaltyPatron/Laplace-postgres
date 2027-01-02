@@ -99,10 +99,8 @@ static void flush_names(NameScan *q, bool holders)
             q->pending.n=0;
             for (size_t i=0;i<k;i++) {
                 if (!found[i]) continue;
-                bool ok=true;
-                for (size_t j=0;j<lengthof(f->required.w);j++)
-                    if ((masks[i].w[j]&f->required.w[j])!=f->required.w[j]) ok=false;
-                if (ok) q->pending.v[q->pending.n++]=q->pending.v[i];
+                if (lp_mask256_contains_all(&masks[i],&f->required))
+                    q->pending.v[q->pending.n++]=q->pending.v[i];
             }
             pfree(masks);pfree(found);
         }

@@ -491,7 +491,7 @@ static void role_walk_visit(const lp_id *id, Datum path, Datum mask, void *ctx)
     RoleDiffEntry *e = (RoleDiffEntry *)lp_idmap_get(c->diff, id, NULL);
     e->present_mask |= c->side_bit;
     lp_mask256 *out = c->side_bit == 1u ? &e->mask_a : &e->mask_b;
-    for (int w=0;w<LP_MASK256_WORDS;w++) out->w[w] |= form.w[w];
+    lp_mask256_or(out, &form, out);
 
     if (!path || lp_idmap_count(c->diff) >= c->node_limit) return;
     ScopedGeo g = geo_of(path);

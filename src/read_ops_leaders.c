@@ -32,7 +32,7 @@ static void read_leader_path(const lp_id *id, Datum path, Datum mask, void *arg)
     row->path = true;
     /* A word, sentence or file with a second vertex is not a claim.
      * Use the same occurrence eligibility as physicality_predicates. */
-    if (!(row->mask.w[0] & lp_pg_kind_mask(LP_KIND_CLAIM))) return;
+    if (!lp_mask256_has_bit(&row->mask, LP_KIND_CLAIM)) return;
     ScopedGeo g = geo_of(path);
     row->decoded = lp_claim_decode(g.p,&row->parts);
 }
@@ -44,8 +44,7 @@ static bool leader_eligible(const LeaderWindow *w, const Leader *row)
                           lp_idmap_find(w->predicates,&row->parts.rel)<0)) return false;
     if (w->filter_mask) {
         if (!row->path) return false;
-        for (size_t i=0; i<lengthof(row->mask.w); i++)
-            if ((row->mask.w[i] & w->required.w[i]) != w->required.w[i]) return false;
+        if (!lp_mask256_contains_all(&row->mask, &w->required)) return false;
     }
     return true;
 }
