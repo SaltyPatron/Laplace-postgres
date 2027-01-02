@@ -1,10 +1,11 @@
 """Real Engine publications on the disposable cluster owned by isolated-install.py."""
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 
-def check_withdrawal(engine, root, port, env, sql, psql, treebanks=None):
+def check_withdrawal(engine, root, port, env, sql, psql, treebanks=None, worker=None):
     if sql("SELECT current_setting('laplace_test.cluster',true),inet_server_addr(),inet_server_port()").strip() != (
             f'isolated|127.0.0.1|{port}'):
         raise RuntimeError('Refusing non-test cluster')
@@ -111,9 +112,19 @@ def check_withdrawal(engine, root, port, env, sql, psql, treebanks=None):
     # Disconnect the writer after executing the deletion but before COMMIT.
     if query(f'BEGIN; {statement}\n\\q\n') != preview or snapshot() != mixed:
         raise AssertionError('Uncommitted withdrawal survived a lost connection')
-    applied = cli('forget', '--trunk', selected)
-    if applied.returncode or snapshot() != baseline or registered() != {other}:
-        raise AssertionError(f'Survivors differ from independent admission: {applied.stderr[-240:]}')
+    if worker:
+        script = Path(__file__).resolve().parents[2]/'Laplace-Engine'/'tests'/'withdrawal-worker.py'
+        command = [sys.executable, '-B', '-u', script, worker.resolve(strict=True), target[0], port, selected]
+        subprocess.run([*command, 'interrupt'], cwd=root, env=child, check=True, timeout=60)
+        if snapshot() != mixed:
+            raise AssertionError('Cancelled worker changed publication')
+        subprocess.run([*command, 'retry'], cwd=root, env=child, check=True, timeout=60)
+    else:
+        applied = cli('forget', '--trunk', selected)
+        if applied.returncode:
+            raise AssertionError(applied.stderr[-240:])
+    if snapshot() != baseline or registered() != {other}:
+        raise AssertionError('Survivors differ from independent admission')
     if query(statement) != '0|0|0|0' or snapshot() != baseline:
         raise AssertionError('Retry changed survivors')
 

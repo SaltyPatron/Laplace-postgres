@@ -232,6 +232,8 @@ def main():
                         help="Check same-name withdrawals and unrelated structural parents in a private database")
     parser.add_argument("--withdrawal-treebanks", type=Path, nargs=2, metavar=("LEFT_CONLLU", "RIGHT_CONLLU"),
                         help="Exercise a real grouped source during --withdrawal-scope")
+    parser.add_argument("--withdrawal-worker", type=Path, metavar="ENGINE_ABI",
+                        help="Interrupt and restart the native writer during --withdrawal-scope")
     parser.add_argument("--admission-history", type=Path, nargs=2, metavar=("ENGINE", "APP_SCHEMA"),
                         help="Verify admission readback history and recovery against paired private databases")
     parser.add_argument("--admission-mcp", type=Path, metavar="LPM",
@@ -255,8 +257,8 @@ def main():
     args = parser.parse_args()
     if args.capture_engine_contracts and not args.engine_contracts:
         parser.error("--capture-engine-contracts requires --engine-contracts")
-    if args.withdrawal_treebanks and not args.withdrawal_scope:
-        parser.error("--withdrawal-treebanks requires --withdrawal-scope")
+    if (args.withdrawal_treebanks or args.withdrawal_worker) and not args.withdrawal_scope:
+        parser.error("The withdrawal treebank and worker checks require --withdrawal-scope")
     if args.admission_mcp and not args.admission_history:
         parser.error("--admission-mcp requires --admission-history")
     quarantine = [(inputs, mode) for inputs, mode in (
@@ -439,7 +441,7 @@ def main():
                 if args.withdrawal_scope:
                     from withdrawal_scope import check_withdrawal
                     check_withdrawal(args.withdrawal_scope.resolve(strict=True), root, port, env, sql, psql,
-                                     args.withdrawal_treebanks)
+                                     args.withdrawal_treebanks, args.withdrawal_worker)
                 if args.admission_history:
                     test = HERE.parents[1] / "Laplace-Operations" / "tests" / "admission-history.py"
                     lpm = [args.admission_mcp.resolve(strict=True)] if args.admission_mcp else []
