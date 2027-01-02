@@ -228,6 +228,8 @@ def main():
                         help="Write candidate Engine wire descriptors to a new file for review")
     parser.add_argument("--reader-probe", type=Path,
                         help="Verify the compiled pg_plan_lifecycle reader on the private installation")
+    parser.add_argument("--model-pairs", type=Path, nargs=2, metavar=("ENGINE", "GGUF"),
+                        help="Compare model calibration pairs to the full set around holder saturation")
     parser.add_argument("--withdrawal-scope", type=Path, metavar="ENGINE",
                         help="Check same-name withdrawals and unrelated structural parents in a private database")
     parser.add_argument("--withdrawal-treebanks", type=Path, nargs=2, metavar=("LEFT_CONLLU", "RIGHT_CONLLU"),
@@ -438,6 +440,10 @@ def main():
                 sql("CALL laplace_measure_attestations();", "root has no stored path")
                 sql(verify)
                 print("Committed recovery and retry passed", flush=True)
+                if args.model_pairs:
+                    test = HERE.parents[1] / "Laplace-Engine" / "tests" / "calibration-pairs.py"
+                    subprocess.run([sys.executable, "-B", "-u", test, *args.model_pairs, port, pg],
+                                   check=True, env=env)
                 if args.withdrawal_scope:
                     from withdrawal_scope import check_withdrawal
                     check_withdrawal(args.withdrawal_scope.resolve(strict=True), root, port, env, sql, psql,
