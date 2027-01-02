@@ -74,11 +74,6 @@ static inline bool parse_uint_slice(const char *s, int len, unsigned *out)
     return true;
 }
 
-static inline lp_id *parse_chess_name_ids(ArrayType *arr, int *out_n)
-{
-    return lp_pg_parse_bytea_ids(arr, out_n, "laplace_chess_player", false, false);
-}
-
 static inline void json_append_cstr_len(StringInfo out, const char *s, int len)
 {
     lp_pg_append_json_escaped(out, s, len);

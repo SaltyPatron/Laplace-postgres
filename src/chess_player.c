@@ -172,7 +172,9 @@ Datum laplace_chess_player(PG_FUNCTION_ARGS)
                         errmsg("laplace_chess_player: name_ids cannot be null")));
 
     int n_names = 0;
-    lp_id *name_ids = parse_chess_name_ids(PG_GETARG_ARRAYTYPE_P(0), &n_names);
+    /* A confirmed registration can have no unambiguous untagged aliases. */
+    lp_id *name_ids = lp_pg_parse_bytea_ids(PG_GETARG_ARRAYTYPE_P(0), &n_names,
+        "laplace_chess_player", PG_NARGS() > 1 && !PG_ARGISNULL(1), false);
 
     bool has_fide_node = false;
     lp_id fide_node = { { 0 } };
