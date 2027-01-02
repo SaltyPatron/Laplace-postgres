@@ -1,6 +1,7 @@
 /* Trunk presence, keyset-paginated library trunks, boolean presence bitmaps,
  * known-file presence, and attestation/standing tally SQL operators. */
 #include "frontier_index_internal.h"
+#include "witness_record.h"
 #include "catalog/partition.h"
 
 typedef lp_vec(lp_id) FiIdVec;
@@ -17,10 +18,9 @@ static void collect_trunk_start(const lp_id *id, Datum path, Datum mask, void *c
 {
     (void)id; (void)mask;
     ScopedGeo g = geo_of(path);
-    if (g.p.n > 0) {
-        lp_id first = lp_path_id(g.p, 0);
+    lp_id first;
+    if (lp_pg_witness_record(g.p, &first))
         lp_idmap_put((lp_idmap *)context, &first, NULL);
-    }
 }
 
 PG_FUNCTION_INFO_V1(laplace_present_trunks);

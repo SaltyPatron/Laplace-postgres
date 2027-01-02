@@ -1,15 +1,32 @@
 #include "attribution_internal.h"
+#include "witness_record.h"
 
 int64 lp_pg_attr_sweep_orphan_map(lp_idmap *cand, Oid native_id);
 
+typedef struct ForgetWitness {
+    lp_id lineage;
+    double trust;
+    bool has_lineage;
+    bool named;
+    struct ForgetWitness *next_parent;
+} ForgetWitness;
+
 static void forget_collect_wit(const lp_id *id, const lp_id *lineage, double trust, void *context)
 {
-    (void)lineage; (void)trust;
-    lp_vec(lp_id) *out = context;
-    lp_push(out, *id);
+    ForgetWitness *w = lp_idmap_get(context, id, NULL);
+    *w = (ForgetWitness){.trust=trust, .has_lineage=lineage != NULL};
+    if (lineage) w->lineage = *lineage;
 }
 
 typedef struct {
+    lp_idmap *registered;
+    lp_idmap *parents;
+    lp_idmap *members;
+} ForgetGroups;
+
+typedef struct {
+    ForgetGroups *groups;
+    const lp_id *exclude;
     lp_idmap *id_map;
     lp_idmap *rec_map;
     lp_idmap *witness_started_recs;
@@ -23,38 +40,80 @@ static void forget_wit_path_visit(const lp_id *id, Datum path, Datum mask, void 
 {
     (void)mask;
     ForgetWitSelectCtx *c = context;
-    bytea *ewkb = lp_pg_path_ewkb(path);
-    lp_pg_path_ends ends = lp_pg_path_endpoints(ewkb);
-    pfree(ewkb);
-
+    ScopedGeo g = geo_of(path);
+    ForgetWitness *w = lp_idmap_lookup(c->groups->registered, id);
+    lp_id first;
+    w->named = lp_pg_witness_record(g.p, &first);
     uint32_t *matched = lp_idmap_lookup(c->id_map, id);
     bool matches_id = matched != NULL;
-    bool matches_rec = (ends.found && lp_idmap_find(c->rec_map, &ends.first) >= 0);
+    bool matches_rec = w->named && lp_idmap_find(c->rec_map, &first) >= 0;
     if (matched && !*matched) {
         *matched = 1;
         c->resolved_ids++;
     }
     if (matches_rec)
-        lp_idmap_put(c->witness_started_recs, &ends.first, NULL);
+        lp_idmap_put(c->witness_started_recs, &first, NULL);
 
-    if ((matches_id || matches_rec) != c->invert)
-        lp_idmap_put(c->roots, id, NULL);
-    else if (c->invert)
-        lp_idmap_put(c->protected_roots, id, NULL);
+    if ((matches_id || matches_rec) == c->invert) {
+        if (c->invert) lp_idmap_put(c->protected_roots, id, NULL);
+        return;
+    }
+    if (c->exclude && lp_id_eq(id, c->exclude)) return;
+    bool fresh;
+    lp_idmap_put(c->roots, id, &fresh);
+
+    /* source_group_trunks puts one group trunk or the list of group
+     * trunks at position two, before optional metadata claims. Registry
+     * storage is stable once the registration scan has finished. */
+    if (fresh && w->named && (g.p.n == 2 || g.p.n == 3) &&
+        lp_path_run(g.p, 0) == 1 && lp_path_run(g.p, 1) == 1 && !lp_path_said(g.p, 1)) {
+        lp_id content = lp_path_id(g.p, 1);
+        ForgetWitness **parents = lp_idmap_get(c->groups->parents, &content, NULL);
+        w->next_parent = *parents;
+        *parents = w;
+    }
 }
 
-static void forget_rec_holder_visit(const PgHolderHit *hit, void *context)
+static bool same_registration(const ForgetWitness *a, const ForgetWitness *b)
 {
-    ForgetWitSelectCtx *c = context;
-    bytea *ewkb = lp_pg_path_ewkb(hit->path);
-    lp_pg_path_ends ends = lp_pg_path_endpoints(ewkb);
-    pfree(ewkb);
-    if (ends.found && lp_idmap_find(c->rec_map, &ends.first) >= 0 &&
-        lp_idmap_find(c->witness_started_recs, &ends.first) < 0)
-        lp_idmap_put(c->roots, &hit->entity, NULL);
+    return b && b->named && a->trust == b->trust && a->has_lineage == b->has_lineage &&
+           (!a->has_lineage || lp_id_eq(&a->lineage, &b->lineage));
+}
+
+/* A reference in a claim, file or arbitrary descendant does not transfer
+ * authority. Validate the entire group before selecting any of its members. */
+static void forget_group_visit(ForgetGroups *groups, const lp_id *id, lp_path path)
+{
+    ForgetWitness **owners = lp_idmap_lookup(groups->parents, id);
+    if (!owners || !path.n) return;
+    ForgetWitness *member = lp_idmap_lookup(groups->registered, id);
+    if (member) {
+        for (ForgetWitness *p = *owners; p; p = p->next_parent)
+            if (same_registration(p, member)) {
+                lp_idmap_put(groups->members, id, NULL);
+                return;
+            }
+        return;
+    }
+    for (size_t i = 0; i < path.n; i++) {
+        if (lp_path_said(path, i)) return;
+        lp_id child = lp_path_id(path, i);
+        ForgetWitness *w = lp_idmap_lookup(groups->registered, &child);
+        if (!w || !w->named || (member && !same_registration(member, w))) return;
+        member = w;
+    }
+    for (ForgetWitness *p = *owners; p; p = p->next_parent)
+        if (same_registration(p, member)) {
+            for (size_t i = 0; i < path.n; i++) {
+                lp_id child = lp_path_id(path, i);
+                lp_idmap_put(groups->members, &child, NULL);
+            }
+            return;
+        }
 }
 
 typedef struct {
+    ForgetGroups *groups;
     lp_idmap *seen;
     lp_idmap *next;
     lp_idmap *claims;
@@ -65,6 +124,7 @@ static void forget_bfs_visit(const lp_id *id, Datum path, Datum mask, void *cont
 {
     ForgetBfsCtx *c = context;
     ScopedGeo g = geo_of(path);
+    if (c->groups) forget_group_visit(c->groups, id, g.p);
     for (size_t i = 0; i < g.p.n; i++) {
         lp_id child = lp_path_id(g.p, i);
         bool fresh = false;
@@ -82,10 +142,11 @@ static void forget_bfs_visit(const lp_id *id, Datum path, Datum mask, void *cont
  * depth. The orphan sweep still checks incoming references outside both
  * sources. Structural sharing says nothing about the witness's votes. */
 static lp_idmap *forget_advance(lp_idmap *frontier, lp_idmap *seen,
-                                lp_idmap *other, lp_idmap *claims, lp_mask claim_bit)
+                                lp_idmap *other, lp_idmap *claims, lp_mask claim_bit,
+                                ForgetGroups *groups)
 {
     lp_idmap *next = lp_idmap_new();
-    ForgetBfsCtx ctx = {.seen=seen, .next=next, .claims=claims, .claim_bit=claim_bit};
+    ForgetBfsCtx ctx = {.groups=groups, .seen=seen, .next=next, .claims=claims, .claim_bit=claim_bit};
     const lp_id *keys = lp_idmap_keys(frontier);
     size_t n = lp_idmap_count(frontier);
     lp_id *unique = NULL;
@@ -228,14 +289,9 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
         for (int i = 0; i < n; i++) lp_idmap_put(id_map, &ids[i], NULL);
         pfree(ids);
     }
-    lp_vec(lp_id) rec_vec = {0};
     if (PG_NARGS() > 1 && !PG_ARGISNULL(1)) {
         int n = 0; lp_id *recs = ids_of(PG_GETARG_ARRAYTYPE_P(1), &n);
-        for (int i = 0; i < n; i++) {
-            bool fresh = false;
-            lp_idmap_put(rec_map, &recs[i], &fresh);
-            if (fresh) lp_push(&rec_vec, recs[i]);
-        }
+        for (int i = 0; i < n; i++) lp_idmap_put(rec_map, &recs[i], NULL);
         pfree(recs);
     }
     bool invert = (PG_NARGS() > 2 && !PG_ARGISNULL(2)) ? PG_GETARG_BOOL(2) : false;
@@ -243,16 +299,23 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
     lp_id exclude_trunk = {0};
     if (has_exclude) memcpy(exclude_trunk.b, DatumGetPointer(PG_GETARG_DATUM(3)), sizeof(lp_id));
 
-    lp_vec(lp_id) attested_wits = {0};
-    lp_pg_scan_all_witnesses(forget_collect_wit, &attested_wits);
-    bool retained = false;
-    for (size_t i=0; has_exclude && i<attested_wits.n; i++)
-        if (lp_id_eq(&attested_wits.v[i], &exclude_trunk)) { retained=true; break; }
+    /* A positive selector can only resolve through registration. In
+     * particular an ordinary holder starting with the same text is not
+     * a source, even if it contains a registered witness. */
+    ForgetGroups groups = {
+        .registered=lp_idmap_sized(sizeof(ForgetWitness)),
+        .parents=lp_idmap_sized(sizeof(ForgetWitness *)),
+        .members=lp_idmap_new()
+    };
+    lp_pg_scan_all_witnesses(forget_collect_wit, groups.registered);
+    bool retained = has_exclude && lp_idmap_find(groups.registered, &exclude_trunk) >= 0;
 
     lp_idmap *witness_started_recs = lp_idmap_new();
     lp_idmap *roots = lp_idmap_new();
     lp_idmap *protected_roots = invert ? lp_idmap_new() : NULL;
     ForgetWitSelectCtx sctx = {
+        .groups = &groups,
+        .exclude = has_exclude ? &exclude_trunk : NULL,
         .id_map = id_map,
         .rec_map = rec_map,
         .witness_started_recs = witness_started_recs,
@@ -260,8 +323,9 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
         .protected_roots = protected_roots,
         .invert = invert
     };
-    if (attested_wits.n > 0)
-        lp_pg_lookup_paths(attested_wits.v, attested_wits.n, false, forget_wit_path_visit, &sctx);
+    if (lp_idmap_count(groups.registered))
+        lp_pg_lookup_paths(lp_idmap_keys(groups.registered), lp_idmap_count(groups.registered),
+                           false, forget_wit_path_visit, &sctx);
 
     /* Negative selectors can expand a withdrawal. Every distinct selector
      * must resolve to a registered witness, including in direct SQL calls. */
@@ -272,10 +336,6 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
         ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                         errmsg("unresolved witness exclusion")));
 
-    if (!invert && rec_vec.n > 0)
-        lp_pg_holders_direct(rec_vec.v, (int)rec_vec.n, NULL, 0, false, -1, -1, 3, 0, 1, forget_rec_holder_visit, &sctx);
-
-    lp_vec_free(&rec_vec);
     lp_idmap_free(witness_started_recs);
     lp_idmap_free(id_map);
     lp_idmap_free(rec_map);
@@ -283,10 +343,8 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
     lp_vec(lp_id) root_list = {0};
     for (size_t i = 0; i < lp_idmap_count(roots); i++) {
         const lp_id *r = lp_idmap_key(roots, i);
-        if (has_exclude && lp_id_eq(r, &exclude_trunk)) continue;
         lp_push(&root_list, *r);
     }
-    lp_idmap_free(roots);
 
     int64 wit_removed = (int64)root_list.n;
     int64 ent_removed = 0, stand_recomputed = 0, orphaned = 0;
@@ -308,40 +366,28 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
             lp_idmap_put(keep, &exclude_trunk, NULL);
             lp_idmap_put(keep_frontier, &exclude_trunk, NULL);
         }
+        size_t depth = 0;
         while (lp_idmap_count(frontier) > 0) {
             CHECK_FOR_INTERRUPTS();
             if (keep_frontier && lp_idmap_count(keep_frontier))
-                keep_frontier = forget_advance(keep_frontier, keep, seen, NULL, 0);
-            frontier = forget_advance(frontier, seen, keep, valid_claims, claim_bit);
+                keep_frontier = forget_advance(keep_frontier, keep, seen, NULL, 0, NULL);
+            frontier = forget_advance(frontier, seen, keep, valid_claims, claim_bit,
+                                      depth == 1 ? &groups : NULL);
+            depth++;
         }
         lp_idmap_free(frontier);
         if (keep_frontier) lp_idmap_free(keep_frontier);
 
-        /* A retained witness can also be reached through a different,
-         * selected parent. Refuse before removing any of its testimony. */
-        for (size_t i = 0; i < lp_idmap_count(protected_roots); i++)
-            if (lp_idmap_find(seen, lp_idmap_key(protected_roots, i)) >= 0)
+        for (size_t i = 0; i < lp_idmap_count(groups.members); i++) {
+            const lp_id *w = lp_idmap_key(groups.members, i);
+            if (lp_idmap_find(roots, w) >= 0) continue;
+            if (protected_roots && lp_idmap_find(protected_roots, w) >= 0)
                 ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
                                 errmsg("withdrawal includes a retained witness")));
-
-        /* Include any registered sub-witness trunks structurally contained inside
-         * a forgotten parent source trunk (e.g. per-treebank witnesses under a
-         * multi-witness source) so forgetting the parent cleanly revokes all of
-         * its contained witnesses and their attestations in one transaction. */
-        if (attested_wits.n > 0) {
-            lp_idmap *root_seen = lp_idmap_new();
-            for (size_t i = 0; i < root_list.n; i++) lp_idmap_put(root_seen, &root_list.v[i], NULL);
-            for (size_t i = 0; i < attested_wits.n; i++) {
-                const lp_id *w = &attested_wits.v[i];
-                if (lp_idmap_find(seen, w) < 0 || lp_idmap_find(root_seen, w) >= 0) continue;
-                if (has_exclude && lp_id_eq(w, &exclude_trunk)) continue;
-                if (keep && lp_idmap_find(keep, w) >= 0) continue;
-                lp_push(&root_list, *w);
-                lp_idmap_put(root_seen, w, NULL);
-            }
-            lp_idmap_free(root_seen);
-            wit_removed = (int64)root_list.n;
+            if (keep && lp_idmap_find(keep, w) >= 0) continue;
+            lp_push(&root_list, *w);
         }
+        wit_removed = (int64)root_list.n;
 
         /* Keep only candidates present in entity (matching JOIN entity in forget.c). */
         size_t nseen = lp_idmap_count(seen);
@@ -501,7 +547,10 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
     }
 
     lp_idmap_free(protected_roots);
-    lp_vec_free(&attested_wits);
+    lp_idmap_free(roots);
+    lp_idmap_free(groups.registered);
+    lp_idmap_free(groups.parents);
+    lp_idmap_free(groups.members);
     lp_vec_free(&root_list);
     PopActiveSnapshot();
 

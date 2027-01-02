@@ -228,6 +228,8 @@ def main():
                         help="Write candidate Engine wire descriptors to a new file for review")
     parser.add_argument("--reader-probe", type=Path,
                         help="Verify the compiled pg_plan_lifecycle reader on the private installation")
+    parser.add_argument("--withdrawal-scope", type=Path, metavar="ENGINE",
+                        help="Check same-name withdrawals and unrelated structural parents in a private database")
     parser.add_argument("--admission-history", type=Path, nargs=2, metavar=("ENGINE", "APP_SCHEMA"),
                         help="Verify admission readback history and recovery against paired private databases")
     parser.add_argument("--admission-mcp", type=Path, metavar="LPM",
@@ -430,6 +432,9 @@ def main():
                 sql("CALL laplace_measure_attestations();", "root has no stored path")
                 sql(verify)
                 print("Committed recovery and retry passed", flush=True)
+                if args.withdrawal_scope:
+                    from withdrawal_scope import check_withdrawal
+                    check_withdrawal(args.withdrawal_scope.resolve(strict=True), root, port, env, sql, psql)
                 if args.admission_history:
                     test = HERE.parents[1] / "Laplace-Operations" / "tests" / "admission-history.py"
                     lpm = [args.admission_mcp.resolve(strict=True)] if args.admission_mcp else []

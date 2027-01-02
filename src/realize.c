@@ -1,6 +1,7 @@
 /* Recomposition and path realization: entities back to their text, display
  * labels, claim previews, reference resolution, and constituent outputs. */
 #include "realize_internal.h"
+#include "witness_record.h"
 
 size_t lp_pg_realize_tnode(lp_idmap *t, const lp_id *id){
     bool fresh; size_t i = lp_idmap_put(t, id, &fresh);
@@ -622,7 +623,7 @@ typedef struct {
     lp_id witness, lineage, record_id;
     double trust;
     int64 parts;
-    bool has_lin, has_path;
+    bool has_lin, has_record;
 } WitnessNamedRow;
 
 typedef struct {
@@ -650,10 +651,10 @@ static void witness_trunk_path(const lp_id *id, Datum path, Datum mask, void *co
     ScopedGeo g = geo_of(path);
     if (g.p.n == 0) return;
     WitnessNamedRow *r = &c->rows.v[*pidx];
-    r->record_id = lp_path_id(g.p, 0);
     size_t plen = lp_path_len(g.p);
     r->parts = plen > PG_INT64_MAX ? PG_INT64_MAX : (int64)plen;
-    r->has_path = true;
+    if (!lp_pg_witness_record(g.p, &r->record_id)) return;
+    r->has_record = true;
     (*(int64 *)lp_idmap_get(c->rec_counts, &r->record_id, NULL))++;
 }
 
@@ -669,16 +670,16 @@ Datum laplace_witnesses_named(PG_FUNCTION_ARGS){
         if (c.wids.n > 0) {
             lp_pg_lookup_paths_tiers(c.wids.v, c.wids.n, false, 1, -1, witness_trunk_path, &c);
             for (size_t i = 0; i < c.rows.n; i++)
-                if (c.rows.v[i].has_path) tnode(t, &c.rows.v[i].record_id);
+                if (c.rows.v[i].has_record) tnode(t, &c.rows.v[i].record_id);
             read_levels(t, CurrentMemoryContext, true, NULL);
         }
         for (size_t i = 0; i < c.rows.n; i++) {
             const WitnessNamedRow *r = &c.rows.v[i];
             StringInfoData out; initStringInfo(&out);
-            if (r->has_path) render_label(walk, t, &r->record_id, &out);
+            if (r->has_record) render_label(walk, t, &r->record_id, &out);
             text *name_t = cstring_to_text_with_len(out.data, out.len);
             int64 readings = 0;
-            if (r->has_path) {
+            if (r->has_record) {
                 int64 *cnt = lp_idmap_lookup(c.rec_counts, &r->record_id);
                 if (cnt) readings = *cnt;
             }
@@ -686,16 +687,16 @@ Datum laplace_witnesses_named(PG_FUNCTION_ARGS){
                 id_datum(&r->witness),
                 Float8GetDatum(r->trust),
                 r->has_lin ? id_datum(&r->lineage) : (Datum)0,
-                r->has_path ? id_datum(&r->record_id) : (Datum)0,
+                r->has_record ? id_datum(&r->record_id) : (Datum)0,
                 PointerGetDatum(name_t),
                 Int64GetDatum(r->parts),
                 Int64GetDatum(readings)
             };
-            bool nl[7] = { false, false, !r->has_lin, !r->has_path, false, false, false };
+            bool nl[7] = { false, false, !r->has_lin, !r->has_record, false, false, false };
             set_put(fcinfo, ts, td, v, nl);
             pfree(DatumGetPointer(v[0]));
             if (r->has_lin) pfree(DatumGetPointer(v[2]));
-            if (r->has_path) pfree(DatumGetPointer(v[3]));
+            if (r->has_record) pfree(DatumGetPointer(v[3]));
             pfree(name_t); pfree(out.data);
         }
     } PG_FINALLY(); {

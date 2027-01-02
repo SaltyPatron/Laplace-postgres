@@ -1,5 +1,6 @@
 #include "attribution_internal.h"
 #include "publication_batch.h"
+#include "witness_record.h"
 
 static int publish_attest_cmp(const void *a, const void *b)
 {
@@ -215,13 +216,12 @@ static void pub_visit_wit_path(const lp_id *id, Datum path, Datum mask, void *co
 {
     (void)mask;
     PubAliasCtx *c = context;
-    bytea *ewkb = lp_pg_path_ewkb(path);
-    lp_pg_path_ends ends = lp_pg_path_endpoints(ewkb);
-    pfree(ewkb);
-    if (!ends.found) return;
+    ScopedGeo g = geo_of(path);
+    lp_id first;
+    if (!lp_pg_witness_record(g.p, &first)) return;
     bool is_new = (c->new_wmap && lp_idmap_find(c->new_wmap, id) >= 0);
     bool fresh = false;
-    PubAliasEntry *e = lp_idmap_get(c->by_first, &ends.first, &fresh);
+    PubAliasEntry *e = lp_idmap_get(c->by_first, &first, &fresh);
     if (fresh) {
         *e = (PubAliasEntry){ .trunk = *id, .from_new = is_new, .ambiguous = false };
     } else if (is_new && !e->from_new) {
