@@ -222,6 +222,12 @@ def main():
                         help="Exercise fatal reader errors with the Linux quarantine_integrity target in private databases")
     parser.add_argument("--quarantine", type=Path, nargs=3, metavar=("ENGINE", "SOCIAL_TSV", "APP_SCHEMA"),
                         help="Compare recovery and journal summaries against real input in two private databases")
+    parser.add_argument("--engine-contracts", nargs=2, metavar=("CLANG", "APP_SCHEMA"),
+                        help="Describe all Engine requests on their actual PostgreSQL schemas")
+    parser.add_argument("--capture-engine-contracts", type=Path,
+                        help="Write candidate Engine wire descriptors to a new file for review")
+    parser.add_argument("--reader-probe", type=Path,
+                        help="Verify the compiled pg_plan_lifecycle reader on the private installation")
     parser.add_argument("--admission-history", type=Path, nargs=2, metavar=("ENGINE", "APP_SCHEMA"),
                         help="Verify admission readback history and recovery against paired private databases")
     parser.add_argument("--engine", type=Path, help="Verify rollback, migration and replay with this Engine CLI")
@@ -241,6 +247,8 @@ def main():
     cases.add_argument("--case", action="append", default=[])
     cases.add_argument("--all", action="store_true", help="Run every registered SQL regression")
     args = parser.parse_args()
+    if args.capture_engine_contracts and not args.engine_contracts:
+        parser.error("--capture-engine-contracts requires --engine-contracts")
     quarantine = [(inputs, mode) for inputs, mode in (
         (args.quarantine, []), (args.quarantine_twic, ["--twic"]),
         (args.quarantine_integrity, ["--integrity"]), (args.quarantine_social, ["--social"])) if inputs]
@@ -350,6 +358,15 @@ def main():
                 if active != dll.with_suffix("").as_posix():
                     raise RuntimeError("Wrong module " + active)
                 print("Cold install", active, flush=True)
+                if args.engine_contracts:
+                    script = HERE.parents[1] / "Laplace-Engine" / "tests" / "describe-contracts.py"
+                    capture = [args.capture_engine_contracts] if args.capture_engine_contracts else []
+                    subprocess.run([sys.executable, "-B", script, *args.engine_contracts, port, pg, *capture],
+                                   check=True, env=env)
+                if args.reader_probe:
+                    connection = f"host=127.0.0.1 port={port} user=postgres dbname=postgres require_auth=scram-sha-256"
+                    subprocess.run([args.reader_probe.resolve(strict=True), connection], check=True,
+                                   env={**env, "LAPLACE_TIER0": str(floor.resolve(strict=True))})
                 if args.highway_slots:
                     from highway_contract import check_highway
                     check_highway(*args.highway_slots, roms, port, pg, env, sql)
