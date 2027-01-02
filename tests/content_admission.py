@@ -27,15 +27,29 @@ def check_content(test, schema, root, port, env, sql, psql):
     ui = os.environ.get('LAPLACE_TEST_CONTENT_UI')
     if ui:
         child['LAPLACE_TEST_CONTENT_UI'] = str(Path(ui).resolve(strict=True))
+    case, = _run(test, root, child, 'admission', 'ContentAdmissionDatabaseTests')
+    if case.get('outcome') != 'Passed' or 'RoundTrip' not in case.get('testName', ''):
+        raise AssertionError('Missing content round trip')
+    print('Private HTTP content and scoped export round trips passed. Browser:', bool(ui), flush=True)
+
+    # The hosted tools resolve their own native reader. Both paths must use
+    # the same installed functions as the publisher, including salience.
+    name = 'Mcp_StreamableHttp_HostedInProcess_InitializesListsAndCallsTools'
+    routes = _run(test, root, dict(child, LAPLACE_AUTH_MODE='header'), 'rerank', name)
+    if (len(routes) != 2 or any(row.get('outcome') != 'Passed' for row in routes)
+            or not all(any(f'"{path}"' in row.get('testName', '') for row in routes)
+                       for path in ('/mcp', '/v1/mcp'))):
+        raise AssertionError('Missing hosted rerank result for one or both MCP paths')
+    print('Both hosted MCP routes selected the matching document via the paired reader.', flush=True)
+
+
+def _run(test, root, child, report, selection):
     result = subprocess.run(['dotnet', 'vstest', test.resolve(strict=True),
-                             '--Tests:ContentAdmissionDatabaseTests', '--ResultsDirectory:' + str(root),
-                             '--Logger:trx;LogFileName=admission.trx'], env=child, capture_output=True, text=True,
+                             '--Tests:' + selection, '--ResultsDirectory:' + str(root),
+                             f'--Logger:trx;LogFileName={report}.trx'], env=child, capture_output=True, text=True,
                             encoding='utf8', errors='replace', timeout=160)
     if result.returncode:
         diagnostic = (result.stdout + result.stderr).replace(child['PGPASSWORD'], '[private]')
         lines = [line for line in diagnostic.splitlines() if not line.lstrip().startswith('at ')]
         raise AssertionError('\n'.join(lines)[:1900])
-    case, = ET.parse(root / 'admission.trx').findall('.//{*}UnitTestResult')
-    if case.get('outcome') != 'Passed' or 'RoundTrip' not in case.get('testName', ''):
-        raise AssertionError('Missing content round trip')
-    print('Private HTTP content and scoped export round trips passed. Browser:', bool(ui), flush=True)
+    return ET.parse(root / f'{report}.trx').findall('.//{*}UnitTestResult')
