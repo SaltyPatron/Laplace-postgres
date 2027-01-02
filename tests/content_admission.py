@@ -16,7 +16,10 @@ def check_content(test, schema, root, port, env, sql, psql):
                          + schema.read_text(encoding='utf-8-sig'), timeout=120)
     connection = (f'Host=127.0.0.1;Port={port};Username=postgres;Database=content_roundtrip;'
                   'SSL Mode=Disable;Require Auth=ScramSHA256')
-    child = dict(env, LAPLACE_DB=connection, LAPLACE_APP_DB=connection,
+    private_temp = root / 'client-artifacts'
+    private_temp.mkdir()
+    child = dict(env, TEMP=str(private_temp), TMP=str(private_temp), TMPDIR=str(private_temp),
+                 LAPLACE_DB=connection, LAPLACE_APP_DB=connection,
                  LAPLACE_AUTH_MODE='identity', LAPLACE_BILLING_STORE='memory',
                  LAPLACE_CONNINFO=f'host=127.0.0.1 port={port} user=postgres dbname=content_roundtrip',
                  LAPLACE_TEST_CONTENT='isolated', PGREQUIREAUTH='scram-sha-256', PGSSLMODE='disable',
@@ -35,4 +38,4 @@ def check_content(test, schema, root, port, env, sql, psql):
     case, = ET.parse(root / 'admission.trx').findall('.//{*}UnitTestResult')
     if case.get('outcome') != 'Passed' or 'RoundTrip' not in case.get('testName', ''):
         raise AssertionError('Missing content round trip')
-    print('Private HTTP content round trip passed. Browser:', bool(ui), flush=True)
+    print('Private HTTP content and scoped export round trips passed. Browser:', bool(ui), flush=True)
