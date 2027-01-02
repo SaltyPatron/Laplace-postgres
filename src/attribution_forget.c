@@ -14,6 +14,8 @@ typedef struct {
     lp_idmap *rec_map;
     lp_idmap *witness_started_recs;
     lp_idmap *roots;
+    lp_idmap *protected_roots;
+    size_t resolved_ids;
     bool invert;
 } ForgetWitSelectCtx;
 
@@ -25,13 +27,20 @@ static void forget_wit_path_visit(const lp_id *id, Datum path, Datum mask, void 
     lp_pg_path_ends ends = lp_pg_path_endpoints(ewkb);
     pfree(ewkb);
 
-    bool matches_id = (lp_idmap_find(c->id_map, id) >= 0);
+    uint32_t *matched = lp_idmap_lookup(c->id_map, id);
+    bool matches_id = matched != NULL;
     bool matches_rec = (ends.found && lp_idmap_find(c->rec_map, &ends.first) >= 0);
-    if (ends.found && lp_idmap_find(c->rec_map, &ends.first) >= 0)
+    if (matched && !*matched) {
+        *matched = 1;
+        c->resolved_ids++;
+    }
+    if (matches_rec)
         lp_idmap_put(c->witness_started_recs, &ends.first, NULL);
 
     if ((matches_id || matches_rec) != c->invert)
         lp_idmap_put(c->roots, id, NULL);
+    else if (c->invert)
+        lp_idmap_put(c->protected_roots, id, NULL);
 }
 
 static void forget_rec_holder_visit(const PgHolderHit *hit, void *context)
@@ -207,6 +216,9 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
 
     DirectFunctionCall2(pg_advisory_xact_lock_int4, Int32GetDatum(1279348803), Int32GetDatum(-2));
     LockRelationOid(att_oid, ShareRowExclusiveLock);
+    /* A direct SQL call may have waited on a publisher since its statement
+     * snapshot. Resolve the exclusions and the deletion in the same view. */
+    PushActiveSnapshot(GetTransactionSnapshot());
 
     Oid native_id = get_atttype(ent_oid, get_attnum(ent_oid, "id"));
     lp_idmap *id_map = lp_idmap_new();
@@ -239,15 +251,26 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
 
     lp_idmap *witness_started_recs = lp_idmap_new();
     lp_idmap *roots = lp_idmap_new();
+    lp_idmap *protected_roots = invert ? lp_idmap_new() : NULL;
     ForgetWitSelectCtx sctx = {
         .id_map = id_map,
         .rec_map = rec_map,
         .witness_started_recs = witness_started_recs,
         .roots = roots,
+        .protected_roots = protected_roots,
         .invert = invert
     };
     if (attested_wits.n > 0)
         lp_pg_lookup_paths(attested_wits.v, attested_wits.n, false, forget_wit_path_visit, &sctx);
+
+    /* Negative selectors can expand a withdrawal. Every distinct selector
+     * must resolve to a registered witness, including in direct SQL calls. */
+    if ((has_exclude && !retained) ||
+        (invert && (!lp_idmap_count(protected_roots) ||
+                    sctx.resolved_ids != lp_idmap_count(id_map) ||
+                    lp_idmap_count(witness_started_recs) != lp_idmap_count(rec_map))))
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                        errmsg("unresolved witness exclusion")));
 
     if (!invert && rec_vec.n > 0)
         lp_pg_holders_direct(rec_vec.v, (int)rec_vec.n, NULL, 0, false, -1, -1, 3, 0, 1, forget_rec_holder_visit, &sctx);
@@ -293,6 +316,13 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
         }
         lp_idmap_free(frontier);
         if (keep_frontier) lp_idmap_free(keep_frontier);
+
+        /* A retained witness can also be reached through a different,
+         * selected parent. Refuse before removing any of its testimony. */
+        for (size_t i = 0; i < lp_idmap_count(protected_roots); i++)
+            if (lp_idmap_find(seen, lp_idmap_key(protected_roots, i)) >= 0)
+                ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+                                errmsg("withdrawal includes a retained witness")));
 
         /* Include any registered sub-witness trunks structurally contained inside
          * a forgotten parent source trunk (e.g. per-treebank witnesses under a
@@ -470,8 +500,10 @@ Datum laplace_forget_witnesses(PG_FUNCTION_ARGS)
         lp_idmap_free(candidates);
     }
 
+    lp_idmap_free(protected_roots);
     lp_vec_free(&attested_wits);
     lp_vec_free(&root_list);
+    PopActiveSnapshot();
 
     TupleDesc desc;
     if (get_call_result_type(fcinfo, NULL, &desc) != TYPEFUNC_COMPOSITE)
