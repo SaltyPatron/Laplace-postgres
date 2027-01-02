@@ -204,6 +204,8 @@ def main():
     parser.add_argument("--routes", type=Path, help="Pull image compiled for the selected ROMs")
     parser.add_argument("--highway-slots", type=Path, nargs=2, metavar=("ENGINE", "PRIOR_HIGHWAY"),
                         help="Check every mask slot and reject a pre-relation registry on either writer side")
+    parser.add_argument("--content", type=Path, nargs=2, metavar=("TEST_ASSEMBLY", "APP_SCHEMA"),
+                        help="Run authenticated HTTP content admission checks in an isolated database")
     parser.add_argument("--aligned", type=Path, nargs=2, metavar=("ENGINE", "LOCAL_DATA"),
                         help="Check real aligned fields, roles and replay in two private databases")
     parser.add_argument("--chess-concurrent", type=Path, nargs=3, metavar=("ENGINE", "LOCAL_DATA", "PGN"),
@@ -405,6 +407,9 @@ def main():
                 sql("CALL laplace_measure_attestations();", "root has no stored path")
                 sql(verify)
                 print("Committed recovery and retry passed", flush=True)
+                if args.content:
+                    from content_admission import check_content
+                    check_content(*args.content, root, port, env, sql, psql)
                 if args.aligned:
                     test = HERE.parents[1] / "Laplace-Engine" / "tests" / "aligned-publication.py"
                     subprocess.run([sys.executable, "-B", "-u", test, *args.aligned, port, pg],
