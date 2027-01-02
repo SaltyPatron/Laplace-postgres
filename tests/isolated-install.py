@@ -212,6 +212,8 @@ def main():
                         help="Check real compiler outcomes and scoped transfer on a disposable database")
     parser.add_argument("--quarantine-twic", type=Path, nargs=3, metavar=("ENGINE", "TWIC_DIR", "APP_SCHEMA"),
                         help="Compare original PGN quarantine with exact played-game controls in private databases")
+    parser.add_argument("--quarantine-integrity", type=Path, nargs=3, metavar=("TEST_ENGINE", "SOCIAL_TSV", "APP_SCHEMA"),
+                        help="Exercise fatal reader errors with the Linux quarantine_integrity target in private databases")
     parser.add_argument("--quarantine", type=Path, nargs=3, metavar=("ENGINE", "SOCIAL_TSV", "APP_SCHEMA"),
                         help="Compare recovery and journal summaries against real input in two private databases")
     parser.add_argument("--engine", type=Path, help="Verify rollback, migration and replay with this Engine CLI")
@@ -231,7 +233,7 @@ def main():
     cases.add_argument("--case", action="append", default=[])
     cases.add_argument("--all", action="store_true", help="Run every registered SQL regression")
     args = parser.parse_args()
-    if args.quarantine and args.quarantine_twic:
+    if sum(map(bool, (args.quarantine, args.quarantine_twic, args.quarantine_integrity))) > 1:
         parser.error("Run each quarantine check in its own private cluster")
     if args.managed_readiness and not args.engine:
         parser.error("--managed-readiness requires --engine for real publication")
@@ -409,10 +411,10 @@ def main():
                     test = HERE.parents[1] / "Laplace-Engine" / "tests" / "repair-evidence.py"
                     subprocess.run([sys.executable, "-B", "-u", test, *args.repair, port, pg, log],
                                    check=True, env=env)
-                if args.quarantine or args.quarantine_twic:
+                if args.quarantine or args.quarantine_twic or args.quarantine_integrity:
                     test = HERE.parents[1] / "Laplace-Engine" / "tests" / "quarantine-journal.py"
-                    inputs = args.quarantine or args.quarantine_twic
-                    mode = ["--twic"] if args.quarantine_twic else []
+                    inputs = args.quarantine or args.quarantine_twic or args.quarantine_integrity
+                    mode = ["--twic"] if args.quarantine_twic else ["--integrity"] if args.quarantine_integrity else []
                     subprocess.run([sys.executable, "-B", "-u", test, *inputs, port, pg, *mode],
                                    check=True, env=env)
                 if args.rank_upgrade:
