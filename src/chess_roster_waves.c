@@ -343,7 +343,6 @@ void superstring_holder_hit(const PgHolderHit *hit, void *ctx)
     bool fresh = false;
     lp_idmap_put(c->val_once, &hit->entity, &fresh);
     if (fresh) lp_push(c->values, hit->entity);
-    if (hit->tier > c->max_tier) c->max_tier = hit->tier;
 }
 
 

@@ -59,21 +59,21 @@ void roster_page_links(const RosterConsts *rc, const lp_id *shown, size_t nshown
                     const lp_id *did = (const lp_id *)lp_idmap_lookup(valid_fn, &cand_hits.v[i].fnode);
                     if (!did) continue;
                     const PgLabelEntry *dl = (const PgLabelEntry *)lp_idmap_lookup(digit_lbls, did);
-                    unsigned num = 0;
-                    if (!name_labels || (dl && dl->text && roster_parse_uint(dl->text, dl->len, &num) && num > 0)) {
+                    if (!name_labels || (dl && roster_fide_digits(dl->text, dl->len))) {
                         if (state[s] == 0) {
                             state[s] = 1;
                             page_fide[s].has_fide = 1;
                             page_fide[s].fnode = cand_hits.v[i].fnode;
                             page_fide[s].digits_id = *did;
                             if (!name_labels) continue;
-                            int cp_len = dl->len < 31 ? dl->len : 31;
-                            memcpy(page_fide[s].digits, dl->text, (size_t)cp_len);
-                            page_fide[s].digits[cp_len] = '\0';
+                            /* Label bytes belong to the caller's work context. */
+                            page_fide[s].digits = dl->text;
+                            page_fide[s].digits_len = dl->len;
                         } else if (!lp_id_eq(&page_fide[s].fnode, &cand_hits.v[i].fnode)) {
                             state[s] = 2;
                             page_fide[s].has_fide = 0;
-                            page_fide[s].digits[0] = '\0';
+                            page_fide[s].digits = NULL;
+                            page_fide[s].digits_len = 0;
                         }
                     }
                 }

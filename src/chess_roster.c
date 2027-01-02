@@ -270,26 +270,12 @@ void roster_match_keys(Oid function, const RosterConsts *rc, const lp_id *sids,
         if (!has_tier0_sid && atoms && lp_tier0_contains(atoms, sids + i))
             has_tier0_sid = true;
     }
-    SuperstringCollect sc = {val_once,&values,0};
-    /* Player names are plain text compositions (all vertices said==0), never
-     * tuples, claims, files, or containers above seat altitude. Non-atom keys
-     * (tier >= 1) can only appear as children in tier >= 2 superstrings. */
+    SuperstringCollect sc = {val_once,&values};
+    /* Text can contain repeated, recursively factored blocks. Only the
+     * lower bound follows from the key. Check roles and masks on hits. */
     lp_mask256 forbid_structured = { .w = { lp_pg_kind_mask(LP_KIND_TUPLE) | claim_bits | lp_pg_kind_mask(LP_KIND_FILE), 0, 0, 0 } };
     int16 super_floor = has_tier0_sid ? -1 : 1;
-    lp_pg_holders_masked_direct(sids,nsids,NULL,0,false,super_floor,4,-1,2,NULL,&forbid_structured,0,superstring_holder_hit,&sc);
-    /* Exact claim-tier ceiling: fnode=[FIDE, digits] (tier 2) and rels (tier 2)
-     * paired with values bounded by max(sid tiers, superstring max_tier) cannot
-     * form a claim above max(2, max_val_tier) + 1. */
-    int16 max_val_tier = sc.max_tier;
-    if (nsids > 0) {
-        int16 *stiers = palloc_array(int16, nsids);
-        lp_pg_lookup_entity_tiers(sids, (size_t)nsids, stiers);
-        for (int i = 0; i < nsids; i++) {
-            if (stiers[i] > max_val_tier) max_val_tier = stiers[i];
-        }
-        pfree(stiers);
-    }
-    int16 fide_max_claim_tier = (int16)(Max(2, max_val_tier) + 1);
+    lp_pg_holders_masked_direct(sids,nsids,NULL,0,false,super_floor,-1,-1,2,NULL,&forbid_structured,0,superstring_holder_hit,&sc);
     if (fnode) {
         lp_idmap_put(cand_seen,fnode,NULL);
         lp_push(&cand_fnodes,*fnode);
@@ -297,13 +283,12 @@ void roster_match_keys(Oid function, const RosterConsts *rc, const lp_id *sids,
     const lp_id fide_rels[3] = { rc->fide_name, rc->chesscom_user, rc->lichess_user };
     if (rc->has_fide_lex) {
         int base_n = (int)values.n;
-        /* One endpoint union bounded by the exact claim tier ceiling.
-         * Predicate-tier floor pruning automatically skips t1/t2. */
+        /* The opposite endpoint contains the independently composed
+         * registration ID. Its tier cannot be inferred from the name. */
         FideReverseCollect frc = { values.v, base_n, cand_seen, &cand_fnodes };
-        lp_pg_claims_each_bounded_direct(values.v, base_n, -1, claim_bits,
-                                         NULL, 0, 2, fide_rels, lengthof(fide_rels), 3, NULL, 0,
-                                         0, fide_max_claim_tier,
-                                         fide_reverse_hit, &frc);
+        lp_pg_claims_each_direct(values.v, base_n, -1, claim_bits,
+                                 NULL, 0, 2, fide_rels, lengthof(fide_rels), 3, NULL, 0,
+                                 fide_reverse_hit, &frc);
     }
     lp_idmap_free(cand_seen);
 
@@ -447,8 +432,7 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
                 }
                 pfree(vbuf);
                 lp_id fnode,*node=NULL;
-                unsigned number=0;
-                if (rc.has_fide_lex && roster_parse_uint(search,search_len,&number) && number) {
+                if (rc.has_fide_lex && roster_fide_digits(search,search_len)) {
                     lp_id parts[]={rc.fide,sid};
                     lp_id_compose(parts,lengthof(parts),&fnode);
                     node=&fnode;
@@ -491,7 +475,7 @@ Datum laplace_chess_players(PG_FUNCTION_ARGS)
                 if (nl && nl->text) roster_json_cstr(&out, nl->text, nl->len);
                 else roster_json_cstr(&out, "", 0);
                 appendStringInfo(&out, ",\"games\":" INT64_FORMAT ",\"games_complete\":true,\"fide_id\":",pe->games);
-                if (fl->has_fide && fl->digits[0]) roster_json_cstr(&out, fl->digits, (int)strlen(fl->digits));
+                if (fl->has_fide && fl->digits) roster_json_cstr(&out, fl->digits, fl->digits_len);
                 else appendStringInfoString(&out, "null");
                 appendStringInfoString(&out, ",\"title\":");
                 if (fl->has_fide && fl->title) roster_json_cstr(&out, fl->title, (int)strlen(fl->title));

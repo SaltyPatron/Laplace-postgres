@@ -62,16 +62,15 @@ static inline size_t roster_expand_small(lp_path p, lp_id *ids, uint32 *saids, s
     return n > cap ? cap + 1 : n;
 }
 
-static inline bool roster_parse_uint(const char *s, int len, unsigned *out)
+static inline bool roster_fide_digits(const char *s, int len)
 {
-    if (!s || len <= 0 || len > 9) return false;
-    unsigned v = 0;
+    if (!s || len <= 0) return false;
+    bool nonzero = false;
     for (int i = 0; i < len; i++) {
         if (s[i] < '0' || s[i] > '9') return false;
-        v = v * 10u + (unsigned)(s[i] - '0');
+        nonzero |= s[i] != '0';
     }
-    *out = v;
-    return true;
+    return nonzero;
 }
 
 static inline bool roster_ascii_lower(const char *s, size_t len, char *out)
@@ -200,7 +199,6 @@ typedef struct {
 typedef struct {
     lp_idmap *val_once;
     RosterIdVec *values;
-    int16 max_tier;
 } SuperstringCollect;
 
 typedef struct {
@@ -228,7 +226,8 @@ typedef struct {
 typedef struct {
     uint8_t has_fide;
     lp_id fnode;
-    char digits[32];
+    const char *digits;
+    int digits_len;
     const char *title;
     lp_id digits_id, title_id;
 } PageFideLink;
