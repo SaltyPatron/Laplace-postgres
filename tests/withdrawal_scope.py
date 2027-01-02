@@ -1,9 +1,10 @@
 """Real Engine publications on the disposable cluster owned by isolated-install.py."""
+import shutil
 import subprocess
 from pathlib import Path
 
 
-def check_withdrawal(engine, root, port, env, sql, psql):
+def check_withdrawal(engine, root, port, env, sql, psql, treebanks=None):
     if sql("SELECT current_setting('laplace_test.cluster',true),inet_server_addr(),inet_server_port()").strip() != (
             f'isolated|127.0.0.1|{port}'):
         raise RuntimeError('Refusing non-test cluster')
@@ -134,3 +135,30 @@ def check_withdrawal(engine, root, port, env, sql, psql):
         raise AssertionError('Restored survivor rows differ from independent admission')
     print(f'Same-name withdrawal: shared={shared} unique={unique} removed={preview}, '
           'groups, retry and restored rows verified', flush=True)
+
+    if treebanks:
+        # Use the unmodified Universal Dependencies recipe on two local
+        # files. Restrict discovery to this test's copy of the data root.
+        data = root/'inputs'
+        inputs = data/'UD-Treebanks'/'ud-treebanks-scope'
+        names = {p.parent.name for p in treebanks}
+        if len(names) != 2 or any(p.suffix != '.conllu' for p in treebanks):
+            raise ValueError('Pass one CoNLL-U file per treebank in different directories')
+        for source in treebanks:
+            folder = inputs/source.parent.name
+            folder.mkdir(parents=True)
+            shutil.copyfile(source, folder/source.name)
+        child['LAPLACE_DATA'] = str(data)
+        loaded = cli('ingest', '--no-journal', '-j', '2', inputs)
+        if loaded.returncode or '2 independent group witnesses' not in loaded.stdout:
+            raise AssertionError('Missing treebank publications: '+loaded.stdout[-600:]+loaded.stderr[-540:])
+        sources = query(f"SELECT name FROM laplace_witnesses_named() WHERE witness<>'{other}'")
+        if not names.issubset(sources.splitlines()) or len(registered()) != 4:
+            raise AssertionError('Unexpected witnesses: '+sources)
+        preview = cli('forget-preview', 'universal-dependencies')
+        if preview.returncode or 'witnesses=3 ' not in preview.stdout or len(registered()) != 4:
+            raise AssertionError('Missing group preview: '+preview.stdout[-160:]+preview.stderr[-160:])
+        done = cli('forget', 'universal-dependencies')
+        if done.returncode or registered() != {other} or snapshot() != baseline:
+            raise AssertionError('Incomplete treebank retirement: '+done.stdout[-240:]+done.stderr[-180:])
+        print('Real treebank groups', sorted(names), preview.stdout.strip(), flush=True)
