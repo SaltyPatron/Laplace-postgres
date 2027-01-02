@@ -482,7 +482,49 @@ static bool render_preview(PreviewRenderCtx *rc, const lp_id *id, int depth,
     }
 
     const PreviewNode *pn = (const PreviewNode *)lp_idmap_lookup(rc->fctx->nodes, id);
-    if (!pn || !pn->present) return false;
+    if (!pn || !pn->present) {
+        /* For child nodes inside an already-verified stored parent (depth > 0),
+         * resolve canonical Highway identifiers directly from the mapped ROM
+         * without fetching their child physicality paths merely to render them (#61). */
+        if (depth > 0 && rc->fctx->hw) {
+            const char *const *hparts = NULL;
+            size_t nhp = lp_highway_identifier_parts_for_id(rc->fctx->hw, id, &hparts);
+            if (nhp == 1 && hparts && hparts[0]) {
+                int hlen = (int)strlen(hparts[0]);
+                int hchars = utf8_count_chars(hparts[0], hlen);
+                if (hchars <= max_chars) {
+                    appendBinaryStringInfo(out, hparts[0], hlen);
+                } else {
+                    int keep = max_chars > 1 ? max_chars - 1 : 1;
+                    int cut = utf8_truncate_chars(hparts[0], hlen, keep);
+                    appendBinaryStringInfo(out, hparts[0], cut);
+                    appendStringInfoString(out, "\xE2\x80\xA6");
+                }
+                return true;
+            }
+            if (nhp > 1 && hparts) {
+                StringInfoData sb;
+                initStringInfo(&sb);
+                appendStringInfoChar(&sb, '[');
+                for (size_t k = 0; k < nhp; k++) {
+                    if (k > 0) appendStringInfoString(&sb, " \xC2\xB7 ");
+                    if (hparts[k]) appendStringInfoString(&sb, hparts[k]);
+                }
+                appendStringInfoChar(&sb, ']');
+                int hchars = utf8_count_chars(sb.data, sb.len);
+                if (hchars <= max_chars) {
+                    appendBinaryStringInfo(out, sb.data, sb.len);
+                } else {
+                    int cut = utf8_truncate_chars(sb.data, sb.len, max_chars > 2 ? max_chars - 2 : 1);
+                    appendBinaryStringInfo(out, sb.data, cut);
+                    appendStringInfoString(out, "\xE2\x80\xA6]");
+                }
+                pfree(sb.data);
+                return true;
+            }
+        }
+        return false;
+    }
 
     /* 2. Pre-decoded Tier-1 scalar text */
     if (pn->scalar_text && pn->inline_text) {
@@ -779,6 +821,7 @@ void lp_pg_preview_labels_map(const lp_id *ids, size_t count, int32 max_chars,
             PrevIdVec unfetched = { 0 };
             for (size_t i = 0; i < next.n; i++) {
                 if (fctx.t0 && lp_tier0_codepoint(fctx.t0, &next.v[i]) >= 0) continue;
+                if (fctx.hw && lp_highway_identifier_parts_for_id(fctx.hw, &next.v[i], NULL) > 0) continue;
                 if (lp_idmap_find(nodes, &next.v[i]) >= 0) continue;
                 lp_push(&unfetched, next.v[i]);
             }

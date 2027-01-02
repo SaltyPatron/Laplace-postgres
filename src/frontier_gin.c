@@ -159,6 +159,70 @@ static TIDBitmap *qualifying_postings(Relation index,Snapshot snapshot,
     return rows;
 }
 
+/* Estimate the minimum GIN posting pages required to intersect mask_values[0..nbits-1]
+ * on this partition by inspecting only the entry leaf and posting-tree root/downlink.
+ * Sets *definitely_empty only when no pending pages exist and a required bit is absent. */
+static void estimate_mask_gin_cost(Relation index,int mask_col,const Datum *mask_values,
+                                   int nbits,bool has_pending,
+                                   uint64 *min_pages_out,bool *definitely_empty_out)
+{
+    uint64 min_pages=UINT64_MAX;
+    bool definitely_empty=false;
+    GinState gin;
+    initGinState(&gin,index);
+    for(int b=0;b<nbits;b++){
+        GinBtreeData entry;
+        ginPrepareEntryScan(&entry,(OffsetNumber)mask_col,mask_values[b],GIN_CAT_NORM_KEY,&gin);
+        GinBtreeStack *leaf=ginFindLeafPage(&entry,true,false);
+        BlockNumber root_blk=InvalidBlockNumber;
+        bool found=entry.findItem(&entry,leaf);
+        uint64 pages=1;
+        if(found){
+            Page page=BufferGetPage(leaf->buffer);
+            IndexTuple tuple=(IndexTuple)PageGetItem(page,PageGetItemId(page,leaf->off));
+            if(GinIsPostingTree(tuple))
+                root_blk=GinGetPostingTree(tuple);
+        }
+        LockBuffer(leaf->buffer,GIN_UNLOCK);
+        freeGinBtreeStack(leaf);
+
+        if(!found){
+            if(!has_pending){
+                definitely_empty=true;
+                min_pages=0;
+                break;
+            }
+            pages=1;
+        }else if(BlockNumberIsValid(root_blk)){
+            BlockNumber child_blk=InvalidBlockNumber;
+            Buffer rbuf=ReadBuffer(index,root_blk);
+            LockBuffer(rbuf,GIN_SHARE);
+            Page rpage=BufferGetPage(rbuf);
+            if(GinPageIsData(rpage) && !GinPageIsDeleted(rpage) && !GinPageIsLeaf(rpage)){
+                OffsetNumber maxoff=GinPageGetOpaque(rpage)->maxoff;
+                pages=maxoff>1 ? (uint64)maxoff : 1;
+                if(maxoff>=FirstOffsetNumber)
+                    child_blk=PostingItemGetBlockNumber(GinDataPageGetPostingItem(rpage,FirstOffsetNumber));
+            }
+            UnlockReleaseBuffer(rbuf);
+            if(BlockNumberIsValid(child_blk)){
+                Buffer cbuf=ReadBuffer(index,child_blk);
+                LockBuffer(cbuf,GIN_SHARE);
+                Page cpage=BufferGetPage(cbuf);
+                if(GinPageIsData(cpage) && !GinPageIsDeleted(cpage) && !GinPageIsLeaf(cpage)){
+                    OffsetNumber cmax=GinPageGetOpaque(cpage)->maxoff;
+                    if(cmax>1)pages*=(uint64)cmax;
+                }
+                UnlockReleaseBuffer(cbuf);
+            }
+        }
+        if(pages<min_pages)min_pages=pages;
+    }
+    if(min_pages==UINT64_MAX)min_pages=1;
+    *min_pages_out=min_pages;
+    *definitely_empty_out=definitely_empty;
+}
+
 /* Shared GIN nomination for overlap, all-key containment and endpoint sets.
  * Endpoint seeks union existing first/last postings into one bounded bitmap;
  * they never acquire all the text parents of a common predicate or word.
@@ -347,10 +411,11 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
             nkeys++;
         }
         int mask_key=-1;
+        AttrNumber mask_att=InvalidAttrNumber;
         if(mask_keys){
-            AttrNumber mask=get_attnum(relation_id,"mask");
-            for(int i=0;i<index->rd_index->indnkeyatts;i++)if(index->rd_index->indkey.values[i]==mask){
-                Oid op=get_opfamily_member(index->rd_opfamily[i],get_atttype(relation_id,mask),INT2ARRAYOID,2);
+            mask_att=get_attnum(relation_id,"mask");
+            for(int i=0;i<index->rd_index->indnkeyatts;i++)if(index->rd_index->indkey.values[i]==mask_att){
+                Oid op=get_opfamily_member(index->rd_opfamily[i],get_atttype(relation_id,mask_att),INT2ARRAYOID,2);
                 if(OidIsValid(op)){
                     mask_key=nkeys++;
                     ScanKeyEntryInitialize(key+mask_key,0,i+1,2,INT2ARRAYOID,
@@ -374,7 +439,15 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
          * claim in the partition. Let GIN skip unrelated mask postings
          * inside each endpoint scan and union only qualifying TIDs. */
         bool masked_endpoints=endpoint && mask_keys && !required_keys;
-        bool separate=nkeys>1 && !masked_endpoints && (intersect || (chunked_or && unique>window));
+        /* When only path membership + mask bits are requested and single-bit
+         * posting merge will not fire (nbits > 1 or chunked multi-window OR),
+         * separate the mask predicate so anchor union can run once and choose
+         * between GIN mask intersection and inline plain-storage mask recheck
+         * based on actual partition posting-tree cost vs nominated TIDs (#64). */
+        bool mask_separate=!nom_buf && !endpoint && !required_keys && !paired &&
+                           strategy==3 && mask_key==1 && nkeys==2 &&
+                           (nbits>1 || (chunked_or && unique>window));
+        bool separate=(nkeys>1 && !masked_endpoints && (intersect || (chunked_or && unique>window))) || mask_separate;
         int scan_keys=separate ? 1 : nkeys;
         IndexScanDesc scan=index_beginscan_bitmap(index,snapshot,NULL,scan_keys);
         StrategyNumber end_strat=endpoint==1?LP_PG_GIN_FIRST_ANY:endpoint==2?LP_PG_GIN_LAST_ANY:LP_PG_GIN_BOTH_ANY;
@@ -431,7 +504,8 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
                 ((!endpoint && nomination==LP_PG_GIN_EXACT_OVERLAPS) ||
                  (endpoint && window<LP_PG_GIN_RANGE_IDS));
             bool merged=false;
-            if(exact_set && !endpoint && nkeys==1 && !separate && !required_keys){
+            bool mask_recheck=false;
+            if(exact_set && !endpoint && !required_keys && ((nkeys==1 && !separate) || mask_separate)){
                 merged=lp_pg_gin_union_members(index,index_column,scan_ids,wanted,bitmap,&nominated);
                 if(merged){
                     probe_count=0;
@@ -482,10 +556,31 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
                 if(keys!=single_keys)pfree(keys);
             }
             /* For an anchor-first join an empty anchor set needs no
-             * qualifier. Otherwise apply the requested role and mask together. */
+             * qualifier. For standalone mask predicates choose between GIN
+             * mask intersection and inline plain-storage mask recheck by
+             * comparing actual partition posting-tree pages against nominated TIDs. */
             if(!streamed && separate && anchor_side_first && !tbm_is_empty(bitmap)){
-                qualifier=qualifying_postings(index,snapshot,key+1,nkeys-1,bm_mem);
-                bitmap_scans++;
+                if(mask_separate){
+                    GinStatsData mstats;
+                    ginGetStats(index,&mstats);
+                    uint64 min_mask_pages=1;
+                    bool definitely_empty=false;
+                    estimate_mask_gin_cost(index,key[mask_key].sk_attno,mask_values,nbits,
+                                           mstats.nPendingPages>0,&min_mask_pages,&definitely_empty);
+                    if(definitely_empty){
+                        tbm_free(bitmap);
+                        bitmap=tbm_create(bm_mem,NULL);
+                        nominated=0;
+                    }else if(nominated<=64 || nominated<=min_mask_pages*2){
+                        mask_recheck=true;
+                    }else{
+                        qualifier=qualifying_postings(index,snapshot,key+1,nkeys-1,bm_mem);
+                        bitmap_scans++;
+                    }
+                }else{
+                    qualifier=qualifying_postings(index,snapshot,key+1,nkeys-1,bm_mem);
+                    bitmap_scans++;
+                }
             }
             if(qualifier){
                 tbm_intersect(bitmap,qualifier);
@@ -529,7 +624,12 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
                     CHECK_FOR_INTERRUPTS();
                     MemoryContext previous=MemoryContextSwitchTo(scratch);
                     bool selected=true;
-                    if(assertions && (recheck || !predicate_matched)){
+                    if(mask_recheck || (mask_keys && recheck)){
+                        bool missing;Datum stored_mask=slot_getattr(slot,mask_att,&missing);
+                        if(missing)ereport(ERROR,(errmsg("Native containment mask is null")));
+                        selected=lp_pg_gin_mask_matches(stored_mask,&bits);
+                    }
+                    if(selected && assertions && (recheck || !predicate_matched)){
                         bool missing;Datum stored=slot_getattr(slot,path,&missing);
                         if(missing)ereport(ERROR,(errmsg("Native assertion path is null")));
                         selected=lp_pg_path_has_roles(stored,(1u<<LP_SAID_CLAIM)|(1u<<LP_SAID_RECORD));
@@ -566,7 +666,7 @@ void lp_pg_gin_scan_container_rows(Relation parent,const char *column,lp_idmap *
                 INSTR_TIME_SUBTRACT(acquired,start);
                 elog(DEBUG1,"Laplace GIN join %s endpoint=%d required=%zu mask_bits=%d mode=%s opposite=%zu/%zu nominations=" UINT64_FORMAT,
                      RelationGetRelationName(index),endpoint,nrequired,nbits,
-                     merged?"union":streamed?"posting_merge":separate?"intersect":nkeys>1?"combined":"path",
+                     mask_recheck?(merged?"union+mask_recheck":"mask_recheck"):merged?"union":streamed?"posting_merge":separate?"intersect":nkeys>1?"combined":"path",
                      partners_scanned?nopposite:(size_t)0,nopposite,nominated);
                 elog(DEBUG1,"Laplace bitmap %s strategy=%u keys=%zu scans=%zu visited=" UINT64_FORMAT
                      " exact_pages=" UINT64_FORMAT " lossy_pages=" UINT64_FORMAT
