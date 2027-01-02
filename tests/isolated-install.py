@@ -202,6 +202,8 @@ def main():
     parser.add_argument("build", type=Path)
     parser.add_argument("--prepared", type=Path, help="Complete prepared tier0 ROM directory")
     parser.add_argument("--routes", type=Path, help="Pull image compiled for the selected ROMs")
+    parser.add_argument("--highway-slots", type=Path, nargs=2, metavar=("ENGINE", "PRIOR_HIGHWAY"),
+                        help="Check every mask slot and reject a pre-relation registry on either writer side")
     parser.add_argument("--aligned", type=Path, nargs=2, metavar=("ENGINE", "LOCAL_DATA"),
                         help="Check real aligned fields, roles and replay in two private databases")
     parser.add_argument("--chess-concurrent", type=Path, nargs=3, metavar=("ENGINE", "LOCAL_DATA", "PGN"),
@@ -344,6 +346,9 @@ def main():
                 if active != dll.with_suffix("").as_posix():
                     raise RuntimeError("Wrong module " + active)
                 print("Cold install", active, flush=True)
+                if args.highway_slots:
+                    from highway_contract import check_highway
+                    check_highway(*args.highway_slots, roms, port, pg, env, sql)
                 if args.managed_readiness:
                     managed_readiness("empty")
                 if args.catalog or args.compare_catalog:
