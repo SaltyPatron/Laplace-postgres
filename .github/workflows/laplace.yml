@@ -6,6 +6,11 @@ env:
   LAPLACE_CONNINFO: ""   # laplace.env's
 on:
   workflow_dispatch:
+    inputs:
+      native_revision:
+        description: Exact Native candidate supplied by release selection
+        type: string
+        required: false
   push:
     branches: [main]
   pull_request:
@@ -22,10 +27,24 @@ jobs:
         with: { path: Laplace-postgres }
       - uses: actions/checkout@v4
         with: { repository: "${{ github.repository_owner }}/Laplace-Operations", path: Laplace-Operations, token: "${{ secrets.LAPLACE_CHECKOUT }}" }
-      # Siblings at the revisions staging last verified (Laplace-Operations components.lock.tsv), never at their main.
+      # Siblings at the revisions staging last verified (Laplace-Operations components.lock.tsv), or explicit/paired Native on push/release.
       - name: Sibling revisions from the version lock
         id: lock
-        run: awk -F'\t' '!/^#/ && NF == 3 { print $1 "=" $3 }' Laplace-Operations/components.lock.tsv | tee -a "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.LAPLACE_CHECKOUT }}
+          NATIVE_INPUT: ${{ inputs.native_revision }}
+        run: |
+          set -euo pipefail
+          awk -F'\t' '!/^#/ && NF == 3 && $1 != "native" { print $1 "=" $3 }' Laplace-Operations/components.lock.tsv | tee -a "$GITHUB_OUTPUT"
+          if [[ -n "$NATIVE_INPUT" ]]; then
+            NATIVE="$NATIVE_INPUT"
+          elif [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            NATIVE=$(gh api "repos/$GITHUB_REPOSITORY_OWNER/Laplace-Native/commits/main" --jq .sha)
+          else
+            NATIVE=$(awk -F'\t' '$1=="native"{print $3}' Laplace-Operations/components.lock.tsv)
+          fi
+          [[ "$NATIVE" =~ ^[a-f0-9]{40}$ ]]
+          printf 'native=%s\n' "$NATIVE" | tee -a "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with: { repository: "${{ github.repository_owner }}/Laplace-Native", ref: "${{ steps.lock.outputs.native }}", path: Laplace-Native, token: "${{ secrets.LAPLACE_CHECKOUT }}" }
       - name: Select qualified Native inputs for the exact source revision
