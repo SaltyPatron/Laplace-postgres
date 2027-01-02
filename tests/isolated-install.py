@@ -230,6 +230,8 @@ def main():
                         help="Verify the compiled pg_plan_lifecycle reader on the private installation")
     parser.add_argument("--admission-history", type=Path, nargs=2, metavar=("ENGINE", "APP_SCHEMA"),
                         help="Verify admission readback history and recovery against paired private databases")
+    parser.add_argument("--admission-mcp", type=Path, metavar="LPM",
+                        help="Read the same admission events through the native MCP process")
     parser.add_argument("--engine", type=Path, help="Verify rollback, migration and replay with this Engine CLI")
     parser.add_argument("--managed-readiness", action="store_true",
                         help="Check the built API and MCP before seeding and after --engine publication")
@@ -249,6 +251,8 @@ def main():
     args = parser.parse_args()
     if args.capture_engine_contracts and not args.engine_contracts:
         parser.error("--capture-engine-contracts requires --engine-contracts")
+    if args.admission_mcp and not args.admission_history:
+        parser.error("--admission-mcp requires --admission-history")
     quarantine = [(inputs, mode) for inputs, mode in (
         (args.quarantine, []), (args.quarantine_twic, ["--twic"]),
         (args.quarantine_integrity, ["--integrity"]), (args.quarantine_social, ["--social"])) if inputs]
@@ -428,7 +432,8 @@ def main():
                 print("Committed recovery and retry passed", flush=True)
                 if args.admission_history:
                     test = HERE.parents[1] / "Laplace-Operations" / "tests" / "admission-history.py"
-                    subprocess.run([sys.executable, "-B", "-u", test, *args.admission_history, port, pg],
+                    lpm = [args.admission_mcp.resolve(strict=True)] if args.admission_mcp else []
+                    subprocess.run([sys.executable, "-B", "-u", test, *args.admission_history, port, pg, *lpm],
                                    check=True, env=env)
                 if args.content:
                     from content_admission import check_content
